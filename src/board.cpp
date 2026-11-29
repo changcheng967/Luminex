@@ -72,21 +72,12 @@ void Position::set(const std::string& fen) {
     // Clear all arrays
     for (int i = 0; i < SQUARE_NONE; ++i) {
         board[i] = NO_PIECE;
-        index[i] = -1;  // FIXED: Initialize to -1 (not in list) instead of 0
     }
     for (int i = 0; i < ALL_PIECES; ++i) {
         pieces_by_type[i] = 0;
     }
     for (int i = 0; i < NO_COLOR; ++i) {
         pieces_by_color[i] = 0;
-        for (int j = 0; j < ALL_PIECES; ++j) {
-            piece_count[i][j] = 0;
-        }
-        for (int j = 0; j < ALL_PIECES; ++j) {
-            for (int k = 0; k < 16; ++k) {
-                piece_list[i][j][k] = SQUARE_NONE;
-            }
-        }
     }
 
     std::fill_n(castling_rights_, NO_COLOR, 0);
@@ -159,8 +150,6 @@ void Position::set(const std::string& fen) {
     st_ply = 0;
     st_ = &state_stack[0];  // CRITICAL FIX: Use state_stack[0], not dummy_state!
     st_->key = 0;
-    st_->psq_mg = 0;
-    st_->psq_eg = 0;
     st_->ply = 0;
     st_->ep_square = SQUARE_NONE;
     st_->castling_rights = 0;
@@ -217,8 +206,6 @@ void Position::set(const std::string& fen) {
         Color c = Color(pc / 6);
         PieceType pt = piece_type_of(pc);
         k ^= Zobrist::psq[int(c)][int(pt)][int(s)];
-        st_->psq_mg += PSQ_MG[int(c)][int(pt)][int(s)];
-        st_->psq_eg += PSQ_EG[int(c)][int(pt)][int(s)];
     }
 
     // ep_square is only ever set when capturable (see FEN parse and
@@ -359,11 +346,6 @@ void Position::put_piece(Color c, PieceType pt, Square s) {
     pieces_by_type[pt] |= square_bb(s);
     pieces_by_color[c] |= square_bb(s);
 
-    int count = piece_count[int(c)][int(pt)];
-    piece_list[int(c)][int(pt)][count] = s;
-    index[s] = count;
-    piece_count[int(c)][int(pt)]++;
-
     if (pt == KING) {
 #ifndef NDEBUG
         // DEBUG: Check if we already have a king of this color
@@ -388,31 +370,7 @@ void Position::remove_piece(Square s) {
 
     pieces_by_type[pt] ^= square_bb(s);
     pieces_by_color[c] ^= square_bb(s);
-
-    int& count = piece_count[int(c)][int(pt)];
-    int idx = index[s];
-
-    // Safety check: if idx is out of bounds, search for the piece
-    if (idx < 0 || idx >= count) {
-        idx = -1;
-        for (int i = 0; i < count; ++i) {
-            if (piece_list[int(c)][int(pt)][i] == s) {
-                idx = i;
-                break;
-            }
-        }
-        if (idx < 0) return;  // Piece not found, abort
-    }
-
-    Square last_sq = piece_list[int(c)][int(pt)][count - 1];
-
-    piece_list[int(c)][int(pt)][idx] = last_sq;
-    index[last_sq] = idx;
-    piece_list[int(c)][int(pt)][count - 1] = SQUARE_NONE;
-    --count;
-
     board[s] = NO_PIECE;
-    index[s] = -1;  // FIXED: Use -1 to indicate "not in list" instead of 0
 }
 
 void Position::move_piece(Square from, Square to) {
@@ -426,29 +384,6 @@ void Position::move_piece(Square from, Square to) {
     pieces_by_type[pt] ^= square_bb(from) | square_bb(to);
     board[from] = NO_PIECE;
     board[to] = pc;
-    int idx = index[from];
-
-    // FIXED: Use piece_count to check if index is valid, not just idx == 0
-    // idx could legitimately be 0 (first piece in list)
-    // Check if idx is within valid range instead
-    int count = piece_count[int(c)][int(pt)];
-    if (idx < 0 || idx >= count) {
-        // Search for the piece in piece_list
-        idx = -1;  // Assume not found
-        for (int i = 0; i < count; ++i) {
-            if (piece_list[int(c)][int(pt)][i] == from) {
-                idx = i;
-                break;
-            }
-        }
-        // If still not found, this is an error - skip the update
-        if (idx < 0) {
-            return;  // Can't find piece, abort
-        }
-    }
-    piece_list[int(c)][int(pt)][idx] = to;
-    index[to] = idx;
-    index[from] = -1;  // FIXED: Use -1 to indicate "not in list" instead of 0
     if (pt == KING) {
         king_square[int(c)] = to;
     }
@@ -577,8 +512,6 @@ bool Position::do_move(Move m) {
     next_st.nonpawn_key[1] = st_->nonpawn_key[1];
     next_st.minor_key = st_->minor_key;
     next_st.major_key = st_->major_key;
-    next_st.psq_mg = st_->psq_mg;
-    next_st.psq_eg = st_->psq_eg;
     next_st.checkers = st_->checkers;
     next_st.pinned = st_->pinned;
     next_st.block_checkers = st_->block_checkers;
@@ -650,8 +583,6 @@ bool Position::do_move(Move m) {
         } else {
             remove_piece(to);
             st_->key ^= Zobrist::psq[int(them)][int(captured)][int(to)];
-            st_->psq_mg -= PSQ_MG[int(them)][int(captured)][int(to)];
-            st_->psq_eg -= PSQ_EG[int(them)][int(captured)][int(to)];
             if (captured == PAWN) {
                 st_->pawn_key ^= Zobrist::psq[int(them)][int(PAWN)][int(to)];
             } else {
@@ -668,14 +599,10 @@ bool Position::do_move(Move m) {
     if (m.is_promotion()) {
         st_->key ^= Zobrist::psq[int(us)][int(PAWN)][int(from)];
         st_->pawn_key ^= Zobrist::psq[int(us)][int(PAWN)][int(from)];
-        st_->psq_mg -= PSQ_MG[int(us)][int(PAWN)][int(from)];
-        st_->psq_eg -= PSQ_EG[int(us)][int(PAWN)][int(from)];
         remove_piece(from);
         PieceType promoted = m.promotion_type();
         put_piece(us, promoted, to);
         st_->key ^= Zobrist::psq[int(us)][int(promoted)][int(to)];
-        st_->psq_mg += PSQ_MG[int(us)][int(promoted)][int(to)];
-        st_->psq_eg += PSQ_EG[int(us)][int(promoted)][int(to)];
         st_->nonpawn_key[int(us)] ^= Zobrist::psq[int(us)][int(promoted)][int(to)];
         if (promoted == KNIGHT || promoted == BISHOP)
             st_->minor_key ^= Zobrist::psq[int(us)][int(promoted)][int(to)];
@@ -685,8 +612,6 @@ bool Position::do_move(Move m) {
         st_->key ^= Zobrist::psq[int(us)][int(pt)][int(from)];
         move_piece(from, to);
         st_->key ^= Zobrist::psq[int(us)][int(pt)][int(to)];
-        st_->psq_mg += PSQ_MG[int(us)][int(pt)][int(to)] - PSQ_MG[int(us)][int(pt)][int(from)];
-        st_->psq_eg += PSQ_EG[int(us)][int(pt)][int(to)] - PSQ_EG[int(us)][int(pt)][int(from)];
         if (pt == PAWN) {
             st_->pawn_key ^= Zobrist::psq[int(us)][int(PAWN)][int(from)];
             st_->pawn_key ^= Zobrist::psq[int(us)][int(PAWN)][int(to)];
@@ -722,8 +647,6 @@ bool Position::do_move(Move m) {
         st_->nonpawn_key[int(us)] ^= Zobrist::psq[int(us)][int(ROOK)][int(rto)];
         st_->major_key ^= Zobrist::psq[int(us)][int(ROOK)][int(rfrom)];
         st_->major_key ^= Zobrist::psq[int(us)][int(ROOK)][int(rto)];
-        st_->psq_mg += PSQ_MG[int(us)][int(ROOK)][int(rto)] - PSQ_MG[int(us)][int(ROOK)][int(rfrom)];
-        st_->psq_eg += PSQ_EG[int(us)][int(ROOK)][int(rto)] - PSQ_EG[int(us)][int(ROOK)][int(rfrom)];
     }
 
     // Handle en passant
@@ -732,8 +655,6 @@ bool Position::do_move(Move m) {
         remove_piece(cap_sq);
         st_->key ^= Zobrist::psq[int(them)][int(PAWN)][int(cap_sq)];
         st_->pawn_key ^= Zobrist::psq[int(them)][int(PAWN)][int(cap_sq)];
-        st_->psq_mg -= PSQ_MG[int(them)][int(PAWN)][int(cap_sq)];
-        st_->psq_eg -= PSQ_EG[int(them)][int(PAWN)][int(cap_sq)];
     }
 
     // Update en passant square (check piece type before move)
@@ -851,7 +772,7 @@ bool Position::do_move_replay(Move m) {
     Color us = Color(pc / 6), them = Color(us ^ 1);
     if (us != side_to_move_) return false;
 
-    // Capture (normal or en passant). remove_piece clears board[]/bitboards/piece_list.
+    // Capture (normal or en passant). remove_piece clears board[] and the bitboards.
     if (m.is_en_passant()) {
         Square cap_sq = Square(to - (us == WHITE ? 8 : -8));
         remove_piece(cap_sq);
@@ -994,8 +915,6 @@ void Position::do_null_move() {
     next_st.nonpawn_key[1] = st_->nonpawn_key[1];
     next_st.minor_key = st_->minor_key;
     next_st.major_key = st_->major_key;
-    next_st.psq_mg = st_->psq_mg;
-    next_st.psq_eg = st_->psq_eg;
     next_st.checkers = st_->checkers;
     next_st.pinned = st_->pinned;
     next_st.block_checkers = st_->block_checkers;
@@ -1075,38 +994,6 @@ void Position::assert_consistency([[maybe_unused]] const char* location) {
         }
     }
 
-    // CRITICAL: Verify piece counts match bitboards
-    for (int c = 0; c < NO_COLOR; ++c) {
-        for (int pt = 0; pt < ALL_PIECES; ++pt) {
-            int count = piece_count[c][pt];
-            Bitboard bb = pieces_by_color[c] & pieces_by_type[pt];
-            int bb_count = popcount(bb);
-
-            if (count != bb_count) {
-                std::cerr << "\n=== PIECE COUNT DESYNC ===\n";
-                std::cerr << "Location: " << location << "\n";
-                std::cerr << "Color: " << c << " (" << (c == WHITE ? "WHITE" : "BLACK") << ")\n";
-                std::cerr << "PieceType: " << pt << "\n";
-                std::cerr << "piece_count says: " << count << "\n";
-                std::cerr << "bitboard count says: " << bb_count << "\n";
-                std::cerr << "Bitboard: 0x" << std::hex << bb << std::dec << "\n";
-                std::cerr << "FEN: " << fen() << "\n";
-                std::cerr << "Last move: " << st_->move << "\n";
-                std::cerr << "============================\n";
-                std::cerr.flush();
-
-                // Log piece_list contents
-                std::cerr << "piece_list contents:\n";
-                for (int i = 0; i < 16; ++i) {
-                    Square s = piece_list[c][pt][i];
-                    if (s != SQUARE_NONE) {
-                        std::cerr << "  [" << i << "] = " << s << " (board=" << int(board[s]) << ")\n";
-                    }
-                }
-                std::cerr.flush();
-            }
-        }
-    }
 
     // CRITICAL: Verify that board[] array matches bitboards for each piece type
     for (int sq = 0; sq < 64; ++sq) {
@@ -1430,13 +1317,7 @@ bool Position::validate_move(Move m, Square from, Square to, Piece moved_pc, Pie
     }
 
     // Check 3: Total piece count should be consistent
-    int total_pieces = 0;
-    for (int c = 0; c < NO_COLOR; ++c) {
-        for (int pt = 0; pt < ALL_PIECES; ++pt) {
-            int count = piece_count[c][pt];
-            total_pieces += count;
-        }
-    }
+    int total_pieces = popcount(pieces());
 
     // Starting position has 32 pieces, can only decrease with captures
     if (total_pieces > 32 || total_pieces < 2) {  // Need at least 2 kings
@@ -1444,8 +1325,8 @@ bool Position::validate_move(Move m, Square from, Square to, Piece moved_pc, Pie
     }
 
     // Check 4: Exactly one king of each color
-    int white_kings = piece_count[WHITE][KING];
-    int black_kings = piece_count[BLACK][KING];
+    int white_kings = popcount(pieces(WHITE, KING));
+    int black_kings = popcount(pieces(BLACK, KING));
     if (white_kings != 1 || black_kings != 1) {
         return false;  // Wrong number of kings
     }
