@@ -1471,6 +1471,21 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return bishop_snipers != 0 || rook_snipers != 0;
     };
 
+    // Late move pruning: past a depth-dependent move count, quiet moves
+    // other than the killers are not searched. Positions that are
+    // improving, or whose opponent is worsening, keep one more move.
+    // Quiets arrive ordered by history, so the skipped moves are the
+    // ones it rates lowest. The count is tunable in hundredths of a move.
+    // Of what the rule reads, only moves_played and best_value change in
+    // the move loop, and both only grow: once it applies to one quiet move,
+    // it applies to every quiet move after it.
+    const int lmp_threshold = (sp.lmp_base + ((ss->improving || opponent_worsening) ? 100 : 0)
+                               + depth * depth * sp.lmp_coeff) / 100;
+    auto lmp_applies = [&]() {
+        return !pv_node && depth <= 8 && moves_played >= lmp_threshold
+            && best_value > -VALUE_MATE_IN_MAX_PLY;   // not while every searched move is mated
+    };
+
     // Helper lambda: search a single move, return true if beta cutoff
     auto search_move = [&](Move m, bool is_quiet) -> bool {
         if (stop.load(std::memory_order_relaxed)) return false;
@@ -1508,16 +1523,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        // Late move pruning: past a depth-dependent move count, quiet moves
-        // other than the killers are not searched. Positions that are
-        // improving, or whose opponent is worsening, keep one more move.
-        // Quiets arrive ordered by history, so the skipped moves are the
-        // ones it rates lowest. The count is tunable in hundredths of a move.
-        int lmp_threshold = (sp.lmp_base + ((ss->improving || opponent_worsening) ? 100 : 0)
-                             + depth * depth * sp.lmp_coeff) / 100;
-        if (is_quiet && !pv_node && depth <= 8 && moves_played >= lmp_threshold
-            && m != worker->killers[ss->ply][0] && m != worker->killers[ss->ply][1]
-            && best_value > -VALUE_MATE_IN_MAX_PLY) {   // not while every searched move is mated
+        // Late move pruning (lmp_applies above)
+        if (is_quiet && lmp_applies()
+            && m != worker->killers[ss->ply][0] && m != worker->killers[ss->ply][1]) {
             g_stats.lmp_prunes++;
             return false;
         }
@@ -2060,6 +2068,35 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Pick-best through quiets
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             if (stop.load(std::memory_order_relaxed)) break;
+
+            // Once late move pruning applies, each quiet move left but the
+            // killers would be picked, tested for legality and skipped, and
+            // none of that changes the search. Only the killers left are
+            // searched then, in the order the pick gives them: by score,
+            // unless the two tie, when the order depends on the swaps before
+            // and the pick runs on as it did.
+            if (any_legal_move && lmp_applies()) {
+                const Move k0 = worker->killers[ss->ply][0], k1 = worker->killers[ss->ply][1];
+                ScoredMove* k[2] = {nullptr, nullptr};
+                int nk = 0, skipped = 0;
+                for (ScoredMove* jt = it; jt != quiet_end; ++jt) {
+                    if (jt->move == tt_move) continue;
+                    if ((jt->move == k0 || jt->move == k1) && nk < 2) k[nk++] = jt;
+                    else ++skipped;
+                }
+                if (nk < 2 || k[0]->value != k[1]->value) {
+                    g_stats.lmp_prunes += skipped;   // counted as late move pruning skips
+                    if (nk == 2 && k[1]->value > k[0]->value) std::swap(k[0], k[1]);
+                    for (int i = 0; i < nk; ++i) {
+                        if (stop.load(std::memory_order_relaxed)) break;
+                        if (search_move(k[i]->move, true) && !stop.load(std::memory_order_relaxed)) {
+                            g_stats.pmg_quiet_cutoffs++;
+                            return best_value;
+                        }
+                    }
+                    break;
+                }
+            }
 
             // Pick best remaining
             {
