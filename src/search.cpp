@@ -19,7 +19,6 @@
 #include <filesystem>
 #include <format>
 #include <iterator>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -133,6 +132,8 @@ ScoredMove* tb_filter(ScoredMove* moves, ScoredMove* end) {
     });
 }
 
+constexpr int TB_SURE = 1 << 18;   // the rank of a sure win
+
 // Ranks the root moves with the endgame tables and keeps the best in
 // tb_root_moves. With the DTZ tables a move ranks by what it keeps within the
 // 50-move counter left: every win that zeroes in time ranks alike (the search
@@ -141,8 +142,6 @@ ScoredMove* tb_filter(ScoredMove* moves, ScoredMove* end) {
 // them. Without a DTZ table the WDL values rank. The ranking is Stockfish's
 // root probe. Returns 2 if the DTZ tables ranked, 1 if the WDL tables did, 0
 // if neither could; best: the best rank.
-constexpr int TB_SURE = 1 << 18;   // the rank of a sure win
-
 int tb_rank_root(Position& pos, int& best) {
     ScoredMove list[MAX_MOVES];
     const int n = int(generate<MOVES_LEGAL>(pos, list) - list);
