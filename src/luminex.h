@@ -1974,6 +1974,11 @@ struct SPSAParams {
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
     int ext_path_cap = 8;
+    // Futility at the child's depth: a late quiet move is not made when alpha - (eval + the child's reverse-futility
+    // margin at its reduced depth) reaches this many centipawns, i.e. when the child would leave on entry anyway.
+    // From the futility probe of 2026-11-28 (75: ~5.7% of all nodes skipped at ~0.8 missed cuts per 1000 skipped
+    // moves) and test 337 (+3.99 +- 2.95).
+    int child_fut_margin = 75;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -2046,6 +2051,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
+    {"ChildFutMargin",  &SPSAParams::child_fut_margin, -400,  1000},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
