@@ -1019,12 +1019,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // visit's correction for the entry's life, and the correction history
         // learned its residuals against that stale value.
         Value base_eval;   // the static eval before damping
+        int total_correction = 0;   // the correction history's sum, read once a node (0 in a known endgame)
         if (known_eg) {
             tt_store_eval = known_value;
             base_eval = known_value;
         } else {
             tt_store_eval = (found && tte->eval() != VALUE_INFINITE) ? tte->eval() : eval_cached_raw(pos);
-            base_eval = Value(tt_store_eval + std::max(-200, std::min(200, get_total_correction(pos))));
+            total_correction = get_total_correction(pos);
+            base_eval = Value(tt_store_eval + std::max(-200, std::min(200, total_correction)));
         }
         // Draw-clock damping: decisive evals count for less as the 50-move
         // draw nears. Caches and the TT keep the undamped value.
@@ -1033,7 +1035,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Correction history magnitude = how wrong the eval has been in similar positions.
         // High uncertainty → eval is unreliable → search should be less aggressive.
         // Low uncertainty → eval is reliable → search can be more aggressive.
-        eval_uncertainty = known_eg ? 0 : std::abs(get_total_correction(pos));
+        eval_uncertainty = std::abs(total_correction);
     }
     ss->static_eval = eval;
 
