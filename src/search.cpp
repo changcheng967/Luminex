@@ -1742,7 +1742,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth >= 1 && new_depth <= 8
-            && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_MATE_IN_MAX_PLY) {
+            && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving;
             if (int(alpha) - (int(eval) + child_margin) >= sp.child_fut_margin) {
                 g_stats.futility_prunes++;
