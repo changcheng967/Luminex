@@ -656,6 +656,7 @@ public:
 
     int game_ply() const;
     int halfmove_clock() const;
+    int castling_rights() const { return st_->castling_rights; }   // the CastlingRight bits still held
 
     Key key() const;
     Key pawn_key() const;
@@ -1864,6 +1865,22 @@ void clear_search_history();
 
 // The clock's lag measurement - clear on new game
 void clear_clock_lag();
+
+// Endgame tables: our reader of the Syzygy format (search.cpp)
+namespace tb {
+// Opens the tables in paths: directories separated by ';' on Windows and ':' elsewhere; "" or "<empty>" closes
+// them all. Returns the files found. Never during a search.
+int init(const std::string& paths);
+// The most men of any table found (0: no tables)
+int max_men();
+// The value of pos for the side to move under the 50-move rule, its 50-move counter taken as zero: 2 a win,
+// 1 a win the rule draws, 0 a draw, -1 a loss the rule saves, -2 a loss. ok: false when a table it needs is
+// missing. pos has no castling rights and at most max_men() men; it is changed and restored.
+int probe_wdl(Position& pos, bool& ok);
+// The plies to the next capture or pawn move on the line that keeps pos's value, signed as its WDL: 1 to 100 a
+// win, more than 100 a win the 50-move rule draws; 0 a draw (python-chess's DTZ50'', one ply of rounding).
+int probe_dtz(Position& pos, bool& ok);
+}
 
 // UCI info output; lower_bound marks the score as a lower bound
 void uci_info(const Position& pos, int depth, Value score, uint64_t nodes, int time,

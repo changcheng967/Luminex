@@ -396,6 +396,7 @@ void handle_uci() {
     safe_output("option name UCI_ShowWDL type check default false\n");
     safe_output("option name Clear Hash type button\n");
     safe_output("option name BookFile type string default <empty>\n");
+    safe_output("option name SyzygyPath type string default <empty>\n");
     // Search constants (SPSAParams, luminex.h), exposed for OpenBench SPSA tuning
     {
         const SPSAParams& sp = SPSAParams::get();
@@ -714,6 +715,10 @@ void handle_setoption(const std::string& cmd) {
         std::transform(level.begin(), level.end(), level.begin(),
                        [](unsigned char ch) { return char(std::tolower(ch)); });
         safe_output("info string " + nnue::set_simd_level(level) + "\n");
+    } else if (name == "SyzygyPath") {
+        end_search();
+        const int files = tb::init(value);
+        safe_output(std::format("info string {} endgame table files, up to {} men\n", files, tb::max_men()));
     } else {
         safe_output("info string no option named " + name + "; ignored\n");
     }
@@ -765,6 +770,18 @@ void uci_loop() {
             break;
         } else if (cmd == "d") {
             safe_output(pos.fen() + "\n");
+        } else if (cmd == "tbprobe") {
+            // The endgame tables' WDL and DTZ of the current position (the reader's tests)
+            end_search();
+            std::string out = "tbprobe none";
+            if (popcount(pos.pieces()) <= tb::max_men() && !pos.castling_rights()) {
+                bool wdl_ok = false, dtz_ok = false;
+                const int wdl = tb::probe_wdl(pos, wdl_ok);
+                const int dtz = wdl_ok ? tb::probe_dtz(pos, dtz_ok) : 0;
+                if (wdl_ok)
+                    out = std::format("tbprobe wdl {} dtz {}", wdl, dtz_ok ? std::to_string(dtz) : std::string("none"));
+            }
+            safe_output(out + "\n");
         } else if (cmd == "nnuecheck") {
             // Every kernel level the CPU supports must evaluate a fixed set of
             // games alike (nnue::check_simd); not during a search.
