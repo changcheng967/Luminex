@@ -111,9 +111,9 @@ struct Kernels {
     void (*refresh_lanes)(int16_t* lanes, const int32_t* bias, const int16_t* const* rows, int nrows, int n);
     // jobs[0..njobs) as DeltaRows describes
     void (*update_lanes)(const DeltaRows* jobs, int njobs, int n);
-    // exact int32 sums: entry -= sub rows, entry += add rows; lanes = entry
-    // saturated to int16
-    void (*refresh_cached)(int32_t* entry, const int16_t* const* sub, int nsub,
+    // entry -= sub rows, entry += add rows, in wrapping int16 arithmetic like
+    // refresh_lanes; lanes = entry
+    void (*refresh_cached)(int16_t* entry, const int16_t* const* sub, int nsub,
                            const int16_t* const* add, int nadd, int16_t* lanes, int n);
     // The forward pass of an int8 tail (LNI8/LNB8/LNR8) or a float one (LNN1)
     // from the side to move's and the other side's lanes: the output before
@@ -504,8 +504,8 @@ inline int32_t dot_i8_128(const int8_t* w, const uint8_t* a, int n) {
 // sum that left int16 even when the final sum fit, and the clipped lane then
 // stayed wrong for the rest of the line. A sum that does not fit wraps, and the
 // lane is exact again as soon as the sum is back in range (none of the shipped
-// or gate nets has a lane past 12.9). The cached refresh's int32 entries are
-// exact and saturate only on their copy into the lanes (store_saturated).
+// or gate nets has a lane past 12.9). The refresh cache's entries wrap the same
+// way, so a lane comes out the same through every path.
 
 // Add one feature row to a perspective's lanes (wrapping int16).
 inline void add_row(int16_t* acc, const int16_t* w, int n) {
@@ -593,55 +593,6 @@ inline void init_bias(int16_t* acc, const int32_t* bias, int n) {
 #endif
 }
 
-inline void add_row_i32(int32_t* acc, const int16_t* w, int n) {
-#if defined(LK_AVX512)
-    for (int l = 0; l < n; l += 16)
-        _mm512_storeu_si512((__m512i*)(acc + l), _mm512_add_epi32(
-            _mm512_loadu_si512((const __m512i*)(acc + l)),
-            _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(w + l)))));
-#elif defined(LK_AVX2)
-    for (int l = 0; l < n; l += 8)
-        _mm256_storeu_si256((__m256i*)(acc + l), _mm256_add_epi32(
-            _mm256_loadu_si256((const __m256i*)(acc + l)),
-            _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(w + l)))));
-#else
-    for (int l = 0; l < n; ++l) acc[l] += w[l];
-#endif
-}
-inline void sub_row_i32(int32_t* acc, const int16_t* w, int n) {
-#if defined(LK_AVX512)
-    for (int l = 0; l < n; l += 16)
-        _mm512_storeu_si512((__m512i*)(acc + l), _mm512_sub_epi32(
-            _mm512_loadu_si512((const __m512i*)(acc + l)),
-            _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(w + l)))));
-#elif defined(LK_AVX2)
-    for (int l = 0; l < n; l += 8)
-        _mm256_storeu_si256((__m256i*)(acc + l), _mm256_sub_epi32(
-            _mm256_loadu_si256((const __m256i*)(acc + l)),
-            _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(w + l)))));
-#else
-    for (int l = 0; l < n; ++l) acc[l] -= w[l];
-#endif
-}
-// int32 lanes -> int16 lanes with signed saturation.
-inline void store_saturated(int16_t* dst, const int32_t* src, int n) {
-#if defined(LK_AVX512)
-    for (int l = 0; l < n; l += 16)
-        _mm256_storeu_si256((__m256i*)(dst + l),
-            _mm512_cvtsepi32_epi16(_mm512_loadu_si512((const __m512i*)(src + l))));
-#elif defined(LK_AVX2)
-    for (int l = 0; l < n; l += 16) {
-        __m256i lo = _mm256_loadu_si256((const __m256i*)(src + l));
-        __m256i hi = _mm256_loadu_si256((const __m256i*)(src + l + 8));
-        // packs works per 128-bit half: reorder the 64-bit quarters back
-        __m256i p = _mm256_permute4x64_epi64(_mm256_packs_epi32(lo, hi), 0xD8);
-        _mm256_storeu_si256((__m256i*)(dst + l), p);
-    }
-#else
-    for (int l = 0; l < n; ++l) dst[l] = int16_t(src[l] < -32768 ? -32768 : (src[l] > 32767 ? 32767 : src[l]));
-#endif
-}
-
 // ---- the table's entries ----
 void refresh_lanes(int16_t* lanes, const int32_t* bias, const int16_t* const* rows, int nrows, int n) {
     init_bias(lanes, bias, n);
@@ -660,12 +611,45 @@ void update_lanes(const DeltaRows* jobs, int njobs, int n) {
     }
 }
 
-// The int32 sums are exact, so the order of the rows does not matter.
-void refresh_cached(int32_t* entry, const int16_t* const* sub, int nsub,
+// Wrapping int16 sums, like refresh_lanes' and the updates': the entry is the
+// exact sum for its board modulo 2^16, whatever the order of the rows and
+// however long it has been reused, so lanes is exact whenever the sum fits.
+// One pass over the lanes: each block of them takes every row, then is stored
+// to the entry and to the lanes.
+void refresh_cached(int16_t* entry, const int16_t* const* sub, int nsub,
                     const int16_t* const* add, int nadd, int16_t* lanes, int n) {
-    for (int i = 0; i < nsub; ++i) sub_row_i32(entry, sub[i], n);
-    for (int i = 0; i < nadd; ++i) add_row_i32(entry, add[i], n);
-    store_saturated(lanes, entry, n);
+#if defined(LK_AVX512)
+    for (int l = 0; l < n; l += 32) {
+        __m512i v = _mm512_loadu_si512((const __m512i*)(entry + l));
+        for (int i = 0; i < nsub; ++i) v = _mm512_sub_epi16(v, _mm512_loadu_si512((const __m512i*)(sub[i] + l)));
+        for (int i = 0; i < nadd; ++i) v = _mm512_add_epi16(v, _mm512_loadu_si512((const __m512i*)(add[i] + l)));
+        _mm512_storeu_si512((__m512i*)(entry + l), v);
+        _mm512_storeu_si512((__m512i*)(lanes + l), v);
+    }
+#elif defined(LK_AVX2)
+    for (int l = 0; l < n; l += 16) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(entry + l));
+        for (int i = 0; i < nsub; ++i) v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(sub[i] + l)));
+        for (int i = 0; i < nadd; ++i) v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(add[i] + l)));
+        _mm256_storeu_si256((__m256i*)(entry + l), v);
+        _mm256_storeu_si256((__m256i*)(lanes + l), v);
+    }
+#elif defined(LK_SSE2_LANES)
+    for (int l = 0; l < n; l += 8) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(entry + l));
+        for (int i = 0; i < nsub; ++i) v = _mm_sub_epi16(v, _mm_loadu_si128((const __m128i*)(sub[i] + l)));
+        for (int i = 0; i < nadd; ++i) v = _mm_add_epi16(v, _mm_loadu_si128((const __m128i*)(add[i] + l)));
+        _mm_storeu_si128((__m128i*)(entry + l), v);
+        _mm_storeu_si128((__m128i*)(lanes + l), v);
+    }
+#else
+    for (int l = 0; l < n; ++l) {
+        int v = entry[l];
+        for (int i = 0; i < nsub; ++i) v -= sub[i][l];
+        for (int i = 0; i < nadd; ++i) v += add[i][l];
+        entry[l] = lanes[l] = int16_t(v);   // modulo 2^16, as the SIMD levels wrap
+    }
+#endif
 }
 
 // gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, the int8 rows

@@ -1042,11 +1042,13 @@ static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
 // Refresh cache: per perspective, own-king square and phase block, the lanes
 // of the board that king square last saw in that block. A king move then applies only the pieces that
 // differ from that board instead of rebuilding from every piece. The cached
-// sums are exact int32, saturated only on the copy into the int16
-// accumulator, so an entry reused for a whole game never drifts. Entries
-// built under a different net (net_id) start over from the bias.
+// sums are int16 and wrap, like every other update of the lanes: modulo 2^16
+// they are exact, so an entry reused for a whole game never drifts, and the
+// lanes it gives are exact whenever the sum fits int16. Half the int32
+// entries' size, and no widening. Entries built under a different net (net_id)
+// start over from the bias.
 struct alignas(64) RefreshEntry {
-    int32_t acc[NNUE_L1_MAX];
+    int16_t acc[NNUE_L1_MAX];
     Bitboard pieces[2][6];   // [color][piece type] of the board acc describes
     uint32_t net_id = 0;
 };
@@ -1057,15 +1059,16 @@ static inline RefreshEntry* refresh_cache() {
 }
 
 // Rebuild side p from the board `pieces` with its king on ksq, through the
-// refresh cache. The entry's int32 lanes are the exact sum for the board it
-// holds, so after the diff they are the exact sum for `pieces`, saturated once
-// here: the result does not depend on what the entry held before, which is
-// what lets a rebuild wait until an evaluation needs it.
+// refresh cache. The entry's lanes are the sum for the board it holds, modulo
+// 2^16, so after the diff they are the sum for `pieces`: the result does not
+// depend on what the entry held before, which is what lets a rebuild wait until
+// an evaluation needs it. A new entry starts from the bias as refresh_lanes
+// sets it, clamped to int16.
 static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumulator& a, int p, int block) {
     bool white_pov = (p == 0);
     RefreshEntry& e = refresh_cache()[(block * 2 + p) * NUM_SQ + ksq];
     if (e.net_id != g_net_id) {
-        std::memcpy(e.acc, ft_b_i32.data(), sizeof(int32_t) * size_t(g_L1));
+        NNUE_K(refresh_lanes)(e.acc, ft_b_i32.data(), nullptr, 0, g_L1);
         std::memset(e.pieces, 0, sizeof(e.pieces));
         e.net_id = g_net_id;
     }
