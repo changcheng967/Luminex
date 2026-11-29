@@ -722,6 +722,25 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
+    // Endgame tables (SyzygyQsearch, under test): a capture into the tables
+    // takes their value in place of an evaluation
+    if (params.tb_qsearch && tb_cardinality && pos.halfmove_clock() == 0 && !pos.castling_rights()
+        && popcount(pos.pieces()) <= tb_cardinality) {
+        bool ok = false;
+        const int wdl = tb::probe_wdl(pos, ok);
+        if (ok) {
+            g_stats.tb_hits++;
+            const Value value = wdl > 1 ? Value(VALUE_TB - ss->ply) : wdl < -1 ? Value(-VALUE_TB + ss->ply)
+                                                                              : Value(VALUE_DRAW + wdl);
+            const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
+            if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
+                tte->save(pos.key(), value_to_tt(value, ss->ply), false, bound, 6, MOVE_NONE, VALUE_INFINITE,
+                          TT.generation());
+                return value;
+            }
+        }
+    }
+
     // Evaluate position. raw_eval is what caches/TT hold; the damped eval is
     // what stand-pat decisions see.
     Value eval = VALUE_ZERO;
