@@ -795,9 +795,13 @@ struct ScoredMove {
 
 // Room for N scored moves, left uninitialised. A ScoredMove array zeroes
 // every move first (Move() writes 0), 4 KB at MAX_MOVES, on each node that
-// generates moves. The generator writes each entry it returns, and the
-// search reads none past them. An unsigned char array creates objects of
-// implicit-lifetime types such as ScoredMove as they are written.
+// generates moves. The generator writes each entry's move and leaves its
+// score unset, so a list must be scored over all of its entries before any
+// score is read: a scoring loop with an early exit, or a list picked before
+// it is scored, would read uninitialised memory, and nothing would report
+// it. Nothing reads past the entries written. An unsigned char array
+// creates objects of implicit-lifetime types such as ScoredMove as they are
+// written.
 template <int N>
 struct MoveStorage {
     alignas(ScoredMove) unsigned char raw[N * sizeof(ScoredMove)];
