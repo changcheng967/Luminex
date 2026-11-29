@@ -120,6 +120,10 @@ int tb_cardinality = 0;
 Move tb_root_moves[MAX_MOVES];
 int tb_root_count = -1;
 std::atomic<uint64_t> tb_hits{0};   // the probes that found their position, every thread's (UCI "tbhits")
+// A root the DTZ tables ranked has its value from them: the info line shows it
+// in place of any score but a mate (the search inside probes nothing)
+bool tb_root_shown = false;
+Value tb_root_value = VALUE_DRAW;
 
 // The root moves the tables keep, moved to the front; returns the new end
 ScoredMove* tb_filter(ScoredMove* moves, ScoredMove* end) {
@@ -137,12 +141,14 @@ ScoredMove* tb_filter(ScoredMove* moves, ScoredMove* end) {
 // them. Without a DTZ table the WDL values rank. The ranking is Stockfish's
 // root probe. Returns 2 if the DTZ tables ranked, 1 if the WDL tables did, 0
 // if neither could; best: the best rank.
+constexpr int TB_SURE = 1 << 18;   // the rank of a sure win
+
 int tb_rank_root(Position& pos, int& best) {
     ScoredMove list[MAX_MOVES];
     const int n = int(generate<MOVES_LEGAL>(pos, list) - list);
     const int clock = pos.halfmove_clock();
     const bool repeated = pos.repeated_since_zeroing();
-    constexpr int SURE = 1 << 18;
+    constexpr int SURE = TB_SURE;
     int rank[MAX_MOVES];
     int how = 2;
     bool ok = true;
@@ -2635,11 +2641,18 @@ Move search(Position& pos, const SearchBudget& request) {
     // (tb_rank_root). Ranked by DTZ, the search needs no probes; ranked by WDL,
     // it probes only for a win.
     tb_root_count = -1;
+    tb_root_shown = false;
     tb_cardinality = std::min(params.tb_probe_limit, tb::max_men());
     if (tb_cardinality > 0 && popcount(pos.pieces()) <= tb_cardinality && !pos.castling_rights()) {
         int best_rank = 0;
         const int how = tb_rank_root(pos, best_rank);
         if (how == 2 || (how == 1 && best_rank <= 0)) tb_cardinality = 0;
+        // Shown: a sure win or loss as the tables score it, one the 50-move
+        // rule may yet turn as half a pawn
+        tb_root_shown = how == 2;
+        tb_root_value = best_rank >= TB_SURE ? Value(VALUE_TB - 1) : best_rank > 0 ? Value(PAWN_VALUE / 2)
+                      : best_rank <= -TB_SURE ? Value(-VALUE_TB + 1) : best_rank < 0 ? Value(-PAWN_VALUE / 2)
+                      : VALUE_DRAW;
     }
     // A forced reply gains nothing from thought (1.3-1.4% of SPRT decisions)
     const bool single_reply = (tb_root_count >= 0 ? tb_root_count : int(initial_end - initial_moves)) == 1;
@@ -3304,6 +3317,7 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
     const std::string mpv_tag = mpv ? std::format(" multipv {}", multipv) : "";
     const char* bound = lower_bound ? " lowerbound" : "";
     const std::string tbhits = tb::max_men() ? std::format(" tbhits {}", tb_hits.load(std::memory_order_relaxed)) : "";
+    if (tb_root_shown && std::abs(score) < VALUE_MATE_IN_MAX_PLY) score = tb_root_value;
 
     // Handle mate scores
     // Note: -VALUE_INFINITE is not a mate score, it means no valid search result
