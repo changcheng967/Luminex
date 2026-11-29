@@ -667,6 +667,8 @@ public:
     int psq_eg() const;
 
     bool is_draw() const;
+    // Whether a position since the last capture or pawn move occurred twice
+    bool repeated_since_zeroing() const;
     // The search root's place in the history: a repetition of a position
     // from before the search needs a second earlier occurrence (is_draw)
     void mark_root() { root_history_size_ = history_size; }
@@ -1782,6 +1784,12 @@ struct SearchParams {
     // in search.cpp), the default; 0 = it does not. Without measurable lag the
     // two give the same budgets.
     int time_lag = 1;
+    // UCI "SyzygyProbeDepth": the endgame tables are probed at this depth and
+    // above when a node has as many men as the largest table; with fewer men,
+    // at every depth. UCI "SyzygyProbeLimit": nodes with more men are never
+    // probed.
+    int tb_probe_depth = 1;
+    int tb_probe_limit = 7;
 };
 
 // Search statistics for debugging
@@ -1795,6 +1803,7 @@ struct SearchStats {
     int64_t tt_hits = 0;
     int64_t tt_cutoffs = 0;
     int64_t tt_hit_but_shallow = 0;  // TT hit but depth < current, no cutoff
+    int64_t tb_hits = 0;             // endgame-table probes that found the position
 
     // Eval cache stats
     int64_t eval_cache_hits_main = 0;

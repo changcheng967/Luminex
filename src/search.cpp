@@ -94,18 +94,95 @@ std::atomic<bool> ponderhit_received{false};
 
 namespace {
 
-// Mate score TT adjustment: mate scores are relative to root, not current ply.
+// An endgame-table win found at ply p scores VALUE_TB - p: above every
+// evaluation, below every mate
+constexpr Value VALUE_TB = VALUE_MATE_IN_MAX_PLY - 1;
+constexpr Value VALUE_TB_WIN_IN_MAX_PLY = VALUE_TB - MAX_PLY;
+
+// Mate and table-win scores are relative to the root, not the current ply.
 // When storing to TT, adjust so retrieval at different ply gives correct distance.
 inline Value value_to_tt(Value v, int ply) {
-    if (v >= VALUE_MATE_IN_MAX_PLY) return Value(v + ply);
-    if (v <= -VALUE_MATE_IN_MAX_PLY) return Value(v - ply);
+    if (v >= VALUE_TB_WIN_IN_MAX_PLY) return Value(v + ply);
+    if (v <= -VALUE_TB_WIN_IN_MAX_PLY) return Value(v - ply);
     return v;
 }
 
 inline Value value_from_tt(Value v, int ply) {
-    if (v >= VALUE_MATE_IN_MAX_PLY) return Value(v - ply);
-    if (v <= -VALUE_MATE_IN_MAX_PLY) return Value(v + ply);
+    if (v >= VALUE_TB_WIN_IN_MAX_PLY) return Value(v - ply);
+    if (v <= -VALUE_TB_WIN_IN_MAX_PLY) return Value(v + ply);
     return v;
+}
+
+// The search's endgame tables: nodes with up to tb_cardinality men probe the
+// WDL tables (0: none), and a root in the tables keeps only the moves that keep
+// its best outcome (tb_root_count of them in tb_root_moves; -1: every move)
+int tb_cardinality = 0;
+Move tb_root_moves[MAX_MOVES];
+int tb_root_count = -1;
+
+// The root moves the tables keep, moved to the front; returns the new end
+ScoredMove* tb_filter(ScoredMove* moves, ScoredMove* end) {
+    if (tb_root_count < 0) return end;
+    return std::stable_partition(moves, end, [](const ScoredMove& sm) {
+        return std::find(tb_root_moves, tb_root_moves + tb_root_count, sm.move) != tb_root_moves + tb_root_count;
+    });
+}
+
+// Ranks the root moves with the endgame tables and keeps the best in
+// tb_root_moves. With the DTZ tables a move ranks by what it keeps within the
+// 50-move counter left: every win that zeroes in time ranks alike (the search
+// picks among them), a win that may not, or after a repetition since the last
+// zeroing move, by its distance; losses alike unless the counter may save
+// them. Without a DTZ table the WDL values rank. The ranking is Stockfish's
+// root probe. Returns 2 if the DTZ tables ranked, 1 if the WDL tables did, 0
+// if neither could; best: the best rank.
+int tb_rank_root(Position& pos, int& best) {
+    ScoredMove list[MAX_MOVES];
+    const int n = int(generate<MOVES_LEGAL>(pos, list) - list);
+    const int clock = pos.halfmove_clock();
+    const bool repeated = pos.repeated_since_zeroing();
+    constexpr int SURE = 1 << 18;
+    int rank[MAX_MOVES];
+    int how = 2;
+    bool ok = true;
+    for (int i = 0; i < n && ok; ++i) {
+        rank[i] = -2 * SURE;
+        if (!pos.do_move(list[i].move)) continue;
+        int dtz;   // the plies from the root to the next zeroing move of the line that keeps the value
+        if (pos.halfmove_clock() == 0) {
+            const int wdl = -tb::probe_wdl(pos, ok);
+            dtz = wdl == 2 ? 1 : wdl == 1 ? 101 : wdl == -1 ? -101 : wdl == -2 ? -1 : 0;
+        } else if (pos.is_draw())
+            dtz = 0;
+        else {
+            dtz = -tb::probe_dtz(pos, ok);
+            dtz = dtz > 0 ? dtz + 1 : dtz < 0 ? dtz - 1 : 0;
+        }
+        if (dtz == 2 && pos.is_check()) {   // a mate
+            ScoredMove replies[MAX_MOVES];
+            if (generate<MOVES_LEGAL>(pos, replies) == replies) dtz = 1;
+        }
+        pos.undo_move(list[i].move);
+        rank[i] = dtz > 0 ? (dtz + clock <= 99 && !repeated ? SURE : SURE / 2 - (dtz + clock))
+                : dtz < 0 ? (-dtz * 2 + clock < 100 ? -SURE : -SURE / 2 + (-dtz + clock))
+                          : 0;
+    }
+    if (!ok) {
+        how = 1;
+        ok = true;
+        for (int i = 0; i < n && ok; ++i) {
+            rank[i] = -2 * SURE;
+            if (!pos.do_move(list[i].move)) continue;
+            rank[i] = pos.is_draw() ? 0 : -tb::probe_wdl(pos, ok);
+            pos.undo_move(list[i].move);
+        }
+        if (!ok) return 0;
+    }
+    best = *std::max_element(rank, rank + n);
+    tb_root_count = 0;
+    for (int i = 0; i < n; ++i)
+        if (rank[i] == best) tb_root_moves[tb_root_count++] = list[i].move;
+    return how;
 }
 
 // Cutoff bonus / non-cutoff malus grow with depth and saturate: the quadratic
@@ -994,6 +1071,29 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         g_stats.tt_hit_but_shallow++;
     }
 
+    // Endgame tables, right after a capture or a pawn move: their WDL values
+    // take the 50-move counter as zero. A win the rule draws scores a draw
+    // plus one (the opponent may still go wrong). A bound the window lets cut
+    // is stored for good and returned; any other goes on to the search.
+    if (tb_cardinality && !ss->excluded_move && pos.halfmove_clock() == 0 && !pos.castling_rights()) {
+        const int men = popcount(pos.pieces());
+        if (men <= tb_cardinality && (men < tb_cardinality || depth >= params.tb_probe_depth)) {
+            bool ok = false;
+            const int wdl = tb::probe_wdl(pos, ok);
+            if (ok) {
+                g_stats.tb_hits++;
+                const Value value = wdl > 1 ? Value(VALUE_TB - ss->ply) : wdl < -1 ? Value(-VALUE_TB + ss->ply)
+                                                                                  : Value(VALUE_DRAW + wdl);
+                const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
+                if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound,
+                              std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE, TT.generation());
+                    return value;
+                }
+            }
+        }
+    }
+
     // Static evaluation. tt_store_eval is the undamped value saved to the TT;
     // eval is draw-clock damped and drives pruning decisions.
     Value eval = VALUE_ZERO;
@@ -1145,8 +1245,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         pos.undo_null_move();
 
         if (null_value >= beta) {
-            // Distrust mate scores from null move
-            if (null_value >= VALUE_MATE_IN_MAX_PLY) null_value = beta;
+            // Distrust mate and table-win scores from null move
+            if (null_value >= VALUE_TB_WIN_IN_MAX_PLY) null_value = beta;
 
             // Verification: same position, nulls banned for the first
             // 3/4 of the remaining depth. High depth always verifies; low
@@ -1488,7 +1588,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Not while every searched move is mated: the node's bound would not
         // cover the moves this skips, and it would claim a mate it has not proven
         if (is_quiet && !pv_node && depth <= 4 && moves_played > 0
-            && best_value > -VALUE_MATE_IN_MAX_PLY) {
+            && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             Piece pc = pos.piece_on(m.from());
             if (pc != NO_PIECE) {
                 int hist_score = combined_history(worker, ss, pc, m.to());
@@ -1509,7 +1609,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                              + depth * depth * sp.lmp_coeff) / 100;
         if (is_quiet && !pv_node && depth <= 8 && moves_played >= lmp_threshold
             && m != worker->killers[ss->ply][0] && m != worker->killers[ss->ply][1]
-            && best_value > -VALUE_MATE_IN_MAX_PLY) {   // not while every searched move is mated
+            && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {   // not while every searched move is mated or lost
             g_stats.lmp_prunes++;
             return false;
         }
@@ -2445,7 +2545,7 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
         }
 
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* end = generate<MOVES_LEGAL>(pos_copy, moves);
+        ScoredMove* end = tb_filter(moves, generate<MOVES_LEGAL>(pos_copy, moves));
         order_root_moves(pos_copy, moves, end, d, prev_best, w);
         const RootIteration r = root_iteration(pos_copy, moves, end, d, alpha, beta, aspiration_delta);
         if (stop.load(std::memory_order_relaxed)) break;
@@ -2510,8 +2610,18 @@ Move search(Position& pos, const SearchBudget& request) {
 
         return MOVE_NONE;  // No move to make
     }
+    // The endgame tables: nodes probe them, and a root in them ranks its moves
+    // (tb_rank_root). Ranked by DTZ, the search needs no probes; ranked by WDL,
+    // it probes only for a win.
+    tb_root_count = -1;
+    tb_cardinality = std::min(params.tb_probe_limit, tb::max_men());
+    if (tb_cardinality > 0 && popcount(pos.pieces()) <= tb_cardinality && !pos.castling_rights()) {
+        int best_rank = 0;
+        const int how = tb_rank_root(pos, best_rank);
+        if (how == 2 || (how == 1 && best_rank <= 0)) tb_cardinality = 0;
+    }
     // A forced reply gains nothing from thought (1.3-1.4% of SPRT decisions)
-    const bool single_reply = initial_end - initial_moves == 1;
+    const bool single_reply = (tb_root_count >= 0 ? tb_root_count : int(initial_end - initial_moves)) == 1;
     past_soft_limit = false;
 
     // Initialize LMR reduction table (once)
@@ -2762,7 +2872,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
         // Generate moves and order them for the root
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* end = generate<MOVES_LEGAL>(pos, moves);
+        ScoredMove* end = tb_filter(moves, generate<MOVES_LEGAL>(pos, moves));
         order_root_moves(pos, moves, end, root_depth, best_move, worker);
 
         // MultiPV mode: every root move gets a full-window search and the
@@ -2918,7 +3028,7 @@ Move search(Position& pos, const SearchBudget& request) {
     // Fallback: if best_move is still MOVE_NONE, use the first legal move we found
     if (best_move == MOVE_NONE) {
         if (initial_end > initial_moves) {
-            best_move = initial_moves[0].move;
+            best_move = tb_root_count > 0 ? tb_root_moves[0] : initial_moves[0].move;
         } else {
             return MOVE_NONE;  // No legal moves
         }

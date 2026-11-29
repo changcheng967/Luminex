@@ -370,6 +370,8 @@ static const SpinOption SPIN_OPTIONS[] = {
     {"TimeZeroInc",   SearchParams{}.time_zero_inc, 0, 1,     [](int v) { params.time_zero_inc = v; }},
     {"TimeMovesToGo", SearchParams{}.time_moves_to_go, 0, 1,  [](int v) { params.time_moves_to_go = v; }},
     {"TimeLag",       SearchParams{}.time_lag, 0, 1,          [](int v) { params.time_lag = v; }},
+    {"SyzygyProbeDepth", SearchParams{}.tb_probe_depth, 1, 100, [](int v) { params.tb_probe_depth = v; }},
+    {"SyzygyProbeLimit", SearchParams{}.tb_probe_limit, 0, 7,   [](int v) { params.tb_probe_limit = v; }},
     {"SearchDepth",   0, 0, 30,                               [](int v) { g_search_depth = v; }},
     {"NodesPerMove",  0, 0, 100000000,                        [](int v) { g_nodes_per_move = v; }},
 };
