@@ -1790,7 +1790,6 @@ struct SearchParams {
     // probed.
     int tb_probe_depth = 1;
     int tb_probe_limit = 7;
-    int tb_qsearch = 0;   // UCI "SyzygyQsearch" (under test): qsearch probes too
 };
 
 // Search statistics for debugging
