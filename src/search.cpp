@@ -945,10 +945,22 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // TT cutoff stat updates: reinforce heuristics even on TT hits
         if (tt_value >= beta && tt_move) {
             Piece moved = pos.piece_on(tt_move.from());
-            if (moved != NO_PIECE && !tt_move.is_capture()) {
+            // As the move loop's cutoff updates: a quiet move is neither a capture nor a promotion, and its cutoff
+            // also makes it a killer and adds low-ply history
+            if (moved != NO_PIECE && !tt_move.is_capture() && !tt_move.is_promotion()) {
                 int bonus = hist_bonus(depth);
                 int& h = worker->history[int(moved)][int(tt_move.to())];
                 h += bonus - h * std::abs(bonus) / 16368;
+                if (ss->ply < MAX_PLY) {
+                    if (tt_move != worker->killers[ss->ply][0]) {
+                        worker->killers[ss->ply][1] = worker->killers[ss->ply][0];
+                        worker->killers[ss->ply][0] = tt_move;
+                    }
+                    if (ss->ply >= 1 && ss->ply <= 3) {
+                        int& lh = worker->low_ply_history[ss->ply][int(moved)][int(tt_move.to())];
+                        lh += bonus - lh * std::abs(bonus) / 16368;
+                    }
+                }
 
                 // Counter-move history (1-ply)
                 if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
@@ -967,9 +979,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     ch += bonus - ch * std::abs(bonus) / 16368;
                 }
             } else if (moved != NO_PIECE && tt_move.is_capture()) {
-                // Capture history bonus for TT cutoff captures
+                // Capture history bonus for TT cutoff captures (en passant's victim is a pawn, as in the move
+                // loop; its target square is empty)
                 int bonus = hist_bonus(depth);
-                PieceType captured = pos.piece_type_on(tt_move.to());
+                PieceType captured = tt_move.is_en_passant() ? PAWN : pos.piece_type_on(tt_move.to());
                 if (captured != PT_NONE) {
                     int& ch = worker->capture_history[int(moved)][int(tt_move.to())][int(captured)];
                     ch += bonus - ch * std::abs(bonus) / 16368;
@@ -1038,7 +1051,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     ss->forced_ply_count = 0;
 
     if (pos.is_check()) {
-        ss->forced_ply_count = ((ss - 1)->forced_ply_count + 1);
+        // Counted over the checked side's nodes: (ss - 1) is the checking side's, rarely in check in a run of
+        // checks by one side, so through it the count never passed 1 and the extension below never fired
+        ss->forced_ply_count = ss->ply >= 2 ? (ss - 2)->forced_ply_count + 1 : 1;
     }
 
     // Hindsight depth adjustment: if the previous ply was heavily reduced by LMR,
@@ -1546,12 +1561,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (is_losing_capture) {
                 reduction = gives_chk ? 2 : 3;
             } else if (cap_lmr) {
-                // the table's reduction and the cut-node term, a ply less than
-                // a quiet move: a capture is more forcing
+                // the table's reduction, the cut-node and ttPv terms, a ply less
+                // than a quiet move: a capture is more forcing (the ttPv term and
+                // the floor division are the quiet formula's, which this copy lacked)
                 const int r1024 = reductions_quiet[std::min(std::max(depth - 1, 1), 63)]
                                 * reductions_quiet[std::min(std::max(moves_played, 1), 63)]
-                                + LMR_DENOM / 2 + (cut_node ? sp.lmr_cut_node : 0);
-                reduction = std::max(0, r1024 / LMR_DENOM - 1);
+                                + LMR_DENOM / 2 + (cut_node ? sp.lmr_cut_node : 0)
+                                - (ttPv ? sp.lmr_ttpv : 0);
+                const int r_plies = r1024 >= 0 ? r1024 / LMR_DENOM : -((-r1024 + LMR_DENOM - 1) / LMR_DENOM);
+                reduction = std::max(0, r_plies - 1);
             } else {
                 reduction = compute_reduction(m, moves_played, gives_chk);
             }
@@ -2112,12 +2130,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // Update multi-table correction history: learn from the difference between
         // search result and static eval, indexed by multiple position aspects.
-        // Skip when: in check, best move is capture (tactical, noisy).
-        // Every move failed low here, so best_value is only an upper bound: it
-        // proves the eval too high when it lies below it, and proves nothing
-        // when it lies above (the true score may be anywhere beneath it).
-        bool best_is_capture = best_move_found.is_capture();
-        if (!pv_node && !pos.is_check() && !best_is_capture && best_value < eval && !known_eg
+        // Skip when in check. Every move failed low here, so best_value is only
+        // an upper bound: it proves the eval too high when it lies below it, and
+        // proves nothing when it lies above (the true score may be anywhere
+        // beneath it). The "best" move is only the least-bad failing one, so
+        // whether it is a capture says nothing about the node.
+        if (!pv_node && !pos.is_check() && best_value < eval && !known_eg
             && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
             && moves_played > 0 && depth >= 2) {
             update_all_corrections(pos, depth, best_value - eval);
