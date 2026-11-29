@@ -1034,7 +1034,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Low uncertainty → eval is reliable → search can be more aggressive.
         eval_uncertainty = known_eg ? 0 : std::abs(get_total_correction(pos));
     }
-    ss->static_eval = eval;
+    // A node in check has no static eval of its own: eval stays 0 here, and no
+    // rule of this node prunes on it. It passes on the one from two plies back,
+    // the last of the same side to move, so the improving and worsening tests
+    // of the nodes after it, and the reduction rule's sum, compare against an
+    // evaluation and not a 0. Stockfish carries the eval through a check the
+    // same way.
+    ss->static_eval = pos.is_check() && ss->ply >= 2 ? (ss - 2)->static_eval : eval;
 
     // Compute improving flag: position is improving if eval is better than 2 plies ago
     // In-check positions are never considered improving (no reliable eval)
@@ -1042,9 +1048,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     ss->improving_deep = (ss->ply >= 4 && !pos.is_check() && eval > (ss - 4)->static_eval);
 
     // Opponent worsening: our eval is better than opponent's eval from 1 ply ago
-    // This means the opponent's last move didn't help them
-    // Skip when parent was in check (static_eval is 0, not meaningful)
-    bool opponent_worsening = (ss->ply >= 1 && (ss - 1)->static_eval != VALUE_ZERO && eval > -(ss - 1)->static_eval);
+    // This means the opponent's last move didn't help them. A parent in check
+    // holds the eval it carried; an eval of exactly 0 counts like any other.
+    bool opponent_worsening = (ss->ply >= 1 && eval > -(ss - 1)->static_eval);
 
     // Forcing line tracking. Count consecutive plies that are "forced"
     // (in-check positions have 0 or 1 legal responses). When the forcing count
