@@ -706,7 +706,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Generate moves: captures normally, but ALL evasions when in check
     // CRITICAL: When in check, we must consider king moves and blocking moves, not just captures
-    ScoredMove moves[MAX_MOVES];
+    MoveStorage<MAX_MOVES> move_storage;
+    ScoredMove* const moves = move_storage.data();
     ScoredMove* end;
     if (in_check) {
         end = generate<MOVES_LEGAL>(pos, moves);  // All legal moves when in check
@@ -1185,7 +1186,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
         Value see_threshold = Value(std::max(int(rbeta - eval), 0));
 
-        ScoredMove probcut_moves[MAX_MOVES];
+        MoveStorage<MAX_MOVES> probcut_storage;
+        ScoredMove* const probcut_moves = probcut_storage.data();
         ScoredMove* probcut_end = generate<MOVES_CAPTURES>(pos, probcut_moves);
 
         for (ScoredMove* it = probcut_moves; it != probcut_end; ++it) {
@@ -1885,10 +1887,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // PHASE 2: Good captures + promotions (SEE >= 0)
     // Bad captures (SEE < 0) deferred to Phase 4 (after quiets)
     // ========================================
-    ScoredMove bad_captures[64];
+    MoveStorage<64> bad_storage;
+    ScoredMove* const bad_captures = bad_storage.data();
     int bad_cap_count = 0;
     {
-        ScoredMove captures[MAX_MOVES];
+        MoveStorage<MAX_MOVES> capture_storage;
+        ScoredMove* const captures = capture_storage.data();
         ScoredMove* cap_end = generate<MOVES_CAPTURES>(pos, captures);
         g_stats.captures_generated += (cap_end - captures);
 
@@ -1973,7 +1977,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ========================================
     {
         g_stats.pmg_quiet_generated++;
-        ScoredMove quiets[MAX_MOVES];
+        MoveStorage<MAX_MOVES> quiet_storage;
+        ScoredMove* const quiets = quiet_storage.data();
         ScoredMove* quiet_end = generate<MOVES_QUIETS>(pos, quiets);
         g_stats.quiets_generated += (quiet_end - quiets);
 

@@ -809,6 +809,17 @@ struct ScoredMove {
     Value value;
 };
 
+// Room for N scored moves, left uninitialised. A ScoredMove array zeroes
+// every move first (Move() writes 0), 4 KB at MAX_MOVES, on each node that
+// generates moves. The generator writes each entry it returns, and the
+// search reads none past them. An unsigned char array creates objects of
+// implicit-lifetime types such as ScoredMove as they are written.
+template <int N>
+struct MoveStorage {
+    alignas(ScoredMove) unsigned char raw[N * sizeof(ScoredMove)];
+    ScoredMove* data() { return reinterpret_cast<ScoredMove*>(raw); }
+};
+
 class Position;
 
 template<MoveSet T>
