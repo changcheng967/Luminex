@@ -417,36 +417,56 @@ constexpr Bitboard shift_nw(Bitboard b) { return (b << 7) & ~BB_FILE_H; }
 constexpr Bitboard shift_se(Bitboard b) { return (b >> 7) & ~BB_FILE_A; }
 constexpr Bitboard shift_sw(Bitboard b) { return (b >> 9) & ~BB_FILE_H; }
 
-// Pawn attacks
-constexpr Bitboard pawn_attacks_bb(Color c, Square s) {
-    return c == WHITE ?
-        ((square_bb(s) << 7) & ~BB_FILE_H) | ((square_bb(s) << 9) & ~BB_FILE_A) :
-        ((square_bb(s) >> 7) & ~BB_FILE_A) | ((square_bb(s) >> 9) & ~BB_FILE_H);
-}
-
 constexpr Bitboard pawn_attacks_bb(Color c, Bitboard b) {
     return c == WHITE ?
         ((b << 7) & ~BB_FILE_H) | ((b << 9) & ~BB_FILE_A) :
         ((b >> 7) & ~BB_FILE_A) | ((b >> 9) & ~BB_FILE_H);
 }
 
-// Knight attacks
-constexpr Bitboard knight_attacks_bb(Square s) {
+// Pawn, knight and king attacks from one square: tables built at compile time
+// from the shift formulas below, so each lookup is one load. The formulas took
+// 6 to 15 shifts and masks a call, and attackers_to (for legal and SEE) calls
+// all three for every square it asks about. Entry 64 is SQUARE_NONE's, empty
+// as square_bb makes it.
+namespace attack_tables {
+constexpr Bitboard pawn_from(Color c, Square s) { return pawn_attacks_bb(c, square_bb(s)); }
+constexpr Bitboard knight_from(Square s) {
     const Bitboard b = square_bb(s);
     return (((b << 17) | (b >> 15)) & ~BB_FILE_A)
          | (((b << 10) | (b >> 6))  & ~(BB_FILE_A | BB_FILE_B))
          | (((b << 6)  | (b >> 10)) & ~(BB_FILE_G | BB_FILE_H))
          | (((b << 15) | (b >> 17)) & ~BB_FILE_H);
 }
-
-// King attacks
-constexpr Bitboard king_attacks_bb(Square s) {
+constexpr Bitboard king_from(Square s) {
     const Bitboard b = square_bb(s);
     return ((b << 8) | (b >> 8))
          | ((b << 7) & ~BB_FILE_H) | ((b << 9) & ~BB_FILE_A)
          | ((b >> 7) & ~BB_FILE_A) | ((b >> 9) & ~BB_FILE_H)
          | ((b << 1) & ~BB_FILE_A) | ((b >> 1) & ~BB_FILE_H);
 }
+inline constexpr std::array<std::array<Bitboard, 65>, 2> PAWN = [] {
+    std::array<std::array<Bitboard, 65>, 2> t{};
+    for (int s = 0; s <= 64; ++s) {
+        t[0][s] = pawn_from(WHITE, Square(s));
+        t[1][s] = pawn_from(BLACK, Square(s));
+    }
+    return t;
+}();
+inline constexpr std::array<Bitboard, 65> KNIGHT = [] {
+    std::array<Bitboard, 65> t{};
+    for (int s = 0; s <= 64; ++s) t[s] = knight_from(Square(s));
+    return t;
+}();
+inline constexpr std::array<Bitboard, 65> KING = [] {
+    std::array<Bitboard, 65> t{};
+    for (int s = 0; s <= 64; ++s) t[s] = king_from(Square(s));
+    return t;
+}();
+}  // namespace attack_tables
+
+constexpr Bitboard pawn_attacks_bb(Color c, Square s) { return attack_tables::PAWN[c == WHITE ? 0 : 1][s]; }
+constexpr Bitboard knight_attacks_bb(Square s) { return attack_tables::KNIGHT[s]; }
+constexpr Bitboard king_attacks_bb(Square s) { return attack_tables::KING[s]; }
 
 // The squares strictly between two squares on one rank, file or diagonal
 // (empty for any other pair), built at compile time: there is no init call to
