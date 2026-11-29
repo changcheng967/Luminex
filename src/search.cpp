@@ -119,6 +119,7 @@ inline Value value_from_tt(Value v, int ply) {
 int tb_cardinality = 0;
 Move tb_root_moves[MAX_MOVES];
 int tb_root_count = -1;
+std::atomic<uint64_t> tb_hits{0};   // the probes that found their position, every thread's (UCI "tbhits")
 
 // The root moves the tables keep, moved to the front; returns the new end
 ScoredMove* tb_filter(ScoredMove* moves, ScoredMove* end) {
@@ -729,7 +730,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         bool ok = false;
         const int wdl = tb::probe_wdl(pos, ok);
         if (ok) {
-            g_stats.tb_hits++;
+            tb_hits.fetch_add(1, std::memory_order_relaxed);
             const Value value = wdl > 1 ? Value(VALUE_TB - ss->ply) : wdl < -1 ? Value(-VALUE_TB + ss->ply)
                                                                               : Value(VALUE_DRAW + wdl);
             const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
@@ -1100,7 +1101,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             bool ok = false;
             const int wdl = tb::probe_wdl(pos, ok);
             if (ok) {
-                g_stats.tb_hits++;
+                tb_hits.fetch_add(1, std::memory_order_relaxed);
                 const Value value = wdl > 1 ? Value(VALUE_TB - ss->ply) : wdl < -1 ? Value(-VALUE_TB + ss->ply)
                                                                                   : Value(VALUE_DRAW + wdl);
                 const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
@@ -2595,6 +2596,7 @@ Move search(Position& pos, const SearchBudget& request) {
     // search starts: clearing them here lost a "stop" sent right after "go".
     depth1_done.store(false, std::memory_order_relaxed);
     nodes = 0;
+    tb_hits = 0;
     local_nodes = 0;
     last_reported_nodes = 0;
     g_stats = SearchStats{};  // Reset stats for each search
@@ -3301,6 +3303,7 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
     const bool mpv = params.multi_pv > 1;
     const std::string mpv_tag = mpv ? std::format(" multipv {}", multipv) : "";
     const char* bound = lower_bound ? " lowerbound" : "";
+    const std::string tbhits = tb::max_men() ? std::format(" tbhits {}", tb_hits.load(std::memory_order_relaxed)) : "";
 
     // Handle mate scores
     // Note: -VALUE_INFINITE is not a mate score, it means no valid search result
@@ -3308,12 +3311,12 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
         // Root moves are searched at ply 0, so a mate found at ply p is p + 1
         // plies from the root position.
         int mate_in = (VALUE_MATE - score + 2) / 2;                       // Mate in N moves
-        std::format_to(std::back_inserter(line),
-            "info depth {}{} score mate {}{} nodes {} nps {} pv", depth, mpv_tag, mate_in, bound, node_count, nps);
+        std::format_to(std::back_inserter(line), "info depth {}{} score mate {}{} nodes {} nps {}{} pv", depth,
+                       mpv_tag, mate_in, bound, node_count, nps, tbhits);
     } else if (score <= -VALUE_MATE_IN_MAX_PLY && score > -VALUE_INFINITE) {
         int mate_in = -(VALUE_MATE + score + 1) / 2;                      // Being mated in N moves
-        std::format_to(std::back_inserter(line),
-            "info depth {}{} score mate {}{} nodes {} nps {} pv", depth, mpv_tag, mate_in, bound, node_count, nps);
+        std::format_to(std::back_inserter(line), "info depth {}{} score mate {}{} nodes {} nps {}{} pv", depth,
+                       mpv_tag, mate_in, bound, node_count, nps, tbhits);
     } else {
         // Normal score in centipawns (score is side-to-move relative, like evaluate())
         int score_cp = score * 100 / PAWN_VALUE;
@@ -3330,8 +3333,8 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
             double loss = 1.0 - draw - win;
             wdl = std::format(" wdl {} {} {}", int(win * 1000), int(draw * 1000), int(loss * 1000));
         }
-        std::format_to(std::back_inserter(line),
-            "info depth {}{} score cp {}{}{} nodes {} nps {} pv", depth, mpv_tag, score_cp, bound, wdl, node_count, nps);
+        std::format_to(std::back_inserter(line), "info depth {}{} score cp {}{}{} nodes {} nps {}{} pv", depth,
+                       mpv_tag, score_cp, bound, wdl, node_count, nps, tbhits);
     }
 
     // Extract PV from TT (uses std::formatter<luminex::Move> for each move).
