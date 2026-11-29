@@ -1240,13 +1240,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     bool any_legal_move = false;  // Track if any legal move exists (vs all pruned)
 
     // Track quiet moves for history gravity (penalizing non-cutoff moves)
-    MoveStorage<64, Move> quiets_searched_storage;
-    Move* const quiets_searched = quiets_searched_storage.data();
+    Move quiets_searched[64];
     int quiet_count = 0;
 
     // Track captures for capture history malus (penalizing fail-low captures)
-    MoveStorage<64, Move> captures_searched_storage;
-    Move* const capturesSearched = captures_searched_storage.data();
+    Move capturesSearched[64];
     Piece capturesSearched_piece[64];
     PieceType capturesSearched_cap[64];
     int capturesSearched_count = 0;
