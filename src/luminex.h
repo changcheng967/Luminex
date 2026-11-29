@@ -576,8 +576,6 @@ struct StateInfo {
     Key nonpawn_key[2] = {0, 0};  // Non-pawn hash per color [WHITE, BLACK]
     Key minor_key = 0;            // Minor piece hash (knights + bishops)
     Key major_key = 0;            // Major piece hash (rooks + queens)
-    int psq_mg = 0;  // Incremental material+PST middlegame score (white-relative)
-    int psq_eg = 0;  // Incremental material+PST endgame score (white-relative)
     Bitboard checkers = 0;
     Bitboard pinned = 0;
     Bitboard block_checkers = 0;
@@ -596,7 +594,6 @@ public:
         // CRITICAL: Initialize board to NO_PIECE, not 0 (which is WHITE_PAWN)
         for (int i = 0; i < SQUARE_NONE; ++i) {
             board[i] = NO_PIECE;
-            index[i] = -1;  // -1 means "not in piece_list"
         }
         // Initialize all other state properly
         for (int i = 0; i < ALL_PIECES; ++i) {
@@ -610,12 +607,6 @@ public:
             castling_rook_square_[i][1] = SQUARE_NONE;
             castling_path_[i][0] = 0;
             castling_path_[i][1] = 0;
-            for (int j = 0; j < ALL_PIECES; ++j) {
-                piece_count[i][j] = 0;
-                for (int k = 0; k < 16; ++k) {
-                    piece_list[i][j][k] = SQUARE_NONE;
-                }
-            }
         }
         side_to_move_ = WHITE;
         game_ply_ = 0;
@@ -662,8 +653,6 @@ public:
     Key nonpawn_key(Color c) const;
     Key minor_key() const;
     Key major_key() const;
-    int psq_mg() const;
-    int psq_eg() const;
 
     bool is_draw() const;
     // The search root's place in the history: a repetition of a position
@@ -707,9 +696,6 @@ private:
     Bitboard pieces_by_type[ALL_PIECES] = {};
     Bitboard pieces_by_color[NO_COLOR] = {};
     Piece board[SQUARE_NONE];  // Initialized in constructor to NO_PIECE
-    int piece_count[NO_COLOR][ALL_PIECES] = {};
-    Square piece_list[NO_COLOR][ALL_PIECES][16] = {};
-    int index[SQUARE_NONE] = {};
 
     Square king_square[NO_COLOR] = {};
 
@@ -764,8 +750,6 @@ inline Key Position::pawn_key() const { return st_->pawn_key; }
 inline Key Position::nonpawn_key(Color c) const { return st_->nonpawn_key[int(c)]; }
 inline Key Position::minor_key() const { return st_->minor_key; }
 inline Key Position::major_key() const { return st_->major_key; }
-inline int Position::psq_mg() const { return st_->psq_mg; }
-inline int Position::psq_eg() const { return st_->psq_eg; }
 
 inline bool Position::is_check() const { return checkers() != 0; }
 
@@ -807,6 +791,17 @@ namespace luminex {
 struct ScoredMove {
     Move move;
     Value value;
+};
+
+// Room for N scored moves, left uninitialised. A ScoredMove array zeroes
+// every move first (Move() writes 0), 4 KB at MAX_MOVES, on each node that
+// generates moves. The generator writes each entry it returns, and the
+// search reads none past them. An unsigned char array creates objects of
+// implicit-lifetime types such as ScoredMove as they are written.
+template <int N>
+struct MoveStorage {
+    alignas(ScoredMove) unsigned char raw[N * sizeof(ScoredMove)];
+    ScoredMove* data() { return reinterpret_cast<ScoredMove*>(raw); }
 };
 
 class Position;
@@ -1077,11 +1072,6 @@ class Position;
 // Piece-square tables (MG and EG phases)
 extern Score PST_MG_TABLE[2][8][64];
 extern Score PST_EG_TABLE[2][8][64];
-
-// Combined piece-value + PST tables for incremental eval
-// PSQ_MG[c][pt][sq] = PieceValueMG[pt] + PST_MG_TABLE[c][pt][sq] (white-positive)
-extern int PSQ_MG[2][8][64];
-extern int PSQ_EG[2][8][64];
 
 // Main evaluation function
 Value evaluate(const Position& pos, bool tactical_only = false);
