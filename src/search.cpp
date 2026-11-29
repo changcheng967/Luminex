@@ -869,8 +869,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return draw_value;
     }
 
-    ++local_nodes;
-    g_stats.main_nodes++;
+    // A horizon node (depth <= 0) is counted by qsearch, which it calls below: count it once
+    if (depth > 0) {
+        ++local_nodes;
+        g_stats.main_nodes++;
+    }
 
     // Check time every 1024 nodes for better time control
     // Use local_nodes for cheap counting, flush to atomic periodically
@@ -945,10 +948,22 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // TT cutoff stat updates: reinforce heuristics even on TT hits
         if (tt_value >= beta && tt_move) {
             Piece moved = pos.piece_on(tt_move.from());
-            if (moved != NO_PIECE && !tt_move.is_capture()) {
+            // As the move loop's cutoff updates: a quiet move is neither a capture nor a promotion, and its cutoff
+            // also makes it a killer and adds low-ply history
+            if (moved != NO_PIECE && !tt_move.is_capture() && !tt_move.is_promotion()) {
                 int bonus = hist_bonus(depth);
                 int& h = worker->history[int(moved)][int(tt_move.to())];
                 h += bonus - h * std::abs(bonus) / 16368;
+                if (ss->ply < MAX_PLY) {
+                    if (tt_move != worker->killers[ss->ply][0]) {
+                        worker->killers[ss->ply][1] = worker->killers[ss->ply][0];
+                        worker->killers[ss->ply][0] = tt_move;
+                    }
+                    if (ss->ply >= 1 && ss->ply <= 3) {
+                        int& lh = worker->low_ply_history[ss->ply][int(moved)][int(tt_move.to())];
+                        lh += bonus - lh * std::abs(bonus) / 16368;
+                    }
+                }
 
                 // Counter-move history (1-ply)
                 if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
@@ -967,9 +982,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     ch += bonus - ch * std::abs(bonus) / 16368;
                 }
             } else if (moved != NO_PIECE && tt_move.is_capture()) {
-                // Capture history bonus for TT cutoff captures
+                // Capture history bonus for TT cutoff captures (en passant's victim is a pawn, as in the move
+                // loop; its target square is empty)
                 int bonus = hist_bonus(depth);
-                PieceType captured = pos.piece_type_on(tt_move.to());
+                PieceType captured = tt_move.is_en_passant() ? PAWN : pos.piece_type_on(tt_move.to());
                 if (captured != PT_NONE) {
                     int& ch = worker->capture_history[int(moved)][int(tt_move.to())][int(captured)];
                     ch += bonus - ch * std::abs(bonus) / 16368;
@@ -1030,7 +1046,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Skip when parent was in check (static_eval is 0, not meaningful)
     bool opponent_worsening = (ss->ply >= 1 && (ss - 1)->static_eval != VALUE_ZERO && eval > -(ss - 1)->static_eval);
 
-    // Novel: forcing line tracking. Count consecutive plies that are "forced"
+    // Forcing line tracking. Count consecutive plies that are "forced"
     // (in-check positions have 0 or 1 legal responses). When the forcing count
     // reaches 3+, we're in a tactical sequence and should extend depth to avoid
     // missing the conclusion. Individual check extensions don't catch this because
@@ -1038,7 +1054,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     ss->forced_ply_count = 0;
 
     if (pos.is_check()) {
-        ss->forced_ply_count = ((ss - 1)->forced_ply_count + 1);
+        // Counted over the checked side's nodes: (ss - 1) is the checking side's, rarely in check in a run of
+        // checks by one side, so through it the count never passed 1 and the extension below never fired
+        ss->forced_ply_count = ss->ply >= 2 ? (ss - 2)->forced_ply_count + 1 : 1;
     }
 
     // Hindsight depth adjustment: if the previous ply was heavily reduced by LMR,
@@ -1269,6 +1287,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // double extension for strongly singular moves
             if (singular_value < sBeta - depth * sp.dext_margin / 16) {
                 singular_extension = 2;
+                // Triple extension: a move whose rivals fail low by more than
+                // three plies' worth (depth * 48 / 16) is extended once more
+                // (SPRT 309: +3.30 +- 2.56 over the double extension alone)
+                if (singular_value < sBeta - depth * 48 / 16)
+                    singular_extension = 3;
             }
         } else if (singular_value >= beta) {
             // Multi-cut: other moves are also good enough to beat beta
@@ -1541,12 +1564,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (is_losing_capture) {
                 reduction = gives_chk ? 2 : 3;
             } else if (cap_lmr) {
-                // the table's reduction and the cut-node term, a ply less than
-                // a quiet move: a capture is more forcing
+                // the table's reduction, the cut-node and ttPv terms, a ply less
+                // than a quiet move: a capture is more forcing (the ttPv term and
+                // the floor division are the quiet formula's, which this copy lacked)
                 const int r1024 = reductions_quiet[std::min(std::max(depth - 1, 1), 63)]
                                 * reductions_quiet[std::min(std::max(moves_played, 1), 63)]
-                                + LMR_DENOM / 2 + (cut_node ? sp.lmr_cut_node : 0);
-                reduction = std::max(0, r1024 / LMR_DENOM - 1);
+                                + LMR_DENOM / 2 + (cut_node ? sp.lmr_cut_node : 0)
+                                - (ttPv ? sp.lmr_ttpv : 0);
+                const int r_plies = r1024 >= 0 ? r1024 / LMR_DENOM : -((-r1024 + LMR_DENOM - 1) / LMR_DENOM);
+                reduction = std::max(0, r_plies - 1);
             } else {
                 reduction = compute_reduction(m, moves_played, gives_chk);
             }
@@ -1571,7 +1597,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             ext_count++;
             g_stats.check_extensions++;
         }
-        // Novel: forcing line extension. If we're 3+ plies deep in a sequence
+        // Forcing line extension. If we're 3+ plies deep in a sequence
         // of checks, this is a forcing tactical line — extend to see the conclusion.
         // Individual check extensions handle single checks, but long forcing sequences
         // need extra depth because LMR aggressively reduces them as "late moves".
@@ -1581,7 +1607,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         // Depth-explosion guard: a line of checks + singular doubles could
         // otherwise extend faster than depth shrinks
-        if (ext_count > 2) ext_count = 2;
+        // At most three plies a node, so the triple extension reaches the tree
+        if (ext_count > 3) ext_count = 3;
         // No extension once the path is ext_path_cap/4 of the iteration's depth
         if (sp.ext_path_cap && ext_count > 0 && 4 * ss->ply >= sp.ext_path_cap * iter_depth) ext_count = 0;
         new_depth += ext_count;
@@ -1590,6 +1617,23 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // only ever reached the reduced LMR search — check, singular, recapture
         //
         const int full_depth = depth - 1 + ext_count;
+
+        // Futility at the child's depth. A late quiet move whose child would leave on entry by reverse futility,
+        // judged with this node's eval at the child's reduced depth, is not made: the child's own test applied
+        // here. The shape is Stockfish's futility on the LMR depth; the margin is our reverse-futility margin.
+        // g = alpha - (eval + the child's margin when not improving) must reach child_fut_margin. Fail-soft like
+        // the futility rule above: the skipped move is worth at most eval plus the child's margin.
+        if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
+            && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
+            && m != worker->killers[ss->ply][1] && new_depth >= 1 && new_depth <= 8
+            && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_MATE_IN_MAX_PLY) {
+            const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving;
+            if (int(alpha) - (int(eval) + child_margin) >= sp.child_fut_margin) {
+                g_stats.futility_prunes++;
+                if (eval + child_margin > best_value) best_value = Value(eval + child_margin);
+                return false;
+            }
+        }
 
         // Store current move and moved piece for counter-move history
         ss->current_move = m;
@@ -2106,12 +2150,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // Update multi-table correction history: learn from the difference between
         // search result and static eval, indexed by multiple position aspects.
-        // Skip when: in check, best move is capture (tactical, noisy).
-        // Every move failed low here, so best_value is only an upper bound: it
-        // proves the eval too high when it lies below it, and proves nothing
-        // when it lies above (the true score may be anywhere beneath it).
-        bool best_is_capture = best_move_found.is_capture();
-        if (!pv_node && !pos.is_check() && !best_is_capture && best_value < eval && !known_eg
+        // Skip when in check. Every move failed low here, so best_value is only
+        // an upper bound: it proves the eval too high when it lies below it, and
+        // proves nothing when it lies above (the true score may be anywhere
+        // beneath it). The "best" move is only the least-bad failing one, so
+        // whether it is a capture says nothing about the node.
+        if (!pv_node && !pos.is_check() && best_value < eval && !known_eg
             && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
             && moves_played > 0 && depth >= 2) {
             update_all_corrections(pos, depth, best_value - eval);

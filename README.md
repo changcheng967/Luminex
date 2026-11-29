@@ -25,32 +25,29 @@ time management is solved from measured data.
 
 ## Strength
 
-| Build | Measured | Result |
-|---|---|---|
-| `main` | against v6.6.0, 10,024 games ([test 178](https://bench.luminexchess.com/test/178/)) | **+212.07 ± 5.22** Elo |
-| `main` | against eleven CCRL-rated engines, 8,846 games ([gauntlet 5](https://bench.luminexchess.com/gauntlet/5/)) | **3590 ± 11** CCRL Blitz, 3490 ± 15 CCRL 40/15 |
-| v6.6.0 | against v6.5.1, 2,010 games ([test 131](https://bench.luminexchess.com/test/131/)) | **+246.55 ± 13.37** Elo |
-| v6.6.0 | against twelve CCRL-rated engines ([gauntlet 3](https://bench.luminexchess.com/gauntlet/3/)) | **3471 ± 16** CCRL Blitz, 3402 ± 21 CCRL 40/15 |
-| v6.6.0 | [CCI](https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.md), E1 list (Core Ultra 7 265T E-cores), page of 2026-11-20 | 2863 ± 37 STC, 3220 ± 32 LTC, 3336 ± 39 VLTC |
+v6.7.0, the latest release:
 
-The OpenBench games are played on one thread with 16 MB of hash, at 10+0.1
-scaled to each worker's speed, from the 2moves_v1 openings. Gauntlet 3
-played v6.6.0's development build with the network before v6.6.0's own;
-gen768r_06q adds +3.09 ± 2.46 to it
-([test 128](https://bench.luminexchess.com/test/128/)), less than a gauntlet
-resolves.
+| Measured | Result |
+|---|---|
+| Against v6.6.0, 2,010 games ([test 321](https://bench.luminexchess.com/test/321/)) | **+314.92 ± 14.52** Elo |
+| Against eleven CCRL-rated engines, 8,876 games ([gauntlet 8](https://bench.luminexchess.com/gauntlet/8/)) | **3662 ± 8** CCRL Blitz, 3544 ± 11 CCRL 40/15 |
+
+The games are played on OpenBench on one thread with 16 MB of hash, at
+10+0.1 scaled to each worker's speed, from the 2moves_v1 openings. Earlier
+releases' results are in their
+[release notes](https://github.com/changcheng967/Luminex/releases).
 
 ## Download
 
 Both kinds of build are on [Releases](https://github.com/changcheng967/Luminex/releases):
 
-- **v6.6.0** is the latest release.
+- **v6.7.0** is the latest release.
 - **The development build** is `main` as it stands: the pre-release named
   `dev-<date>-<commit>`, rebuilt on every push to `main`. Only the newest is kept.
 
 Every binary has its network built in, so the binary alone plays at full
 strength. The network is also attached as a file, for builds without one
-inside. The development build has one binary per platform:
+inside. There is one binary per platform:
 
 | Platform | Binary | CPU | Needs |
 |---|---|---|---|
@@ -61,10 +58,7 @@ inside. The development build has one binary per platform:
 The x86-64 binaries carry the network kernels for every instruction-set
 level and use the best the CPU supports: AVX-512 VNNI, AVX-512, AVX-VNNI,
 AVX2 or a baseline. Every level evaluates alike, bit for bit. The `info
-string` that names the network ends with the level in use. v6.6.0 still has
-a build per CPU level and glibc version; its
-[release notes](https://github.com/changcheng967/Luminex/releases/tag/v6.6.0)
-say which to take.
+string` that names the network ends with the level in use.
 
 ## Usage
 
@@ -86,10 +80,10 @@ the speed. It is the bench OpenBench runs.
 | `Hash` | 256 | Hash table in MB, allocated at the first `isready` or search |
 | `Threads` | 1 | Search threads, 1 to 64 |
 | `MultiPV` | 1 | Principal variations reported |
-| `Ponder` | false | Allow `go ponder` and `ponderhit` |
+| `Ponder` | false | Declared so GUIs offer pondering; `go ponder` and `ponderhit` work whatever its value |
 | `UCI_ShowWDL` | false | Add `wdl` (win, draw and loss per mille) to the info lines |
 | `UseNNUE` | true | Evaluate with the network; false uses the hand-crafted evaluation |
-| `NNUEFile` | `luminex_gen768t_05q_i8.nnue` | The network. The default name selects the built-in network; any other file is looked for as given, then next to the binary |
+| `NNUEFile` | `luminex_gen768u_01q_i8.nnue` | The network. The default name selects the built-in network; any other file is looked for as given, then next to the binary |
 | `SimdLevel` | auto | x86-64 release binaries: the kernels' level (`avx512vnni`, `avx512`, `avxvnni`, `avx2`, `base`), for testing |
 | `Contempt` | 0 | Draw avoidance, in centipawns |
 | `Move Overhead` | 30 | Milliseconds kept back on each move for the GUI and the connection |
@@ -114,17 +108,26 @@ probing, so the engine declares no `UCI_LimitStrength`, `UCI_Elo`,
 
 ### Evaluation
 
-The network is V5, gen768t ([spec](docs/NNUE.md#v5-gen768t)):
+The network is V6, gen768u ([spec](docs/NNUE.md#v6-gen768u)):
 
 - **Feature layer.** HalfKAv2_hm (32 king buckets, mirrored horizontally,
-  times 768 piece-squares) feeds 768 int16 lanes for each side. Beside it,
-  55,960 relation features add int8 rows to 256 of those lanes: which piece
-  attacks which, and pawn pairs in contact.
+  times 768 piece-squares) feeds 768 int16 lanes for each side, from one of
+  three tables chosen by the men on the board: 26 or more, 13 to 25, or 12 or
+  fewer. Splitting the table by piece count is an idea the Triumviratus
+  engine published; Stockfish's K32H3 and nettest #531's K32Q2P4 are related
+  work. Beside it, 55,960 relation features add int8 rows to 256 of those
+  lanes: which piece attacks which, and pawn pairs in contact. These are
+  threat inputs, which other engines had first: Stockfish's Full_Threats
+  (crediting Monty, Yukari and PlentyChess), PlentyChess, Viridithas,
+  Stormphrax, Berserk, Caissa, Integral and Triumviratus, and Stockfish's
+  PP_3Wide (from Pawnocchio) for the pawn pairs. The relation set, its
+  encoding into 256 lanes and the measurements are ours.
 - **Tail.** SCReLU, then one of eight int8 tails, chosen by the number of
   men on the board: 1,536 → 16 → 32 → 1, with one scale per row.
 - **Updates.** A move only records what it changes, and the accumulator
   catches up when a position is evaluated, since many nodes end at the hash
-  table first. King moves rebuild from a per-square refresh cache.
+  table first. King moves, and captures that move the men into another
+  table, rebuild from a refresh cache.
 - **Kernels.** The kernels are written once for AVX-512 VNNI, AVX-512,
   AVX-VNNI, AVX2, SSE and NEON. Every level gives the same evaluation.
 - **Bare kings.** Endings against a bare king are scored before the
@@ -140,7 +143,7 @@ passed-pawn paths, king safety and known endgames.
   aspiration windows and a hash table. A move prefetches its child's hash
   entry.
 - **Pruning.** Reverse futility, razoring, null move, ProbCut, futility,
-  late-move, history and SEE pruning. A null move needs a margin over beta at
+  late-move and history pruning. A null move needs a margin over beta at
   shallow depth and a piece besides pawns.
 - **Reductions and extensions.** Late-move reductions driven by history and
   node type. Singular extensions, with double and negative extensions and
@@ -188,11 +191,12 @@ GPU trainer, quantization-aware training, the data converters and network
 forensics, and its
 [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs/DEVLOG.md)
 records every run. The current network learned only from Leela Chess Zero
-data: its test91 games relabelled by BT4, and BT4's own games. [`docs/NNUE.md`](docs/NNUE.md)
-specifies every architecture, V1 to V5.
+data, every position relabelled by its BT4 network: test91's games
+(standard and Chess960) and test80 games from the BT4 training corpus.
+[`docs/NNUE.md`](docs/NNUE.md) specifies every architecture, V1 to V6.
 
 A network's name gives its architecture and run. For example,
-`luminex_gen768t_05q_i8.nnue` is gen768t's fifth run, finished with
+`luminex_gen768u_01q_i8.nnue` is gen768u's first run, finished with
 quantization-aware training (`q`) and quantized to int8 (`_i8`). The built-in
 network is pinned in [`.github/scripts/ci.sh`](.github/scripts/ci.sh)
 (`pin_url`, `pin_sha256`), and CMake reads its name there.
@@ -215,17 +219,17 @@ that fails is closed with them.
 
 ## Build
 
-You need C++23, CMake 3.20 or newer, and clang 23. Clang 23 is the compiler
-every release and OpenBench worker uses, and CI checks it. With lld and
-without PIE it is the fastest build measured; CMakeLists.txt sets both for
-clang on Linux.
+You need C++23, CMake 3.20 or newer, and clang 23. Clang 23 builds main,
+every release from v6.7.0 and every OpenBench worker, and CI checks it. With
+lld and without PIE it is the fastest build measured; CMakeLists.txt sets
+both for clang on Linux.
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++-23
 cmake --build build --config Release -j
 ```
 
-That binary has no network inside. It loads `luminex_gen768t_05q_i8.nnue`
+That binary has no network inside. It loads `luminex_gen768u_01q_i8.nnue`
 from the working directory or its own. To build the network in, as the
 releases do:
 
@@ -261,7 +265,7 @@ src/
   search.cpp       search, time management, the threads
   uci.cpp          the UCI protocol and options, the opening book, bench, main
   tools.cpp        data tools for training, one optional CMake target each
-docs/NNUE.md       the network specs, V1 to V5
+docs/NNUE.md       the network specs, V1 to V6
 .github/           CI and releases: workflows/build.yml, scripts/ci.sh
 Makefile           OpenBench's build
 ```
