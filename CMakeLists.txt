@@ -106,9 +106,9 @@ else()
 
         # Instruction set. Local builds default to the build machine (native) and
         # CI to x86-64-v3 (AVX2 + BMI2); LUMINEX_MARCH overrides both for
-        # portable binaries. The static featurizer is built on one machine and
-        # shipped to others, where a native build SIGILLs (a Hygon Zen-1 pod
-        # lacks AVX2). The release builds are LUMINEX_DISPATCH: x86-64-v2 here.
+        # portable binaries: a binary built on one machine and run on others
+        # SIGILLs there if it was built native (a Hygon Zen-1 pod lacks AVX2).
+        # The release builds are LUMINEX_DISPATCH: x86-64-v2 here.
         # A -march in CMAKE_CXX_FLAGS cannot do this: the options added here
         # come later on the command line and win, which is how the v6.3.0
         # "SSE4.2" Linux binary came out byte-identical to the AVX2 one.
@@ -199,20 +199,39 @@ if(LUMINEX_DISPATCH)
     message(STATUS "Universal x86-64 build: the engine for x86-64-v2, network kernels for avx512vnni, avx512, avxvnni, avx2 and base")
 endif()
 
-# Source files: the position, the evaluations and the network, which the
-# tools link too (LUMINEX_CORE_SOURCES), then the search and the UCI loop.
-set(LUMINEX_CORE_SOURCES
-    src/board.cpp
-    src/evaluation.cpp
-    ${LUMINEX_NNUE_SOURCES}
-)
+# Source files: UCI, the opening book, main, the threads, the search, the
+# endgame tables, the position, move generation, magic bitboards, the hash
+# table, the evaluations and the network.
 set(SOURCES
     src/uci.cpp
+    src/book.cpp
+    src/main.cpp
+    src/thread.cpp
     src/search.cpp
-    ${LUMINEX_CORE_SOURCES}
+    src/tbprobe.cpp
+    src/position.cpp
+    src/movegen.cpp
+    src/bitboard.cpp
+    src/tt.cpp
+    src/evaluation.cpp
+    src/kpk.cpp
+    ${LUMINEX_NNUE_SOURCES}
 )
 set(HEADERS
     src/luminex.h
+    src/types.h
+    src/bitboard.h
+    src/position.h
+    src/movegen.h
+    src/largepages.h
+    src/tt.h
+    src/evaluate.h
+    src/nnue.h
+    src/search.h
+    src/params.h
+    src/thread.h
+    src/uci.h
+    src/book.h
     src/nnue_kernels.h
 )
 
@@ -307,46 +326,4 @@ if(LUMINEX_STACKTRACE)
     if(NOT MSVC)
         target_link_libraries(luminex PRIVATE stdc++exp)
     endif()
-endif()
-
-# === The training data tools (src/tools.cpp, one section and one executable each) ===
-option(BUILD_FEATURIZER "Build Game-Pack NNUE featurizer" OFF)
-option(BUILD_EVALTRACE "Build HCE eval trace tool" OFF)
-option(BUILD_LC0PACK "Build Leela-chunk -> gamepack converter (needs zlib)" OFF)
-option(BUILD_VERIFY "Build gamepack frame verifier" OFF)
-
-# A tool: tools.cpp compiled with its macro (LUMINEX_TOOL_<TOOL>), and with
-# CORE the position, evaluation and network sources it links.
-function(luminex_tool name tool)
-    cmake_parse_arguments(_t "CORE" "" "" ${ARGN})
-    if(_t_CORE)
-        add_executable(${name} src/tools.cpp ${LUMINEX_CORE_SOURCES})
-    else()
-        add_executable(${name} src/tools.cpp)
-    endif()
-    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_compile_definitions(${name} PRIVATE LUMINEX_TOOL_${tool})
-endfunction()
-
-if(BUILD_FEATURIZER)
-    luminex_tool(luminex-featurize FEATURIZE CORE)
-    # RAW_MOVES: gamepack frames store u16 raw moves (lc0pack format, the only
-    # live data path). Without this the featurizer would read u8 move indices
-    # and silently misparse every frame.
-    target_compile_definitions(luminex-featurize PRIVATE RAW_MOVES)
-endif()
-
-if(BUILD_EVALTRACE)
-    luminex_tool(luminex-evaltrace EVALTRACE CORE)
-endif()
-
-if(BUILD_LC0PACK)
-    find_package(ZLIB REQUIRED)
-    luminex_tool(luminex-lc0pack LC0PACK CORE)
-    target_link_libraries(luminex-lc0pack PRIVATE ZLIB::ZLIB)
-    luminex_tool(frame_merge FRAME_MERGE)
-endif()
-
-if(BUILD_VERIFY)
-    luminex_tool(verify_frames VERIFY_FRAMES)
 endif()

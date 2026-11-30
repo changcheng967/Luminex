@@ -101,7 +101,7 @@ the speed. It is the bench OpenBench runs.
 | `Clear Hash` | button | Empty the hash table |
 
 For tuning, the search constants SPSA tunes (`SPSAParams` in
-[`src/luminex.h`](src/luminex.h)) are options too. A spin option's value is
+[`src/params.h`](src/params.h)) are options too. A spin option's value is
 clamped into its declared range. There is no strength limit, so the engine
 declares no `UCI_LimitStrength`, `UCI_Elo` or `Skill Level`. An option it
 does not declare gets an `info string` reply and is ignored. With tables
@@ -260,21 +260,29 @@ cmake --build build --config Release -j
 
 ```
 src/
-  luminex.h        the one header: types, bitboards, the position, move generation,
-                   the hash table, the evaluation, the network's interface, search,
-                   the SPSA-tunable constants, UCI, the version
-  board.cpp        the position (make and unmake), move generation, magic bitboards,
-                   the hash table
-  evaluation.cpp   the hand-crafted evaluation, its tuned values, the KPK bitbase
-  nnue.cpp         the network: loading, the lazy accumulator, the relation inputs,
-                   the kernel levels, the built-in network
-  nnue_kernels.h   the network's SIMD kernels, written once for every level
-  search.cpp       search, time management, the threads, the endgame-table reader
-  uci.cpp          the UCI protocol and options, the opening book, bench, main
-  tools.cpp        data tools for training, one optional CMake target each
-docs/NNUE.md       the network specs, V1 to V6
-.github/           CI and releases: workflows/build.yml, scripts/ci.sh
-Makefile           OpenBench's build
+  luminex.h          the name and version, and every header below in one
+  types.h            types, squares, pieces, values, moves
+  bitboard.h/.cpp    bitboards and the magic attack tables
+  position.h/.cpp    the position: make and unmake, keys, SEE, legality, draws
+  movegen.h/.cpp     move generation
+  largepages.h       large-page memory for the hash table and the network
+  tt.h/.cpp          the hash table
+  evaluate.h         the hand-crafted evaluation's interface, feature space and fitted values
+  evaluation.cpp     the hand-crafted evaluation
+  kpk.cpp            the KPK bitbase
+  nnue.h/.cpp        the network: loading, the lazy accumulator, the relation inputs,
+                     the kernel levels, the built-in network
+  nnue_kernels.h     the network's SIMD kernels, written once for every level
+  search.h/.cpp      search, time management
+  params.h           the SPSA-tunable search constants
+  thread.h/.cpp      the search threads
+  tbprobe.cpp        our Syzygy endgame-table reader
+  uci.h/.cpp         the UCI protocol and options
+  book.h/.cpp        the Polyglot opening book
+  main.cpp           startup, bench, perft
+docs/NNUE.md         the network specs, V1 to V6
+.github/             CI and releases: workflows/build.yml, scripts/ci.sh
+Makefile             OpenBench's build
 ```
 
 ## License
