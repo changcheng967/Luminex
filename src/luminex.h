@@ -1998,6 +1998,10 @@ struct SPSAParams {
     // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8; a deeper child is never
     // pruned this way). From the quiet SEE probe of 2026-11-30 and test 349 (+8.28, 4,572 games, [0, 5]).
     int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
+    // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
+    // not made when its static exchange is below this many centipawns; deeper nodes search every capture. From the
+    // capture probe of 2026-11-30 and test 352 (+5.45, 7,332 games, [0, 5]).
+    int capture_see1 = -150, capture_see2 = -200;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -2077,6 +2081,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QuietSee3",       &SPSAParams::quiet_see3,      -1000,     0},
     {"QuietSee4",       &SPSAParams::quiet_see4,      -1000,     0},
     {"QuietSee5",       &SPSAParams::quiet_see5,      -1000,     0},
+    // -1000 never prunes: a capture loses at most the queen less what it takes
+    {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
+    {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
