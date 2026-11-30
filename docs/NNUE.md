@@ -9,6 +9,7 @@ the network name in its section (README, "Networks are named").
 - [V3-GEN768R](#v3-gen768r): gen768r
 - [V4-GEN768S](#v4-gen768s): gen768s
 - [V5-GEN768T](#v5-gen768t): gen768t
+- [V6-GEN768U](#v6-gen768u): gen768u
 - [The template](#the-template)
 
 ---
