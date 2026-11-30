@@ -1973,6 +1973,10 @@ struct SPSAParams {
     // From the futility probe of 2026-11-28 (75: ~5.7% of all nodes skipped at ~0.8 missed cuts per 1000 skipped
     // moves) and test 337 (+3.99 +- 2.95).
     int child_fut_margin = 75;
+    // Quiet SEE pruning at the child's depth: a late quiet move whose static exchange is below its child depth
+    // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8; a deeper child is never
+    // pruned this way). From the quiet SEE probe of 2026-11-30 and test 349 (+8.28, 4,572 games, [0, 5]).
+    int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -2046,6 +2050,12 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
     {"ChildFutMargin",  &SPSAParams::child_fut_margin, -400,  1000},
+    // -1000 never prunes: a quiet move loses at most the queen
+    {"QuietSee1",       &SPSAParams::quiet_see1,      -1000,     0},
+    {"QuietSee2",       &SPSAParams::quiet_see2,      -1000,     0},
+    {"QuietSee3",       &SPSAParams::quiet_see3,      -1000,     0},
+    {"QuietSee4",       &SPSAParams::quiet_see4,      -1000,     0},
+    {"QuietSee5",       &SPSAParams::quiet_see5,      -1000,     0},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

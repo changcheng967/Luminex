@@ -1645,6 +1645,22 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
+        // Quiet SEE pruning at the child's depth. Of the same late quiet moves as the rule above, one whose static
+        // exchange is below its child depth band's threshold is not made; a child deeper than 8 plies is not pruned
+        // this way. The shape is Stockfish's SEE pruning on the LMR depth; the bands and thresholds are ours, from
+        // the quiet SEE probe (per band, the share of the tree a threshold saves against the cuts it misses).
+        if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
+            && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
+            && m != worker->killers[ss->ply][1] && new_depth <= 8
+            && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_MATE_IN_MAX_PLY) {
+            const int thr = new_depth <= 1 ? sp.quiet_see1 : new_depth == 2 ? sp.quiet_see2
+                          : new_depth == 3 ? sp.quiet_see3 : new_depth <= 5 ? sp.quiet_see4 : sp.quiet_see5;
+            if (!pos.see_ge(m, Value(thr))) {
+                g_stats.futility_prunes++;
+                return false;
+            }
+        }
+
         // Store current move and moved piece for counter-move history
         ss->current_move = m;
         ss->moved_piece = pos.piece_on(m.from());
