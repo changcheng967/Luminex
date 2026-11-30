@@ -1679,6 +1679,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
+        // Capture SEE pruning at shallow depth. After the node's first move, at a non-PV node not in check, a losing
+        // capture that gives no check and is not the TT move is not made when its static exchange is below the
+        // depth's threshold; at depth 3 and deeper every capture is searched. Stockfish prunes captures by SEE with
+        // a threshold that grows with depth; the depths and thresholds are ours, from the capture probe.
+        if (depth <= 2 && is_losing_capture && !gives_chk && !pv_node && !pos.is_check() && m != tt_move
+            && moves_played > 0 && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_MATE_IN_MAX_PLY
+            && !pos.see_ge(m, Value(depth <= 1 ? sp.capture_see1 : sp.capture_see2))) {
+            g_stats.futility_prunes++;
+            return false;
+        }
+
         // Store current move and moved piece for counter-move history
         ss->current_move = m;
         ss->moved_piece = pos.piece_on(m.from());
