@@ -169,8 +169,8 @@ static size_t write_npy_header(std::FILE* f, const char* dtype, int ndims, const
     return 10 + hlen;
 }
 
-// SIGSEGV/SIGABRT backtrace handler — prints the crash location so we can find
-// the featurizer bug without gdb (not installed on the build/C500 hosts).
+// SIGSEGV/SIGABRT backtrace handler: prints the crash location on hosts
+// without gdb.
 static void crash_handler(int sig) {
     void *bt[32];
     int n = backtrace(bt, 32);
@@ -204,9 +204,8 @@ static uint32_t crc32_ieee(const char* p, size_t n) {
 // line, e.g. from Gigafish), featurize each HalfKAv2 independently, emit the SAME
 // 140-byte records as --stream so the trainer consumes them identically. No game
 // replay (positions are independent). cp is white-relative; target flipped to stm-rel.
-// Positions are independent, so this parallelizes over worker threads (the old
-// single-thread path parsed a full FEN per position and ran ~6x slower than the
-// game-replay mode); output order is preserved via sequence-numbered jobs.
+// Positions are independent, so this parallelizes over worker threads; output
+// order is preserved via sequence-numbered jobs.
 static bool fen_eval_one(Position& pos, const char* ls, const char* le, uint32_t skip_thresh,
                          std::vector<char>& out) {
     const char* tab = nullptr;
@@ -215,9 +214,7 @@ static bool fen_eval_one(Position& pos, const char* ls, const char* le, uint32_t
     if (!tab) return false;
     // Column counting decides the format: a 3-column line is fen/cp/quiet
     // (0 quiet, 1 capture-best, 2 in-check); a 2-column line is fen/cp and
-    // the flag derives from the FEN below. Reading "one column past the last
-    // tab if non-empty" misparses 2-column lines — their last tab IS the cp
-    // column, and that bug fed centipawn values in as quiet flags.
+    // the flag derives from the FEN below (its last tab starts the cp column).
     int ntabs = 0;
     for (const char* p = ls; p < le && ntabs < 2; ++p)
         if (*p == '\t') ++ntabs;
@@ -490,9 +487,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "  frame: %zu bytes\n", frame_size);
     }
 
-    // Parse the 3 length-prefixed blocks IN-PLACE — const pointers into `frame`, NO copy.
-    // A 15B+ pack decompresses to ~30+ GB; the old code duplicated it into 3 block vectors,
-    // doubling peak RAM (~60 GB) and OOMing the C500. One backing buffer, three regions.
+    // Parse the 3 length-prefixed blocks in place, as const pointers into `frame`: a 15B+
+    // pack decompresses to ~30+ GB, and copies of the blocks would double the peak RAM.
+    // One backing buffer, three regions.
     size_t p = 0;
     auto rd_u64 = [&]() -> uint64_t {
         uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= (uint64_t)frame[p + i] << (8 * i); p += 8; return v;
@@ -2921,8 +2918,6 @@ static void init_move_table() {
     }
 }
 
-// (index-mode sort key no longer needed in RAW mode — kept out deliberately)
-
 struct Shared {
     std::mutex mtx;
     std::unordered_map<std::string, uint32_t> fen_dict;
@@ -2959,8 +2954,6 @@ static inline bool rec_stm_black(const V6Rec& r) {
     return r.input_format >= 3 ? (r.invariance_info & 0x80) != 0
                                : (r.side_to_move_or_enpassant != 0);
 }
-
-// (from_pt_is_king removed — was only used by the deleted fast path)
 
 // Decode a record's 12 piece bitboards into TRUE white-perspective placement.
 // Stored planes are bit-reversed per byte (writer applies ReverseBitsInBytes).
@@ -3187,9 +3180,9 @@ static void process_game(const std::vector<uint8_t>& dec, Shared& sh, PerThread&
 static bool gz_decompress(const uint8_t* data, size_t size, std::vector<uint8_t>& out) {
     z_stream zs{};
     if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) return false;
-    // Read ISIZE from gzip footer (last 4 bytes) for EXACT pre-allocation.
-    // Average chunk decompresses to ~970KB; the old size*40=1MB caused 30-40%
-    // of chunks to trigger the slow realloc+retry path.
+    // Read ISIZE from gzip footer (last 4 bytes) for exact pre-allocation: with
+    // an estimate (chunks average ~970KB), many chunks would take the slow
+    // realloc+retry path.
     size_t est;
     if (size >= 8) {
         uint32_t isize = (uint32_t)data[size-4] | ((uint32_t)data[size-3] << 8)

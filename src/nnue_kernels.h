@@ -194,9 +194,7 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 //   at every level, the SIMD ones and the portable scalar loops (ARM, and x86
 //   builds without AVX2 when LUMINEX_DISPATCH is off) alike, so the lanes are
 //   the same everywhere bit for bit, and exact whenever the sum fits int16
-//   ("accumulator lanes" below). They used to saturate after every row on
-//   x86 and clamp once on ARM, which differed wherever a lane saturated (the
-//   two digests nnuecheck showed).
+//   ("accumulator lanes" below).
 // Float (LNN1) nets sum in a different order per level and are not exact
 // across levels.
 

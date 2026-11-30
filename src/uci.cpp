@@ -180,7 +180,7 @@ static void end_search() {
 static void launch_search_thread(const Position& pos, const SearchBudget& request) {
     wait_for_search_thread();
     // The copy of the position (~230 KB) is made on the heap, not on this thread's
-    // stack: the UCI thread may have as little as the search threads used to
+    // stack, which may be as small as a default secondary thread's
     auto copy = std::make_shared<Position>(pos);
     search_thread = SearchThread([copy, request] { search_worker(*copy, request); });
 }
@@ -1202,9 +1202,8 @@ void init() {
     // SPSA overrides from the working directory; UCI options set later win
     SPSAParams::get().load("spsa_params.txt");
     init_search_params();
-    // The transposition table (default TranspositionTable::DEFAULT_MB = 256 MB,
-    // adopted 2026-08-19: self-play +16.7 LOS 89% over 128 MB) is allocated
-    // on first use, so a GUI's Hash setting replaces it before it is touched.
+    // The transposition table (TranspositionTable::DEFAULT_MB) is allocated on
+    // first use, so a GUI's Hash setting replaces it before it is touched.
 }
 
 // Perft for testing
@@ -1322,8 +1321,8 @@ int main(int argc, char* argv[]) {
     for (int sig : {SIGSEGV, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, crash_trace);
 #endif
 
-    // CRITICAL: Unbuffered stdout for immediate UCI response
-    // Keep sync_with_stdio TRUE for proper getline/stdin interaction on Windows
+    // Unbuffered stdout, so every UCI reply goes out at once; sync_with_stdio
+    // stays on for getline on Windows' stdin
     setvbuf(stdout, NULL, _IONBF, 0);
     std::ios_base::sync_with_stdio(true);
 

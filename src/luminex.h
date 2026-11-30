@@ -563,7 +563,7 @@ inline Bitboard queen_attacks_bb(Square s) {
     return rook_attacks_bb(s) | bishop_attacks_bb(s);
 }
 
-// Legacy compatibility aliases
+// Aliases of rook_attacks_bb (whole rook attacks, not one line)
 inline Bitboard bb_rank_attacks(Square s, Bitboard occupied) {
     return rook_attacks_bb(s, occupied);
 }
@@ -611,7 +611,7 @@ struct StateInfo {
 class Position {
 public:
     Position() : st_(&dummy_state), st_ply(0) {
-        // CRITICAL: Initialize board to NO_PIECE, not 0 (which is WHITE_PAWN)
+        // An empty board is NO_PIECE everywhere (0 is WHITE_PAWN)
         for (int i = 0; i < SQUARE_NONE; ++i) {
             board[i] = NO_PIECE;
         }
@@ -1770,27 +1770,26 @@ struct SearchParams {
     int multi_pv = 1;
     bool show_wdl = false;      // UCI "UCI_ShowWDL": append wdl W D L to info
     int move_overhead_ms = 30;  // UCI "Move Overhead": latency safety margin (ms)
-    // UCI "TimeSchedule", sudden death with an increment: 0 = the old
-    // reserve formula; 1 and 2 = schedules solved by dynamic programming over
-    // SPRT game lengths (1: every move worth the same, 2: early moves worth
-    // more, the default: +72 Elo against the old formula at 10+0.1, schedule
-    // 1 +32). 1 and 2 also move at once with a single legal reply and never
-    // start an iteration that cannot finish before the hard limit.
+    // UCI "TimeSchedule", sudden death with an increment: 0 = a reserve that
+    // scales with the increment and the clock above it spread over 30 moves;
+    // 1 and 2 = schedules solved by dynamic programming over SPRT game lengths
+    // (1: every move worth the same; 2, the default: early moves worth more).
+    // 1 and 2 also move at once with a single legal reply and never start an
+    // iteration that cannot finish before the hard limit.
     int time_schedule = 2;
-    // UCI "TimeStability": 0 = the old soft-limit factors for best-move
-    // stability; 1 = factors measured on recorded searches (more time right
-    // after the best move changes, much less once it has held or the game
-    // is decided), the default: +8.3 Elo against 0 at 10+0.1
+    // UCI "TimeStability": 0 = fixed soft-limit factors for best-move
+    // stability; 1, the default = factors measured on recorded searches (more
+    // time right after the best move changes, much less once it has held or
+    // the game is decided)
     int time_stability = 1;
-    // UCI "TimeZeroInc", sudden death without an increment: 0 = the old
-    // formula; 1 = the clock above a reserve (1 s, or 30 move overheads)
-    // spread over the value-weighted horizon (value_horizon() in search.cpp),
-    // the default: +5.6 Elo against 0 at 10+0
+    // UCI "TimeZeroInc", sudden death without an increment: 0 = the reserve
+    // formula of TimeSchedule 0; 1, the default = the clock above a reserve
+    // (1 s, or 30 move overheads) spread over the value-weighted horizon
+    // (value_horizon() in search.cpp)
     int time_zero_inc = 1;
-    // UCI "TimeMovesToGo", controls with moves to go: 0 = the old formula
-    // (time_left / movestogo); 1 = the clock above a small reserve spread over
-    // the value-weighted horizon to the last move before the next control,
-    // the default: +11.0 Elo against 0 at 40 moves in 10 s
+    // UCI "TimeMovesToGo", controls with moves to go: 0 = time_left /
+    // movestogo; 1, the default = the clock above a small reserve spread over
+    // the value-weighted horizon to the last move before the next control
     int time_moves_to_go = 1;
     // UCI "TimeLag", sudden death without an increment: 1 = the schedule also
     // pays for what the clock loses on each move beyond the engine's own
@@ -1934,9 +1933,8 @@ void report_after_hit(const Position& root);
 // =====================================================================================================================
 
 // Runtime-tunable search constants for SPSA optimization.
-// Every default but the shallow null-move pair is the rounded final value of
-// OpenBench tune 45 (SPSA on those 27 fields at once, 80,000 games at 10+0.1,
-// run on main 5545f07's search); the pair is the setting #41's SPRT tested.
+// The 27 fields from lmr_scale_quiet to corr_weight_max were tuned together by
+// SPSA (80,000 games at 10+0.1); their defaults are its rounded final values.
 // Each field is also a UCI spin option (see uci.cpp), so OpenBench SPSA can
 // tune it directly. A spsa_params.txt in the working directory (the first 7
 // integers, one per line, in field order) is read once at startup; UCI options
@@ -2006,8 +2004,8 @@ struct SPSAParams {
     int nmp_shallow_depth  = 5;
 
     // A main-search result replaces a same-key entry when its depth plus
-    // this reaches the entry's (0 kept only results as deep or deeper, so a
-    // shallower search of the same position lost its best move)
+    // this reaches the entry's (0 keeps only results as deep or deeper, and a
+    // shallower search of the same position then loses its best move)
     int tt_store_slack = 3;
     // No extension once a path is this many quarters of the iteration's
     // depth long (0 = no cap): a line of checks and singular extensions
@@ -2015,17 +2013,16 @@ struct SPSAParams {
     int ext_path_cap = 8;
     // Futility at the child's depth: a late quiet move is not made when alpha - (eval + the child's reverse-futility
     // margin at its reduced depth) reaches this many centipawns, i.e. when the child would leave on entry anyway.
-    // From the futility probe of 2026-11-28 (75: ~5.7% of all nodes skipped at ~0.8 missed cuts per 1000 skipped
-    // moves) and test 337 (+3.99 +- 2.95). Never below 0: the skipped move's bound, eval plus the child's margin, is
-    // then at most alpha. Below 0 it can exceed beta, and the node claims a cutoff that no searched move made.
+    // At 75 it skips ~5.7% of all nodes at ~0.8 missed cuts per 1000 skipped moves. Never below 0: the skipped
+    // move's bound, eval plus the child's margin, is then at most alpha. Below 0 it can exceed beta, and the node
+    // claims a cutoff that no searched move made.
     int child_fut_margin = 75;
     // Quiet SEE pruning at the child's depth: a late quiet move whose static exchange is below its child depth
     // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8; a deeper child is never
-    // pruned this way). From the quiet SEE probe of 2026-11-30 and test 349 (+8.28, 4,572 games, [0, 5]).
+    // pruned this way).
     int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
-    // not made when its static exchange is below this many centipawns; deeper nodes search every capture. From the
-    // capture probe of 2026-11-30 and test 352 (+5.45, 7,332 games, [0, 5]).
+    // not made when its static exchange is below this many centipawns; deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.

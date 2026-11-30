@@ -82,7 +82,7 @@ void Position::set(const std::string& fen) {
 
     std::fill_n(castling_rights_, NO_COLOR, 0);
 
-    // CRITICAL: Initialize king_square to invalid values
+    // No king squares until the FEN places the kings
     king_square[WHITE] = SQUARE_NONE;
     king_square[BLACK] = SQUARE_NONE;
 
@@ -148,7 +148,7 @@ void Position::set(const std::string& fen) {
 
     // Initialize state stack
     st_ply = 0;
-    st_ = &state_stack[0];  // CRITICAL FIX: Use state_stack[0], not dummy_state!
+    st_ = &state_stack[0];
     st_->key = 0;
     st_->ply = 0;
     st_->ep_square = SQUARE_NONE;
@@ -269,8 +269,7 @@ void Position::set(const std::string& fen) {
     st_->minor_key = mk;
     st_->major_key = majk;
 
-    // CRITICAL: game_ply_ is already computed from FEN fullmove above (line 186)
-    // Do NOT reset to 0 here, or fen() will output wrong fullmove number
+    // game_ply_ keeps the value set from the FEN's move number above (fen() prints it)
 
     // Initialize position history for repetition detection
     history_size = 0;
@@ -330,7 +329,7 @@ std::string Position::fen() const {
 
 void Position::put_piece(Color c, PieceType pt, Square s) {
 #ifndef NDEBUG
-    // DEBUG: Check if this square already has a piece (corruption)
+    // The square must be empty
     if (board[s] != NO_PIECE) {
         init_board_debug();
         board_debug_log << "\n=== PUT_PIECE CORRUPTION ===\n";
@@ -348,7 +347,7 @@ void Position::put_piece(Color c, PieceType pt, Square s) {
 
     if (pt == KING) {
 #ifndef NDEBUG
-        // DEBUG: Check if we already have a king of this color
+        // One king a side
         if (king_square[int(c)] != SQUARE_NONE && king_square[int(c)] != s) {
             init_board_debug();
             board_debug_log << "\n=== DUPLICATE KING DETECTED ===\n";
@@ -470,13 +469,13 @@ bool Position::do_move(Move m) {
     Square to = m.to();
     Piece pc = board[from];
 
-    // CRITICAL FIX: Check if st_ply is about to overflow state_stack
+    // A full state stack refuses the move
     if (st_ply >= MAX_STATES - 2) {
-        return false;  // Abort the move to prevent crash
+        return false;
     }
 
     if (pc == NO_PIECE) {
-        // CRITICAL: Log this for debugging - trying to move from empty square
+        // No piece on the from-square (debug builds say so)
 #ifndef NDEBUG
         std::cerr << "\n=== ILLEGAL MOVE: NO PIECE AT SOURCE ===\n";
         std::cerr << "Move: " << m << " (" << from << " to " << to << ")\n";
@@ -490,8 +489,7 @@ bool Position::do_move(Move m) {
     Color us = Color(pc / 6);
     Color them = Color(us ^ 1);  // Switch color by XORing with 1
 
-    // CRITICAL: Check that the piece belongs to the side to move
-    // Without this, opponent's pieces could move during our turn, corrupting the board
+    // Only the side to move's pieces move
     if (us != side_to_move_) {
         return false;
     }
@@ -639,7 +637,7 @@ bool Position::do_move(Move m) {
             rfrom = us == WHITE ? A1 : A8;
             rto = us == WHITE ? D1 : D8;
         }
-        // CRITICAL: Update Zobrist hash for rook position change
+        // The rook moves too, in the keys as on the board
         st_->key ^= Zobrist::psq[int(us)][int(ROOK)][int(rfrom)];
         move_piece(rfrom, rto);
         st_->key ^= Zobrist::psq[int(us)][int(ROOK)][int(rto)];
@@ -657,9 +655,8 @@ bool Position::do_move(Move m) {
         st_->pawn_key ^= Zobrist::psq[int(them)][int(PAWN)][int(cap_sq)];
     }
 
-    // Update en passant square (check piece type before move)
-    // CRITICAL FIX: Remove old EP square from key BEFORE setting new one
-    // Key still contains stale EP hash from the copied state
+    // The en passant square: the key copied from the parent still holds the
+    // parent's square, which comes out before a new one goes in
     if (st_->ep_square != SQUARE_NONE) {
         st_->key ^= Zobrist::en_passant[file_of(st_->ep_square)];
     }
@@ -722,14 +719,13 @@ bool Position::do_move(Move m) {
     TT.prefetch(st_->key);
 
 #ifndef NDEBUG
-    // VALIDATION: Catch board corruption immediately (debug builds only)
+    // Debug builds re-check the move's effect on the board
     bool valid = validate_move(m, from, to, pc, captured);
     if (!valid) {
-        // Silently ignore corruption during search - just don't use this position
-        // The move will still be undone properly
+        // Not acted on: assert_consistency() below checks the whole board
     }
 
-    // DIAGNOSTIC: Verify side_to_move was flipped correctly
+    // The side to move must have flipped
     if (side_to_move_ != them) {
         std::cerr << "\n=== SIDE_TO_MOVE NOT FLIPPED IN do_move ===\n";
         std::cerr << "Move: " << m << "\n";
@@ -748,7 +744,6 @@ bool Position::do_move(Move m) {
         nnue::update(*this, m, pc, st_->captured_piece);
 
 #ifndef NDEBUG
-    // DEBUG: Check board consistency after every move (debug builds only)
     assert_consistency("do_move");
 #endif
 
@@ -865,9 +860,7 @@ void Position::undo_move(Move m) {
     st_ = &state_stack[st_ply];
     --game_ply_;
 
-    // CRITICAL FIX: Restore castling_rights_[] from the restored state
-    // do_move modifies castling_rights_[], but it wasn't being restored in undo_move
-    // This caused permanent castling rights corruption after the first move
+    // do_move changes castling_rights_[]: rebuild it from the restored state
     for (Color c : {WHITE, BLACK}) {
         castling_rights_[c] = 0;
         if (st_->castling_rights & (c == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE)) {
@@ -879,11 +872,9 @@ void Position::undo_move(Move m) {
     }
 
 #ifndef NDEBUG
-    // DEBUG: Check board consistency after every undo (debug builds only)
     assert_consistency("undo_move");
 
-    // DIAGNOSTIC: Verify side_to_move was restored correctly
-    // After undo, side_to_move should be us (the side that made the move)
+    // The side that made the move must be to move again
     if (side_to_move_ != us) {
         std::cerr << "\n=== SIDE_TO_MOVE WRONG AFTER undo_move ===\n";
         std::cerr << "Move: " << m << "\n";
@@ -905,7 +896,7 @@ void Position::do_null_move() {
     st_ply++;
     StateInfo& next_st = state_stack[st_ply];
 
-    // CRITICAL: Ensure all fields are initialized (state_stack may contain garbage)
+    // A clean state: the slot still holds an earlier position's
     next_st = StateInfo{};
 
     // Copy current state
@@ -956,11 +947,10 @@ void Position::undo_null_move() {
     --game_ply_;
 }
 
-// CRITICAL: Consistency check to catch board state desync
-// Call after every do_move/undo_move during debugging
+// Debug builds, after every do_move and undo_move: the board array and the
+// bitboards must agree (a mismatch is reported, not fatal)
 void Position::assert_consistency([[maybe_unused]] const char* location) {
 #ifndef NDEBUG
-    // Debug-only: skip all checks in release builds for performance
     // Check all 64 squares
     for (int sq = 0; sq < 64; ++sq) {
         Piece p = board[sq];
@@ -988,14 +978,11 @@ void Position::assert_consistency([[maybe_unused]] const char* location) {
             std::cerr << "Last move: " << st_->move << "\n";
             std::cerr << "====================================\n";
             std::cerr.flush();
-
-            // Don't abort in production, just log and continue
-            // abort();
         }
     }
 
 
-    // CRITICAL: Verify that board[] array matches bitboards for each piece type
+    // board[] must match the bitboards of each piece type
     for (int sq = 0; sq < 64; ++sq) {
         Piece p = board[sq];
         if (p != NO_PIECE) {
@@ -1187,9 +1174,7 @@ bool Position::pseudo_legal(const Move m) const {
     Square from = m.from();
     Square to = m.to();
 
-    // CRITICAL: Validate squares before accessing board array
-    // board[] has SQUARE_NONE elements (64), indices 0-63 are valid
-    // is_ok(s) returns s < SQUARE_NONE
+    // Squares off the board (is_ok: below SQUARE_NONE = 64) are refused before board[] is read
     if (!is_ok(from) || !is_ok(to)) return false;
 
     PieceType pt = piece_type_on(from);
@@ -1289,7 +1274,7 @@ bool Position::validate_move(Move m, Square from, Square to, Piece moved_pc, Pie
     // Check 1: The piece that moved should now be on 'to' square
     Piece piece_on_to = board[to];
     Color expected_color = Color(moved_pc / 6);
-    (void)captured;  // Unused for now
+    (void)captured;  // not checked
 
     // Special case: castling - king is on 'to', rook moved too
     if (m.is_castling()) {
@@ -1659,17 +1644,15 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
     // Castling (only when not in check and not generating evasions)
     if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_PSEUDO) {
         if (!checkers) {
-            // CRITICAL: Only generate castling if king is on starting square
-            // White king must be on e1, black king must be on e8
+            // Castling needs the king on e1 / e8
             bool king_on_start = (us == WHITE && ksq == E1) || (us == BLACK && ksq == E8);
             if (!king_on_start) {
-                // King has moved - cannot castle, even if castling rights aren't revoked
-                // This prevents generating illegal castling moves like b1g1
+                // None, whatever the castling rights say
             } else {
                 // Kingside
                 CastlingRight king_side = us == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE;
                 if (pos.castling_allowed(us, king_side)) {
-                    // CRITICAL: Verify rook is present before generating castling
+                    // and the rook on its square
                     Square rook_sq = Square(us == WHITE ? H1 : H8);
                     if (pos.piece_on(rook_sq) == make_piece(us, ROOK)) {
                         Square to = Square(us == WHITE ? G1 : G8);
@@ -1679,7 +1662,7 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
                 // Queenside
                 CastlingRight queen_side = us == WHITE ? WHITE_QUEENSIDE : BLACK_QUEENSIDE;
                 if (pos.castling_allowed(us, queen_side)) {
-                    // CRITICAL: Verify rook is present before generating castling
+                    // and the rook on its square
                     Square rook_sq = Square(us == WHITE ? A1 : A8);
                     if (pos.piece_on(rook_sq) == make_piece(us, ROOK)) {
                         Square to = Square(us == WHITE ? C1 : C8);
@@ -1836,10 +1819,9 @@ Bitboard slow_bishop_attacks(Square s, Bitboard occupied) {
     return attacks;
 }
 
-// Magic multipliers, one per square. They are the numbers the deterministic
+// Magic multipliers, one per square, found offline by a deterministic
 // per-square search (seeded xorshift, sparse candidates, verified over every
-// occupancy subset) used to find at every start, which took seconds; the
-// attack tables they build are identical.
+// occupancy subset) that would take seconds at every start.
 constexpr Bitboard RookMagicNumbers[64] = {
     0x4080004000102080ULL, 0x8040004020001000ULL, 0x4A00084082001020ULL, 0x2900100005000920ULL,
     0x0600200422003008ULL, 0xE200100802000481ULL, 0x0200082281140A00ULL, 0x4200042301408204ULL,
@@ -1947,8 +1929,7 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
 
 void TranspositionTable::resize(size_t mb) {
     // Exactly the Hash given, 16,384 clusters of 64 bytes a MB: cluster_of()
-    // indexes any number of them. (The size used to be rounded UP to a power
-    // of two, so Hash 1100 took 2,048 MB and Hash 3000 took 4,096.)
+    // indexes any number of them, not only powers of two.
     const size_t clusters = mb * 1024 * 1024 / sizeof(TTCluster);
     pow2_ = std::has_single_bit(clusters);
     rot_ = clusters > 1 ? 64 - int(std::bit_width(clusters - 1)) : 0;

@@ -877,8 +877,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
             if (n != expected) { std::fprintf(stderr, "nnue: i8 size %d != %d\n", n, expected); return false; }
             v.resize(n); f.read(reinterpret_cast<char*>(v.data()), n); return f.good(); };
         // L2 and L3 are kept as stored; arrange_tails lays them out for the kernels.
-        // The factor 1 / (s x 127) of each output, computed once here with the
-        // operations the evaluation used to repeat (the same floats, bit for bit).
+        // The factor 1 / (s x 127) of each output, computed once here (the same
+        // floats, bit for bit, as computing it at every evaluation).
         auto read_scales = [&](std::vector<float>& ics, int rows_n, bool per_row) -> bool {
             std::vector<float> sc;
             if (per_row) { if (!read_tensor(f, sc, rows_n)) return false; }
@@ -927,7 +927,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         std::streampos save = f.tellg();
         f.read(tag, 4);
         if (f.gcount() == 4 && tag[0]=='L' && tag[1]=='I' && tag[2]=='N' && tag[3]=='H') {
-            // Skip the LINH section (removed feature): read size, skip data
+            // Skip a LINH section (unused by this engine): read its size, skip its data
             int32_t n = 0; f.read(reinterpret_cast<char*>(&n), 4);
             if (n > 0 && n <= NUM_INPUTS) {
                 f.seekg(static_cast<long>(n) * 4, std::ios::cur); // skip float weights
