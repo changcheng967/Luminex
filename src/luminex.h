@@ -417,36 +417,56 @@ constexpr Bitboard shift_nw(Bitboard b) { return (b << 7) & ~BB_FILE_H; }
 constexpr Bitboard shift_se(Bitboard b) { return (b >> 7) & ~BB_FILE_A; }
 constexpr Bitboard shift_sw(Bitboard b) { return (b >> 9) & ~BB_FILE_H; }
 
-// Pawn attacks
-constexpr Bitboard pawn_attacks_bb(Color c, Square s) {
-    return c == WHITE ?
-        ((square_bb(s) << 7) & ~BB_FILE_H) | ((square_bb(s) << 9) & ~BB_FILE_A) :
-        ((square_bb(s) >> 7) & ~BB_FILE_A) | ((square_bb(s) >> 9) & ~BB_FILE_H);
-}
-
 constexpr Bitboard pawn_attacks_bb(Color c, Bitboard b) {
     return c == WHITE ?
         ((b << 7) & ~BB_FILE_H) | ((b << 9) & ~BB_FILE_A) :
         ((b >> 7) & ~BB_FILE_A) | ((b >> 9) & ~BB_FILE_H);
 }
 
-// Knight attacks
-constexpr Bitboard knight_attacks_bb(Square s) {
+// Pawn, knight and king attacks from one square: tables built at compile time
+// from the shift formulas below, so each lookup is one load. The formulas took
+// 6 to 15 shifts and masks a call, and attackers_to (for legal and SEE) calls
+// all three for every square it asks about. Entry 64 is SQUARE_NONE's, empty
+// as square_bb makes it.
+namespace attack_tables {
+constexpr Bitboard pawn_from(Color c, Square s) { return pawn_attacks_bb(c, square_bb(s)); }
+constexpr Bitboard knight_from(Square s) {
     const Bitboard b = square_bb(s);
     return (((b << 17) | (b >> 15)) & ~BB_FILE_A)
          | (((b << 10) | (b >> 6))  & ~(BB_FILE_A | BB_FILE_B))
          | (((b << 6)  | (b >> 10)) & ~(BB_FILE_G | BB_FILE_H))
          | (((b << 15) | (b >> 17)) & ~BB_FILE_H);
 }
-
-// King attacks
-constexpr Bitboard king_attacks_bb(Square s) {
+constexpr Bitboard king_from(Square s) {
     const Bitboard b = square_bb(s);
     return ((b << 8) | (b >> 8))
          | ((b << 7) & ~BB_FILE_H) | ((b << 9) & ~BB_FILE_A)
          | ((b >> 7) & ~BB_FILE_A) | ((b >> 9) & ~BB_FILE_H)
          | ((b << 1) & ~BB_FILE_A) | ((b >> 1) & ~BB_FILE_H);
 }
+inline constexpr std::array<std::array<Bitboard, 65>, 2> PAWN = [] {
+    std::array<std::array<Bitboard, 65>, 2> t{};
+    for (int s = 0; s <= 64; ++s) {
+        t[0][s] = pawn_from(WHITE, Square(s));
+        t[1][s] = pawn_from(BLACK, Square(s));
+    }
+    return t;
+}();
+inline constexpr std::array<Bitboard, 65> KNIGHT = [] {
+    std::array<Bitboard, 65> t{};
+    for (int s = 0; s <= 64; ++s) t[s] = knight_from(Square(s));
+    return t;
+}();
+inline constexpr std::array<Bitboard, 65> KING = [] {
+    std::array<Bitboard, 65> t{};
+    for (int s = 0; s <= 64; ++s) t[s] = king_from(Square(s));
+    return t;
+}();
+}  // namespace attack_tables
+
+constexpr Bitboard pawn_attacks_bb(Color c, Square s) { return attack_tables::PAWN[c == WHITE ? 0 : 1][s]; }
+constexpr Bitboard knight_attacks_bb(Square s) { return attack_tables::KNIGHT[s]; }
+constexpr Bitboard king_attacks_bb(Square s) { return attack_tables::KING[s]; }
 
 // The squares strictly between two squares on one rank, file or diagonal
 // (empty for any other pair), built at compile time: there is no init call to
@@ -798,9 +818,13 @@ struct ScoredMove {
 
 // Room for N scored moves, left uninitialised. A ScoredMove array zeroes
 // every move first (Move() writes 0), 4 KB at MAX_MOVES, on each node that
-// generates moves. The generator writes each entry it returns, and the
-// search reads none past them. An unsigned char array creates objects of
-// implicit-lifetime types such as ScoredMove as they are written.
+// generates moves. The generator writes each entry's move and leaves its
+// score unset, so a list must be scored over all of its entries before any
+// score is read: a scoring loop with an early exit, or a list picked before
+// it is scored, would read uninitialised memory, and nothing would report
+// it. Nothing reads past the entries written. An unsigned char array
+// creates objects of implicit-lifetime types such as ScoredMove as they are
+// written.
 template <int N>
 struct MoveStorage {
     alignas(ScoredMove) unsigned char raw[N * sizeof(ScoredMove)];
@@ -1992,7 +2016,8 @@ struct SPSAParams {
     // Futility at the child's depth: a late quiet move is not made when alpha - (eval + the child's reverse-futility
     // margin at its reduced depth) reaches this many centipawns, i.e. when the child would leave on entry anyway.
     // From the futility probe of 2026-11-28 (75: ~5.7% of all nodes skipped at ~0.8 missed cuts per 1000 skipped
-    // moves) and test 337 (+3.99 +- 2.95).
+    // moves) and test 337 (+3.99 +- 2.95). Never below 0: the skipped move's bound, eval plus the child's margin, is
+    // then at most alpha. Below 0 it can exceed beta, and the node claims a cutoff that no searched move made.
     int child_fut_margin = 75;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
@@ -2066,7 +2091,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
-    {"ChildFutMargin",  &SPSAParams::child_fut_margin, -400,  1000},
+    {"ChildFutMargin",  &SPSAParams::child_fut_margin,    0,  1000},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

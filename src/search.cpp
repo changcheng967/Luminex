@@ -283,6 +283,15 @@ constexpr int EVAL_CACHE_SIZE = 65536;  // 64K entries — measured best (32K to
 // is lost that the TT doesn't already provide).
 static thread_local std::vector<EvalCacheEntry> eval_cache(EVAL_CACHE_SIZE);
 
+// The child's eval-cache entry, loaded early: the search calls this right
+// after do_move, which has already started loading the child's hash entry.
+// A node whose hash entry holds no eval probes this cache next, and the 1 MB
+// cache does not stay in L2. (do_move cannot call it: the tools link the
+// position without the search.)
+inline void prefetch_eval_cache(uint64_t key) {
+    __builtin_prefetch(&eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)], 0, 3);
+}
+
 inline int16_t corrhist_score(const CorrHistTable& table, Color stm, uint64_t key) {
     return table.data[stm][uint32_t(key) & (CORRHIST_SIZE - 1)] / CORRHIST_GRAIN;
 }
@@ -882,6 +891,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Do NOT call undo_move - do_move already guarantees state is unchanged
             continue;
         }
+        prefetch_eval_cache(pos.key());
 
         // This move passed do_move - count it as searched
         moves_searched++;
@@ -1135,12 +1145,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // visit's correction for the entry's life, and the correction history
         // learned its residuals against that stale value.
         Value base_eval;   // the static eval before damping
+        int total_correction = 0;   // the correction history's sum, read once a node (0 in a known endgame)
         if (known_eg) {
             tt_store_eval = known_value;
             base_eval = known_value;
         } else {
             tt_store_eval = (found && tte->eval() != VALUE_INFINITE) ? tte->eval() : eval_cached_raw(pos);
-            base_eval = Value(tt_store_eval + std::max(-200, std::min(200, get_total_correction(pos))));
+            total_correction = get_total_correction(pos);
+            base_eval = Value(tt_store_eval + std::max(-200, std::min(200, total_correction)));
         }
         // Draw-clock damping: decisive evals count for less as the 50-move
         // draw nears. Caches and the TT keep the undamped value.
@@ -1149,9 +1161,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Correction history magnitude = how wrong the eval has been in similar positions.
         // High uncertainty → eval is unreliable → search should be less aggressive.
         // Low uncertainty → eval is reliable → search can be more aggressive.
-        eval_uncertainty = known_eg ? 0 : std::abs(get_total_correction(pos));
+        eval_uncertainty = std::abs(total_correction);
     }
-    ss->static_eval = eval;
+    // A node in check has no static eval of its own: eval stays 0 here, and no
+    // rule of this node prunes on it. It passes on the one from two plies back,
+    // the last of the same side to move, so the improving and worsening tests
+    // of the nodes after it, and the reduction rule's sum, compare against an
+    // evaluation and not a 0. Stockfish carries the eval through a check the
+    // same way.
+    ss->static_eval = pos.is_check() && ss->ply >= 2 ? (ss - 2)->static_eval : eval;
 
     // Compute improving flag: position is improving if eval is better than 2 plies ago
     // In-check positions are never considered improving (no reliable eval)
@@ -1159,9 +1177,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     ss->improving_deep = (ss->ply >= 4 && !pos.is_check() && eval > (ss - 4)->static_eval);
 
     // Opponent worsening: our eval is better than opponent's eval from 1 ply ago
-    // This means the opponent's last move didn't help them
-    // Skip when parent was in check (static_eval is 0, not meaningful)
-    bool opponent_worsening = (ss->ply >= 1 && (ss - 1)->static_eval != VALUE_ZERO && eval > -(ss - 1)->static_eval);
+    // This means the opponent's last move didn't help them. A parent in check
+    // holds the eval it carried; an eval of exactly 0 counts like any other.
+    bool opponent_worsening = (ss->ply >= 1 && eval > -(ss - 1)->static_eval);
 
     // Forcing line tracking. Count consecutive plies that are "forced"
     // (in-check positions have 0 or 1 legal responses). When the forcing count
@@ -1772,6 +1790,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!pos.do_move(m)) {
             return false;
         }
+        prefetch_eval_cache(pos.key());
 
         Value value;
         if (do_lmr && new_depth > 0) {
