@@ -93,16 +93,19 @@ the speed. It is the bench OpenBench runs.
 | `TimeMovesToGo` | 1 | Schedule with moves to go: 0 is the old formula, 1 the value-weighted horizon to the next control |
 | `TimeLag` | 1 | Without an increment: 1 also pays for the lag the clock shows on each move, 0 does not |
 | `BookFile` | empty | Polyglot opening book |
+| `SyzygyPath` | empty | Syzygy endgame tables: directories, separated by `;` on Windows and `:` elsewhere |
+| `SyzygyProbeDepth` | 1 | The least depth at which a node with as many men as the largest table probes it |
+| `SyzygyProbeLimit` | 7 | Nodes with more men never probe the tables |
 | `SearchDepth` | 0 | Above 0: a fixed depth (up to 30) instead of the clock |
 | `NodesPerMove` | 0 | Above 0: a fixed node budget per move |
 | `Clear Hash` | button | Empty the hash table |
 
 For tuning, the search constants SPSA tunes (`SPSAParams` in
 [`src/luminex.h`](src/luminex.h)) are options too. A spin option's value is
-clamped into its declared range. There is no strength limit and no tablebase
-probing, so the engine declares no `UCI_LimitStrength`, `UCI_Elo`,
-`Skill Level` or `SyzygyPath`. An option it does not declare gets an
-`info string` reply and is ignored.
+clamped into its declared range. There is no strength limit, so the engine
+declares no `UCI_LimitStrength`, `UCI_Elo` or `Skill Level`. An option it
+does not declare gets an `info string` reply and is ignored. With tables
+open, `tbprobe` prints the current position's WDL and DTZ.
 
 ## How it works
 
@@ -154,6 +157,10 @@ passed-pawn paths, king safety and known endgames.
   non-pawn, minor-piece, major-piece and king-pawn tables, keyed by side to
   move.
 - **Quiescence search** with SEE filtering.
+- **Endgame tables.** Our own reader of the Syzygy format. A node right
+  after a capture or pawn move probes the WDL tables; a root in the tables
+  ranks its moves with the DTZ tables and plays only those that keep its
+  best result within the 50-move rule.
 - **Threads.** Lazy SMP. Every helper runs the main thread's own root
   iteration, so the helpers search its tree and fill its hash table.
 - **Constants.** SPSA tunes them on OpenBench.
@@ -262,7 +269,7 @@ src/
   nnue.cpp         the network: loading, the lazy accumulator, the relation inputs,
                    the kernel levels, the built-in network
   nnue_kernels.h   the network's SIMD kernels, written once for every level
-  search.cpp       search, time management, the threads
+  search.cpp       search, time management, the threads, the endgame-table reader
   uci.cpp          the UCI protocol and options, the opening book, bench, main
   tools.cpp        data tools for training, one optional CMake target each
 docs/NNUE.md       the network specs, V1 to V6
@@ -278,3 +285,7 @@ Some of its foundations derive from
 search and evaluation code from [Stash](https://github.com/mhouppin/stash-bot)
 by Morgan Houppin, both also GPL-3.0.
 The training data comes from [Leela Chess Zero](https://lczero.org/).
+The endgame tables are Ronald de Man's
+[Syzygy](https://github.com/syzygy1/tb) tables. We learned their format from
+the reader in [python-chess](https://github.com/niklasf/python-chess) by
+Niklas Fiekas, and the root ranking and in-search probes follow Stockfish's.

@@ -1404,6 +1404,16 @@ bool Position::is_draw() const {
     return false;
 }
 
+bool Position::repeated_since_zeroing() const {
+    const int window = std::min(st_->halfmove_clock, history_size - 1);
+    for (int a = 0; a + 4 <= window; ++a) {
+        const Key k = position_history[history_size - 1 - a];
+        for (int b = a + 4; b <= window; b += 2)
+            if (position_history[history_size - 1 - b] == k) return true;
+    }
+    return false;
+}
+
 void init_zobrist() {
     Zobrist::init();
 }
