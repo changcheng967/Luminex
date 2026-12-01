@@ -1576,20 +1576,21 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!pos.legal(m, true)) return false;  // Skip pseudo_legal check for generated moves
         any_legal_move = true;  // Legal move exists (even if later pruned)
 
-        // Continuation pruning: skip quiet moves with very poor history at low depth
-        // Combined counter+continuation history
+        // History pruning: skip a late quiet move whose combined counter and
+        // continuation history says it almost never matters at this depth. The
+        // thresholds are solved from data: for each depth, a logistic fit of the
+        // chance that such a move raises alpha against its history (26.3M moves
+        // from 200 game positions at 500K nodes), cut where that chance falls
+        // below 0.82%.
         // Not while every searched move is mated: the node's bound would not
         // cover the moves this skips, and it would claim a mate it has not proven
-        if (is_quiet && !pv_node && depth <= 4 && moves_played > 0
+        static constexpr int HISTORY_PRUNE_BELOW[7] = {0, -68736, -45081, -27657, -11687, -7921, -1924};
+        if (is_quiet && !pv_node && depth <= 6 && moves_played > 0
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             Piece pc = pos.piece_on(m.from());
-            if (pc != NO_PIECE) {
-                int hist_score = combined_history(worker, ss, pc, m.to());
-                // Prune if history is very negative (move has historically been bad)
-                if (hist_score < sp.hist_prune_base - sp.hist_prune_coeff * (depth - 1)) {
-                    g_stats.history_prunes++;
-                    return false;
-                }
+            if (pc != NO_PIECE && combined_history(worker, ss, pc, m.to()) < HISTORY_PRUNE_BELOW[depth]) {
+                g_stats.history_prunes++;
+                return false;
             }
         }
 
