@@ -836,6 +836,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (!pos.legal(it->move, true)) {
             continue;
         }
+        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
 
         // Skip losing captures with negative SEE (but keep queen promotions).
         // Threshold goes negative as depth drops: deeper in qsearch tolerates
@@ -1575,6 +1576,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Skip pseudo_legal check: moves from generator are already pseudo-legal
         if (!pos.legal(m, true)) return false;  // Skip pseudo_legal check for generated moves
         any_legal_move = true;  // Legal move exists (even if later pruned)
+        TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
 
         // History pruning: skip a late quiet move whose combined counter and
         // continuation history says it almost never matters at this depth. The

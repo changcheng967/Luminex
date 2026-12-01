@@ -91,6 +91,7 @@ public:
     int castling_rights() const { return st_->castling_rights; }   // the CastlingRight bits still held
 
     Key key() const;
+    Key key_after(Move m) const;   // the key m leads to, nearly: for prefetching the child's hash entry
     Key pawn_key() const;
     Key nonpawn_key(Color c) const;
     Key minor_key() const;
