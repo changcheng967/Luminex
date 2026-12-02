@@ -1475,31 +1475,8 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
                 kb.pieces[c][pt] = pos.pieces(Color(c), PieceType(pt));
     }
 
-    // Prefetch the feature weight rows the delta reads: a child evaluated soon
-    // (most qsearch nodes) then finds them in cache. x86 only: other targets
-    // have no prefetch here.
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-    {
-        const bool promo = m.is_promotion();
-        const PieceType from_pt = promo ? PAWN : moved_pt;
-        const PieceType to_pt   = promo ? PieceType(m.promotion_type()) : moved_pt;
-        const Square from = m.from(), to = m.to();
-        int wk = static_cast<int>(pos.king_sq(WHITE));
-        int bk = static_cast<int>(pos.king_sq(BLACK));
-        Piece dep_piece = make_piece(us, from_pt);
-        Piece arr_piece = make_piece(us, to_pt);
-        for (int i = 0; i < 4; ++i) {  // up to 4 prefetches per perspective
-            int idx = -1;
-            if (i == 0) idx = halfka_idx(true,  wk, from, dep_piece);
-            else if (i == 1) idx = halfka_idx(true,  wk, to, arr_piece);
-            else if (i == 2) idx = halfka_idx(false, bk, from, dep_piece);
-            else idx = halfka_idx(false, bk, to, arr_piece);
-            _mm_prefetch((const char*)&ft_w[(static_cast<size_t>(d.block[i < 2 ? 0 : 1]) * NUM_INPUTS
-                                             + static_cast<size_t>(idx)) * g_L1],
-                         _MM_HINT_T0);
-        }
-    }
-#endif
+    // The feature weight rows the delta reads are not prefetched here: the catch-up loads them when an evaluation
+    // needs them, and prefetching their first lines at every move cost more than it saved.
     if (pr) { st_update.cyc += rdtsc() - t0; st_update.n++; }
 }
 
