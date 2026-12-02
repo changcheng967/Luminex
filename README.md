@@ -32,9 +32,16 @@ v6.7.0, the latest release:
 | Against v6.6.0, 2,010 games ([test 321](https://bench.luminexchess.com/test/321/)) | **+314.92 ± 14.52** Elo |
 | Against eleven CCRL-rated engines, 8,876 games ([gauntlet 8](https://bench.luminexchess.com/gauntlet/8/)) | **3662 ± 8** CCRL Blitz, 3544 ± 11 CCRL 40/15 |
 
+The development build, `main` as measured at 21c86e6 on 1 December 2026:
+
+| Measured | Result |
+|---|---|
+| Against the same eleven engines, 8,864 games ([gauntlet 9](https://bench.luminexchess.com/gauntlet/9/)) | **3684 ± 8** CCRL Blitz, 3560 ± 10 CCRL 40/15 |
+
 The games are played on OpenBench on one thread with 16 MB of hash, at
-10+0.1 scaled to each worker's speed, from the 2moves_v1 openings. Earlier
-releases' results are in their
+10+0.1 scaled to each worker's speed, from the 2moves_v1 openings. The
+development row changes with each new gauntlet of `main`. Earlier releases'
+results are in their
 [release notes](https://github.com/changcheng967/Luminex/releases).
 
 ## Download
