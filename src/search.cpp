@@ -179,17 +179,23 @@ struct CorrHistTable {
 struct SearchWorker {
     Stack stack[MAX_PLY_PLUS_6];
     Move killers[MAX_PLY][2] = {};
-    int history[12][64] = {};
-    int capture_history[12][64][7] = {};
+    // The history tables hold 16-bit values: every update adds a bonus of at most
+    // 8192 (hist_bonus) under the gravity h += b - h|b|/16368, which keeps |h| at
+    // or below 16368, so int16 holds every value the int tables held and the
+    // search is the same, in half the cache (counter_moves and
+    // continuation_history are 1.18 MB each, read at random on every quiet move
+    // scored).
+    int16_t history[12][64] = {};
+    int16_t capture_history[12][64][7] = {};
     Move counter_move_table[12][64] = {};
     // Counter-move and continuation histories lived as 2.36 MB-per-table
     // globals until Oct 2026 — same shared-writable-state family as g_stats,
     // eval_cache and the corrhist 8T wall, but 12x the table size and written
     // on every beta cutoff. Fourth instance of the pattern; per-worker is also
     // the correct lazy-SMP semantics (main worker keeps them across searches).
-    int counter_moves[12][64][12][64] = {};
-    int continuation_history[12][64][12][64] = {};
-    int low_ply_history[4][12][64] = {};  // Plies 1-3 history (index 0 unused)
+    int16_t counter_moves[12][64][12][64] = {};
+    int16_t continuation_history[12][64][12][64] = {};
+    int16_t low_ply_history[4][12][64] = {};  // Plies 1-3 history (index 0 unused)
     // Correction history lives per worker: shared, these 192 KiB would be
     // written six times per node by every thread. Per-worker tables are also the
     // right lazy-SMP semantics: the main worker keeps its corrections across a
@@ -1014,7 +1020,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // also makes it a killer and adds low-ply history
             if (moved != NO_PIECE && !tt_move.is_capture() && !tt_move.is_promotion()) {
                 int bonus = hist_bonus(depth);
-                int& h = worker->history[int(moved)][int(tt_move.to())];
+                int16_t& h = worker->history[int(moved)][int(tt_move.to())];
                 h += bonus - h * std::abs(bonus) / 16368;
                 if (ss->ply < MAX_PLY) {
                     if (tt_move != worker->killers[ss->ply][0]) {
@@ -1022,7 +1028,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         worker->killers[ss->ply][0] = tt_move;
                     }
                     if (ss->ply >= 1 && ss->ply <= 3) {
-                        int& lh = worker->low_ply_history[ss->ply][int(moved)][int(tt_move.to())];
+                        int16_t& lh = worker->low_ply_history[ss->ply][int(moved)][int(tt_move.to())];
                         lh += bonus - lh * std::abs(bonus) / 16368;
                     }
                 }
@@ -1031,7 +1037,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                     Move prev_move = (ss - 1)->current_move;
                     Piece prev_pc = (ss - 1)->moved_piece;
-                    int& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(moved)][int(tt_move.to())];
+                    int16_t& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(moved)][int(tt_move.to())];
                     cm += bonus - cm * std::abs(bonus) / 16368;
                     worker->counter_move_table[int(prev_pc)][int(prev_move.to())] = tt_move;
                 }
@@ -1040,7 +1046,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (ss->ply >= 2 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
                     Move prev2_move = (ss - 2)->current_move;
                     Piece prev2_pc = (ss - 2)->moved_piece;
-                    int& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(moved)][int(tt_move.to())];
+                    int16_t& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(moved)][int(tt_move.to())];
                     ch += bonus - ch * std::abs(bonus) / 16368;
                 }
             } else if (moved != NO_PIECE && tt_move.is_capture()) {
@@ -1049,7 +1055,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 int bonus = hist_bonus(depth);
                 PieceType captured = tt_move.is_en_passant() ? PAWN : pos.piece_type_on(tt_move.to());
                 if (captured != PT_NONE) {
-                    int& ch = worker->capture_history[int(moved)][int(tt_move.to())][int(captured)];
+                    int16_t& ch = worker->capture_history[int(moved)][int(tt_move.to())][int(captured)];
                     ch += bonus - ch * std::abs(bonus) / 16368;
                 }
             }
@@ -1866,14 +1872,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         // Quadratic stat bonus
                         int bonus = hist_bonus(depth);
                         // Gravity formula for plain history
-                        int& h = worker->history[int(pc)][int(m.to())];
+                        int16_t& h = worker->history[int(pc)][int(m.to())];
                         h += bonus - h * abs(bonus) / 16368;
 
                         // Counter-move history (1-ply: opponent's last move)
                         if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                             Move prev_move = (ss - 1)->current_move;
                             Piece prev_pc = (ss - 1)->moved_piece;
-                            int& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(pc)][int(m.to())];
+                            int16_t& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(pc)][int(m.to())];
                             cm += bonus - cm * abs(bonus) / 16368;
                             worker->counter_move_table[int(prev_pc)][int(prev_move.to())] = m;
                         }
@@ -1882,13 +1888,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         if (ss->ply >= 2 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
                             Move prev2_move = (ss - 2)->current_move;
                             Piece prev2_pc = (ss - 2)->moved_piece;
-                            int& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(pc)][int(m.to())];
+                            int16_t& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(pc)][int(m.to())];
                             ch += bonus - ch * abs(bonus) / 16368;
                         }
 
                         // Low-ply history bonus (plies 1-3)
                         if (ss->ply >= 1 && ss->ply <= 3) {
-                            int& lh = worker->low_ply_history[ss->ply][int(pc)][int(m.to())];
+                            int16_t& lh = worker->low_ply_history[ss->ply][int(pc)][int(m.to())];
                             lh += bonus - lh * abs(bonus) / 16368;
                         }
                     }
@@ -1897,7 +1903,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // Capture history bonus for capture moves that caused cutoff
                 if (!is_quiet && ss->ply < MAX_PLY && captured_pt != PT_NONE) {
                     int cap_bonus = hist_bonus(depth);
-                    int& ch = worker->capture_history[int(ss->moved_piece)][int(m.to())][int(captured_pt)];
+                    int16_t& ch = worker->capture_history[int(ss->moved_piece)][int(m.to())][int(captured_pt)];
                     ch += cap_bonus - ch * std::abs(cap_bonus) / 16368;
                 }
                 // Capture history malus for fail-low captures
@@ -1909,7 +1915,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 int cap_malus_end = (!is_quiet && capturesSearched_count > 0 && capturesSearched[capturesSearched_count - 1] == m)
                                   ? capturesSearched_count - 1 : capturesSearched_count;
                 for (int i = 0; i < cap_malus_end; ++i) {
-                    int& ch = worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())][int(capturesSearched_cap[i])];
+                    int16_t& ch = worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())][int(capturesSearched_cap[i])];
                     ch += cap_malus - ch * abs(cap_malus) / 16368;
                 }
                 // History gravity malus for non-cutoff quiet moves (use stat_bonus formula)
@@ -1920,23 +1926,23 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     Move qm = quiets_searched[i];
                     Piece qpc = pos.piece_on(qm.from());
                     if (qpc != NO_PIECE) {
-                        int& h = worker->history[int(qpc)][int(qm.to())];
+                        int16_t& h = worker->history[int(qpc)][int(qm.to())];
                         h += malus - h * abs(malus) / 16368;
                         if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                             Move prev_move = (ss - 1)->current_move;
                             Piece prev_pc = (ss - 1)->moved_piece;
-                            int& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(qpc)][int(qm.to())];
+                            int16_t& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(qpc)][int(qm.to())];
                             cm += malus - cm * abs(malus) / 16368;
                         }
                         if (ss->ply >= 2 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
                             Move prev2_move = (ss - 2)->current_move;
                             Piece prev2_pc = (ss - 2)->moved_piece;
-                            int& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(qpc)][int(qm.to())];
+                            int16_t& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(qpc)][int(qm.to())];
                             ch += malus - ch * abs(malus) / 16368;
                         }
                         // Low-ply history malus (plies 1-3)
                         if (ss->ply >= 1 && ss->ply <= 3) {
-                            int& lh = worker->low_ply_history[ss->ply][int(qpc)][int(qm.to())];
+                            int16_t& lh = worker->low_ply_history[ss->ply][int(qpc)][int(qm.to())];
                             lh += malus - lh * abs(malus) / 16368;
                         }
                     }
