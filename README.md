@@ -146,16 +146,19 @@ passed-pawn paths, king safety and known endgames.
   aspiration windows and a hash table. A move prefetches its child's hash
   entry.
 - **Pruning.** Reverse futility, razoring, null move, ProbCut, futility,
-  late-move and history pruning. A null move needs a margin over beta at
-  shallow depth and a piece besides pawns.
+  late-move and history pruning, and SEE pruning of late quiet moves and of
+  losing captures. A late quiet move whose child would fail its own futility
+  test is not made. A null move needs a margin over beta at shallow depth and
+  a piece besides pawns.
 - **Reductions and extensions.** Late-move reductions driven by history and
-  node type. Singular extensions, with double and negative extensions and
-  multi-cut. Check extensions and internal iterative reductions.
+  node type. Singular extensions of one to three plies, negative extensions
+  and multi-cut. Check extensions and internal iterative reductions.
 - **Move ordering.** Hash move, captures by capture history, killers,
   counter moves and continuation history.
 - **Correction history.** The static evaluation is corrected by pawn,
   non-pawn, minor-piece, major-piece and king-pawn tables, keyed by side to
-  move.
+  move. They learn by least squares on their sum: each table moves by its
+  share of the error the sum still leaves.
 - **Quiescence search** with SEE filtering.
 - **Endgame tables.** Our own reader of the Syzygy format. A node right
   after a capture or pawn move probes the WDL tables; a root in the tables
@@ -163,7 +166,10 @@ passed-pawn paths, king safety and known endgames.
   best result within the 50-move rule.
 - **Threads.** Lazy SMP. Every helper runs the main thread's own root
   iteration, so the helpers search its tree and fill its hash table.
-- **Constants.** SPSA tunes them on OpenBench.
+- **Constants.** Some come from measurements of our own trees: the
+  history-pruning thresholds are fitted to how often such moves raise alpha,
+  and the SEE pruning thresholds come from probes of our searches. SPSA tunes
+  the rest on OpenBench.
 
 ### Time management
 
