@@ -464,6 +464,25 @@ void Position::set_check_info(StateInfo* si) {
     // King checks (adjacent kings not possible in legal chess)
 }
 
+// The key m leads to, for prefetching the child's hash entry when the move is picked rather than when it is made:
+// the moved piece, a captured piece, the side to move and the parent's en passant square. Castling's rook, a
+// promotion, an en passant capture, a new en passant square and lost castling rights are left out: they are rare,
+// and for them the prefetch only loads a line the probe will not read.
+Key Position::key_after(Move m) const {
+    const Square from = m.from(), to = m.to();
+    const Piece pc = board[from];
+    if (pc == NO_PIECE) return st_->key;
+    const Color us = Color(pc / 6);
+    const PieceType pt = piece_type_of(pc);
+    Key k = st_->key ^ Zobrist::side ^ Zobrist::psq[int(us)][int(pt)][int(from)] ^ Zobrist::psq[int(us)][int(pt)][int(to)];
+    const Piece captured = board[to];
+    if (captured != NO_PIECE)
+        k ^= Zobrist::psq[int(captured / 6)][int(piece_type_of(captured))][int(to)];
+    if (st_->ep_square != SQUARE_NONE)
+        k ^= Zobrist::en_passant[file_of(st_->ep_square)];
+    return k;
+}
+
 bool Position::do_move(Move m) {
     Square from = m.from();
     Square to = m.to();
@@ -714,7 +733,8 @@ bool Position::do_move(Move m) {
 
     // The child's key is final: start loading its hash entry now, so that
     // set_check_info and the network update below hide the memory latency and
-    // the child's probe finds the entry in cache.
+    // the child's probe finds the entry in cache. (The search prefetches it
+    // earlier still, from key_after, when the move is picked.)
     TT.prefetch(st_->key);
 
 #ifndef NDEBUG

@@ -433,7 +433,7 @@ static inline KingBoard* nnue_king_boards() {
 
 // gen768t: per ply, both sides' relation lanes (T int16 each) and the board after the ply's move (a move's rows
 // are found from the board before it). Allocated on a thread's first use, for the loaded net's T.
-constexpr int REL_WALK = 16;   // plies whose rows one catch-up finds ahead of the piece-square work, and prefetches
+constexpr int REL_WALK = 16;   // plies whose rows one catch-up finds ahead of the piece-square work
 static inline int16_t* rel_lane_stack() {
     thread_local std::vector<int16_t> store;
     const size_t need = size_t(NNUE_MAX_PLY) * 2 * size_t(g_rel_T);
@@ -1151,8 +1151,9 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
 // A ply's relation lanes come from its parent's and the rows its move adds and removes, which the finder reads
 // off the board before the move (the board after each move is kept per ply). A side whose own king crossed the
 // d/e files at a ply has every index changed there, so that side is rebuilt from that ply's board. Like the
-// piece-square lanes they are brought current when an evaluation needs them, and the rows of the plies a
-// catch-up replays are found first and prefetched, so that they arrive while the piece-square lanes are worked.
+// piece-square lanes they are brought current when an evaluation needs them; the rows of the plies a catch-up
+// replays are found before the piece-square lanes are worked. The rows are not prefetched: four lines a row, about
+// forty a ply, outrun the core's outstanding-miss slots and slow the search down.
 
 static_assert(sizeof(Piece) == 1 && NO_PIECE == 12, "the finder reads the mailbox as bytes, 12 for an empty square");
 static inline void rel_snapshot(const Position& pos, v5rel::Bd& b) {
@@ -1173,17 +1174,6 @@ static inline void rel_apply(const int16_t* parent, int16_t* child, const uint16
     NNUE_K(rel_rows)(parent, child, ra, na, rs, ns, g_rel_T);
 }
 
-static inline void rel_prefetch(const uint16_t* rows, int n) {
-#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-    const char* const W = reinterpret_cast<const char*>(g_rel_w.data());
-    const size_t T = size_t(g_rel_T);
-    for (int i = 0; i < n; ++i)
-        for (size_t o = 0; o < T; o += 64) _mm_prefetch(W + size_t(rows[i]) * T + o, _MM_HINT_T0);
-#else
-    (void)rows; (void)n;
-#endif
-}
-
 // One side's relation lanes from the board alone.
 static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes) {
     alignas(64) static const int16_t zero[NNUE_L1_MAX] = {};
@@ -1199,7 +1189,7 @@ struct RelPlan {
     bool buffered;   // the rows of plies lo..ply sit in rel_buf()
 };
 
-// Before the piece-square work: which plies each side's relation lanes need; find their rows and prefetch them.
+// Before the piece-square work: which plies each side's relation lanes need, and their rows.
 static void rel_plan(int ply, const PlyDelta* ds, RelPlan& rp, bool pr) {
     rp.lo = ply + 1;
     rp.buffered = false;
@@ -1223,8 +1213,6 @@ static void rel_plan(int ply, const PlyDelta* ds, RelPlan& rp, bool pr) {
         const bool need[2] = {rp.todo[0] && !rp.cold[0] && i > rp.start[0], rp.todo[1] && !rp.cold[1] && i > rp.start[1]};
         v5rel::RowLists& L = buf[i - rp.lo];
         v5rel::find(boards[i - 1], ds[i].move, g_rel_ppm, need, L);
-        for (int p = 0; p < 2; ++p)
-            if (need[p]) { rel_prefetch(L.add[p], L.na[p]); rel_prefetch(L.sub[p], L.ns[p]); }
     }
     rp.buffered = true;
     if (pr) { st_rel_find.cyc += rdtsc() - t0; st_rel_find.n += ply - rp.lo + 1; }
