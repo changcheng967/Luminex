@@ -1353,7 +1353,9 @@ static void make_current(const Position& pos) {
         const int p_end   = start[1] < i ? 2 : 1;
         const long long inc_t0 = pr ? rdtsc() : 0;
         apply_delta(ds[i], acc_stack[i - 1], acc_stack[i], p_begin, p_end);
-        for (int p = p_begin; p < p_end; ++p) ds[i].current[p] = true;
+        // Two stores, not a loop over [p_begin, p_end): clang made that loop a call to memset (0.56% of the time).
+        if (p_begin == 0) ds[i].current[0] = true;
+        if (p_end == 2) ds[i].current[1] = true;
         if (pr) { st_incremental.cyc += rdtsc() - inc_t0; st_incremental.n += p_end - p_begin; }
     }
     if (g_rel_T) rel_finish(pos, ply, ds, relp, pr);
@@ -1447,6 +1449,14 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
     if (pr) { st_update.cyc += rdtsc() - t0; st_update.n++; }
 }
 
+// std::llround (half away from zero) without the libm call (0.54% of the time): the same result for every finite x
+// below 2^62 in magnitude. The truncation t is exact, and so is x - t: for |x| < 1 it is x, for 1 <= |x| < 2^23 the
+// two lie within a factor of two of each other, and from 2^23 on x is an integer and t equals it.
+static inline long long round_half_away(float x) {
+    const long long t = static_cast<long long>(x);
+    const float f = x - static_cast<float>(t);
+    return t + (f >= 0.5f) - (f <= -0.5f);
+}
 
 Value evaluate(const Position& pos) {
     // Bring this ply's accumulator up to date first (lazy updates); its cost is
@@ -1519,7 +1529,7 @@ Value evaluate(const Position& pos) {
     } else {
         ov = NNUE_K(forward_float)(acc_stm, acc_nstm, tail, g_L1, g_L2, g_L3);
     }
-    Value v = static_cast<Value>(std::llround(ov * OUT_SCALE));
+    Value v = static_cast<Value>(round_half_away(ov * OUT_SCALE));
     if (pr) { st_eval.cyc += rdtsc() - t0; st_eval.n++; }
     return v;
 }
