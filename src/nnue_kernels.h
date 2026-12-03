@@ -658,12 +658,63 @@ void update_lanes(const DeltaRows* jobs, int njobs, int n) {
     }
 }
 
+#if defined(LK_AVX512) || defined(LK_AVX2)
+// R vectors of an entry's int32 lanes from lane l, held in registers through every row of the refresh: the entry is
+// read and written once, where a pass per row read and wrote it once a row (a refresh changes ~10 rows, and those
+// passes were bound by their stores). Then the int16 lanes, saturated as store_saturated does.
+template <int R>
+inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
+                         const int16_t* const* add, int nadd, int16_t* lanes, int l) {
+#if defined(LK_AVX512)
+    __m512i a[R];
+    for (int k = 0; k < R; ++k) a[k] = _mm512_loadu_si512((const void*)(entry + l + 16 * k));
+    for (int i = 0; i < nsub; ++i)
+        for (int k = 0; k < R; ++k)
+            a[k] = _mm512_sub_epi32(a[k], _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(sub[i] + l + 16 * k))));
+    for (int i = 0; i < nadd; ++i)
+        for (int k = 0; k < R; ++k)
+            a[k] = _mm512_add_epi32(a[k], _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(add[i] + l + 16 * k))));
+    for (int k = 0; k < R; ++k) {
+        _mm512_storeu_si512((void*)(entry + l + 16 * k), a[k]);
+        _mm256_storeu_si256((__m256i*)(lanes + l + 16 * k), _mm512_cvtsepi32_epi16(a[k]));
+    }
+#else
+    static_assert(R % 2 == 0, "the int16 lanes are packed from pairs of vectors");
+    __m256i a[R];
+    for (int k = 0; k < R; ++k) a[k] = _mm256_loadu_si256((const __m256i*)(entry + l + 8 * k));
+    for (int i = 0; i < nsub; ++i)
+        for (int k = 0; k < R; ++k)
+            a[k] = _mm256_sub_epi32(a[k], _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(sub[i] + l + 8 * k))));
+    for (int i = 0; i < nadd; ++i)
+        for (int k = 0; k < R; ++k)
+            a[k] = _mm256_add_epi32(a[k], _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(add[i] + l + 8 * k))));
+    for (int k = 0; k < R; k += 2) {
+        _mm256_storeu_si256((__m256i*)(entry + l + 8 * k), a[k]);
+        _mm256_storeu_si256((__m256i*)(entry + l + 8 * k + 8), a[k + 1]);
+        // packs works per 128-bit half: reorder the 64-bit quarters back
+        _mm256_storeu_si256((__m256i*)(lanes + l + 8 * k), _mm256_permute4x64_epi64(_mm256_packs_epi32(a[k], a[k + 1]), 0xD8));
+    }
+#endif
+}
+#endif
+
 // The int32 sums are exact, so the order of the rows does not matter.
 void refresh_cached(int32_t* entry, const int16_t* const* sub, int nsub,
                     const int16_t* const* add, int nadd, int16_t* lanes, int n) {
+#if defined(LK_AVX512) || defined(LK_AVX2)
+#if defined(LK_AVX512)
+    constexpr int VW = 16;   // int32 lanes a vector
+#else
+    constexpr int VW = 8;
+#endif
+    int l = 0;
+    for (; l + 8 * VW <= n; l += 8 * VW) refresh_tile<8>(entry, sub, nsub, add, nadd, lanes, l);
+    for (; l < n; l += 32) refresh_tile<32 / VW>(entry, sub, nsub, add, nadd, lanes, l);   // L1 is a multiple of 32
+#else
     for (int i = 0; i < nsub; ++i) sub_row_i32(entry, sub[i], n);
     for (int i = 0; i < nadd; ++i) add_row_i32(entry, add[i], n);
     store_saturated(lanes, entry, n);
+#endif
 }
 
 // gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, the int8 rows
