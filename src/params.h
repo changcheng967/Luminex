@@ -94,6 +94,11 @@ struct SPSAParams {
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns; deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
+    // At a node this deep or shallower, a quiet move that gives check is exempt from history pruning and futility
+    // pruning (0 = no exemption); once late move pruning applies, the quiet loop still skips it. Complete move
+    // shadows found these rules dropping a third to nearly all of the quiet checks that were a shallow node's only
+    // refutation.
+    int check_prune_depth = 2;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -174,6 +179,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     // -1000 never prunes: a capture loses at most the queen less what it takes
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
+    {"CheckPruneDepth", &SPSAParams::check_prune_depth,   0,     8},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

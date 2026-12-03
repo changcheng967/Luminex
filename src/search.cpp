@@ -1394,11 +1394,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Return immediately without searching further
             return singular_value;
         } else if (tt_value >= beta) {
-            // TT move is NOT singular but expected to beat beta
-            // Negative extension: reduce depth for non-singular expected cutoff
-            singular_extension = -2;
+            // The TT move is not singular but its stored value beats beta: three plies less.
+            // When it is not singular, a wrong result of the TT move is mostly repaired by
+            // the alternatives, so the plies saved here are worth more than they cost.
+            singular_extension = -3;
         } else if (cut_node) {
-            singular_extension = -1;
+            // Not singular at an expected cut node: two plies less. A third costs more
+            // in wrong results than it saves.
+            singular_extension = -2;
         }
     }
 
@@ -1583,6 +1586,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!pos.legal(m, true)) return false;  // Skip pseudo_legal check for generated moves
         any_legal_move = true;  // Legal move exists (even if later pruned)
         TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
+        // A quiet check at a node of depth <= CheckPruneDepth skips history and futility pruning below (late move
+        // pruning mostly drops quiets before they get here: the quiet loop skips them in bulk)
+        const bool check_kept = sp.check_prune_depth && depth <= sp.check_prune_depth && is_quiet && gives_check(m);
 
         // History pruning: skip a late quiet move whose combined counter and
         // continuation history says it almost never matters at this depth. The
@@ -1593,7 +1599,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Not while every searched move is mated: the node's bound would not
         // cover the moves this skips, and it would claim a mate it has not proven
         static constexpr int HISTORY_PRUNE_BELOW[7] = {0, -68736, -45081, -27657, -11687, -7921, -1924};
-        if (is_quiet && !pv_node && depth <= 6 && moves_played > 0
+        if (is_quiet && !pv_node && depth <= 6 && moves_played > 0 && !check_kept
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             Piece pc = pos.piece_on(m.from());
             if (pc != NO_PIECE && combined_history(worker, ss, pc, m.to()) < HISTORY_PRUNE_BELOW[depth]) {
@@ -1603,14 +1609,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
 
         // Late move pruning (lmp_applies above)
-        if (is_quiet && lmp_applies()
+        if (is_quiet && !check_kept && lmp_applies()
             && m != worker->killers[ss->ply][0] && m != worker->killers[ss->ply][1]) {
             g_stats.lmp_prunes++;
             return false;
         }
 
         // Futility pruning: skip quiet moves that can't improve alpha
-        if (is_quiet && !pv_node && !pos.is_check() && depth <= 5) {
+        if (is_quiet && !pv_node && !pos.is_check() && depth <= 5 && !check_kept) {
             int margin = depth * sp.fut_coeff + (ss->improving ? sp.fut_improving : sp.fut_base);
             margin += std::min(eval_uncertainty / 3, 50);  // Less pruning when eval uncertain
             if (eval + margin < alpha) {
