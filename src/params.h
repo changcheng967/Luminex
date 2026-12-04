@@ -128,6 +128,14 @@ struct SPSAParams {
     //   DiscLmr: a quiet move that uncovers our bishop's, rook's or queen's attack on a dearer or undefended enemy piece
     //     is reduced a ply less.
     int fork_order = 0, fork_ext_np = 0, pin_lmr = 0, disc_lmr = 0;
+    // Round 4, search where the eval or the position is sharpest (0 = off):
+    //   QueenLmr: with both queens on and at least 8 pieces besides kings and pawns (our net's weakest class, the
+    //     queen middlegame: AUC ~0.82 in every net), quiet moves are reduced a ply less.
+    //   PasserLmr: a quiet push of a passed pawn to the 5th or 6th rank is reduced a ply less.
+    //   KingZoneLmr: a quiet piece move that newly attacks the enemy king or a square next to it is reduced a ply less.
+    //   DefendOrder: with a piece of ours attacked and undefended (and no cheaper piece attacking it), a quiet move
+    //     that defends it is ordered earlier.
+    int queen_lmr = 0, passer_lmr = 0, king_zone_lmr = 0, defend_order = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -226,6 +234,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ForkExtNp",       &SPSAParams::fork_ext_np,    -10000, 10000, true},
     {"PinLmr",          &SPSAParams::pin_lmr,        -10000, 10000, true},
     {"DiscLmr",         &SPSAParams::disc_lmr,       -10000, 10000, true},
+    {"QueenLmr",        &SPSAParams::queen_lmr,      -10000, 10000, true},
+    {"PasserLmr",       &SPSAParams::passer_lmr,     -10000, 10000, true},
+    {"KingZoneLmr",     &SPSAParams::king_zone_lmr,  -10000, 10000, true},
+    {"DefendOrder",     &SPSAParams::defend_order,   -10000, 10000, true},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

@@ -345,13 +345,15 @@ constexpr int THREAT_VALUE[6] = {100, 320, 330, 500, 900, 20000};
 
 // The pieces of the side to move (not pawns or the king) under threat where they stand: an enemy piece worth less
 // attacks it, or an enemy piece attacks it and none of its own side defends it. top = the dearest one's value. From
-// the attack sets by piece type: a knight is cheaper than a bishop, an enemy king never cheaper.
-inline Bitboard threatened_pieces(const Position& pos, int& top) {
+// the attack sets by piece type: a knight is cheaper than a bishop, an enemy king never cheaper. hanging (if given):
+// those of them that no cheaper piece attacks, the ones a defender would save.
+inline Bitboard threatened_pieces(const Position& pos, int& top, Bitboard* hanging = nullptr) {
     const Color us = pos.side_to_move(), them = Color(us ^ 1);
     const Bitboard occ = pos.pieces();
     const Bitboard n = pos.pieces(us, KNIGHT), b = pos.pieces(us, BISHOP), r = pos.pieces(us, ROOK),
                    q = pos.pieces(us, QUEEN), own = n | b | r | q;
     top = 0;
+    if (hanging) *hanging = 0;
     const Bitboard a_p = pawn_attacks_bb(them, pos.pieces(them, PAWN));
     Bitboard a_n = 0, a_b = 0, a_r = 0, a_q = 0;
     for (Bitboard x = pos.pieces(them, KNIGHT); x;)
@@ -373,6 +375,7 @@ inline Bitboard threatened_pieces(const Position& pos, int& top) {
             d |= bishop_attacks_bb(pop_lsb(x), occ);
         for (Bitboard x = r | q; x;)
             d |= rook_attacks_bb(pop_lsb(x), occ);
+        if (hanging) *hanging = attacked & ~d & ~t;
         t |= attacked & ~d;
     }
     top = (t & q) ? THREAT_VALUE[int(QUEEN)] : (t & r) ? THREAT_VALUE[int(ROOK)]
@@ -434,6 +437,15 @@ inline bool makes_fork(const Position& pos, Move m, bool gives_chk, bool no_pawn
             if (++n >= 2) return true;
     }
     return false;
+}
+
+// The pawn of colour c on s is passed: no enemy pawn stands ahead of it on its file or the files beside it
+inline bool passed_pawn(const Position& pos, Color c, Square s) {
+    const int f = int(s) & 7, r = int(s) >> 3;
+    const Bitboard files = file_bb(File(f)) | (f > 0 ? file_bb(File(f - 1)) : 0) | (f < 7 ? file_bb(File(f + 1)) : 0);
+    const Bitboard ahead = c == WHITE ? (r < 7 ? ~Bitboard(0) << (8 * (r + 1)) : 0)
+                                     : (r > 0 ? (Bitboard(1) << (8 * r)) - 1 : 0);
+    return !(pos.pieces(Color(c ^ 1), PAWN) & files & ahead);
 }
 
 // The quiet move m pins: its piece, a bishop, rook or queen, attacks from its new square an enemy piece (not the king)
@@ -1302,8 +1314,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // no correction, and it teaches the correction history nothing
     bool known_eg = false;
     // The pieces of the side to move under threat and the dearest one's value, found once a node when a threat
-    // switch reads them (ThreatEvalBias, NmpThreat, ThreatRespLmr); none in check or in a known endgame
-    Bitboard threatened = 0;
+    // switch reads them (ThreatEvalBias, NmpThreat, ThreatRespLmr, DefendOrder); none in check or in a known endgame.
+    // hanging: those no cheaper piece attacks (DefendOrder's).
+    Bitboard threatened = 0, hanging = 0;
     int threat_top = 0;
     if (!pos.is_check()) {
         Value known_value;
@@ -1329,8 +1342,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         eval = pos.halfmove_clock() > 0 && !known_eg
              ? Value(base_eval * (200 - pos.halfmove_clock()) / 200) : base_eval;
         const SPSAParams& tp = SPSAParams::get();
-        if (!known_eg && (tp.threat_eval_bias || tp.nmp_threat || tp.threat_resp_lmr)) {
-            threatened = threatened_pieces(pos, threat_top);
+        if (!known_eg && (tp.threat_eval_bias || tp.nmp_threat || tp.threat_resp_lmr || tp.defend_order)) {
+            threatened = threatened_pieces(pos, threat_top, &hanging);
             // ThreatEvalBias: the static eval's measured bias with pieces of the side to move under threat
             if (tp.threat_eval_bias && threatened) eval = Value(eval + (more_than_one(threatened) ? 54 : 14));
         }
@@ -1703,6 +1716,31 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // PinLmr / DiscLmr: a move that pins, or that uncovers an attack, is reduced a ply less
         if (sp.pin_lmr && makes_pin(pos, m)) reduction -= 1;
         if (sp.disc_lmr && makes_discovery(pos, m)) reduction -= 1;
+
+        // QueenLmr: both queens on and most pieces still there, where our eval is weakest: a ply less
+        if (sp.queen_lmr && pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN) && piece_count >= 8) reduction -= 1;
+
+        // PasserLmr: a passed pawn pushed to the 5th or 6th rank (the 7th has its own rule above): a ply less
+        if (sp.passer_lmr && piece_type_of(pos.piece_on(m.from())) == PAWN) {
+            const Color us = pos.side_to_move();
+            const Rank rr = relative_rank(us, rank_of(m.to()));
+            if ((rr == RANK_5 || rr == RANK_6) && passed_pawn(pos, us, m.to())) reduction -= 1;
+        }
+
+        // KingZoneLmr: a piece (not a pawn or the king) that from its new square attacks the enemy king or a square
+        // next to it, which it did not from its old square, joins the attack on the king: a ply less
+        if (sp.king_zone_lmr) {
+            const PieceType pt = piece_type_of(pos.piece_on(m.from()));
+            if (pt != PAWN && pt != KING) {
+                const Bitboard zone = king_attacks_bb(enemy_ksq) | square_bb(enemy_ksq);
+                const Bitboard occ = pos.pieces(), occ2 = (occ ^ square_bb(m.from())) | square_bb(m.to());
+                auto att = [&](Square s, Bitboard o) {
+                    return pt == KNIGHT ? knight_attacks_bb(s) : pt == BISHOP ? bishop_attacks_bb(s, o)
+                         : pt == ROOK ? rook_attacks_bb(s, o) : queen_attacks_bb(s, o);
+                };
+                if ((att(m.to(), occ2) & zone) && !(att(m.from(), occ) & zone)) reduction -= 1;
+            }
+        }
 
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
         if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction += 1;
@@ -2429,6 +2467,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     if (sp.threat_order && node_threat(m)) score += 10000;
                     // ForkOrder: a move that attacks two targets is ordered earlier still
                     if (sp.fork_order && node_fork(m, false)) score += 20000;
+                    // DefendOrder: a piece of ours is attacked and undefended (no cheaper piece attacks it, so a
+                    // defender saves it): a move whose piece defends it from its new square is ordered earlier
+                    if (sp.defend_order && hanging && !(hanging & square_bb(m.from()))) {
+                        const Bitboard occ2 = (pos.pieces() ^ square_bb(m.from())) | square_bb(m.to());
+                        const Bitboard a = pt == PAWN ? pawn_attacks_bb(pos.side_to_move(), m.to())
+                                         : pt == KNIGHT ? knight_attacks_bb(m.to())
+                                         : pt == BISHOP ? bishop_attacks_bb(m.to(), occ2)
+                                         : pt == ROOK ? rook_attacks_bb(m.to(), occ2)
+                                         : pt == QUEEN ? queen_attacks_bb(m.to(), occ2) : king_attacks_bb(m.to());
+                        if (a & hanging) score += 12000;
+                    }
                 }
             }
             it->value = score;
