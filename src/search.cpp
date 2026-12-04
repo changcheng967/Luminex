@@ -343,30 +343,47 @@ static void init_reductions() {
 // move shadows that measured threats
 constexpr int THREAT_VALUE[6] = {100, 320, 330, 500, 900, 20000};
 
-// The piece on sq is under threat where it stands: an enemy piece worth less attacks it, or an enemy piece attacks it
-// and none of its own side defends it (kings never)
-inline bool under_threat(const Position& pos, Square sq) {
-    const Piece pc = pos.piece_on(sq);
-    const PieceType pt = piece_type_of(pc);
-    if (pc == NO_PIECE || pt == KING) return false;
-    const Color us = color_of_piece(pc);
-    const Bitboard att = pos.attackers_to(sq, pos.pieces());
-    Bitboard enemy = att & pos.pieces(Color(us ^ 1));
-    if (!enemy) return false;
-    if (!(att & pos.pieces(us))) return true;
-    while (enemy)
-        if (THREAT_VALUE[int(piece_type_of(pos.piece_on(pop_lsb(enemy))))] < THREAT_VALUE[int(pt)]) return true;
-    return false;
+// The pieces of the side to move (not pawns or the king) under threat where they stand: an enemy piece worth less
+// attacks it, or an enemy piece attacks it and none of its own side defends it. top = the dearest one's value. From
+// the attack sets by piece type: a knight is cheaper than a bishop, an enemy king never cheaper.
+inline Bitboard threatened_pieces(const Position& pos, int& top) {
+    const Color us = pos.side_to_move(), them = Color(us ^ 1);
+    const Bitboard occ = pos.pieces();
+    const Bitboard n = pos.pieces(us, KNIGHT), b = pos.pieces(us, BISHOP), r = pos.pieces(us, ROOK),
+                   q = pos.pieces(us, QUEEN), own = n | b | r | q;
+    top = 0;
+    const Bitboard a_p = pawn_attacks_bb(them, pos.pieces(them, PAWN));
+    Bitboard a_n = 0, a_b = 0, a_r = 0, a_q = 0;
+    for (Bitboard x = pos.pieces(them, KNIGHT); x;)
+        a_n |= knight_attacks_bb(pop_lsb(x));
+    for (Bitboard x = pos.pieces(them, BISHOP); x;)
+        a_b |= bishop_attacks_bb(pop_lsb(x), occ);
+    for (Bitboard x = pos.pieces(them, ROOK); x;)
+        a_r |= rook_attacks_bb(pop_lsb(x), occ);
+    for (Bitboard x = pos.pieces(them, QUEEN); x;)
+        a_q |= queen_attacks_bb(pop_lsb(x), occ);
+    const Bitboard attacked = own & (a_p | a_n | a_b | a_r | a_q | king_attacks_bb(pos.king_sq(them)));
+    if (!attacked) return 0;
+    Bitboard t = (n & a_p) | (b & (a_p | a_n)) | (r & (a_p | a_n | a_b)) | (q & (a_p | a_n | a_b | a_r));
+    if (attacked & ~t) {
+        Bitboard d = pawn_attacks_bb(us, pos.pieces(us, PAWN)) | king_attacks_bb(pos.king_sq(us));
+        for (Bitboard x = n; x;)
+            d |= knight_attacks_bb(pop_lsb(x));
+        for (Bitboard x = b | q; x;)
+            d |= bishop_attacks_bb(pop_lsb(x), occ);
+        for (Bitboard x = r | q; x;)
+            d |= rook_attacks_bb(pop_lsb(x), occ);
+        t |= attacked & ~d;
+    }
+    top = (t & q) ? THREAT_VALUE[int(QUEEN)] : (t & r) ? THREAT_VALUE[int(ROOK)]
+        : (t & b) ? THREAT_VALUE[int(BISHOP)] : (t & n) ? THREAT_VALUE[int(KNIGHT)] : 0;
+    return t;
 }
 
 // How many pieces of the side to move (not pawns or the king) are under threat
 inline int threatened_count(const Position& pos) {
-    const Color us = pos.side_to_move();
-    Bitboard own = pos.pieces(us) & ~pos.pieces(us, PAWN) & ~pos.pieces(us, KING);
-    int n = 0;
-    while (own)
-        n += under_threat(pos, pop_lsb(own));
-    return n;
+    int top;
+    return popcount(threatened_pieces(pos, top));
 }
 
 // The quiet move m makes a threat: from its new square the moved piece attacks an enemy piece (not the king) worth
@@ -387,21 +404,6 @@ inline bool makes_threat(const Position& pos, Move m) {
         if (!(pos.attackers_to(s, occ) & pos.pieces(them) & ~square_bb(s))) return true;
     }
     return false;
-}
-
-// The pieces of the side to move (not pawns or the king) under threat; top = the dearest one's value
-inline Bitboard threatened_pieces(const Position& pos, int& top) {
-    const Color us = pos.side_to_move();
-    Bitboard own = pos.pieces(us) & ~pos.pieces(us, PAWN) & ~pos.pieces(us, KING), out = 0;
-    top = 0;
-    while (own) {
-        const Square s = pop_lsb(own);
-        if (under_threat(pos, s)) {
-            out |= square_bb(s);
-            top = std::max(top, THREAT_VALUE[int(piece_type_of(pos.piece_on(s)))]);
-        }
-    }
-    return out;
 }
 
 // The move m makes two threats at once: from its new square its piece (the promoted one for a promotion) attacks two
