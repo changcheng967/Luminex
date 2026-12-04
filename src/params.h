@@ -136,6 +136,12 @@ struct SPSAParams {
     //   DefendOrder: with a piece of ours attacked and undefended (and no cheaper piece attacking it), a quiet move
     //     that defends it is ordered earlier.
     int queen_lmr = 0, passer_lmr = 0, king_zone_lmr = 0, defend_order = 0;
+    // Round 5, quiet moves judged by what the eval says they change (0 = off): at nodes of depth >= 7 (EvalOrder,
+    // EvalLmr) or >= 11 (EvalOrderDeep), each quiet move's eval change (the child's raw static eval, our side's view,
+    // less this node's) is found once; EvalOrder / EvalOrderDeep add 150 a cp of it (clamped to 300 cp) to the move's
+    // ordering score, EvalLmr reduces a move that gains 40 cp or more a ply less and one that loses 120 or more a ply
+    // more.
+    int eval_order = 0, eval_order_deep = 0, eval_lmr = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -238,6 +244,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"PasserLmr",       &SPSAParams::passer_lmr,     -10000, 10000, true},
     {"KingZoneLmr",     &SPSAParams::king_zone_lmr,  -10000, 10000, true},
     {"DefendOrder",     &SPSAParams::defend_order,   -10000, 10000, true},
+    {"EvalOrder",       &SPSAParams::eval_order,     -10000, 10000, true},
+    {"EvalOrderDeep",   &SPSAParams::eval_order_deep, -10000, 10000, true},
+    {"EvalLmr",         &SPSAParams::eval_lmr,       -10000, 10000, true},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

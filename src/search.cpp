@@ -1649,6 +1649,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Precompute enemy king zone for LMR (nearly free: one king lookup per node)
     Square enemy_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
 
+    // EvalOrder / EvalOrderDeep / EvalLmr: at deep nodes each quiet move's eval change, the child's raw static eval
+    // (our side's view) less this node's, found once when the quiets are scored (the child's eval is cached for its
+    // own search). Our errors against Stockfish's search on our own eval are mostly positional (H3: 68% of the first
+    // >= 1 pawn misjudgements of a game lose no material within 24 plies): the eval knows what a quiet move changes,
+    // history only how such moves fared elsewhere.
+    Move qd_move[64];
+    int qd_delta[64];
+    int qd_n = 0;
+
     // Helper lambda: compute LMR reduction for a move (takes gives_chk to avoid recomputation)
     auto compute_reduction = [&](Move m, int mp, bool gives_chk) -> int {
         // Called for quiet moves only; losing captures take a fixed reduction
@@ -1740,6 +1749,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 };
                 if ((att(m.to(), occ2) & zone) && !(att(m.from(), occ) & zone)) reduction -= 1;
             }
+        }
+
+        // EvalLmr: a quiet move that raises the eval by 40 cp or more a ply less, one that drops it by 120 or more a
+        // ply more
+        if (sp.eval_lmr && qd_n) {
+            for (int i = 0; i < qd_n; ++i)
+                if (qd_move[i] == m) {
+                    if (qd_delta[i] >= 40) reduction -= 1;
+                    else if (qd_delta[i] <= -120) reduction += 1;
+                    break;
+                }
         }
 
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
@@ -2380,6 +2400,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         g_stats.quiets_generated += (quiet_end - quiets);
 
         // Score quiets: killers + counter-moves + history + escape-aware + danger-aware
+        const bool eval_order_on = !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE
+                                && ((sp.eval_order && depth >= 7) || (sp.eval_order_deep && depth >= 11));
+        const bool eval_delta_on = eval_order_on || (sp.eval_lmr && depth >= 7 && !pos.is_check() && !known_eg
+                                                     && tt_store_eval != VALUE_INFINITE);
         Bitboard enemy_pawn_attacks = pawn_attacks_bb(Color(pos.side_to_move() ^ 1), pos.pieces(Color(pos.side_to_move() ^ 1), PAWN));
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
@@ -2478,6 +2502,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                          : pt == QUEEN ? queen_attacks_bb(m.to(), occ2) : king_attacks_bb(m.to());
                         if (a & hanging) score += 12000;
                     }
+                }
+
+                // EvalOrder (depth >= 7) / EvalOrderDeep (depth >= 11): the move's eval change, 150 a cp (clamped to
+                // 300 cp), joins its score; EvalLmr (depth >= 7) reads the same change in the reduction
+                if (eval_delta_on && qd_n < 64 && pos.legal(m, true) && pos.do_move(m)) {
+                    const int delta = -int(eval_cached_raw(pos)) - int(tt_store_eval);
+                    pos.undo_move(m);
+                    qd_move[qd_n] = m;
+                    qd_delta[qd_n++] = delta;
+                    if (eval_order_on) score += 150 * std::clamp(delta, -300, 300);
                 }
             }
             it->value = score;
