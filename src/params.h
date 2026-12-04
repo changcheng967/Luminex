@@ -106,6 +106,17 @@ struct SPSAParams {
     //   LmpRescue: at a node of depth 1 where late move pruning skips the remaining quiet moves, the two of them that
     //     make a threat with the best ordering scores are searched, past every pruning rule, before the node fails low.
     int lmr_threat = 0, threat_order = 0, threat_stand_pat = 0, threat_ext_d1 = 0, lmp_rescue = 0;
+    // Round 2 (0 = off):
+    //   ThreatEvalBias: the main search's static eval adds the same measured bias (+14 / +54 cp), so every rule that
+    //     reads the eval (reverse futility, razoring, the null move, futility, LMR) sees it.
+    //   NmpThreat: no null move when a piece of the side to move under threat is worth more than eval - beta: the
+    //     opponent's free move takes it and the null search fails low, wasting its nodes.
+    //   ThreatRespLmr: with a piece of the side to move under threat, a quiet move that neither moves a threatened
+    //     piece, nor makes a threat, nor gives check is reduced a ply more.
+    //   ForkExt: a move that does not lose its piece (static exchange >= 0) and whose piece then attacks two enemy
+    //     pieces each dearer than it or undefended (a check counts as one) is searched a ply deeper.
+    //   LmpRescueD2: LmpRescue at nodes of depth 2 as well.
+    int threat_eval_bias = 0, nmp_threat = 0, threat_resp_lmr = 0, fork_ext = 0, lmp_rescue_d2 = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -191,6 +202,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ThreatStandPat",  &SPSAParams::threat_stand_pat,    0,     1},
     {"ThreatExtD1",     &SPSAParams::threat_ext_d1,       0,     1},
     {"LmpRescue",       &SPSAParams::lmp_rescue,          0,     1},
+    {"ThreatEvalBias",  &SPSAParams::threat_eval_bias,    0,     1},
+    {"NmpThreat",       &SPSAParams::nmp_threat,          0,     1},
+    {"ThreatRespLmr",   &SPSAParams::threat_resp_lmr,     0,     1},
+    {"ForkExt",         &SPSAParams::fork_ext,            0,     1},
+    {"LmpRescueD2",     &SPSAParams::lmp_rescue_d2,       0,     1},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

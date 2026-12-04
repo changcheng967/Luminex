@@ -389,6 +389,50 @@ inline bool makes_threat(const Position& pos, Move m) {
     return false;
 }
 
+// The pieces of the side to move (not pawns or the king) under threat; top = the dearest one's value
+inline Bitboard threatened_pieces(const Position& pos, int& top) {
+    const Color us = pos.side_to_move();
+    Bitboard own = pos.pieces(us) & ~pos.pieces(us, PAWN) & ~pos.pieces(us, KING), out = 0;
+    top = 0;
+    while (own) {
+        const Square s = pop_lsb(own);
+        if (under_threat(pos, s)) {
+            out |= square_bb(s);
+            top = std::max(top, THREAT_VALUE[int(piece_type_of(pos.piece_on(s)))]);
+        }
+    }
+    return out;
+}
+
+// The move m makes two threats at once: from its new square its piece (the promoted one for a promotion) attacks two
+// enemy pieces (not the king) each dearer than it or defended by no other enemy piece; a check counts as one. A
+// captured piece neither counts nor defends.
+inline bool makes_fork(const Position& pos, Move m, bool gives_chk) {
+    const Square from = m.from(), to = m.to();
+    const Piece pc = pos.piece_on(from);
+    if (pc == NO_PIECE) return false;
+    const PieceType pt = m.is_promotion() ? m.promotion_type() : piece_type_of(pc);
+    const Color us = color_of_piece(pc), them = Color(us ^ 1);
+    Bitboard occ = (pos.pieces() ^ square_bb(from)) | square_bb(to);
+    Bitboard theirs = pos.pieces(them) & ~square_bb(to);
+    if (m.is_en_passant()) {
+        const Square cap = Square(int(to) + (us == WHITE ? -8 : 8));
+        occ ^= square_bb(cap);
+        theirs &= ~square_bb(cap);
+    }
+    const Bitboard att = pt == PAWN ? pawn_attacks_bb(us, to) : pt == KNIGHT ? knight_attacks_bb(to)
+                       : pt == BISHOP ? bishop_attacks_bb(to, occ) : pt == ROOK ? rook_attacks_bb(to, occ)
+                       : pt == QUEEN ? queen_attacks_bb(to, occ) : king_attacks_bb(to);
+    int n = gives_chk;
+    for (Bitboard t = att & theirs & ~pos.pieces(them, KING); t;) {
+        const Square s = pop_lsb(t);
+        if (THREAT_VALUE[int(piece_type_of(pos.piece_on(s)))] > THREAT_VALUE[int(pt)]
+            || !(pos.attackers_to(s, occ) & theirs & ~square_bb(s)))
+            if (++n >= 2) return true;
+    }
+    return false;
+}
+
 // Combined history: main + counter-move (1-ply) + continuation (2-ply, 4-ply)
 inline int combined_history(const SearchWorker* w, const Stack* ss, Piece pc, Square to) {
     int score = w->history[int(pc)][int(to)];
@@ -1159,6 +1203,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // A known endgame (a bare king on one side) is scored as it is: no damping,
     // no correction, and it teaches the correction history nothing
     bool known_eg = false;
+    // The pieces of the side to move under threat and the dearest one's value, found once a node when a threat
+    // switch reads them (ThreatEvalBias, NmpThreat, ThreatRespLmr); none in check or in a known endgame
+    Bitboard threatened = 0;
+    int threat_top = 0;
     if (!pos.is_check()) {
         Value known_value;
         known_eg = known_endgame(pos, known_value);
@@ -1182,6 +1230,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // draw nears. Caches and the TT keep the undamped value.
         eval = pos.halfmove_clock() > 0 && !known_eg
              ? Value(base_eval * (200 - pos.halfmove_clock()) / 200) : base_eval;
+        const SPSAParams& tp = SPSAParams::get();
+        if (!known_eg && (tp.threat_eval_bias || tp.nmp_threat || tp.threat_resp_lmr)) {
+            threatened = threatened_pieces(pos, threat_top);
+            // ThreatEvalBias: the static eval's measured bias with pieces of the side to move under threat
+            if (tp.threat_eval_bias && threatened) eval = Value(eval + (more_than_one(threatened) ? 54 : 14));
+        }
         // Correction history magnitude = how wrong the eval has been in similar positions.
         // High uncertainty → eval is unreliable → search should be less aggressive.
         // Low uncertainty → eval is reliable → search can be more aggressive.
@@ -1291,7 +1345,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                           eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) &&
                           !ss->excluded_move &&
                           (ss - 1)->current_move != MOVE_NULL &&
-                          ss->ply >= worker->nmp_disabled_ply;
+                          ss->ply >= worker->nmp_disabled_ply &&
+                          // NmpThreat: the free move would take a threatened piece worth more than the margin
+                          !(sp.nmp_threat && threat_top > int(eval) - int(beta));
 
     if (null_move_ok) {
         // The child reads this ply as its (ss-1): MOVE_NULL bans a second null,
@@ -1523,6 +1579,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // LmrThreat: a move that makes a threat is reduced a ply less
         if (sp.lmr_threat && makes_threat(pos, m)) reduction -= 1;
+
+        // ThreatRespLmr: a piece is under threat and this move neither moves one, nor makes a threat, nor checks
+        if (sp.threat_resp_lmr && threatened && !(threatened & square_bb(m.from())) && !gives_chk
+            && !makes_threat(pos, m))
+            reduction += 1;
 
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
         if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction += 1;
@@ -1759,6 +1820,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // ThreatExtD1: at depth 1 a quiet move that makes a threat is searched to depth 1, not by qsearch, which
         // would stand pat and never see the threat's follow-up
         if (sp.threat_ext_d1 && depth == 1 && is_quiet && ext_count == 0 && makes_threat(pos, m)) {
+            ext_count++;
+        }
+        // ForkExt: a move that makes two threats at once and keeps its piece is searched a ply deeper
+        if (sp.fork_ext && ext_count == 0 && makes_fork(pos, m, gives_chk) && pos.see_ge(m, VALUE_ZERO)) {
             ext_count++;
         }
         // Depth-explosion guard: a line of checks + singular doubles could
@@ -2273,10 +2338,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                             return best_value;
                         }
                     }
-                    // LmpRescue: at depth 1 the node is about to fail low; of the skipped quiet moves, the two that
-                    // make a threat with the best ordering score are searched first (our depth-1 shadows: the moves
-                    // that would have refuted such false fail-lows were counter-threats)
-                    if (sp.lmp_rescue && depth == 1) {
+                    // LmpRescue (depth 1; LmpRescueD2: depth 2): the node is about to fail low; of the skipped quiet
+                    // moves, the two that make a threat with the best ordering score are searched first (our depth-1
+                    // shadows: the moves that would have refuted such false fail-lows were counter-threats)
+                    if ((sp.lmp_rescue && depth == 1) || (sp.lmp_rescue_d2 && depth == 2)) {
                         for (int r = 0; r < 2 && !stop.load(std::memory_order_relaxed); ++r) {
                             ScoredMove* pick = nullptr;
                             for (ScoredMove* jt = it; jt != quiet_end; ++jt) {
