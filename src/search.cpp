@@ -243,6 +243,31 @@ constexpr int EVAL_CACHE_SIZE = 65536;  // 64K entries — measured best (32K to
 // is lost that the TT doesn't already provide).
 static thread_local std::vector<EvalCacheEntry> eval_cache(EVAL_CACHE_SIZE);
 
+// The leaf cache (LeafCache 1): qsearch's results and static evals in a per-thread table of 64K entries of 16 bytes,
+// indexed like the eval cache, instead of the shared hash table: a profile of main spent ~15% of its time waiting for
+// hash-table lines, and qsearch nodes are most of the probes. Entries keep the full key; a result is a bound on the
+// qsearch value from that position, so it is reused across searches like a hash entry.
+struct LeafEntry {
+    uint64_t key = 0;
+    int16_t eval = int16_t(VALUE_INFINITE);   // the uncorrected static eval; VALUE_INFINITE = none
+    int16_t value = 0;                        // the qsearch result, stored as the hash table stores values
+    uint16_t move = 0;                        // the capture that cut off, or none
+    uint8_t bound = BOUND_NONE;               // the bound the value is: BOUND_NONE = no result yet
+    uint8_t pad = 0;
+};
+static_assert(sizeof(LeafEntry) == 16, "four leaf entries a cache line");
+constexpr int LEAF_CACHE_SIZE = 65536;
+static thread_local std::vector<LeafEntry> leaf_cache(LEAF_CACHE_SIZE);
+inline LeafEntry& leaf_entry(uint64_t key) { return leaf_cache[uint32_t(key) & (LEAF_CACHE_SIZE - 1)]; }
+// Writes a result; without a move it keeps the move this position stored before, as the hash table does
+inline void leaf_store(LeafEntry& e, uint64_t key, Value v, Bound b, Move m, Value ev) {
+    if (m != MOVE_NONE || e.key != key) e.move = uint16_t(m.raw());
+    e.key = key;
+    e.value = int16_t(v);
+    e.bound = uint8_t(b);
+    e.eval = int16_t(ev);
+}
+
 // The child's eval-cache entry, loaded early: the search calls this right
 // after do_move, which has already started loading the child's hash entry.
 // A node whose hash entry holds no eval probes this cache next, and the 1 MB
@@ -684,26 +709,48 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // cutoffs, a reusable static eval, and the TT move for capture ordering.
     // Entries stored by the main search (depth > 0) are strictly more
     // authoritative than what qsearch would produce here, so depth >= 0 accepts.
+    // LeafCache 1 reads and writes the leaf cache instead (see LeafEntry): the same uses, its own entry.
+    const bool leaf_on = SPSAParams::get().leaf_cache != 0;
     bool tt_found = false;
-    TTEntry* tte = TT.probe(pos.key(), tt_found);
-    Value tt_value = tt_found ? value_from_tt(tte->value(), ss->ply) : VALUE_ZERO;
+    TTEntry* tte = nullptr;
+    LeafEntry* le = nullptr;
+    Value tt_value = VALUE_ZERO;
+    Value stored_eval = VALUE_INFINITE;   // the entry's uncorrected static eval, VALUE_INFINITE = none
     Move tt_move = MOVE_NONE;
     bool in_check = pos.is_check();
 
-    if (tt_found) {
-        Move m = tte->move();
-        // Only a capture is playable in non-check qsearch; any legal move works
-        // as an evasion
-        // Full pseudo-legality check: a colliding entry's move may not fit here
-        if (m && pos.legal(m)
-            && (in_check || m.is_capture() || m.is_promotion())) {
-            tt_move = m;
+    if (!leaf_on) {
+        tte = TT.probe(pos.key(), tt_found);
+        tt_value = tt_found ? value_from_tt(tte->value(), ss->ply) : VALUE_ZERO;
+        if (tt_found) {
+            Move m = tte->move();
+            // Only a capture is playable in non-check qsearch; any legal move works
+            // as an evasion
+            // Full pseudo-legality check: a colliding entry's move may not fit here
+            if (m && pos.legal(m)
+                && (in_check || m.is_capture() || m.is_promotion())) {
+                tt_move = m;
+            }
+            // Mate-range values need repetition context qsearch cannot verify;
+            // cutoffs are restricted to bounded non-mate scores
+            if (tte->depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
+                if (tt_value >= beta && (tte->bound() & BOUND_LOWER)) return tt_value;
+                if (tt_value <= alpha && (tte->bound() & BOUND_UPPER)) return tt_value;
+            }
+            stored_eval = tte->eval();
         }
-        // Mate-range values need repetition context qsearch cannot verify;
-        // cutoffs are restricted to bounded non-mate scores
-        if (tte->depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
-            if (tt_value >= beta && (tte->bound() & BOUND_LOWER)) return tt_value;
-            if (tt_value <= alpha && (tte->bound() & BOUND_UPPER)) return tt_value;
+    } else {
+        le = &leaf_entry(pos.key());
+        tt_found = le->key == pos.key();
+        if (tt_found) {
+            tt_value = value_from_tt(Value(le->value), ss->ply);
+            const Move m = Move(le->move);
+            if (m && pos.legal(m) && (in_check || m.is_capture() || m.is_promotion())) tt_move = m;
+            if (le->bound != BOUND_NONE && std::abs(tt_value) < VALUE_KNOWN_WIN) {
+                if (tt_value >= beta && (le->bound & BOUND_LOWER)) return tt_value;
+                if (tt_value <= alpha && (le->bound & BOUND_UPPER)) return tt_value;
+            }
+            stored_eval = Value(le->eval);
         }
     }
 
@@ -720,11 +767,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // A known endgame's score, without correction (see eval_cached)
             raw_eval = known_value;
             tt_eval_store = raw_eval;
-        } else if (tt_found && tte->eval() != VALUE_INFINITE) {
+        } else if (tt_found && stored_eval != VALUE_INFINITE) {
             // Stored static eval, uncorrected: the current correction is
             // added on every read (a stored corrected eval kept its first
             // visit's correction for the entry's life)
-            raw_eval = tte->eval();
+            raw_eval = stored_eval;
             tt_eval_store = raw_eval;
             raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos))));
         } else {
@@ -842,7 +889,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (!pos.legal(it->move, true)) {
             continue;
         }
-        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
+        // the child's entry loads during the exchange test below
+        if (leaf_on) __builtin_prefetch(&leaf_entry(pos.key_after(it->move)));
+        else TT.prefetch(pos.key_after(it->move));
 
         // Skip losing captures with negative SEE (but keep queen promotions).
         // Threshold goes negative as depth drops: deeper in qsearch tolerates
@@ -877,7 +926,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // A cutoff proves a lower bound and names the move that proved
             // it: keep both, so the next visit cuts on the bound or tries that
             // move first.
-            if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
+            if (leaf_on) {
+                if (!stop.load(std::memory_order_relaxed))
+                    leaf_store(*le, pos.key(), value_to_tt(value, ss->ply), BOUND_LOWER, it->move,
+                               in_check ? Value(VALUE_INFINITE) : tt_eval_store);
+            } else if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
                 tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
                           it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
             }
@@ -903,7 +956,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // search entries from being clobbered by quiescence results. The beta
     // cutoffs above store their own lower bounds, so the value here is always
     // below beta: an upper bound. Mate returns skip the store entirely.
-    if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
+    if (leaf_on) {
+        if (!stop.load(std::memory_order_relaxed))
+            leaf_store(*le, pos.key(), value_to_tt(alpha, ss->ply), BOUND_UPPER, MOVE_NONE,
+                       in_check ? Value(VALUE_INFINITE) : tt_eval_store);
+    } else if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
         tte->save(pos.key(), value_to_tt(alpha, ss->ply), false, BOUND_UPPER, 0,
                   MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
     }
