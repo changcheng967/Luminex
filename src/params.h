@@ -94,6 +94,18 @@ struct SPSAParams {
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns; deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
+    // Threat switches (0 = off), screened together in a factorial round. A move "makes a threat" when, from its new
+    // square, the moved piece attacks an enemy piece (not the king) worth more than itself or one no enemy piece
+    // defends. Our move shadows found such moves among the refutations a shallow node missed, and the static eval
+    // off by +14 cp (one piece of the side to move under threat) and +54 (two or more) against a depth-8 search.
+    //   LmrThreat: a quiet move that makes a threat is reduced a ply less.
+    //   ThreatOrder: a quiet move that makes a threat is ordered as if its history were 10,000 higher.
+    //   ThreatStandPat: qsearch's stand-pat adds the measured +14 / +54 cp when pieces of the side to move are under
+    //     threat (attacked by a cheaper piece, or attacked and undefended).
+    //   ThreatExtD1: at a node of depth 1, a quiet move that makes a threat is searched a ply deeper (not by qsearch).
+    //   LmpRescue: at a node of depth 1 where late move pruning skips the remaining quiet moves, the two of them that
+    //     make a threat with the best ordering scores are searched, past every pruning rule, before the node fails low.
+    int lmr_threat = 0, threat_order = 0, threat_stand_pat = 0, threat_ext_d1 = 0, lmp_rescue = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -174,6 +186,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     // -1000 never prunes: a capture loses at most the queen less what it takes
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
+    {"LmrThreat",       &SPSAParams::lmr_threat,          0,     1},
+    {"ThreatOrder",     &SPSAParams::threat_order,        0,     1},
+    {"ThreatStandPat",  &SPSAParams::threat_stand_pat,    0,     1},
+    {"ThreatExtD1",     &SPSAParams::threat_ext_d1,       0,     1},
+    {"LmpRescue",       &SPSAParams::lmp_rescue,          0,     1},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

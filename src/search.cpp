@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -336,6 +337,56 @@ static void init_reductions() {
         reductions_quiet[i] = int(sp.lmr_scale_quiet * std::log(double(i)));
     reductions_quiet[0] = 0;
     reductions_initialized = true;
+}
+
+// Values for the threat tests: an enemy king is never the cheaper attacker; a knight and a bishop differ, as in the
+// move shadows that measured threats
+constexpr int THREAT_VALUE[6] = {100, 320, 330, 500, 900, 20000};
+
+// The piece on sq is under threat where it stands: an enemy piece worth less attacks it, or an enemy piece attacks it
+// and none of its own side defends it (kings never)
+inline bool under_threat(const Position& pos, Square sq) {
+    const Piece pc = pos.piece_on(sq);
+    const PieceType pt = piece_type_of(pc);
+    if (pc == NO_PIECE || pt == KING) return false;
+    const Color us = color_of_piece(pc);
+    const Bitboard att = pos.attackers_to(sq, pos.pieces());
+    Bitboard enemy = att & pos.pieces(Color(us ^ 1));
+    if (!enemy) return false;
+    if (!(att & pos.pieces(us))) return true;
+    while (enemy)
+        if (THREAT_VALUE[int(piece_type_of(pos.piece_on(pop_lsb(enemy))))] < THREAT_VALUE[int(pt)]) return true;
+    return false;
+}
+
+// How many pieces of the side to move (not pawns or the king) are under threat
+inline int threatened_count(const Position& pos) {
+    const Color us = pos.side_to_move();
+    Bitboard own = pos.pieces(us) & ~pos.pieces(us, PAWN) & ~pos.pieces(us, KING);
+    int n = 0;
+    while (own)
+        n += under_threat(pos, pop_lsb(own));
+    return n;
+}
+
+// The quiet move m makes a threat: from its new square the moved piece attacks an enemy piece (not the king) worth
+// more than itself, or one that no other enemy piece defends
+inline bool makes_threat(const Position& pos, Move m) {
+    const Square from = m.from(), to = m.to();
+    const Piece pc = pos.piece_on(from);
+    if (pc == NO_PIECE) return false;
+    const PieceType pt = piece_type_of(pc);
+    const Color us = color_of_piece(pc), them = Color(us ^ 1);
+    const Bitboard occ = (pos.pieces() ^ square_bb(from)) | square_bb(to);
+    const Bitboard att = pt == PAWN ? pawn_attacks_bb(us, to) : pt == KNIGHT ? knight_attacks_bb(to)
+                       : pt == BISHOP ? bishop_attacks_bb(to, occ) : pt == ROOK ? rook_attacks_bb(to, occ)
+                       : pt == QUEEN ? queen_attacks_bb(to, occ) : king_attacks_bb(to);
+    for (Bitboard t = att & pos.pieces(them) & ~pos.pieces(them, KING); t;) {
+        const Square s = pop_lsb(t);
+        if (THREAT_VALUE[int(piece_type_of(pos.piece_on(s)))] > THREAT_VALUE[int(pt)]) return true;
+        if (!(pos.attackers_to(s, occ) & pos.pieces(them) & ~square_bb(s))) return true;
+    }
+    return false;
 }
 
 // Combined history: main + counter-move (1-ply) + continuation (2-ply, 4-ply)
@@ -757,12 +808,21 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         eval = pos.halfmove_clock() > 0 && !known_eg
              ? Value(raw_eval * (200 - pos.halfmove_clock()) / 200) : raw_eval;
 
-        if (eval >= beta) {
+        // ThreatStandPat: the stand-pat value adds the eval's measured bias when pieces of the side to move are under
+        // threat (static eval minus a depth-8 search, 5,894 game positions: none -1.2 cp, one -13.9, two or more
+        // -54.1). Only the stand-pat decisions read it; the pieces are counted only when it could change one.
+        Value stand_pat = eval;
+        if (SPSAParams::get().threat_stand_pat && !known_eg && eval + 54 > alpha && eval < beta) {
+            const int n = threatened_count(pos);
+            if (n) stand_pat = Value(eval + (n == 1 ? 14 : 54));
+        }
+
+        if (stand_pat >= beta) {
             g_stats.qs_stand_pat_cutoffs++;
             return beta;
         }
-        if (eval > alpha) {
-            alpha = eval;
+        if (stand_pat > alpha) {
+            alpha = stand_pat;
         }
     }
 
@@ -1461,6 +1521,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Castling: reduce less
         if (m.is_castling()) reduction -= 1;
 
+        // LmrThreat: a move that makes a threat is reduced a ply less
+        if (sp.lmr_threat && makes_threat(pos, m)) reduction -= 1;
+
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
         if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction += 1;
 
@@ -1563,8 +1626,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY;   // not while every searched move is mated or lost
     };
 
-    // Helper lambda: search a single move, return true if beta cutoff
-    auto search_move = [&](Move m, bool is_quiet) -> bool {
+    // Helper lambda: search a single move, return true if beta cutoff. A rescued move (LmpRescue) passes none of the
+    // pruning rules: it is searched because late move pruning had skipped it.
+    auto search_move = [&](Move m, bool is_quiet, bool rescue = false) -> bool {
         if (stop.load(std::memory_order_relaxed)) return false;
 
         // Skip excluded move (used by singular extension)
@@ -1593,7 +1657,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Not while every searched move is mated: the node's bound would not
         // cover the moves this skips, and it would claim a mate it has not proven
         static constexpr int HISTORY_PRUNE_BELOW[7] = {0, -68736, -45081, -27657, -11687, -7921, -1924};
-        if (is_quiet && !pv_node && depth <= 6 && moves_played > 0
+        if (is_quiet && !rescue && !pv_node && depth <= 6 && moves_played > 0
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             Piece pc = pos.piece_on(m.from());
             if (pc != NO_PIECE && combined_history(worker, ss, pc, m.to()) < HISTORY_PRUNE_BELOW[depth]) {
@@ -1603,14 +1667,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
 
         // Late move pruning (lmp_applies above)
-        if (is_quiet && lmp_applies()
+        if (is_quiet && !rescue && lmp_applies()
             && m != worker->killers[ss->ply][0] && m != worker->killers[ss->ply][1]) {
             g_stats.lmp_prunes++;
             return false;
         }
 
         // Futility pruning: skip quiet moves that can't improve alpha
-        if (is_quiet && !pv_node && !pos.is_check() && depth <= 5) {
+        if (is_quiet && !rescue && !pv_node && !pos.is_check() && depth <= 5) {
             int margin = depth * sp.fut_coeff + (ss->improving ? sp.fut_improving : sp.fut_base);
             margin += std::min(eval_uncertainty / 3, 50);  // Less pruning when eval uncertain
             if (eval + margin < alpha) {
@@ -1692,6 +1756,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) {
             ext_count++;
         }
+        // ThreatExtD1: at depth 1 a quiet move that makes a threat is searched to depth 1, not by qsearch, which
+        // would stand pat and never see the threat's follow-up
+        if (sp.threat_ext_d1 && depth == 1 && is_quiet && ext_count == 0 && makes_threat(pos, m)) {
+            ext_count++;
+        }
         // Depth-explosion guard: a line of checks + singular doubles could
         // otherwise extend faster than depth shrinks
         // At most three plies a node, so the triple extension reaches the tree
@@ -1707,7 +1776,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // here. The shape is Stockfish's futility on the LMR depth; the margin is our reverse-futility margin.
         // g = alpha - (eval + the child's margin when not improving) must reach child_fut_margin. Fail-soft like
         // the futility rule above: the skipped move is worth at most eval plus the child's margin.
-        if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
+        if (is_quiet && !rescue && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth >= 1 && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
@@ -1723,7 +1792,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // exchange is below its child depth band's threshold is not made; a child deeper than 8 plies is not pruned
         // this way. The shape is Stockfish's SEE pruning on the LMR depth; the bands and thresholds are ours, from
         // the quiet SEE probe (per band, the share of the tree a threshold saves against the cuts it misses).
-        if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
+        if (is_quiet && !rescue && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
@@ -2167,6 +2236,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     // Check-giving knight: cheap lookup, forcing move
                     if (pt == KNIGHT && (knight_attacks_bb(m.to()) & square_bb(opp_ksq)))
                         score += 5000;
+
+                    // ThreatOrder: a move that makes a threat is ordered earlier
+                    if (sp.threat_order && makes_threat(pos, m)) score += 10000;
                 }
             }
             it->value = score;
@@ -2199,6 +2271,26 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         if (search_move(k[i]->move, true) && !stop.load(std::memory_order_relaxed)) {
                             g_stats.pmg_quiet_cutoffs++;
                             return best_value;
+                        }
+                    }
+                    // LmpRescue: at depth 1 the node is about to fail low; of the skipped quiet moves, the two that
+                    // make a threat with the best ordering score are searched first (our depth-1 shadows: the moves
+                    // that would have refuted such false fail-lows were counter-threats)
+                    if (sp.lmp_rescue && depth == 1) {
+                        for (int r = 0; r < 2 && !stop.load(std::memory_order_relaxed); ++r) {
+                            ScoredMove* pick = nullptr;
+                            for (ScoredMove* jt = it; jt != quiet_end; ++jt) {
+                                const Move qm = jt->move;
+                                if (qm == tt_move || qm == k0 || qm == k1 || jt->value == INT_MIN) continue;
+                                if ((!pick || jt->value > pick->value) && makes_threat(pos, qm)) pick = jt;
+                            }
+                            if (!pick) break;
+                            const Move qm = pick->move;
+                            pick->value = INT_MIN;   // taken
+                            if (search_move(qm, true, true) && !stop.load(std::memory_order_relaxed)) {
+                                g_stats.pmg_quiet_cutoffs++;
+                                return best_value;
+                            }
                         }
                     }
                     break;
