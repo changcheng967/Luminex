@@ -158,6 +158,9 @@ struct SPSAOption {
     const char* name;
     int SPSAParams::* field;
     int min, max;
+    // A switch: any value above 0 sets the field to 1 (on), any other to 0. Its range is wide so that an OpenBench
+    // SPSA run can flip it every game pair (theta 0 +- c 100), which makes the run a factorial of the switches.
+    bool on_off = false;
 };
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
@@ -200,17 +203,17 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     // -1000 never prunes: a capture loses at most the queen less what it takes
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
-    {"LmrThreat",       &SPSAParams::lmr_threat,          0,     1},
-    {"ThreatOrder",     &SPSAParams::threat_order,        0,     1},
-    {"ThreatStandPat",  &SPSAParams::threat_stand_pat,    0,     1},
-    {"ThreatExtD1",     &SPSAParams::threat_ext_d1,       0,     1},
-    {"LmpRescue",       &SPSAParams::lmp_rescue,          0,     1},
-    {"ThreatEvalBias",  &SPSAParams::threat_eval_bias,    0,     1},
-    {"NmpThreat",       &SPSAParams::nmp_threat,          0,     1},
-    {"ThreatRespLmr",   &SPSAParams::threat_resp_lmr,     0,     1},
-    {"ForkExt",         &SPSAParams::fork_ext,            0,     1},
-    {"LmpRescueD2",     &SPSAParams::lmp_rescue_d2,       0,     1},
-    {"ThreatMapFast",   &SPSAParams::threat_map_fast,     0,     1},
+    {"LmrThreat",       &SPSAParams::lmr_threat,     -10000, 10000, true},
+    {"ThreatOrder",     &SPSAParams::threat_order,   -10000, 10000, true},
+    {"ThreatStandPat",  &SPSAParams::threat_stand_pat, -10000, 10000, true},
+    {"ThreatExtD1",     &SPSAParams::threat_ext_d1,  -10000, 10000, true},
+    {"LmpRescue",       &SPSAParams::lmp_rescue,     -10000, 10000, true},
+    {"ThreatEvalBias",  &SPSAParams::threat_eval_bias, -10000, 10000, true},
+    {"NmpThreat",       &SPSAParams::nmp_threat,     -10000, 10000, true},
+    {"ThreatRespLmr",   &SPSAParams::threat_resp_lmr, -10000, 10000, true},
+    {"ForkExt",         &SPSAParams::fork_ext,       -10000, 10000, true},
+    {"LmpRescueD2",     &SPSAParams::lmp_rescue_d2,  -10000, 10000, true},
+    {"ThreatMapFast",   &SPSAParams::threat_map_fast, -10000, 10000, true},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

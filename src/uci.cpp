@@ -636,7 +636,7 @@ void handle_setoption(const std::string& cmd) {
             o->apply(*v);
     } else if (const SPSAOption* o = find_spsa_option(name)) {
         if (const std::optional<int> v = spin_value(o->min, o->max)) {
-            SPSAParams::get().*o->field = *v;
+            SPSAParams::get().*o->field = o->on_off ? int(*v > 0) : *v;
             if (o->field == &SPSAParams::lmr_scale_quiet)
                 init_search_params();  // the reduction table is derived from it
         }
