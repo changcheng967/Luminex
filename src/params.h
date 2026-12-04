@@ -142,6 +142,12 @@ struct SPSAParams {
     // ordering score, EvalLmr reduces a move that gains 40 cp or more a ply less and one that loses 120 or more a ply
     // more.
     int eval_order = 0, eval_order_deep = 0, eval_lmr = 0;
+    // Round 6, the eval change's best form (0 = off): EvalOrder5 / EvalOrder9 order by it from depth 5 / 9 as well;
+    // EvalOrderW2 doubles its ordering weight, EvalOrderHalf halves it; EvalOrderNoHist drops the history from the score
+    // wherever it orders; EvalLmrDeep is EvalLmr from depth 11 only. QueenMoveLmr: a quiet queen move a ply less (in our
+    // games against Stockfish's search on our eval, our queen moves were misjudged most: 17% of them v 11-14%).
+    int eval_order5 = 0, eval_order9 = 0, eval_order_w2 = 0, eval_order_half = 0, eval_order_nohist = 0,
+        eval_lmr_deep = 0, queen_move_lmr = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -247,6 +253,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"EvalOrder",       &SPSAParams::eval_order,     -10000, 10000, true},
     {"EvalOrderDeep",   &SPSAParams::eval_order_deep, -10000, 10000, true},
     {"EvalLmr",         &SPSAParams::eval_lmr,       -10000, 10000, true},
+    {"EvalOrder5",      &SPSAParams::eval_order5,    -10000, 10000, true},
+    {"EvalOrder9",      &SPSAParams::eval_order9,    -10000, 10000, true},
+    {"EvalOrderW2",     &SPSAParams::eval_order_w2,  -10000, 10000, true},
+    {"EvalOrderHalf",   &SPSAParams::eval_order_half, -10000, 10000, true},
+    {"EvalOrderNoHist", &SPSAParams::eval_order_nohist, -10000, 10000, true},
+    {"EvalLmrDeep",     &SPSAParams::eval_lmr_deep,  -10000, 10000, true},
+    {"QueenMoveLmr",    &SPSAParams::queen_move_lmr, -10000, 10000, true},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

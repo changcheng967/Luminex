@@ -1729,6 +1729,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // QueenLmr: both queens on and most pieces still there, where our eval is weakest: a ply less
         if (sp.queen_lmr && pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN) && piece_count >= 8) reduction -= 1;
 
+        // QueenMoveLmr: a quiet queen move, the move our search misjudges most (H3), a ply less
+        if (sp.queen_move_lmr && piece_type_of(pos.piece_on(m.from())) == QUEEN) reduction -= 1;
+
         // PasserLmr: a passed pawn pushed to the 5th or 6th rank (the 7th has its own rule above): a ply less
         if (sp.passer_lmr && piece_type_of(pos.piece_on(m.from())) == PAWN) {
             const Color us = pos.side_to_move();
@@ -1753,7 +1756,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // EvalLmr: a quiet move that raises the eval by 40 cp or more a ply less, one that drops it by 120 or more a
         // ply more
-        if (sp.eval_lmr && qd_n) {
+        if (((sp.eval_lmr && depth >= 7) || (sp.eval_lmr_deep && depth >= 11)) && qd_n) {
             for (int i = 0; i < qd_n; ++i)
                 if (qd_move[i] == m) {
                     if (qd_delta[i] >= 40) reduction -= 1;
@@ -2401,14 +2404,18 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // Score quiets: killers + counter-moves + history + escape-aware + danger-aware
         const bool eval_order_on = !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE
-                                && ((sp.eval_order && depth >= 7) || (sp.eval_order_deep && depth >= 11));
-        const bool eval_delta_on = eval_order_on || (sp.eval_lmr && depth >= 7 && !pos.is_check() && !known_eg
-                                                     && tt_store_eval != VALUE_INFINITE);
+                                && ((sp.eval_order && depth >= 7) || (sp.eval_order_deep && depth >= 11)
+                                    || (sp.eval_order5 && depth >= 5) || (sp.eval_order9 && depth >= 9));
+        const bool eval_delta_on = eval_order_on || (((sp.eval_lmr && depth >= 7) || (sp.eval_lmr_deep && depth >= 11))
+                                                     && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE);
+        // The eval change's weight in the ordering score, a cp: 150, doubled by EvalOrderW2, halved by EvalOrderHalf
+        const int eval_order_w = 150 * (sp.eval_order_w2 ? 2 : 1) / (sp.eval_order_half ? 2 : 1);
         Bitboard enemy_pawn_attacks = pawn_attacks_bb(Color(pos.side_to_move() ^ 1), pos.pieces(Color(pos.side_to_move() ^ 1), PAWN));
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             Move m = it->move;
             int score = 0;
+            int hist_part = 0;   // the history in the score (EvalOrderNoHist)
 
             if (m == tt_move) {
                 score = -1;  // Already searched
@@ -2420,6 +2427,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     if (ss->ply >= 1 && ss->ply <= 3) {
                         score += worker->low_ply_history[ss->ply][int(pc)][int(m.to())];
                     }
+                    hist_part = score;
                 }
 
                 // Killer moves bonus ON TOP of history
@@ -2511,7 +2519,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     pos.undo_move(m);
                     qd_move[qd_n] = m;
                     qd_delta[qd_n++] = delta;
-                    if (eval_order_on) score += 150 * std::clamp(delta, -300, 300);
+                    if (eval_order_on) {
+                        score += eval_order_w * std::clamp(delta, -300, 300);
+                        // EvalOrderNoHist: the eval change replaces the history here (killers and bonuses stay)
+                        if (sp.eval_order_nohist) score -= hist_part;
+                    }
                 }
             }
             it->value = score;
