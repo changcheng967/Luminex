@@ -94,6 +94,11 @@ struct SPSAParams {
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns; deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
+    // LmrAdapt 1: the search adapts its late move reductions to the position it is in. It keeps the running share of
+    // reduced searches that beat alpha (and so are searched again) per depth band; above LmrAdaptHi permille a move
+    // is reduced a ply less, below LmrAdaptLo a ply more. The bounds are the quartiles of that share over 300 searches
+    // of game positions (p25 14, p75 35 permille; median 19, p95 100).
+    int lmr_adapt = 0, lmr_adapt_lo = 14, lmr_adapt_hi = 35;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -174,6 +179,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     // -1000 never prunes: a capture loses at most the queen less what it takes
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
+    {"LmrAdapt",        &SPSAParams::lmr_adapt,           0,     1},
+    {"LmrAdaptLo",      &SPSAParams::lmr_adapt_lo,        0,  1000},
+    {"LmrAdaptHi",      &SPSAParams::lmr_adapt_hi,        0,  1000},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

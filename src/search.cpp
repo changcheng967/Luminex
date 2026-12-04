@@ -338,6 +338,17 @@ static void init_reductions() {
     reductions_initialized = true;
 }
 
+// LmrAdapt: this thread's running share of reduced searches that beat alpha, per depth band (3-5, 6-9, 10+), an
+// exponential average over the last ~256 of them, in 1/16 permille; each search starts it at the median share
+constexpr int LMR_RATE_START = 19 * 16;
+static thread_local int lmr_beat_rate[3] = {LMR_RATE_START, LMR_RATE_START, LMR_RATE_START};
+inline int lmr_band(int depth) { return depth <= 5 ? 0 : depth <= 9 ? 1 : 2; }
+inline void lmr_rates_reset() { for (int& r : lmr_beat_rate) r = LMR_RATE_START; }
+inline void lmr_rate_note(int depth, bool beat) {
+    int& r = lmr_beat_rate[lmr_band(depth)];
+    r += ((beat ? 1000 * 16 : 0) - r) / 256;
+}
+
 // Combined history: main + counter-move (1-ply) + continuation (2-ply, 4-ply)
 inline int combined_history(const SearchWorker* w, const Stack* ss, Piece pc, Square to) {
     int score = w->history[int(pc)][int(to)];
@@ -1477,6 +1488,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             else if (eval_margin > -50 && eval_margin < 100) reduction -= 1;
         }
 
+        // LmrAdapt: a ply less where this search's reduced moves often beat alpha, a ply more where they rarely do
+        if (sp.lmr_adapt) {
+            const int rate = lmr_beat_rate[lmr_band(depth)] / 16;
+            if (rate > sp.lmr_adapt_hi) reduction -= 1;
+            else if (rate < sp.lmr_adapt_lo) reduction += 1;
+        }
+
         return std::max(1, std::min(reduction, depth - 2));
     };
 
@@ -1773,6 +1791,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // ply less. Only a PV node whose score lands inside (alpha, beta)
             // then pays for the full window, as a PV child.
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
+            if (sp.lmr_adapt) lmr_rate_note(depth, value > alpha);
             if (value > alpha) {
                 g_stats.lmr_researches++;
                 int r_depth = full_depth;
@@ -2587,6 +2606,7 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
     SearchWorker* w = helper_workers[thread_id];   // persistent; search() made it
     worker = w;
     local_nodes = 0;
+    lmr_rates_reset();
     last_reported_nodes = 0;
     begin_worker_search(w);
 
@@ -2651,6 +2671,7 @@ Move search(Position& pos, const SearchBudget& request) {
     local_nodes = 0;
     last_reported_nodes = 0;
     g_stats = SearchStats{};  // Reset stats for each search
+    lmr_rates_reset();
 
     // Track search start time for time management. While pondering the own
     // clock has not started; take_ponderhit() starts it.
