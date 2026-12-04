@@ -117,6 +117,9 @@ struct SPSAParams {
     //     pieces each dearer than it or undefended (a check counts as one) is searched a ply deeper.
     //   LmpRescueD2: LmpRescue at nodes of depth 2 as well.
     int threat_eval_bias = 0, nmp_threat = 0, threat_resp_lmr = 0, fork_ext = 0, lmp_rescue_d2 = 0;
+    // ThreatMapFast: the switches' move tests (makes a threat, makes two) read squares found once a node instead of
+    // testing each move (search.cpp, threat_map_build: the same tests but for lines the move itself opens or closes)
+    int threat_map_fast = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -207,6 +210,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ThreatRespLmr",   &SPSAParams::threat_resp_lmr,     0,     1},
     {"ForkExt",         &SPSAParams::fork_ext,            0,     1},
     {"LmpRescueD2",     &SPSAParams::lmp_rescue_d2,       0,     1},
+    {"ThreatMapFast",   &SPSAParams::threat_map_fast,     0,     1},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

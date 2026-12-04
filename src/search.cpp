@@ -433,6 +433,43 @@ inline bool makes_fork(const Position& pos, Move m, bool gives_chk) {
     return false;
 }
 
+// The threat tests of one node, from squares found once (ThreatMapFast): one[pt] = the squares from which a piece of
+// type pt of the side to move attacks an enemy piece (not the king) dearer than it or undefended, two[pt] = those from
+// which it attacks two. Found in the position before the move, so a test can differ from makes_threat / makes_fork
+// where the move itself opens or closes a line: the moved piece's old square still blocks, a captured piece still
+// defends, and a slider moving along a line keeps the target it already attacked off its new square.
+struct ThreatMap {
+    Bitboard one[6], two[6];
+};
+
+inline void threat_map_build(const Position& pos, ThreatMap& tm) {
+    const Color us = pos.side_to_move(), them = Color(us ^ 1);
+    const Bitboard occ = pos.pieces();
+    Bitboard enemy_att = pawn_attacks_bb(them, pos.pieces(them, PAWN)) | king_attacks_bb(pos.king_sq(them));
+    for (Bitboard b = pos.pieces(them, KNIGHT); b;)
+        enemy_att |= knight_attacks_bb(pop_lsb(b));
+    for (Bitboard b = pos.pieces(them, BISHOP) | pos.pieces(them, QUEEN); b;)
+        enemy_att |= bishop_attacks_bb(pop_lsb(b), occ);
+    for (Bitboard b = pos.pieces(them, ROOK) | pos.pieces(them, QUEEN); b;)
+        enemy_att |= rook_attacks_bb(pop_lsb(b), occ);
+    const Bitboard undefended = pos.pieces(them) & ~pos.pieces(them, KING) & ~enemy_att;
+    const Bitboard q = pos.pieces(them, QUEEN), r = pos.pieces(them, ROOK) | q, b = pos.pieces(them, BISHOP) | r;
+    const Bitboard dearer[6] = {pos.pieces(them, KNIGHT) | b, b, r, q, 0, 0};   // THREAT_VALUE order, by mover
+    for (int pt = int(PAWN); pt <= int(KING); ++pt) {
+        Bitboard once = 0, twice = 0;
+        for (Bitboard t = dearer[pt] | undefended; t;) {
+            const Square s = pop_lsb(t);
+            const Bitboard from_sq = pt == int(PAWN) ? pawn_attacks_bb(them, s) : pt == int(KNIGHT) ? knight_attacks_bb(s)
+                                   : pt == int(BISHOP) ? bishop_attacks_bb(s, occ) : pt == int(ROOK) ? rook_attacks_bb(s, occ)
+                                   : pt == int(QUEEN) ? queen_attacks_bb(s, occ) : king_attacks_bb(s);
+            twice |= once & from_sq;
+            once |= from_sq;
+        }
+        tm.one[pt] = once;
+        tm.two[pt] = twice;
+    }
+}
+
 // Combined history: main + counter-move (1-ply) + continuation (2-ply, 4-ply)
 inline int combined_history(const SearchWorker* w, const Stack* ss, Piece pc, Square to) {
     int score = w->history[int(pc)][int(to)];
@@ -1304,6 +1341,22 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Tunable search constants (SPSAParams, luminex.h); the move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
 
+    // The threat tests of this node's moves (called before the move is made). ThreatMapFast: from the node's threat
+    // squares, found once on first use (threat_map_build); otherwise move by move.
+    ThreatMap tmap;
+    bool tmap_ready = false;
+    auto node_threat = [&](Move m) -> bool {
+        if (!sp.threat_map_fast) return makes_threat(pos, m);
+        if (!tmap_ready) { threat_map_build(pos, tmap); tmap_ready = true; }
+        return tmap.one[int(piece_type_of(pos.piece_on(m.from())))] & square_bb(m.to());
+    };
+    auto node_fork = [&](Move m, bool gives_chk) -> bool {
+        if (!sp.threat_map_fast) return makes_fork(pos, m, gives_chk);
+        if (!tmap_ready) { threat_map_build(pos, tmap); tmap_ready = true; }
+        const int pt = int(m.is_promotion() ? m.promotion_type() : piece_type_of(pos.piece_on(m.from())));
+        return (tmap.two[pt] | (gives_chk ? tmap.one[pt] : 0)) & square_bb(m.to());
+    };
+
     // Reverse futility pruning (static null move): if eval is far above beta, prune immediately
     // Also less aggressive when eval is uncertain
     {
@@ -1578,11 +1631,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (m.is_castling()) reduction -= 1;
 
         // LmrThreat: a move that makes a threat is reduced a ply less
-        if (sp.lmr_threat && makes_threat(pos, m)) reduction -= 1;
+        if (sp.lmr_threat && node_threat(m)) reduction -= 1;
 
         // ThreatRespLmr: a piece is under threat and this move neither moves one, nor makes a threat, nor checks
         if (sp.threat_resp_lmr && threatened && !(threatened & square_bb(m.from())) && !gives_chk
-            && !makes_threat(pos, m))
+            && !node_threat(m))
             reduction += 1;
 
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
@@ -1819,11 +1872,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         // ThreatExtD1: at depth 1 a quiet move that makes a threat is searched to depth 1, not by qsearch, which
         // would stand pat and never see the threat's follow-up
-        if (sp.threat_ext_d1 && depth == 1 && is_quiet && ext_count == 0 && makes_threat(pos, m)) {
+        if (sp.threat_ext_d1 && depth == 1 && is_quiet && ext_count == 0 && node_threat(m)) {
             ext_count++;
         }
         // ForkExt: a move that makes two threats at once and keeps its piece is searched a ply deeper
-        if (sp.fork_ext && ext_count == 0 && makes_fork(pos, m, gives_chk) && pos.see_ge(m, VALUE_ZERO)) {
+        if (sp.fork_ext && ext_count == 0 && node_fork(m, gives_chk) && pos.see_ge(m, VALUE_ZERO)) {
             ext_count++;
         }
         // Depth-explosion guard: a line of checks + singular doubles could
@@ -2303,7 +2356,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         score += 5000;
 
                     // ThreatOrder: a move that makes a threat is ordered earlier
-                    if (sp.threat_order && makes_threat(pos, m)) score += 10000;
+                    if (sp.threat_order && node_threat(m)) score += 10000;
                 }
             }
             it->value = score;
@@ -2347,7 +2400,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                             for (ScoredMove* jt = it; jt != quiet_end; ++jt) {
                                 const Move qm = jt->move;
                                 if (qm == tt_move || qm == k0 || qm == k1 || jt->value == INT_MIN) continue;
-                                if ((!pick || jt->value > pick->value) && makes_threat(pos, qm)) pick = jt;
+                                if ((!pick || jt->value > pick->value) && node_threat(qm)) pick = jt;
                             }
                             if (!pick) break;
                             const Move qm = pick->move;
