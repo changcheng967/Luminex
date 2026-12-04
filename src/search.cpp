@@ -2427,7 +2427,13 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     RootIteration r;
     int fail_high_streak = 0;
     iter_depth = depth;
+    // RootProbe: the last attempt's root moves (value, nodes) and the iteration's nodes over all attempts
+    struct RpMove { Move m; Value v; uint64_t n; };
+    RpMove rp[MAX_MOVES];
+    int rpn = 0;
+    const uint64_t rp_nodes0 = nodes.load(std::memory_order_relaxed);
     while (true) {
+        rpn = 0;
         r.aspiration_attempts++;
         // Reset on each aspiration iteration to avoid stale values
         r.best_value = -VALUE_INFINITE;
@@ -2492,6 +2498,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
             pos.undo_move(it->move);
             root_moves_searched++;
+            if (rpn < MAX_MOVES)
+                rp[rpn++] = {it->move, value, nodes.load(std::memory_order_relaxed) - nodes_before_move};
 
             // No clock check here: it threw away the move just finished. The
             // check at the top of the loop stops before the next one.
@@ -2553,6 +2561,15 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             alpha = -VALUE_INFINITE;
             beta = VALUE_INFINITE;
         }
+    }
+    if (SPSAParams::get().root_probe && !stop.load(std::memory_order_relaxed) && r.best_move != MOVE_NONE) {
+        std::ostringstream s;
+        s << "info string RP d " << depth << " att " << r.aspiration_attempts << " bv " << int(r.best_value)
+          << " bm " << to_uci_string(r.best_move) << " n " << (nodes.load(std::memory_order_relaxed) - rp_nodes0) << " |";
+        for (int i = 0; i < rpn; ++i)
+            s << ' ' << to_uci_string(rp[i].m) << ' ' << int(rp[i].v) << ' ' << rp[i].n;
+        s << '\n';
+        uci_safe_output(s.str());
     }
     return r;
 }
