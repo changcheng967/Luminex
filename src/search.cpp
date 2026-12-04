@@ -1195,6 +1195,20 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     {
         int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving);
         rev_margin += std::min(eval_uncertainty / 2, 80);  // Up to 80cp extra margin when uncertain
+        // RfpLogPpm: a sample of the nodes this test sees, with what it decides (measurement)
+        if (sp.rfp_log_ppm && !pv_node && !pos.is_check() && depth <= 8 && !ss->excluded_move) {
+            uint64_t h = pos.key() ^ (uint64_t(depth) * 0x9E3779B97F4A7C15ULL);
+            h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 27; h *= 0x94D049BB133111EBULL; h ^= h >> 31;
+            if (h % 1000000ULL < uint64_t(sp.rfp_log_ppm)) {
+                static thread_local std::FILE* rf = std::fopen("rfp_log.txt", "a");
+                if (rf) {
+                    std::fprintf(rf, "RFP %d %d %d %d %d %d %d %d %d %s\n", int(depth), int(beta), int(eval), rev_margin,
+                                 int(ss->improving), int(opponent_worsening), eval_uncertainty, int(cut_node),
+                                 int(eval - rev_margin >= beta), pos.fen().c_str());
+                    std::fflush(rf);
+                }
+            }
+        }
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
         if (!pv_node && !pos.is_check() && depth <= 8 && eval - rev_margin >= beta && !ss->excluded_move) {
