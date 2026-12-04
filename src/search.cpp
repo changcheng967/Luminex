@@ -408,8 +408,8 @@ inline bool makes_threat(const Position& pos, Move m) {
 
 // The move m makes two threats at once: from its new square its piece (the promoted one for a promotion) attacks two
 // enemy pieces (not the king) each dearer than it or defended by no other enemy piece; a check counts as one. A
-// captured piece neither counts nor defends.
-inline bool makes_fork(const Position& pos, Move m, bool gives_chk) {
+// captured piece neither counts nor defends. no_pawns: enemy pawns are not targets (they still defend).
+inline bool makes_fork(const Position& pos, Move m, bool gives_chk, bool no_pawns = false) {
     const Square from = m.from(), to = m.to();
     const Piece pc = pos.piece_on(from);
     if (pc == NO_PIECE) return false;
@@ -426,11 +426,63 @@ inline bool makes_fork(const Position& pos, Move m, bool gives_chk) {
                        : pt == BISHOP ? bishop_attacks_bb(to, occ) : pt == ROOK ? rook_attacks_bb(to, occ)
                        : pt == QUEEN ? queen_attacks_bb(to, occ) : king_attacks_bb(to);
     int n = gives_chk;
-    for (Bitboard t = att & theirs & ~pos.pieces(them, KING); t;) {
+    const Bitboard targets = theirs & ~pos.pieces(them, KING) & (no_pawns ? ~pos.pieces(them, PAWN) : ~Bitboard(0));
+    for (Bitboard t = att & targets; t;) {
         const Square s = pop_lsb(t);
         if (THREAT_VALUE[int(piece_type_of(pos.piece_on(s)))] > THREAT_VALUE[int(pt)]
             || !(pos.attackers_to(s, occ) & theirs & ~square_bb(s)))
             if (++n >= 2) return true;
+    }
+    return false;
+}
+
+// The quiet move m pins: its piece, a bishop, rook or queen, attacks from its new square an enemy piece (not the king)
+// with the enemy king, or an enemy piece dearer than the attacked one, next behind it on the same line
+inline bool makes_pin(const Position& pos, Move m) {
+    const Square from = m.from(), to = m.to();
+    const Piece pc = pos.piece_on(from);
+    if (pc == NO_PIECE) return false;
+    const PieceType pt = piece_type_of(pc);
+    if (pt != BISHOP && pt != ROOK && pt != QUEEN) return false;
+    const Color them = Color(color_of_piece(pc) ^ 1);
+    const Bitboard occ = (pos.pieces() ^ square_bb(from)) | square_bb(to);
+    auto lines = [&](Bitboard o) {
+        return pt == BISHOP ? bishop_attacks_bb(to, o) : pt == ROOK ? rook_attacks_bb(to, o) : queen_attacks_bb(to, o);
+    };
+    const Bitboard att = lines(occ);
+    for (Bitboard t = att & pos.pieces(them) & ~pos.pieces(them, KING); t;) {
+        const Square x = pop_lsb(t);
+        // with x lifted only its own line reaches further: what it newly reaches lies behind x
+        for (Bitboard y = lines(occ ^ square_bb(x)) & ~att & pos.pieces(them); y;) {
+            const PieceType yt = piece_type_of(pos.piece_on(pop_lsb(y)));
+            if (yt == KING || THREAT_VALUE[int(yt)] > THREAT_VALUE[int(piece_type_of(pos.piece_on(x)))]) return true;
+        }
+    }
+    return false;
+}
+
+// The quiet move m discovers an attack: its piece leaves a line between our bishop, rook or queen and an enemy piece
+// (not the king) dearer than that slider or defended by no other enemy piece, and does not land on that line
+inline bool makes_discovery(const Position& pos, Move m) {
+    const Square from = m.from(), to = m.to();
+    if (m.is_castling()) return false;
+    const Color us = pos.side_to_move(), them = Color(us ^ 1);
+    const Bitboard occ = pos.pieces(), occ2 = (occ ^ square_bb(from)) | square_bb(to);
+    const Bitboard diag = bishop_attacks_bb(from, occ) & (pos.pieces(us, BISHOP) | pos.pieces(us, QUEEN));
+    const Bitboard orth = rook_attacks_bb(from, occ) & (pos.pieces(us, ROOK) | pos.pieces(us, QUEEN));
+    for (Bitboard s = diag | orth; s;) {
+        const Square sq = pop_lsb(s);
+        const bool d = diag & square_bb(sq);
+        const Bitboard fresh = (d ? bishop_attacks_bb(sq, occ2) & ~bishop_attacks_bb(sq, occ)
+                                  : rook_attacks_bb(sq, occ2) & ~rook_attacks_bb(sq, occ))
+                             & pos.pieces(them) & ~pos.pieces(them, KING);
+        const int sv = THREAT_VALUE[int(piece_type_of(pos.piece_on(sq)))];
+        for (Bitboard t = fresh; t;) {
+            const Square x = pop_lsb(t);
+            if (THREAT_VALUE[int(piece_type_of(pos.piece_on(x)))] > sv
+                || !(pos.attackers_to(x, occ2) & pos.pieces(them) & ~square_bb(x)))
+                return true;
+        }
     }
     return false;
 }
@@ -441,7 +493,7 @@ inline bool makes_fork(const Position& pos, Move m, bool gives_chk) {
 // where the move itself opens or closes a line: the moved piece's old square still blocks, a captured piece still
 // defends, and a slider moving along a line keeps the target it already attacked off its new square.
 struct ThreatMap {
-    Bitboard one[6], two[6];
+    Bitboard one[6], two[6], one_np[6], two_np[6];   // _np: targets that are not pawns
 };
 
 inline void threat_map_build(const Position& pos, ThreatMap& tm) {
@@ -457,8 +509,9 @@ inline void threat_map_build(const Position& pos, ThreatMap& tm) {
     const Bitboard undefended = pos.pieces(them) & ~pos.pieces(them, KING) & ~enemy_att;
     const Bitboard q = pos.pieces(them, QUEEN), r = pos.pieces(them, ROOK) | q, b = pos.pieces(them, BISHOP) | r;
     const Bitboard dearer[6] = {pos.pieces(them, KNIGHT) | b, b, r, q, 0, 0};   // THREAT_VALUE order, by mover
+    const Bitboard pawns = pos.pieces(them, PAWN);
     for (int pt = int(PAWN); pt <= int(KING); ++pt) {
-        Bitboard once = 0, twice = 0;
+        Bitboard once = 0, twice = 0, once_np = 0, twice_np = 0;
         for (Bitboard t = dearer[pt] | undefended; t;) {
             const Square s = pop_lsb(t);
             const Bitboard from_sq = pt == int(PAWN) ? pawn_attacks_bb(them, s) : pt == int(KNIGHT) ? knight_attacks_bb(s)
@@ -466,9 +519,15 @@ inline void threat_map_build(const Position& pos, ThreatMap& tm) {
                                    : pt == int(QUEEN) ? queen_attacks_bb(s, occ) : king_attacks_bb(s);
             twice |= once & from_sq;
             once |= from_sq;
+            if (!(pawns & square_bb(s))) {
+                twice_np |= once_np & from_sq;
+                once_np |= from_sq;
+            }
         }
         tm.one[pt] = once;
         tm.two[pt] = twice;
+        tm.one_np[pt] = once_np;
+        tm.two_np[pt] = twice_np;
     }
 }
 
@@ -1352,11 +1411,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!tmap_ready) { threat_map_build(pos, tmap); tmap_ready = true; }
         return tmap.one[int(piece_type_of(pos.piece_on(m.from())))] & square_bb(m.to());
     };
-    auto node_fork = [&](Move m, bool gives_chk) -> bool {
-        if (!sp.threat_map_fast) return makes_fork(pos, m, gives_chk);
+    auto node_fork = [&](Move m, bool gives_chk, bool no_pawns = false) -> bool {
+        if (!sp.threat_map_fast) return makes_fork(pos, m, gives_chk, no_pawns);
         if (!tmap_ready) { threat_map_build(pos, tmap); tmap_ready = true; }
         const int pt = int(m.is_promotion() ? m.promotion_type() : piece_type_of(pos.piece_on(m.from())));
-        return (tmap.two[pt] | (gives_chk ? tmap.one[pt] : 0)) & square_bb(m.to());
+        return no_pawns ? (tmap.two_np[pt] | (gives_chk ? tmap.one_np[pt] : 0)) & square_bb(m.to())
+                        : (tmap.two[pt] | (gives_chk ? tmap.one[pt] : 0)) & square_bb(m.to());
     };
 
     // Reverse futility pruning (static null move): if eval is far above beta, prune immediately
@@ -1640,6 +1700,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && !node_threat(m))
             reduction += 1;
 
+        // PinLmr / DiscLmr: a move that pins, or that uncovers an attack, is reduced a ply less
+        if (sp.pin_lmr && makes_pin(pos, m)) reduction -= 1;
+        if (sp.disc_lmr && makes_discovery(pos, m)) reduction -= 1;
+
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
         if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction += 1;
 
@@ -1879,6 +1943,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         // ForkExt: a move that makes two threats at once and keeps its piece is searched a ply deeper
         if (sp.fork_ext && ext_count == 0 && node_fork(m, gives_chk) && pos.see_ge(m, VALUE_ZERO)) {
+            ext_count++;
+        }
+        // ForkExtNp: the same for forks of pieces only (no pawn is a target)
+        if (sp.fork_ext_np && ext_count == 0 && node_fork(m, gives_chk, true) && pos.see_ge(m, VALUE_ZERO)) {
             ext_count++;
         }
         // Depth-explosion guard: a line of checks + singular doubles could
@@ -2359,6 +2427,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
                     // ThreatOrder: a move that makes a threat is ordered earlier
                     if (sp.threat_order && node_threat(m)) score += 10000;
+                    // ForkOrder: a move that attacks two targets is ordered earlier still
+                    if (sp.fork_order && node_fork(m, false)) score += 20000;
                 }
             }
             it->value = score;

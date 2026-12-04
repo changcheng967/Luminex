@@ -120,6 +120,14 @@ struct SPSAParams {
     // ThreatMapFast: the switches' move tests (makes a threat, makes two) read squares found once a node instead of
     // testing each move (search.cpp, threat_map_build: the same tests but for lines the move itself opens or closes)
     int threat_map_fast = 0;
+    // Round 3, the other tactical patterns (0 = off):
+    //   ForkOrder: a quiet move that attacks two targets (dearer or undefended enemy pieces) is ordered earlier.
+    //   ForkExtNp: ForkExt with enemy pawns never targets (forks of pieces only).
+    //   PinLmr: a quiet bishop, rook or queen move that pins (an enemy piece with its king, or a dearer piece, behind
+    //     it on the line) is reduced a ply less.
+    //   DiscLmr: a quiet move that uncovers our bishop's, rook's or queen's attack on a dearer or undefended enemy piece
+    //     is reduced a ply less.
+    int fork_order = 0, fork_ext_np = 0, pin_lmr = 0, disc_lmr = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -214,6 +222,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ForkExt",         &SPSAParams::fork_ext,       -10000, 10000, true},
     {"LmpRescueD2",     &SPSAParams::lmp_rescue_d2,  -10000, 10000, true},
     {"ThreatMapFast",   &SPSAParams::threat_map_fast, -10000, 10000, true},
+    {"ForkOrder",       &SPSAParams::fork_order,     -10000, 10000, true},
+    {"ForkExtNp",       &SPSAParams::fork_ext_np,    -10000, 10000, true},
+    {"PinLmr",          &SPSAParams::pin_lmr,        -10000, 10000, true},
+    {"DiscLmr",         &SPSAParams::disc_lmr,       -10000, 10000, true},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
