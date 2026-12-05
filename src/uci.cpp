@@ -181,8 +181,11 @@ static void search_worker(Position pos_copy, SearchBudget request) {
     }
 
     const bool from_book = best_move != MOVE_NONE;
-    if (!from_book)
+    if (!from_book) {
+        const uint64_t eo_t0 = __builtin_ia32_rdtsc();
         best_move = search(pos_copy, request);
+        eo_probe_flush(__builtin_ia32_rdtsc() - eo_t0);
+    }
 
     // A ponder or infinite search replies only on ponderhit or stop, however
     // early its move was ready (a book move, a forced mate, the depth limit)

@@ -324,6 +324,35 @@ static inline void corr_sample(int c) {
 static thread_local uint64_t local_nodes = 0;
 static thread_local uint64_t last_reported_nodes = 0;
 
+// EO PROBE (measurement branch, never for main): at every node where the
+// eval-change ordering runs, each quiet move's score without the eval term,
+// its eval change, the cycles to make it, evaluate the child and unmake it,
+// whether the child's eval was cached, and whether (in what order) it was
+// searched and cut. eo_probe_flush writes it to $EO_LOG after each search.
+namespace eo_probe {
+struct Rec {
+    Move move;
+    int old_score, delta, searched;   // searched: order among the node's searched quiets, -1 if never
+    bool evaluated, king, hit, cut;
+    uint32_t c_do, c_eval, c_undo;
+};
+Rec pool[MAX_PLY][128];
+std::string buf;
+inline uint64_t tsc() { return __builtin_ia32_rdtsc(); }
+void write_node(int depth, bool cut_node, bool pv_node, int ply, const Rec* r, int n, uint64_t nodes, uint64_t cycles) {
+    char line[160];
+    std::snprintf(line, sizeof line, "N %d %d %d %d %d %llu %llu\n", depth, int(cut_node), int(pv_node), ply, n,
+                  (unsigned long long)nodes, (unsigned long long)cycles);
+    buf += line;
+    for (int i = 0; i < n; ++i) {
+        std::snprintf(line, sizeof line, "M %d %d %d %d %d %d %d %u %u %u\n", r[i].old_score, r[i].delta,
+                      int(r[i].evaluated), int(r[i].king), int(r[i].hit), r[i].searched, int(r[i].cut),
+                      r[i].c_do, r[i].c_eval, r[i].c_undo);
+        buf += line;
+    }
+}
+}
+
 // Precomputed LMR reduction table. Only quiet moves take the formula
 // reduction; losing captures use a fixed one (see search_move).
 static int reductions_quiet[64];
@@ -2093,9 +2122,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // node. The child's eval stays in the eval cache for its own search.
         const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
         int eval_ordered = 0;
+        eo_probe::Rec* const eo_recs = eval_order ? eo_probe::pool[std::min(int(ss->ply), MAX_PLY - 1)] : nullptr;
+        int eo_n = 0, eo_order = 0;
+        const uint64_t eo_nodes0 = local_nodes, eo_t0 = eval_order ? eo_probe::tsc() : 0;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             Move m = it->move;
             int score = 0;
+            int eo_delta = 0, eo_bonus = 0;
+            bool eo_eval = false, eo_hit = false;
+            uint32_t eo_c[3] = {0, 0, 0};
 
             if (m == tt_move) {
                 score = -1;  // Already searched
@@ -2175,14 +2210,32 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         score += 5000;
                 }
 
-                if (eval_order && eval_ordered < 64 && pos.legal(m, true) && pos.do_move(m)) {
-                    const int delta = -int(eval_cached_raw(pos)) - int(tt_store_eval);
-                    pos.undo_move(m);
-                    ++eval_ordered;
-                    score += 150 * std::clamp(delta, -300, 300);
+                if (eval_order && eval_ordered < 64 && pos.legal(m, true)) {
+                    const uint64_t t0 = eo_probe::tsc();
+                    if (pos.do_move(m)) {
+                        const uint64_t t1 = eo_probe::tsc();
+                        const int64_t h0 = g_stats.eval_cache_hits_main;
+                        const int delta = -int(eval_cached_raw(pos)) - int(tt_store_eval);
+                        eo_hit = g_stats.eval_cache_hits_main != h0;
+                        const uint64_t t2 = eo_probe::tsc();
+                        pos.undo_move(m);
+                        const uint64_t t3 = eo_probe::tsc();
+                        ++eval_ordered;
+                        eo_bonus = 150 * std::clamp(delta, -300, 300);
+                        score += eo_bonus;
+                        eo_delta = delta;
+                        eo_eval = true;
+                        eo_c[0] = uint32_t(t1 - t0); eo_c[1] = uint32_t(t2 - t1); eo_c[2] = uint32_t(t3 - t2);
+                    }
                 }
             }
             it->value = score;
+            if (eo_recs && eo_n < 128) {
+                const Piece eo_pc = pos.piece_on(m.from());
+                eo_recs[eo_n++] = {m, score - eo_bonus, eo_delta, -1, eo_eval,
+                                   eo_pc != NO_PIECE && piece_type_of(eo_pc) == KING, eo_hit, false,
+                                   eo_c[0], eo_c[1], eo_c[2]};
+            }
         }
 
         // Pick-best through quiets
@@ -2234,13 +2287,29 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
 
-            if (search_move(it->move, true)) {
+            const int eo_mp0 = moves_played;
+            const bool eo_cutoff = search_move(it->move, true);
+            if (eo_recs && moves_played != eo_mp0) {
+                for (int i = 0; i < eo_n; ++i)
+                    if (eo_recs[i].move == it->move) {
+                        eo_recs[i].searched = eo_order++;
+                        eo_recs[i].cut = eo_cutoff && !stop.load(std::memory_order_relaxed);
+                        break;
+                    }
+            }
+            if (eo_cutoff) {
                 if (!stop.load(std::memory_order_relaxed)) {
                     g_stats.pmg_quiet_cutoffs++;
+                    if (eo_recs)
+                        eo_probe::write_node(depth, cut_node, pv_node, ss->ply, eo_recs, eo_n,
+                                             local_nodes - eo_nodes0, eo_probe::tsc() - eo_t0);
                     return best_value;
                 }
             }
         }
+        if (eo_recs && !stop.load(std::memory_order_relaxed))
+            eo_probe::write_node(depth, cut_node, pv_node, ss->ply, eo_recs, eo_n,
+                                 local_nodes - eo_nodes0, eo_probe::tsc() - eo_t0);
     }
 
     // ========================================
@@ -2322,6 +2391,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 }
 
 } // namespace
+
+// EO PROBE: the search's records and its cycles, appended to $EO_LOG
+void eo_probe_flush(uint64_t search_cycles) {
+    static const char* path = std::getenv("EO_LOG");
+    if (path) {
+        if (FILE* f = std::fopen(path, "a")) {
+            std::fwrite(eo_probe::buf.data(), 1, eo_probe::buf.size(), f);
+            std::fprintf(f, "S %llu\n", (unsigned long long)search_cycles);
+            std::fclose(f);
+        }
+    }
+    eo_probe::buf.clear();
+}
 
 // A ponder or infinite search ends on the GUI's word only (UCI: "do not exit
 // the search in ponder mode, even if it's mate"). A reply ready early (the

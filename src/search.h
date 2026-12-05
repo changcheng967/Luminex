@@ -157,6 +157,7 @@ class TranspositionTable;
 
 // Root search
 Move search(Position& pos, const SearchBudget& request);
+void eo_probe_flush(uint64_t search_cycles);   // EO PROBE (measurement branch)
 
 // Rebuild the tables derived from SPSAParams (call after changing a param)
 void init_search_params();
