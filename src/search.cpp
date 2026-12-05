@@ -2087,6 +2087,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Score quiets: killers + counter-moves + history + escape-aware + danger-aware
         Bitboard enemy_pawn_attacks = pawn_attacks_bb(Color(pos.side_to_move() ^ 1), pos.pieces(Color(pos.side_to_move() ^ 1), PAWN));
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
+        // Eval-change ordering: at depth >= 11, each quiet move's change of
+        // the raw static eval (the child's, from our side, less the node's)
+        // joins its score, 150 a cp, clamped to 300 cp; up to 64 moves a
+        // node. The child's eval stays in the eval cache for its own search.
+        const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
+        int eval_ordered = 0;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             Move m = it->move;
             int score = 0;
@@ -2167,6 +2173,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     // Check-giving knight: cheap lookup, forcing move
                     if (pt == KNIGHT && (knight_attacks_bb(m.to()) & square_bb(opp_ksq)))
                         score += 5000;
+                }
+
+                if (eval_order && eval_ordered < 64 && pos.legal(m, true) && pos.do_move(m)) {
+                    const int delta = -int(eval_cached_raw(pos)) - int(tt_store_eval);
+                    pos.undo_move(m);
+                    ++eval_ordered;
+                    score += 150 * std::clamp(delta, -300, 300);
                 }
             }
             it->value = score;
