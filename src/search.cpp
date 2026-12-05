@@ -2087,17 +2087,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Score quiets: killers + counter-moves + history + escape-aware + danger-aware
         Bitboard enemy_pawn_attacks = pawn_attacks_bb(Color(pos.side_to_move() ^ 1), pos.pieces(Color(pos.side_to_move() ^ 1), PAWN));
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
-        // Eval-change ordering: at depth >= 11, each quiet move's change of
-        // the raw static eval (the child's, from our side, less the node's)
-        // joins its score, 150 a cp, clamped to 300 cp; up to 64 moves a
-        // node. The child's eval stays in the eval cache for its own search.
+        // Eval-change ordering: at depth >= EoFreshDepth (11), each quiet
+        // move's change of the raw static eval (the child's, from our side,
+        // less the node's) joins its score, EoWeight (150) a cp, clamped to
+        // EoClamp (300) cp; up to 64 moves a node. The child's eval stays in
+        // the eval cache for its own search.
         // With the network, a child's raw eval is read from its hash entry when
         // it has one (every node keeps its raw eval there: the same value), and
         // the move is made to evaluate it only when it has not. Not for a move
         // that gives check (qsearch keeps 0 for a node in check) or castles.
-        // EoTtDepth = d > 0 (screen): at depths d..10 hash entries alone give
-        // the change; a child without one takes none.
-        const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
+        // EoTtDepth = d > 0 (screen): at depths d..EoFreshDepth - 1 hash
+        // entries alone give the change; a child without one takes none.
+        const bool eval_order = depth >= sp.eo_fresh_depth && !pos.is_check() && !known_eg
+                                && tt_store_eval != VALUE_INFINITE;
         const bool eo_tt_only = !eval_order && sp.eo_tt_depth > 0 && depth >= sp.eo_tt_depth && nnue::enabled()
                                 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
         const bool eo_peek = (eval_order && nnue::enabled()) || eo_tt_only;
@@ -2198,7 +2200,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     }
                     if (child != VALUE_INFINITE) {
                         ++eval_ordered;
-                        score += 150 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                        score += sp.eo_weight * std::clamp(-int(child) - int(tt_store_eval), -sp.eo_clamp, sp.eo_clamp);
                     }
                 }
             }
