@@ -99,6 +99,14 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
     return replace;
 }
 
+const TTEntry* TranspositionTable::peek(uint64_t key) const {
+    if (table.empty()) return nullptr;
+    const TTEntry* entry = &table[cluster_of(key)].entry[0];
+    for (int i = 0; i < 3; ++i, ++entry)
+        if (entry->depth_ != 0 && entry->key32 == uint32_t(key >> 32)) return entry;
+    return nullptr;
+}
+
 size_t TranspositionTable::hashfull() const {
     if (entries == 0) return 0;
 

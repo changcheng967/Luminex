@@ -2091,7 +2091,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // the raw static eval (the child's, from our side, less the node's)
         // joins its score, 150 a cp, clamped to 300 cp; up to 64 moves a
         // node. The child's eval stays in the eval cache for its own search.
+        // With the network, a child's raw eval is read from its hash entry when
+        // it has one (every node keeps its raw eval there: the same value), and
+        // the move is made to evaluate it only when it has not. Not for a move
+        // that gives check (qsearch keeps 0 for a node in check) or castles.
         const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
+        const bool eo_peek = eval_order && nnue::enabled();
+        if (eo_peek)
+            for (ScoredMove* it = quiets; it != quiet_end; ++it)
+                if (it->move != tt_move && !it->move.is_castling()) TT.prefetch(pos.key_after(it->move));
         int eval_ordered = 0;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             Move m = it->move;
@@ -2175,11 +2183,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         score += 5000;
                 }
 
-                if (eval_order && eval_ordered < 64 && pos.legal(m, true) && pos.do_move(m)) {
-                    const int delta = -int(eval_cached_raw(pos)) - int(tt_store_eval);
-                    pos.undo_move(m);
-                    ++eval_ordered;
-                    score += 150 * std::clamp(delta, -300, 300);
+                if (eval_order && eval_ordered < 64 && pos.legal(m, true)) {
+                    Value child = VALUE_INFINITE;
+                    if (eo_peek && !m.is_castling() && !gives_check(m))
+                        if (const TTEntry* ce = TT.peek(pos.key_after(m)); ce && ce->eval() != VALUE_INFINITE)
+                            child = ce->eval();
+                    if (child == VALUE_INFINITE && pos.do_move(m)) {
+                        child = eval_cached_raw(pos);
+                        pos.undo_move(m);
+                    }
+                    if (child != VALUE_INFINITE) {
+                        ++eval_ordered;
+                        score += 150 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                    }
                 }
             }
             it->value = score;

@@ -79,6 +79,8 @@ public:
     static constexpr size_t DEFAULT_MB = 256;
 
     TTEntry* probe(uint64_t key, bool& found);
+    // The entry for key, read only (no generation refresh, no ageing), or null
+    const TTEntry* peek(uint64_t key) const;
     void prefetch(uint64_t key) const;
 
     // Store policy for probe-returned entries: always store on a miss (the
