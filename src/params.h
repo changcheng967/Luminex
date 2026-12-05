@@ -94,6 +94,9 @@ struct SPSAParams {
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns; deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
+    // Screen (branch eo-ttpeek, not for main): at depths EoTtDepth..10 the eval-change ordering takes the children's
+    // raw evals from their hash entries only (0 = off).
+    int eo_tt_depth = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -174,6 +177,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     // -1000 never prunes: a capture loses at most the queen less what it takes
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
+    {"EoTtDepth",       &SPSAParams::eo_tt_depth,         0,    10},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
