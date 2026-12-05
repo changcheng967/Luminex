@@ -1751,6 +1751,25 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
+        // Network pruning (screen, EoPrune): the same late quiet moves, judged by the network's eval of the position
+        // each leads to, read from the child's hash entry (prefetched above; a child searched before keeps its raw
+        // eval there). One whose eval, from our side, plus a margin for its depth is still at or below alpha is not
+        // made. Fail-soft: the move is worth at most that eval plus the margin. Not for checks (qsearch keeps 0 for
+        // a node in check) or castling.
+        if (sp.eo_prune && is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move && !m.is_castling()
+            && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
+            && m != worker->killers[ss->ply][1] && new_depth <= sp.eo_prune_max && nnue::enabled()
+            && std::abs(int(alpha)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
+            if (const TTEntry* ce = TT.peek(pos.key_after(m)); ce && ce->eval() != VALUE_INFINITE) {
+                const int ours = -int(ce->eval()) + sp.eo_prune_base + sp.eo_prune_k * new_depth;
+                if (ours <= int(alpha)) {
+                    g_stats.futility_prunes++;
+                    if (ours > best_value) best_value = Value(ours);
+                    return false;
+                }
+            }
+        }
+
         // Capture SEE pruning at shallow depth. After the node's first move, at a non-PV node not in check, a losing
         // capture that gives no check and is not the TT move is not made when its static exchange is below the
         // depth's threshold; at depth 3 and deeper every capture is searched. Stockfish prunes captures by SEE with

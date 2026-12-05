@@ -101,6 +101,10 @@ struct SPSAParams {
     // eval. A quiet the network rates below the node's best quiet by more than EoLmrFree cp is reduced EoLmrK/1024
     // of a ply more per 100 cp past it (at most 3 plies); the network's top quiet EoLmrBest/1024 of a ply less.
     int eo_lmr_k = 0, eo_lmr_free = 100, eo_lmr_best = 0;
+    // Screen (branch eo-netprune): network-guided pruning. A late quiet move whose child's own eval (the network's,
+    // from its hash entry, our side) plus EoPruneBase + EoPruneK per ply of the child's depth is still at or below
+    // alpha is not made, for children up to EoPruneMax plies deep (EoPrune = 1 turns it on).
+    int eo_prune = 0, eo_prune_base = 100, eo_prune_k = 80, eo_prune_max = 12;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -185,6 +189,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"EoLmrK",          &SPSAParams::eo_lmr_k,            0,  2048},
     {"EoLmrFree",       &SPSAParams::eo_lmr_free,         0,   600},
     {"EoLmrBest",       &SPSAParams::eo_lmr_best,         0,  2048},
+    {"EoPrune",         &SPSAParams::eo_prune,            0,     1},
+    {"EoPruneBase",     &SPSAParams::eo_prune_base,       0,  1000},
+    {"EoPruneK",        &SPSAParams::eo_prune_k,          0,   400},
+    {"EoPruneMax",      &SPSAParams::eo_prune_max,        1,    30},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
