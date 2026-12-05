@@ -1558,6 +1558,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // it applies to every quiet move after it.
     const int lmp_threshold = (sp.lmp_base + ((ss->improving || opponent_worsening) ? 100 : 0)
                                + depth * depth * sp.lmp_coeff) / 100;
+    // The quiet moves whose child eval the eval-change ordering read, with their change (our side, cp, +-2000) and
+    // the best of them: network-guided reductions (EoLmrK, EoLmrBest) read them in search_move.
+    Move eo_mv[64];
+    int16_t eo_dv[64];
+    int eo_cnt = 0, eo_best = -32768;
     auto lmp_applies = [&]() {
         return !pv_node && depth <= 8 && moves_played >= lmp_threshold
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY;   // not while every searched move is mated or lost
@@ -1662,6 +1667,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 reduction = std::max(0, r_plies - 1);
             } else {
                 reduction = compute_reduction(m, moves_played, gives_chk);
+                // Network-guided (screen): by how far the network rates this quiet below the node's best quiet
+                if (eo_cnt && (sp.eo_lmr_k || sp.eo_lmr_best)) {
+                    for (int i = 0; i < eo_cnt; ++i)
+                        if (eo_mv[i] == m) {
+                            const int deficit = eo_best - eo_dv[i];
+                            const int adj = std::min(3 * 1024, sp.eo_lmr_k * std::max(0, deficit - sp.eo_lmr_free) / 100)
+                                          - (deficit == 0 ? sp.eo_lmr_best : 0);
+                            reduction = std::max(0, reduction + (adj >= 0 ? (adj + 512) / 1024 : -((-adj + 512) / 1024)));
+                            break;
+                        }
+                }
             }
             // Reduce less in PV nodes
             if (pv_node) reduction = std::max(1, reduction - 1);
@@ -2199,6 +2215,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     if (child != VALUE_INFINITE) {
                         ++eval_ordered;
                         score += 150 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                        if (eo_cnt < 64) {
+                            eo_mv[eo_cnt] = m;
+                            eo_dv[eo_cnt] = int16_t(std::clamp(-int(child) - int(tt_store_eval), -2000, 2000));
+                            eo_best = std::max(eo_best, int(eo_dv[eo_cnt]));
+                            ++eo_cnt;
+                        }
                     }
                 }
             }

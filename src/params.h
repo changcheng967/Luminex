@@ -97,6 +97,10 @@ struct SPSAParams {
     // Screen (branch eo-ttpeek, not for main): at depths EoTtDepth..10 the eval-change ordering takes the children's
     // raw evals from their hash entries only (0 = off).
     int eo_tt_depth = 0;
+    // Screen (branch eo-netlmr): network-guided reductions where the eval-change ordering has a quiet move's child
+    // eval. A quiet the network rates below the node's best quiet by more than EoLmrFree cp is reduced EoLmrK/1024
+    // of a ply more per 100 cp past it (at most 3 plies); the network's top quiet EoLmrBest/1024 of a ply less.
+    int eo_lmr_k = 0, eo_lmr_free = 100, eo_lmr_best = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -178,6 +182,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
     {"EoTtDepth",       &SPSAParams::eo_tt_depth,         0,    10},
+    {"EoLmrK",          &SPSAParams::eo_lmr_k,            0,  2048},
+    {"EoLmrFree",       &SPSAParams::eo_lmr_free,         0,   600},
+    {"EoLmrBest",       &SPSAParams::eo_lmr_best,         0,  2048},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
