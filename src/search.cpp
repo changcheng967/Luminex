@@ -243,6 +243,22 @@ constexpr int EVAL_CACHE_SIZE = 65536;  // 64K entries — measured best (32K to
 // is lost that the TT doesn't already provide).
 static thread_local std::vector<EvalCacheEntry> eval_cache(EVAL_CACHE_SIZE);
 
+// The eval-change ordering's changes, by the node's key. About half the nodes
+// it scores are scored again within a few thousand scored nodes (an
+// ancestor's re-search), and a change depends only on the position and the
+// node's eval: kept here in generation order, they order a node found again
+// without making its moves. node_eval is the eval they were taken against
+// (with HCE a node's hash entry can come to hold qsearch's eval instead).
+struct EvalOrderEntry {
+    uint64_t key;
+    int32_t node_eval;
+    uint16_t count;          // quiets generated
+    int16_t change[64];      // the clamped change, or EO_ILLEGAL / EO_UNKNOWN (not made yet)
+};
+constexpr int EVAL_ORDER_CACHE_SIZE = 16384;   // 2.3 MB a thread; revisits come within 4K scored nodes
+constexpr int16_t EO_UNKNOWN = INT16_MIN, EO_ILLEGAL = INT16_MIN + 1;
+static thread_local std::vector<EvalOrderEntry> eval_order_cache(EVAL_ORDER_CACHE_SIZE);
+
 // The child's eval-cache entry, loaded early: the search calls this right
 // after do_move, which has already started loading the child's hash entry.
 // A node whose hash entry holds no eval probes this cache next, and the 1 MB
@@ -2090,9 +2106,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Eval-change ordering: at depth >= 11, each quiet move's change of
         // the raw static eval (the child's, from our side, less the node's)
         // joins its score, 150 a cp, clamped to 300 cp; up to 64 moves a
-        // node. The child's eval stays in the eval cache for its own search.
+        // node. The child's eval stays in the eval cache for its own search,
+        // and the changes in eval_order_cache for this node's next scoring.
         const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
         int eval_ordered = 0;
+        EvalOrderEntry* const eo = eval_order
+            ? &eval_order_cache[pos.key() & (EVAL_ORDER_CACHE_SIZE - 1)] : nullptr;
+        if (eo && (eo->key != pos.key() || eo->node_eval != int32_t(tt_store_eval)
+                   || eo->count != uint16_t(quiet_end - quiets))) {
+            eo->key = pos.key();
+            eo->node_eval = int32_t(tt_store_eval);
+            eo->count = uint16_t(quiet_end - quiets);
+            std::fill(std::begin(eo->change), std::end(eo->change), EO_UNKNOWN);
+        }
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             Move m = it->move;
             int score = 0;
@@ -2175,11 +2201,22 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         score += 5000;
                 }
 
-                if (eval_order && eval_ordered < 64 && pos.legal(m, true) && pos.do_move(m)) {
-                    const int delta = -int(eval_cached_raw(pos)) - int(tt_store_eval);
-                    pos.undo_move(m);
-                    ++eval_ordered;
-                    score += 150 * std::clamp(delta, -300, 300);
+                if (eval_order && eval_ordered < 64) {
+                    const int i = int(it - quiets);
+                    int16_t change = i < 64 ? eo->change[i] : EO_UNKNOWN;
+                    if (change == EO_UNKNOWN) {
+                        if (!pos.legal(m, true))
+                            change = EO_ILLEGAL;
+                        else if (pos.do_move(m)) {
+                            change = int16_t(std::clamp(-int(eval_cached_raw(pos)) - int(tt_store_eval), -300, 300));
+                            pos.undo_move(m);
+                        }
+                        if (i < 64) eo->change[i] = change;
+                    }
+                    if (change != EO_UNKNOWN && change != EO_ILLEGAL) {
+                        ++eval_ordered;
+                        score += 150 * change;
+                    }
                 }
             }
             it->value = score;
