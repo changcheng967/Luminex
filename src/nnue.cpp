@@ -269,15 +269,26 @@ constexpr int NNUE_MAX_PLY = 2048;           // MUST match Position::MAX_STATES 
 
 // PB3 (V6): the feature table once per game phase. A PB3 net's header says
 // NI = 3 x NUM_INPUTS, and feature = block x NUM_INPUTS + the HalfKAv2_hm
-// index, the same block for both sides: block 0 at 26 or more men (every
-// piece, kings and pawns included), 1 at 13 to 25, 2 at 12 or fewer, the
-// trainer's count. Every other net has one block. Input buckets by piece
-// count are an idea the Triumviratus engine published; Stockfish's K32H3 and
-// nettest #531's K32Q2P4 are related work.
-constexpr int PHASE_BLOCKS_MAX = 3;
-static int g_blocks = 1;
+// index: block 0 at 26 or more men (every piece, kings and pawns included),
+// 1 at 13 to 25, 2 at 12 or fewer, the trainer's count. Every other net has one
+// block. Input buckets by piece count are an idea the Triumviratus engine
+// published; Stockfish's K32H3 and nettest #531's K32Q2P4 are related work.
+// Queen blocks (QB): a net with NI = 6 x NUM_INPUTS holds PB3's three blocks
+// twice, and a side's features move to the second set (block + 3) while the
+// OTHER side has a queen: white's rows read black's queen, black's rows
+// white's, so the two sides can be in different blocks. Prior art: GaiaChess's
+// GaiaNet-T7 indexes its piece-square inputs by whether the opponent has a
+// queen; Triumviratus 9.0 splits its experts at the queen; Caissa's output
+// networks split by queen presence.
+constexpr int BLOCKS_MAX = 6;
+static int g_blocks = 1;   // 1, 3 (PB3) or 6 (PB3 with the queen blocks)
 static inline int phase_block(int men) {
     return g_blocks == 1 ? 0 : (men >= 26 ? 0 : men >= 13 ? 1 : 2);
+}
+// Side p's block (p = 0 white, 1 black): the phase, plus 3 while the other side has a queen (QB nets)
+static inline int side_block(const Position& pos, int p) {
+    const int b = phase_block(popcount(pos.pieces()));
+    return g_blocks == 6 && pos.pieces(Color(p ^ 1), QUEEN) ? b + 3 : b;
 }
 
 static const int KingBuckets[NUM_SQ] = {
@@ -411,9 +422,10 @@ struct PlyDelta {
     Piece moved = NO_PIECE;        // the moving piece before the move (a pawn for promotions)
     PieceType captured = PT_NONE;
     uint8_t ksq[2] = {0, 0};       // both kings' squares after the move
-    uint8_t rebuild = 0;           // bit p: side p is rebuilt here, not updated (its own king moved, or a
-                                   // capture changed the phase block: both sides)
-    uint8_t block = 0;             // the phase block after the move (PB3; 0 for every other net)
+    uint8_t rebuild = 0;           // bit p: side p is rebuilt here, not updated (its own king moved, or its
+                                   // block changed: a capture across a phase edge, both sides; with QB, the
+                                   // other side's queens going from none to some or back)
+    uint8_t block[2] = {0, 0};     // each side's block after the move (side_block; 0 for one-block nets)
     bool null_move = false;
     bool current[2] = {false, false};
     bool relc[2] = {false, false};      // gen768t: this ply's relation lanes are computed, per side
@@ -811,8 +823,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
             return false;
         }
     }
-    // One block, or PB3's three (an LNT8 net with NI = 3 x NUM_INPUTS)
-    const int blocks = NI == NUM_INPUTS ? 1 : (lnt8 && NI == NUM_INPUTS * PHASE_BLOCKS_MAX ? PHASE_BLOCKS_MAX : 0);
+    // One block, PB3's three, or PB3's three twice with the queen blocks (LNT8 nets with NI = 3 or 6 x NUM_INPUTS)
+    const int blocks = NI == NUM_INPUTS ? 1
+                     : lnt8 && NI == NUM_INPUTS * 3 ? 3
+                     : lnt8 && NI == NUM_INPUTS * BLOCKS_MAX ? BLOCKS_MAX : 0;
     if (!blocks) { std::fprintf(stderr, "nnue: NUM_INPUTS mismatch %d\n", NI); return false; }
     if (L1 <= 0 || L1 > NNUE_L1_MAX) { std::fprintf(stderr, "nnue: L1=%d out of range (max %d)\n", L1, NNUE_L1_MAX); return false; }
     // The SIMD loops step L1 in 32-lane blocks and L2/L3 in 8-lane blocks, and
@@ -953,7 +967,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     if (lnt8)
         g_report = std::format("info string NNUE evaluation using {} (gen768t{}: int8 L1={} L2={} L3={}, {} output buckets, "
                                "a scale per row; relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
-                               name, g_blocks > 1 ? ", PB3: 3 phase blocks" : "", L1, L2, L3, NB, g_rel_T, rh[1],
+                               name, g_blocks == 6 ? ", PB3 with queen blocks: 6 blocks"
+                                     : g_blocks > 1 ? ", PB3: 3 phase blocks" : "", L1, L2, L3, NB, g_rel_T, rh[1],
                                g_rel_rs, g_rel_ppm ? "all" : "in contact", g_rel_check ? ", LUMINEX_REL_CHECK on" : "",
                                g_k->name);
     else if (NB > 1)
@@ -1028,7 +1043,7 @@ static inline const int16_t* feature_row(bool white_pov, int ksq, int sq, Piece 
 static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
     bool white_pov = (p == 0);
     int ksq = static_cast<int>(pos.king_sq(white_pov ? WHITE : BLACK));
-    const int block = phase_block(popcount(pos.pieces()));
+    const int block = side_block(pos, p);
     const int16_t* rows[NUM_SQ];
     int n = 0;
     for (int sq = 0; sq < NUM_SQ; ++sq) {
@@ -1052,7 +1067,7 @@ struct alignas(64) RefreshEntry {
 };
 
 static inline RefreshEntry* refresh_cache() {
-    thread_local std::vector<RefreshEntry> store(2 * NUM_SQ * PHASE_BLOCKS_MAX);
+    thread_local std::vector<RefreshEntry> store(2 * NUM_SQ * BLOCKS_MAX);
     return store.data();
 }
 
@@ -1128,15 +1143,17 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
         DeltaRows& r = jobs[njobs++];
         r.parent = parent.v[p];
         r.child = child.v[p];
-        r.add0 = feature_row(white_pov, ksq, to, to_pc, d.block);
-        r.sub0 = feature_row(white_pov, ksq, from, from_pc, d.block);
+        // a side updated here kept its block across the move (a change rebuilds it instead)
+        const int blk = d.block[p];
+        r.add0 = feature_row(white_pov, ksq, to, to_pc, blk);
+        r.sub0 = feature_row(white_pov, ksq, from, from_pc, blk);
         r.sub1 = nullptr;
         r.add1 = nullptr;
         if (castling) {
-            r.sub1 = feature_row(white_pov, ksq, rfrom, rook, d.block);
-            r.add1 = feature_row(white_pov, ksq, rto, rook, d.block);
+            r.sub1 = feature_row(white_pov, ksq, rfrom, rook, blk);
+            r.add1 = feature_row(white_pov, ksq, rto, rook, blk);
         } else if (cap_pc != NO_PIECE) {
-            r.sub1 = feature_row(white_pov, ksq, cap_sq, cap_pc, d.block);
+            r.sub1 = feature_row(white_pov, ksq, cap_sq, cap_pc, blk);
         }
     }
     NNUE_K(update_lanes)(jobs, njobs, g_L1);
@@ -1311,7 +1328,7 @@ static void rel_check(const Position& pos) {
         for (int sq = 0; sq < NUM_SQ; ++sq) {
             const Piece pc = pos.piece_on(Square(sq));
             if (pc == NO_PIECE) continue;
-            const int16_t* row = feature_row(white_pov, ksq, sq, pc, phase_block(popcount(pos.pieces())));
+            const int16_t* row = feature_row(white_pov, ksq, sq, pc, side_block(pos, p));
             for (int l = 0; l < g_L1; ++l) ref[l] += row[l];
         }
         for (int l = 0; l < g_L1; ++l)
@@ -1341,7 +1358,7 @@ static void make_current(const Position& pos) {
                 j = ply;
             } else {
                 const long long kr_t0 = pr ? rdtsc() : 0;
-                refresh_from_board(nnue_king_boards()[j].pieces, ds[j].ksq[p], acc_stack[j], p, ds[j].block);
+                refresh_from_board(nnue_king_boards()[j].pieces, ds[j].ksq[p], acc_stack[j], p, ds[j].block[p]);
                 ds[j].current[p] = true;
                 if (pr) { st_king_refresh.cyc += rdtsc() - kr_t0; st_king_refresh.n++; }
             }
@@ -1373,7 +1390,8 @@ void refresh(Position& pos) {
     PlyDelta& d = nnue_deltas()[pos.state_ply()];
     d.null_move = false;
     d.rebuild = 0;
-    d.block = uint8_t(phase_block(popcount(pos.pieces())));
+    d.block[0] = uint8_t(side_block(pos, 0));
+    d.block[1] = uint8_t(side_block(pos, 1));
     d.current[0] = d.current[1] = true;
     if (g_rel_T) {
         v5rel::Bd& b = rel_boards()[pos.state_ply()];
@@ -1394,7 +1412,8 @@ void copy_for_null(Position& pos) {
     PlyDelta& d = nnue_deltas()[pos.state_ply()];
     d.null_move = true;
     d.rebuild = 0;
-    d.block = uint8_t(phase_block(popcount(pos.pieces())));
+    d.block[0] = uint8_t(side_block(pos, 0));
+    d.block[1] = uint8_t(side_block(pos, 1));
     d.current[0] = d.current[1] = false;
     if (g_rel_T) {
         v5rel::Bd* const boards = rel_boards();
@@ -1421,14 +1440,28 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
     d.ksq[0] = uint8_t(pos.king_sq(WHITE));
     d.ksq[1] = uint8_t(pos.king_sq(BLACK));
     d.rebuild = moved_pt == KING ? uint8_t(us == WHITE ? 1 : 2) : uint8_t(0);
-    // PB3: a capture that takes the men across 26->25 or 13->12 changes every
-    // feature of both sides, so both are rebuilt from this ply's board. The
-    // count before the move is the count after it plus the captured piece (en
-    // passant arrives with no captured type: its square was empty).
+    // A side whose block changed with this move has every feature changed, so it is rebuilt from this ply's board:
+    // PB3's phase moves when a capture takes the men across 26->25 or 13->12 (both sides at once), and a queen
+    // block when the other side's queens go from none to some (a promotion) or back (a capture). The blocks before
+    // the move come from the move itself: the men before it are the men after it plus the captured piece (en
+    // passant arrives with no captured type: its square was empty); the other side had a queen before it if it has
+    // one now, unless it is the mover and has just promoted its only one, or if this move took one.
     const int men = popcount(pos.pieces());
-    d.block = uint8_t(phase_block(men));
-    if (g_blocks > 1 && (captured != PT_NONE || m.is_en_passant()) && phase_block(men + 1) != d.block)
-        d.rebuild = 3;
+    const int phase_before = phase_block(captured != PT_NONE || m.is_en_passant() ? men + 1 : men);
+    for (int p = 0; p < 2; ++p) {
+        d.block[p] = uint8_t(side_block(pos, p));
+        if (g_blocks == 1) continue;
+        int before = phase_before;
+        if (g_blocks == 6) {
+            const Color other = Color(p ^ 1);
+            bool had = pos.pieces(other, QUEEN) != 0;
+            if (other == us && m.is_promotion() && PieceType(m.promotion_type()) == QUEEN)
+                had = popcount(pos.pieces(other, QUEEN)) > 1;
+            if (other != us && captured == QUEEN) had = true;
+            if (had) before += 3;
+        }
+        if (d.block[p] != before) d.rebuild |= uint8_t(1 << p);
+    }
     d.null_move = false;
     d.current[0] = d.current[1] = false;
     if (g_rel_T) {
@@ -1481,7 +1514,7 @@ Value evaluate(const Position& pos) {
                     if (pc == NO_PIECE) continue;
                     // the loop once computed idx and discarded it: the "reference"
                     // was the bias alone, so any real position aborted here
-                    ref += feature_row(white_pov, ksq, sq, pc, phase_block(popcount(pos.pieces())))[l];
+                    ref += feature_row(white_pov, ksq, sq, pc, side_block(pos, p))[l];
                 }
                 // The lane must be the exact sum whenever that fits int16: the
                 // updates wrap, so a partial sum that left int16 on the way
