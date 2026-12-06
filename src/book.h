@@ -14,6 +14,7 @@ class Position;
 // Polyglot opening book reader
 class Book {
 public:
+    // The book at path; false, with no book open, when it cannot be read as one
     bool open(const char* path);
     void close();
 
@@ -30,11 +31,13 @@ private:
         uint32_t learn;
     };
 
-    Entry read_entry(int index);
-    int find_pos(uint64_t key);
+    // Entries are counted and placed in 64 bits: a book past 2 GB has more
+    // than 2^27 of them, past a 32-bit byte offset
+    Entry read_entry(int64_t index);
+    int64_t find_pos(uint64_t key);
 
     FILE* file_ = nullptr;
-    int size_ = 0;
+    int64_t size_ = 0;
 };
 
 // Global book instance
