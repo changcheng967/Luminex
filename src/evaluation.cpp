@@ -1073,13 +1073,15 @@ Value evaluate(const Position& pos, bool tactical_only) {
             if (kfile > FILE_A && !(all_pawns & file_bb(File(kfile - 1)))) mg_score += sign * FE_MG[feat::OPEN_ADJ];
             if (kfile < FILE_H && !(all_pawns & file_bb(File(kfile + 1)))) mg_score += sign * FE_MG[feat::OPEN_ADJ];
 
+            // Pawn storm: the enemy pawns on the king's file and the files beside it, by how far they have
+            // advanced toward this king: 1 on their fifth rank, 2 on their sixth, 3 on their seventh
             for (int df = -1; df <= 1; ++df) {
                 File storm_file = File(int(kfile) + df);
                 if (storm_file < FILE_A || storm_file > FILE_H) continue;
                 Bitboard enemy_file_pawns = their_pawns & file_bb(storm_file);
                 while (enemy_file_pawns) {
                     Square psq = pop_lsb(enemy_file_pawns);
-                    Rank pr = relative_rank(c, rank_of(psq));
+                    Rank pr = relative_rank(them, psq);
                     if (pr >= RANK_4) {
                         mg_score += sign * (pr - 3) * FE_MG[feat::STORM];
                     }
