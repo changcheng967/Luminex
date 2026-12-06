@@ -240,7 +240,9 @@ struct Coder {
     const uint8_t* first = nullptr;   // per code length from min_len: its first symbol (le16)
     std::vector<uint64_t> base;       // per code length from min_len: its lowest code, left-aligned in 64 bits
     std::vector<uint16_t> span;       // per symbol: the values it stands for - 1
-    uint64_t index_bytes = 0, size_bytes = 0, block_bytes = 0;
+    uint64_t index_n = 0;             // index entries
+    uint64_t sizes_n = 0;             // sizes: the data's blocks, then padding the index may point into
+    uint64_t data_n = 0;              // blocks of data, 2^block_bits bytes each
     int block_bits = 0, index_bits = 0, min_len = 0;
     int constant = -1;                // >= 0: every position's value (the table stores no blocks)
     uint8_t flags = 0;
@@ -257,22 +259,23 @@ const uint8_t* setup(Coder& c, const uint8_t* p, const uint8_t* end, uint64_t po
     if (end - p < 12) return nullptr;
     c.block_bits = p[1];
     c.index_bits = p[2];
-    const uint64_t real_blocks = le32(p + 4);
-    const uint64_t blocks = real_blocks + p[3];
+    c.data_n = le32(p + 4);
+    c.sizes_n = c.data_n + p[3];
     const int max_len = p[8];
     c.min_len = p[9];
     const int lengths = max_len - c.min_len + 1;
-    if (c.min_len < 1 || lengths < 1 || max_len > 64 || c.index_bits < 1 || c.index_bits > 40 || c.block_bits > 30
+    // The decoder refills its 64-bit window 32 bits at a time and so keeps at least 33 bits ahead: a code of up to
+    // 32 bits always lies inside it. A longer one could need bits the window does not hold yet.
+    if (c.min_len < 1 || lengths < 1 || max_len > 32 || c.index_bits < 1 || c.index_bits > 40 || c.block_bits > 30
         || end - p < 12 + 2 * lengths)
         return nullptr;
     c.first = p + 10;
     const int symbols = int(le16(p + 10 + 2 * lengths));
     c.pairs = p + 12 + 2 * lengths;
-    const uint8_t* next = c.pairs + 3 * symbols + (symbols & 1);
-    if (next > end) return nullptr;
-    c.index_bytes = 6 * ((positions + (uint64_t(1) << c.index_bits) - 1) >> c.index_bits);
-    c.size_bytes = 2 * blocks;
-    c.block_bytes = real_blocks << c.block_bits;
+    const uint64_t pair_bytes = 3 * uint64_t(symbols) + (symbols & 1);
+    if (uint64_t(end - c.pairs) < pair_bytes) return nullptr;
+    const uint8_t* next = c.pairs + pair_bytes;
+    c.index_n = (positions + (uint64_t(1) << c.index_bits) - 1) >> c.index_bits;
     // Each symbol's span from its halves' (depth first: a symbol's halves can come after it)
     c.span.assign(size_t(symbols), 0);
     std::vector<uint8_t> state(size_t(symbols), 0);   // 0 new, 1 waiting for its halves, 2 done
@@ -313,30 +316,46 @@ const uint8_t* setup(Coder& c, const uint8_t* p, const uint8_t* end, uint64_t po
     return next;
 }
 
-// The value at index idx
+// The value at index idx; -1 when the table's data is broken: a block number outside the sizes or the data, a
+// block whose codes run out before the value, or a code that is no symbol. Every byte read is inside the file.
 int decode(const Coder& c, uint64_t idx, bool wdl) {
     if (c.constant >= 0) return c.constant;
     const uint8_t* entry = c.index + 6 * (idx >> c.index_bits);
     int64_t lit = int64_t(idx & ((uint64_t(1) << c.index_bits) - 1)) - (int64_t(1) << (c.index_bits - 1))
                 + int64_t(le16(entry + 4));
-    uint32_t block = le32(entry);
-    while (lit < 0) lit += int64_t(le16(c.sizes + 2 * --block)) + 1;
-    while (lit > int64_t(le16(c.sizes + 2 * block))) lit -= int64_t(le16(c.sizes + 2 * block++)) + 1;
-    const uint8_t* p = c.blocks + (uint64_t(block) << c.block_bits);
+    uint64_t block = le32(entry);
+    if (block >= c.sizes_n) return -1;
+    while (lit < 0) {
+        if (block == 0) return -1;
+        lit += int64_t(le16(c.sizes + 2 * --block)) + 1;
+    }
+    while (lit > int64_t(le16(c.sizes + 2 * block))) {
+        lit -= int64_t(le16(c.sizes + 2 * block)) + 1;
+        if (++block >= c.sizes_n) return -1;
+    }
+    if (block >= c.data_n) return -1;
+    const uint8_t* p = c.blocks + (block << c.block_bits);
+    // A block's codes lie inside it, and the window reads at most 8 bytes past the bits it has used: a refill
+    // from further on means the block holds fewer values than its size says. (open_wdl and open_dtz keep 8 bytes
+    // of the file after the last block.)
+    const uint8_t* const last_refill = p + (uint64_t(1) << c.block_bits) + 4;
     uint64_t code = be64(p);
     p += 8;
     int used = 0;   // code's empty low bits
     int sym;
     for (;;) {
         int i = 0;
-        while (code < c.base[i]) ++i;
+        while (code < c.base[i]) ++i;   // ends at the last length, whose base is 0
         const int len = c.min_len + i;
-        sym = int(le16(c.first + 2 * i)) + int((code - c.base[i]) >> (64 - len));
+        const uint64_t s = le16(c.first + 2 * i) + ((code - c.base[i]) >> (64 - len));
+        if (s >= c.span.size()) return -1;
+        sym = int(s);
         if (lit <= c.span[sym]) break;
         lit -= int64_t(c.span[sym]) + 1;
         code <<= len;
         used += len;
         if (used >= 32) {
+            if (p > last_refill) return -1;
             used -= 32;
             code |= uint64_t(be32(p)) << used;
             p += 4;
@@ -461,9 +480,15 @@ int64_t layout_material(const Layout& L, int men) {
     return kings == 17 ? int64_t(key) : -1;
 }
 
-// Whether a layout's men are the table's (in either colour order) with the leading group the format's
+// Whether a layout's men are the table's (in either colour order) with the leading group the format's, and like men
+// next to each other: weigh() makes each run of like men a group, and read_table() fills a run with every man of
+// its kind, so a kind in two runs would have its men counted twice.
 bool valid(const Table& t, const Layout& L, uint32_t key) {
     if (layout_material(L, t.men) != int64_t(key) || (key != t.key && key != swap_colours(t.key))) return false;
+    for (int i = 1; i < t.men; ++i)
+        if (L.man[i] != L.man[i - 1])
+            for (int j = 0; j < i - 1; ++j)
+                if (L.man[j] == L.man[i]) return false;
     if (t.pawns) {
         for (int i = 0; i < t.lead + t.other; ++i)
             if ((L.man[i] & 7) != 1 || L.man[i] != L.man[i < t.lead ? 0 : t.lead]) return false;
@@ -496,9 +521,23 @@ const uint8_t* read_layouts(const Table& t, const uint8_t* p, const uint8_t* end
     return p;
 }
 
-const uint8_t* align(const uint8_t* base, const uint8_t* p, int to) {
-    return base + ((uint64_t(p - base) + uint64_t(to) - 1) & ~uint64_t(to - 1));
+// Moves p past a section of n bytes: false, with p unchanged, when fewer than n remain before end. Sizes come from
+// the file, so they are checked before p moves (p <= end throughout).
+bool skip(const uint8_t*& p, const uint8_t* end, uint64_t n) {
+    if (uint64_t(end - p) < n) return false;
+    p += n;
+    return true;
 }
+
+// Moves p up to the next multiple of `to` bytes from the file's start d, as skip does
+bool align(const uint8_t* d, const uint8_t*& p, const uint8_t* end, int to) {
+    const uint64_t at = uint64_t(p - d);
+    return skip(p, end, ((at + uint64_t(to) - 1) & ~uint64_t(to - 1)) - at);
+}
+
+// The decoder reads up to 8 bytes past a block (decode): the file must hold them after the last one. A
+// well-formed file ends with 16 more bytes, a checksum.
+constexpr int READ_AHEAD = 8;
 
 bool open_wdl(Table& t) {
     if (t.wdl_path.empty() || !t.wdl.open(t.wdl_path)) return false;
@@ -513,27 +552,28 @@ bool open_wdl(Table& t) {
     for (int f = 0; f < files; ++f)
         for (int s = 0; s < 2; ++s)
             if (!valid(t, t.wdl_layout[f][s], t.wdl_key)) return false;
-    p = align(d, p, 2);
+    if (!align(d, p, end, 2)) return false;
     for (int f = 0; f < files; ++f)
         for (int s = 0; s < t.wdl_sides; ++s)
             if (!(p = setup(t.wdl_coder[f][s], p, end, t.wdl_layout[f][s].size, true))) return false;
+    // Each section's size comes from the header: it must fit in the file before the next starts
     for (int f = 0; f < files; ++f)
         for (int s = 0; s < t.wdl_sides; ++s) {
             t.wdl_coder[f][s].index = p;
-            p += t.wdl_coder[f][s].index_bytes;
+            if (!skip(p, end, 6 * t.wdl_coder[f][s].index_n)) return false;
         }
     for (int f = 0; f < files; ++f)
         for (int s = 0; s < t.wdl_sides; ++s) {
             t.wdl_coder[f][s].sizes = p;
-            p += t.wdl_coder[f][s].size_bytes;
+            if (!skip(p, end, 2 * t.wdl_coder[f][s].sizes_n)) return false;
         }
     for (int f = 0; f < files; ++f)
         for (int s = 0; s < t.wdl_sides; ++s) {
-            p = align(d, p, 64);
+            if (!align(d, p, end, 64)) return false;
             t.wdl_coder[f][s].blocks = p;
-            p += t.wdl_coder[f][s].block_bytes;
+            if (!skip(p, end, t.wdl_coder[f][s].data_n << t.wdl_coder[f][s].block_bits)) return false;
         }
-    return p <= end;
+    return end - p >= READ_AHEAD;
 }
 
 bool open_dtz(Table& t) {
@@ -547,41 +587,40 @@ bool open_dtz(Table& t) {
     const int files = t.pawns ? 4 : 1;
     for (int f = 0; f < files; ++f)
         if (!valid(t, t.dtz_layout[f], t.dtz_key)) return false;
-    p = align(d, p, 2);
+    if (!align(d, p, end, 2)) return false;
     for (int f = 0; f < files; ++f)
         if (!(p = setup(t.dtz_coder[f], p, end, t.dtz_layout[f].size, false))) return false;
-    // The maps from a stored value to plies, per WDL value: win, loss, cursed win, blessed loss
+    // The maps from a stored value to plies, per WDL value: win, loss, cursed win, blessed loss. Each is its length,
+    // then its entries, of one byte or (flag 16) two.
     t.dtz_maps = p;
     for (int f = 0; f < files; ++f) {
         const int flags = t.dtz_coder[f].flags;
         if (!(flags & 2)) continue;
-        if (flags & 16) p = align(d, p, 2);
+        const int wide = flags & 16 ? 2 : 1;
+        if (wide == 2 && !align(d, p, end, 2)) return false;
         for (int i = 0; i < 4; ++i) {
-            if (end - p < 2) return false;
-            if (flags & 16) {
-                t.dtz_map_at[f][i] = uint32_t((p + 2 - t.dtz_maps) / 2);
-                p += 2 + 2 * le16(p);
-            } else {
-                t.dtz_map_at[f][i] = uint32_t(p + 1 - t.dtz_maps);
-                p += 1 + p[0];
-            }
+            if (end - p < wide) return false;
+            const uint64_t n = wide == 2 ? le16(p) : p[0];
+            t.dtz_map_at[f][i] = uint32_t((p + wide - t.dtz_maps) / wide);
+            if (!skip(p, end, wide * (1 + n))) return false;
         }
     }
-    p = align(d, p, 2);
+    if (!align(d, p, end, 2)) return false;
+    // Each section's size comes from the header: it must fit in the file before the next starts
     for (int f = 0; f < files; ++f) {
         t.dtz_coder[f].index = p;
-        p += t.dtz_coder[f].index_bytes;
+        if (!skip(p, end, 6 * t.dtz_coder[f].index_n)) return false;
     }
     for (int f = 0; f < files; ++f) {
         t.dtz_coder[f].sizes = p;
-        p += t.dtz_coder[f].size_bytes;
+        if (!skip(p, end, 2 * t.dtz_coder[f].sizes_n)) return false;
     }
     for (int f = 0; f < files; ++f) {
-        p = align(d, p, 64);
+        if (!align(d, p, end, 64)) return false;
         t.dtz_coder[f].blocks = p;
-        p += t.dtz_coder[f].block_bytes;
+        if (!skip(p, end, t.dtz_coder[f].data_n << t.dtz_coder[f].block_bits)) return false;
     }
-    return p <= end;
+    return end - p >= READ_AHEAD;
 }
 
 // Opens a table's file on its first probe
@@ -683,13 +722,19 @@ Found read_table(const Position& pos, bool dtz, int wdl, int& out) {
     }
     int v = decode(*c, t->pawns ? index_pawns(*L, t->men, t->lead, t->other, sq)
                                 : index_pieces(*L, t->men, t->lead, sq), !dtz);
+    if (v < 0) return Found::Missing;   // the table's data is broken
     if (!dtz) {
         out = v - 2;
         return Found::Value;
     }
     if (c->flags & 2) {
-        const uint32_t at = t->dtz_map_at[file][wdl == 2 ? 0 : wdl == -2 ? 1 : wdl == 1 ? 2 : 3];
-        v = c->flags & 16 ? int(le16(t->dtz_maps + 2 * (at + uint32_t(v)))) : int(t->dtz_maps[at + uint32_t(v)]);
+        // The stored value indexes the map of the WDL value the captures settled, which need not be the one it was
+        // stored for, so it can index past that map's end; the reference readers then read on, and our probes
+        // match theirs. The bound is the file's end: past it the table is broken.
+        const uint64_t at = t->dtz_map_at[file][wdl == 2 ? 0 : wdl == -2 ? 1 : wdl == 1 ? 2 : 3] + uint64_t(v);
+        const uint64_t wide = c->flags & 16 ? 2 : 1;
+        if (wide * (at + 1) > uint64_t(t->dtz.data + t->dtz.size - t->dtz_maps)) return Found::Missing;
+        v = wide == 2 ? int(le16(t->dtz_maps + 2 * at)) : int(t->dtz_maps[at]);
     }
     if (!(c->flags & (wdl == 2 ? 4 : wdl == -2 ? 8 : 0)) || (wdl & 1)) v *= 2;
     out = v;
