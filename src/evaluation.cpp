@@ -1060,42 +1060,6 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 }
             }
 
-            // Per-file pawn shield: resolve the file dimension the coarse
-            // SHIELD_R1-3 weights collapse -- king-file, adjacent, and
-            // next-adjacent shelter are worth different amounts (SF's shelter
-            // table is per (king_file, pawn_file, rank)). HOLE_* are the
-            // own-pawn-missing flags (OPEN_KFILE/OPEN_ADJ count enemy pawns
-            // as cover).
-            {
-                int kf_cnt[3] = {0, 0, 0}, adj_cnt[3] = {0, 0, 0}, ext_cnt[3] = {0, 0, 0};
-                for (int df = -2; df <= 2; ++df) {
-                    File sf = File(int(kfile) + df);
-                    if (sf < FILE_A || sf > FILE_H) continue;
-                    for (int r = 1; r <= 3; ++r) {
-                        if (!(our_pawns & square_bb(relative_square(c, make_square(sf, Rank(r)))))) continue;
-                        if (df == 0)      ++kf_cnt[r - 1];
-                        else if (df == -1 || df == 1) ++adj_cnt[r - 1];
-                        else              ++ext_cnt[r - 1];
-                    }
-                }
-                int hole_kf = (our_pawns & file_bb(kfile)) ? 0 : 1;
-                int hole_adj = 0;
-                if (kfile > FILE_A && !(our_pawns & file_bb(File(kfile - 1)))) ++hole_adj;
-                if (kfile < FILE_H && !(our_pawns & file_bb(File(kfile + 1)))) ++hole_adj;
-                for (int r = 1; r <= 3; ++r) {
-                    mg_score += sign * kf_cnt[r - 1]  * FE_MG[feat::SHIELD_KF_R1 + r - 1];
-                    eg_score += sign * kf_cnt[r - 1]  * FE_EG[feat::SHIELD_KF_R1 + r - 1];
-                    mg_score += sign * adj_cnt[r - 1] * FE_MG[feat::SHIELD_ADJ_R1 + r - 1];
-                    eg_score += sign * adj_cnt[r - 1] * FE_EG[feat::SHIELD_ADJ_R1 + r - 1];
-                    mg_score += sign * ext_cnt[r - 1] * FE_MG[feat::SHIELD_EXT_R1 + r - 1];
-                    eg_score += sign * ext_cnt[r - 1] * FE_EG[feat::SHIELD_EXT_R1 + r - 1];
-                }
-                mg_score += sign * hole_kf  * FE_MG[feat::HOLE_KF];
-                eg_score += sign * hole_kf  * FE_EG[feat::HOLE_KF];
-                mg_score += sign * hole_adj * FE_MG[feat::HOLE_ADJ];
-                eg_score += sign * hole_adj * FE_EG[feat::HOLE_ADJ];
-            }
-
             Bitboard all_pawns = pos.pieces(PAWN);
             if (!(all_pawns & file_bb(kfile))) mg_score += sign * FE_MG[feat::OPEN_KFILE];
             if (kfile > FILE_A && !(all_pawns & file_bb(File(kfile - 1)))) mg_score += sign * FE_MG[feat::OPEN_ADJ];
@@ -1288,97 +1252,10 @@ Value evaluate(const Position& pos, bool tactical_only) {
     if (bishop_count[WHITE] >= 2) { mg_score += FE_MG[feat::BISHOP_PAIR]; eg_score += FE_EG[feat::BISHOP_PAIR]; }
     if (bishop_count[BLACK] >= 2) { mg_score -= FE_MG[feat::BISHOP_PAIR]; eg_score -= FE_EG[feat::BISHOP_PAIR]; }
 
-    // Imbalance polynomial: pairwise piece-count interactions the linear
-    // material terms cannot express. Rooks devalue with own pawns (they want
-    // open files); NN pair lacks square-color coverage; N+B complements.
-    for (int c_idx = 0; c_idx < 2; ++c_idx) {
-        Color c = Color(c_idx);
-        Sign sign = (c_idx == 0) ? 1 : -1;
-        int rooks = popcount(pos.pieces(c, ROOK));
-        int pawns = popcount(pos.pieces(c, PAWN));
-        int knights = popcount(pos.pieces(c, KNIGHT));
-        mg_score += sign * rooks * pawns * FE_MG[feat::ROOK_PAWN];
-        eg_score += sign * rooks * pawns * FE_EG[feat::ROOK_PAWN];
-        if (knights >= 2) { mg_score += sign * FE_MG[feat::NN_PAIR]; eg_score += sign * FE_EG[feat::NN_PAIR]; }
-        if (knights >= 1 && bishop_count[c_idx] >= 1) { mg_score += sign * FE_MG[feat::NB_PAIR]; eg_score += sign * FE_EG[feat::NB_PAIR]; }
-    }
-
-    // Overloaded defenders (rung 8): a piece that is the SOLE defender of
-    // 2+ own attacked pieces carries a latent tactic -- the punch corpus's
-    // dominant motif (mutual back-rank defenders, pawn-fork victims).
-    // Prices the structural weakness before the tactic exists; the regime
-    // where all engines' depth-limited evals agree and lose (gap analysis).
-    if (!tactical_only) {
-        for (int c_idx = 0; c_idx < 2; ++c_idx) {
-            Color c = Color(c_idx);
-            Color them = Color(c_idx ^ 1);
-            Sign sign = (c_idx == 0) ? 1 : -1;
-            Bitboard attacked_ours = pos.pieces(c) & all_attacks[them];
-            attacked_ours &= ~(pos.pieces(c, PAWN) | pos.pieces(c, KING));
-            int loads[64] = {0};
-            Bitboard scan = attacked_ours;
-            while (scan) {
-                Square t = pop_lsb(scan);
-                Bitboard defs = pos.attackers_to(t) & pos.pieces(c) & ~pos.pieces(c, KING);
-                if (popcount(defs) == 1) ++loads[int(lsb(defs))];
-            }
-            int over2 = 0, over3 = 0;
-            for (int s = 0; s < 64; ++s) {
-                if (loads[s] >= 3) ++over3;
-                else if (loads[s] == 2) ++over2;
-            }
-            if (over2) { mg_score -= sign * over2 * FE_MG[feat::OVERLOAD2]; eg_score -= sign * over2 * FE_EG[feat::OVERLOAD2]; }
-            if (over3) { mg_score -= sign * over3 * FE_MG[feat::OVERLOAD3]; eg_score -= sign * over3 * FE_EG[feat::OVERLOAD3]; }
-        }
-    }
-
-    // Knight bonus with many pawns: knights can jump over pawn chains,
-    // making them relatively stronger in closed positions (many pawns).
-    // Bishop advantage with few pawns is already handled by imbalance term.
-    {
-        int w_pawns = popcount(pos.pieces(WHITE, PAWN));
-        int b_pawns = popcount(pos.pieces(BLACK, PAWN));
-        int total_pawns = w_pawns + b_pawns;
-        // With 16 pawns (impossible): max bonus. With 0 pawns: no bonus.
-        int knight_adj = total_pawns - 8;  // -8 to +8 range (typical: 0 to 8)
-        int w_knights = popcount(pos.pieces(WHITE, KNIGHT));
-        int b_knights = popcount(pos.pieces(BLACK, KNIGHT));
-        if (knight_adj > 0) {
-            mg_score += w_knights * knight_adj * FE_MG[feat::KNIGHT_PAWN];
-            mg_score -= b_knights * knight_adj * FE_MG[feat::KNIGHT_PAWN];
-            eg_score += w_knights * knight_adj * FE_EG[feat::KNIGHT_PAWN];
-            eg_score -= b_knights * knight_adj * FE_EG[feat::KNIGHT_PAWN];
-        }
-    }
-
-    // -------------------------------------------------------
-    // Trade-down bonus (Kaufman): the side ahead in non-pawn material benefits
-    // as pieces come off the board (simplifying toward a winning endgame).
-    // Aids conversion — the documented late-game weakness. EG-only, symmetric.
-    // -------------------------------------------------------
-    {
-        int w_np_mat = popcount(pos.pieces(WHITE, KNIGHT)) * PieceValueEG[KNIGHT]
-                     + popcount(pos.pieces(WHITE, BISHOP)) * PieceValueEG[BISHOP]
-                     + popcount(pos.pieces(WHITE, ROOK))   * PieceValueEG[ROOK]
-                     + popcount(pos.pieces(WHITE, QUEEN))  * PieceValueEG[QUEEN];
-        int b_np_mat = popcount(pos.pieces(BLACK, KNIGHT)) * PieceValueEG[KNIGHT]
-                     + popcount(pos.pieces(BLACK, BISHOP)) * PieceValueEG[BISHOP]
-                     + popcount(pos.pieces(BLACK, ROOK))   * PieceValueEG[ROOK]
-                     + popcount(pos.pieces(BLACK, QUEEN))  * PieceValueEG[QUEEN];
-        int nonpawn_pieces = popcount(pos.pieces(KNIGHT)) + popcount(pos.pieces(BISHOP))
-                           + popcount(pos.pieces(ROOK))   + popcount(pos.pieces(QUEEN));
-        int simplification = 14 - nonpawn_pieces;  // 0 at start position, grows as pieces trade
-        if (simplification > 0) {
-            int diff = w_np_mat - b_np_mat;  // white-relative non-pawn material
-            eg_score += FE_EG[feat::TRADEDOWN] * (diff * simplification / 256);
-        }
-    }
-
     // -------------------------------------------------------
     // King safety: sigmoid danger model (Hill equation)
     // Selective: skip if no enemy minor/major pieces near king zone
     // -------------------------------------------------------
-    int ks_au_arr[2] = {0, 0};  // per-side attack units (context eval input)
     if (!tactical_only) {
     for (int c_idx = 0; c_idx < 2; ++c_idx) {
         Color c = Color(c_idx);
@@ -1478,7 +1355,6 @@ Value evaluate(const Position& pos, bool tactical_only) {
         if (attacker_count >= 2) {
             // Quadratic danger: au^2 / 8 (no hard cap, grows naturally)
             int au_pos = std::max(0, attack_units);
-            ks_au_arr[c_idx] = au_pos;
             int au_danger_mg = (au_pos * au_pos) / 8;
             int danger_eg = au_pos / 2;
 
@@ -1498,18 +1374,6 @@ Value evaluate(const Position& pos, bool tactical_only) {
 
             mg_score -= sign * (FE_MG[feat::KS_AU] * au_danger_mg + flight_mg);
             eg_score -= sign * (FE_EG[feat::KS_AU] * danger_eg + flight_eg);
-
-            // Danger-curve shape correction: cumulative attack-unit buckets
-            // let the fit steepen/flatten the hand-shaped au^2/8 curve in
-            // the tail (measured: our eval ~2x compressed vs Stash on sharp
-            // sac positions — the rare high-AU regime the global fit
-            // underweights). Buckets apply BEFORE the no-queen softening.
-            for (int t = 0; t < 5; ++t) {
-                if (au_pos >= 8 * (t + 1)) {
-                    mg_score -= sign * FE_MG[feat::KS_AUB8 + t];
-                    eg_score -= sign * FE_EG[feat::KS_AUB8 + t];
-                }
-            }
 
             // Razor-class interactions (E2b): products of the threat state and
             // king danger that the linear basis cannot express. Defender is c
@@ -1539,30 +1403,6 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 }
             }
         }
-    }
-    // Context eval (rung 5a, Innovation v22 Pathway D): volatility x margin.
-    // Attack tension is outcome VARIANCE (measured: 45% of losses start from
-    // WON positions entered into punch exchanges). Ahead -> drain tension;
-    // behind -> create it. The margin-sign interaction is unreachable by the
-    // linear basis (why pure accuracy fixes read neutral). MG only.
-    for (int c_idx = 0; c_idx < 2; ++c_idx) {
-        Color c = Color(c_idx);
-        Sign sign = (c_idx == 0) ? 1 : -1;
-        Color them = Color(c_idx ^ 1);
-        int mat_margin = 0;
-        for (int pt = PAWN; pt <= QUEEN; ++pt) {
-            mat_margin += PieceValueMG[pt]
-                * (popcount(pos.pieces(c, PieceType(pt))) - popcount(pos.pieces(them, PieceType(pt))));
-        }
-        int margin_term = std::max(-600, std::min(600, mat_margin));
-        // Per-side danger: AHEAD -> weight OWN king's danger (fear for your
-        // king while winning); BEHIND -> weight the OPPONENT'S (prize your
-        // initiative). Shared tension conflates these and penalizes the
-        // ahead side for its own winning attacks (edge-case audit 5.0).
-        int au_relevant = (margin_term > 0) ? ks_au_arr[c_idx] : ks_au_arr[c_idx ^ 1];
-        if (margin_term == 0 || au_relevant == 0) continue;
-        int v = std::min(60, au_relevant) * margin_term / 900;  // |v| <= 40
-        mg_score -= sign * FE_MG[feat::VOL_CTX] * v;
     }
     } // end !tactical_only king safety
 

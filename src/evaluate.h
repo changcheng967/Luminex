@@ -48,6 +48,10 @@ void sync_eval_params();
 // for every feature (engine defaults until a distillation fit is applied).
 // Keeping one numbering across engine + tracer + solver means the --verify
 // invariants revalidate the engine against whatever fit is applied.
+//
+// KNIGHT_PAWN, TRADEDOWN and ROOK_PAWN through OVERLOAD3 (602-603, 607-628) have
+// weight 0 in both phases of this fit, so evaluation.cpp does not compute them: a fit
+// that gives one of them a weight needs its term written back into evaluate().
 
 namespace luminex {
 namespace feat {
