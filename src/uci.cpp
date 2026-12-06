@@ -36,8 +36,8 @@
 
 namespace luminex {
 
-// Global volatile stop flag - defined in search.cpp
-extern volatile bool g_stop_requested;
+// The GUI's stop request - defined in search.cpp
+extern std::atomic<bool> g_stop_requested;
 
 // Per-root-move perft counts; defined at the end of this file (used by "go perft")
 uint64_t perft_divide(Position& pos, Depth depth);
@@ -165,8 +165,8 @@ static void search_worker(Position pos_copy, SearchBudget request) {
     // Seed it here (the main thread's Position::set refreshed only the main thread's).
     if (nnue::loaded()) nnue::refresh(pos_copy);
 
-    // Probe opening book first
-    std::string book_move_str = g_book.probe(pos_copy);
+    // Probe opening book first; not when the GUI restricted the moves (searchmoves) or asked for a mate
+    std::string book_move_str = request.search_moves.empty() && !request.mate ? g_book.probe(pos_copy) : std::string();
     Move best_move = MOVE_NONE;
 
     if (!book_move_str.empty()) {
@@ -487,6 +487,28 @@ static int go_int(std::istringstream& ss) {
     return int(std::clamp<long long>(go_number(ss), INT_MIN, INT_MAX));
 }
 
+// A token after "searchmoves": nullopt when it is not written as a move
+// (four or five characters: from, to, a promotion piece), which ends the
+// list; MOVE_NONE when it is written as one but no legal move here matches;
+// else the move
+static std::optional<Move> go_move(Position& pos, const std::string& token) {
+    if (token.size() != 4 && token.size() != 5) return std::nullopt;
+    for (int i : {0, 2})
+        if (token[i] < 'a' || token[i] > 'h' || token[i + 1] < '1' || token[i + 1] > '8') return std::nullopt;
+    PieceType promo_pt = PT_NONE;
+    if (token.size() == 5) {
+        switch (std::tolower(static_cast<unsigned char>(token[4]))) {
+            case 'q': promo_pt = QUEEN; break;
+            case 'r': promo_pt = ROOK; break;
+            case 'b': promo_pt = BISHOP; break;
+            case 'n': promo_pt = KNIGHT; break;
+            default: return std::nullopt;
+        }
+    }
+    return find_legal_move(pos, Square((token[1] - '1') * 8 + (token[0] - 'a')),
+                           Square((token[3] - '1') * 8 + (token[2] - 'a')), promo_pt);
+}
+
 void handle_go(Position& pos, const std::string& cmd) {
     // A "go" while a search runs (outside the protocol, but tools send it) ends
     // that search first: waiting for it to end by itself would block this reader
@@ -531,7 +553,19 @@ void handle_go(Position& pos, const std::string& cmd) {
     std::string token;
     SearchBudget request;
     int wtime = 0, btime = 0, winc = 0, binc = 0;
+    bool in_searchmoves = false;   // "searchmoves" takes the moves after it, up to the next keyword
     while (ss >> token) {
+        if (in_searchmoves) {
+            if (const std::optional<Move> m = go_move(pos, token)) {
+                if (*m == MOVE_NONE)
+                    safe_output("info string searchmoves: " + token + " is not a legal move here; ignored\n");
+                else if (std::find(request.search_moves.begin(), request.search_moves.end(), *m)
+                         == request.search_moves.end())
+                    request.search_moves.push_back(*m);
+                continue;
+            }
+            in_searchmoves = false;
+        }
         if (token == "depth") request.max_depth = go_int(ss);
         else if (token == "nodes") request.max_nodes = uint64_t(std::max(0LL, go_number(ss)));
         else if (token == "movetime") request.move_time_ms = go_int(ss);
@@ -542,6 +576,8 @@ void handle_go(Position& pos, const std::string& cmd) {
         else if (token == "winc") winc = go_int(ss);
         else if (token == "binc") binc = go_int(ss);
         else if (token == "movestogo") request.moves_to_go = go_int(ss);
+        else if (token == "mate") request.mate = std::max(0, go_int(ss));
+        else if (token == "searchmoves") in_searchmoves = true;
     }
     const bool white = pos.side_to_move() == WHITE;
     request.clock_ms = white ? wtime : btime;
@@ -560,7 +596,7 @@ void handle_go(Position& pos, const std::string& cmd) {
     }
 
     // A go with no limit and neither side's clock searches until "stop"
-    if (!request.max_depth && !request.max_nodes && !request.move_time_ms && !request.infinite &&
+    if (!request.max_depth && !request.max_nodes && !request.move_time_ms && !request.mate && !request.infinite &&
         wtime == 0 && btime == 0)
         request.infinite = true;
 

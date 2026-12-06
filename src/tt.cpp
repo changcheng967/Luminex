@@ -107,19 +107,19 @@ const TTEntry* TranspositionTable::peek(uint64_t key) const {
     return nullptr;
 }
 
+// The permille of the entries in the first 1,000 clusters that this search
+// ("go") has written or refreshed: an empty slot (depth_ 0) has generation 0
+// too, so it is tested apart, or it would count as full in every 64th search
 size_t TranspositionTable::hashfull() const {
-    if (entries == 0) return 0;
+    if (table.empty()) return 0;
 
-    int cnt = 0;
-    for (size_t i = 0; i < std::min<size_t>(1000, table.size()); ++i) {
-        for (int j = 0; j < 3; ++j) {
-            if ((table[i].entry[j].gen_bound & 0xFC) == generation8) {
-                ++cnt;
-            }
-        }
-    }
+    const size_t clusters = std::min<size_t>(1000, table.size());
+    size_t cnt = 0;
+    for (size_t i = 0; i < clusters; ++i)
+        for (const TTEntry& e : table[i].entry)
+            cnt += e.depth_ != 0 && (e.gen_bound & 0xFC) == generation8;
 
-    return cnt * 1000 / (std::min(size_t(1000), table.size()) * 3);
+    return cnt * 1000 / (clusters * 3);
 }
 
 void TranspositionTable::prefetch(uint64_t key) const {
