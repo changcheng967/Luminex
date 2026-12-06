@@ -9,6 +9,7 @@
 #include <cstdio>    // std::fread
 #include <cstddef>   // std::size_t
 #include <cstdlib>
+#include <random>    // std::mt19937_64
 
 namespace luminex {
 
@@ -311,15 +312,21 @@ std::string Book::probe(const Position& pos) {
     uint64_t key = compute_polyglot_key(pos);
     int pos_idx = find_pos(key);
 
+    // Each entry is chosen with probability weight / (sum of the position's
+    // weights): the k-th entry replaces the pick with probability weight_k over
+    // the sum so far. A seeded 64-bit generator, so the choice varies between
+    // runs and holds for any sum (rand() repeats every run and tops out at
+    // 32767 on Windows).
+    static std::mt19937_64 rng{std::random_device{}()};
     uint16_t best_move = 0;
-    int best_score = 0;
+    uint64_t weight_sum = 0;
 
     for (int i = pos_idx; i < size_; i++) {
         Entry e = read_entry(i);
         if (e.key != key) break;
         if (e.weight == 0) continue;
-        best_score += e.weight;
-        if ((rand() % best_score) < e.weight) best_move = e.move;
+        weight_sum += e.weight;
+        if (std::uniform_int_distribution<uint64_t>(0, weight_sum - 1)(rng) < e.weight) best_move = e.move;
     }
 
     if (best_move == 0) return "";

@@ -140,6 +140,25 @@ static void launch_search_thread(const Position& pos, const SearchBudget& reques
     search_thread = SearchThread([copy, request] { search_worker(*copy, request); });
 }
 
+// The legal move a coordinate move names (from, to, the promotion piece or
+// PT_NONE), or MOVE_NONE. Castling may also be written as the king taking its
+// own rook (e1h1, e8a8), as Polyglot books always write it: the rook's corner
+// is one file past g, two before c. The position command and the opening book
+// both read moves through this.
+static Move find_legal_move(Position& pos, Square from, Square to, PieceType promo_pt) {
+    ScoredMove legal_moves[MAX_MOVES];
+    ScoredMove* legal_end = generate<MOVES_LEGAL>(pos, legal_moves);
+    for (ScoredMove* it = legal_moves; it != legal_end; ++it) {
+        const bool rook_square_castle = it->move.is_castling()
+            && to == Square(it->move.to() + (file_of(it->move.to()) == 6 ? 1 : -2));
+        if (it->move.from() != from || (it->move.to() != to && !rook_square_castle)) continue;
+        if (promo_pt != PT_NONE ? it->move.is_promotion() && it->move.promotion_type() == promo_pt
+                                : !it->move.is_promotion())
+            return it->move;
+    }
+    return MOVE_NONE;
+}
+
 // Worker function that runs search in a separate thread
 static void search_worker(Position pos_copy, SearchBudget request) {
     // The search runs in its own thread → its thread-local NNUE accumulator is empty.
@@ -163,21 +182,7 @@ static void search_worker(Position pos_copy, SearchBudget request) {
                 case 'n': promo_pt = KNIGHT; break;
             }
         }
-        ScoredMove legal_moves[MAX_MOVES];
-        ScoredMove* legal_end = generate<MOVES_LEGAL>(pos_copy, legal_moves);
-        for (ScoredMove* it = legal_moves; it != legal_end; ++it) {
-            if (it->move.from() == from && it->move.to() == to) {
-                if (promo_pt != PT_NONE) {
-                    if (it->move.is_promotion() && it->move.promotion_type() == promo_pt) {
-                        best_move = it->move;
-                        break;
-                    }
-                } else if (!it->move.is_promotion()) {
-                    best_move = it->move;
-                    break;
-                }
-            }
-        }
+        best_move = find_legal_move(pos_copy, from, to, promo_pt);
     }
 
     const bool from_book = best_move != MOVE_NONE;
@@ -454,26 +459,7 @@ void handle_position(Position& pos, const std::string& cmd) {
                 }
             }
 
-            ScoredMove legal_moves[MAX_MOVES];
-            ScoredMove* legal_end = generate<MOVES_LEGAL>(pos, legal_moves);
-            Move matched = MOVE_NONE;
-            for (ScoredMove* lit = legal_moves; lit != legal_end; ++lit) {
-                // Castling may also be written as the king taking its own rook
-                // (e1h1, e8a8): the rook's corner is one file past g, two before c
-                const bool rook_square_castle = lit->move.is_castling()
-                    && to == Square(lit->move.to() + (file_of(lit->move.to()) == 6 ? 1 : -2));
-                if (lit->move.from() == from && (lit->move.to() == to || rook_square_castle)) {
-                    if (promo_pt != PT_NONE) {
-                        if (lit->move.is_promotion() && lit->move.promotion_type() == promo_pt) {
-                            matched = lit->move;
-                            break;
-                        }
-                    } else if (!lit->move.is_promotion()) {
-                        matched = lit->move;
-                        break;
-                    }
-                }
-            }
+            const Move matched = find_legal_move(pos, from, to, promo_pt);
 
             // Stop at the first unplayable move and keep the position reached;
             // resetting to the start position would search a different game.
@@ -656,7 +642,19 @@ void handle_setoption(const std::string& cmd) {
             g_book.close();
         }
     } else if (name == "UseNNUE") {
-        g_use_nnue = (value == "true");
+        const bool on = (value == "true");
+        if (on != g_use_nnue) {
+            // The hash table keeps every node's raw eval, and the search reads
+            // it back as that node's static eval and its children's: evals of
+            // the other evaluator would steer the search after the switch.
+            // Clear what was learned under it, as a network load does.
+            end_search();
+            TT.clear();
+            TT.new_search();
+            clear_correction_history();
+            clear_search_history();
+        }
+        g_use_nnue = on;
         nnue::set_enabled(g_use_nnue);
     } else if (name == "NNUEFile") {
         // Every value loads now, the empty one too: it selects the default
