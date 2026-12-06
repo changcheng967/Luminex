@@ -821,11 +821,12 @@ void uci_loop() {
             auto t0 = std::chrono::steady_clock::now();
             uint32_t sink = 0;   // every call's value goes in, so none is dropped; XOR cannot overflow
             for (long long i = 0; i < n; ++i) sink ^= uint32_t(evaluate(pos, false));
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - t0).count();
+            // Timed at the clock's resolution, not in whole milliseconds: a
+            // short run takes less than one
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             char buf[128];
-            std::snprintf(buf, sizeof buf, "evalbench %lld in %lldms = %.0f evals/s (sink %u)\n",
-                          n, static_cast<long long>(ms), ms ? double(n) * 1000.0 / double(ms) : 0.0, unsigned(sink & 1));
+            std::snprintf(buf, sizeof buf, "evalbench %lld in %.3f ms = %.0f evals/s (sink %u)\n",
+                          n, s * 1000.0, s > 0 ? double(n) / s : 0.0, unsigned(sink & 1));
             safe_output(buf);
         }
     }

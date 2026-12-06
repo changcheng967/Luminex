@@ -2652,18 +2652,13 @@ static void begin_worker_search(SearchWorker* w) {
                 w->capture_history[p][s][c] /= 2;
 }
 
-// "go mate N": a mate in N moves ends 2N - 1 plies from the root, where a
-// search without reductions would prove it. Ours reduces late moves and
-// prunes, so the iterations run to 2N plies plus this many before the search
-// replies without one.
-static constexpr int MATE_DEPTH_MARGIN = 4;
-
-// The last iteration the search may start: "go depth", and for "go mate N"
-// 2N + MATE_DEPTH_MARGIN plies when that comes first; MAX_PLY with neither
+// The last iteration the search may start: "go depth", else MAX_PLY. "go
+// mate N" sets no depth: a selective search's nominal depth does not bound
+// the mates it can prove (depth 8 missed a mate in 2 on kbK5/pp6/1P6/8/8/8/8/R7
+// w), so it searches until an iteration proves a mate in N (mate_proven) or
+// the GUI stops it, as "go infinite" does.
 static int depth_limit() {
-    const int limit = budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
-    if (budget.mate <= 0) return limit;
-    return std::min(limit, 2 * std::min(budget.mate, MAX_PLY) + MATE_DEPTH_MARGIN);
+    return budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
 }
 
 // "go mate N": v proves a mate in N moves or fewer for the side to move (the

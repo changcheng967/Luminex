@@ -214,18 +214,20 @@ bool Position::set(const std::string& fen, std::string* why) {
             ep = SQUARE_NONE;
     }
 
-    // The clocks are counts: the halfmove clock (plies since the last capture
-    // or pawn move) never passes 150, where the 75-move rule ends the game,
-    // and no game under that rule reaches move 10,000
+    // The clocks are counts. The halfmove clock (plies since the last capture
+    // or pawn move) may hold any count, as the moves of a position command
+    // add to it: from 100 on, every value means the 50-move rule applies. The
+    // move number starts at 1 (a 0, which some tools write, reads as 1), and
+    // no game under the 75-move rule reaches move 10,000.
     int clocks[2] = {0, 1};
     for (int i = 0; i < 2 && 4 + i < fields; ++i) {
         const std::string& text = field[4 + i];
         int v = 0;
         const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), v);
-        if (error != std::errc() || end != text.data() + text.size() || v < 0 || v > (i == 0 ? 150 : 10000))
-            return refuse(i == 0 ? "the halfmove clock is not a number from 0 to 150"
+        if (error != std::errc() || end != text.data() + text.size() || v < 0 || (i == 1 && v > 10000))
+            return refuse(i == 0 ? "the halfmove clock is not a count"
                                  : "the move number is not a number from 0 to 10000");
-        clocks[i] = v;
+        clocks[i] = i == 1 ? std::max(v, 1) : v;
     }
 
     // The FEN is good: the position becomes it
