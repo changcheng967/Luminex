@@ -1300,7 +1300,9 @@ Value evaluate(const Position& pos, bool tactical_only) {
         Bitboard our_pawn_attacks = pawn_attacks_bb(c, pos.pieces(c, PAWN));
         Bitboard safe = ~our_pawn_attacks;
 
-        // Precompute king check rays (invariant across piece loops)
+        // The squares each kind of piece checks the king from, invariant across the piece loops: a knight's
+        // are a knight's move from the king, a slider's lie on the king's lines of its kind (blockers ignored)
+        Bitboard king_knight_sqs = knight_attacks_bb(our_ksq);
         Bitboard king_diag_rays = bb_diag_attacks(our_ksq, Bitboard(0));
         Bitboard king_orth_rays = rook_attacks_bb(our_ksq, Bitboard(0));
 
@@ -1324,7 +1326,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 attack_units += 4;
                 attacker_count++;
             }
-            Bitboard kn_checks = kn_attacks & king_attacks_bb(our_ksq);
+            Bitboard kn_checks = kn_attacks & king_knight_sqs;
             if (kn_checks & safe) attack_units += 10;
         }
 
