@@ -414,12 +414,6 @@ static std::chrono::steady_clock::time_point clock_start;
 // started it. Set at every iteration start, pondering or not, so that a
 // ponderhit can apply the rule. Main search thread only.
 static bool past_soft_limit = false;
-// The stop rule's soft limit on thinking time for the MultiPV iteration in
-// progress (ms from search_start; -1 = none). Its lines are printed only when
-// it finishes, so cutting it at the limit loses nothing the GUI saw, where
-// running on reached the hard limit: two to five times one line's time. The
-// main search thread writes it; check_time() reads it in every thread.
-static std::atomic<int> multipv_soft_limit_ms{-1};
 // A ponderhit was taken in this search: its move is the one played.
 static bool hit_taken = false;
 // The line the last finished iteration printed (its move is the one played),
@@ -624,12 +618,6 @@ bool check_time() {
         int elapsed = ms_since(clock_start);
         // Hard limit on the own clock: stop immediately when max_time is exceeded
         if (elapsed >= max_time && depth1_done.load(std::memory_order_relaxed)) {
-            stop = true;
-            return true;
-        }
-        // A MultiPV iteration stops at the soft limit too (see multipv_soft_limit_ms)
-        const int mpv_limit = multipv_soft_limit_ms.load(std::memory_order_relaxed);
-        if (mpv_limit >= 0 && depth1_done.load(std::memory_order_relaxed) && ms_since(search_start) > mpv_limit) {
             stop = true;
             return true;
         }
@@ -2752,7 +2740,6 @@ Move search(Position& pos, const SearchBudget& request) {
     // A forced reply gains nothing from thought (1.3-1.4% of SPRT decisions)
     const bool single_reply = (tb_root_count >= 0 ? tb_root_count : int(initial_end - initial_moves)) == 1;
     past_soft_limit = false;
-    multipv_soft_limit_ms.store(-1, std::memory_order_relaxed);
 
     // Initialize LMR reduction table (once)
     if (!reductions_initialized) init_reductions();
@@ -2911,9 +2898,6 @@ Move search(Position& pos, const SearchBudget& request) {
         // prev_* pair at the end of the iteration)
         uint64_t nodes_at_depth_start = nodes.load(std::memory_order_relaxed);
         uint64_t nodes_spent_on_best = 0;
-        // This iteration's soft limit on thinking time (the stop rule below),
-        // -1 when none applies; the MultiPV loop also stops at it mid-iteration
-        int soft_limit_ms = -1;
 
         // Time management: stop before starting a new depth if we've used too much time
         // Always complete depth 1, then be aggressive about stopping
@@ -2967,12 +2951,6 @@ Move search(Position& pos, const SearchBudget& request) {
             if (last_aspiration_attempts >= 3) {
                 stability_reduction = std::min(stability_reduction * 3 / 2, max_time);
             }
-            // MultiPV: the extensions above price one best move's uncertainty
-            // (it keeps changing, its score drops); near-equal lines trading
-            // places and full-window scores swinging between iterations are
-            // not that, so the soft limit is at most the ideal time
-            if (params.multi_pv > 1) stability_reduction = std::min(stability_reduction, ideal_time);
-            soft_limit_ms = stability_reduction;
             past_soft_limit = (params.time_schedule > 0 && single_reply) || elapsed > stability_reduction;
             if (!pondering && elapsed > stability_reduction) {
                 break;
@@ -3014,108 +2992,9 @@ Move search(Position& pos, const SearchBudget& request) {
         ScoredMove* end = tb_filter(moves, generate<MOVES_LEGAL>(pos, moves));
         order_root_moves(pos, moves, end, root_depth, best_move, worker);
 
-        // MultiPV mode: every root move gets a full-window search and the
-        // top-N results are reported per iteration. This bypasses the
-        // aspiration/PVS fast path entirely (analysis use — cost is fine)
-        // and keeps best_move = the top line.
-        if (params.multi_pv > 1) {
-            int n_moves = int(end - moves);
-            Value mv_scores[MAX_MOVES];
-            uint64_t mv_nodes[MAX_MOVES] = {};
-            // The extension cap's iteration depth (root_iteration sets it on
-            // the other path)
-            iter_depth = root_depth;
-            // On a clock this iteration may be cut at the stop rule's soft
-            // limit, inside a move's search too (check_time)
-            multipv_soft_limit_ms.store(soft_limit_ms, std::memory_order_relaxed);
-
-            for (ScoredMove* it = moves; it != end; ++it) {
-                if (g_stop_requested || stop.load(std::memory_order_relaxed)) break;
-                if (check_time()) break;
-                const uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
-                if (!pos.do_move(it->move)) { mv_scores[it - moves] = -VALUE_INFINITE; continue; }
-                Value v = -search_worker(pos, worker->stack + 1,
-                                         -VALUE_INFINITE + 1, VALUE_INFINITE - 1,
-                                         root_depth - 1, false);
-                pos.undo_move(it->move);
-                if (stop.load(std::memory_order_relaxed)) break;
-                mv_scores[it - moves] = v;
-                mv_nodes[it - moves] = nodes.load(std::memory_order_relaxed) - nodes_before_move;
-            }
-
-            if (!stop.load(std::memory_order_relaxed)) {
-                // Stable rank: sort indices by score descending, keeping the
-                // previous iteration's order among equals
-                int idx[MAX_MOVES];
-                for (int i = 0; i < n_moves; ++i) idx[i] = i;
-                std::stable_sort(idx, idx + n_moves, [&](int a, int b) {
-                    return mv_scores[a] > mv_scores[b];
-                });
-
-                // Rewrite the move list in ranked order so the next (and
-                // final) iteration orders by strength
-                ScoredMove ranked[MAX_MOVES];
-                for (int i = 0; i < n_moves; ++i) {
-                    ranked[i] = moves[idx[i]];
-                    ranked[i].value = 2000000 - i;  // carry rank into next sort
-                }
-                std::copy(ranked, ranked + n_moves, moves);
-
-                // The main loop's time-management signals: stability across
-                // iterations, a sharp drop of the top score, and the top
-                // line's share of this iteration's nodes. Near-equal lines
-                // trade places from one iteration to the next, which is not
-                // the event the stop rule prices (the best move refuted): a
-                // line counts as stable while the last top move is still
-                // among the lines printed.
-                const Move top_move = moves[0].move;
-                const Value top_value = mv_scores[idx[0]];
-                const int lines = std::min(params.multi_pv, n_moves);
-                bool top_kept = false;
-                for (int k = 0; k < lines; ++k)
-                    top_kept = top_kept || moves[k].move == best_move;
-                best_move_stability = top_kept ? best_move_stability + 1 : 0;
-                score_dropped_sharply = root_depth > 2 && top_value < best_value - 30;
-                last_aspiration_attempts = 1;
-                prev_best_nodes = mv_nodes[idx[0]];
-                best_move = top_move;
-                best_value = top_value;
-                root_score = best_value;
-                // A finished iteration: the clock may now stop the search inside
-                // the next one (check_time reads depth1_done), and the next one
-                // is not started when it could not finish
-                depth1_done.store(true, std::memory_order_relaxed);
-
-                // The root's entry, as the main loop saves it: the PV walk and
-                // the ponder move read it
-                bool root_found;
-                TTEntry* root_tte = TT.probe(pos.key(), root_found);
-                if (TT.should_store(root_tte, root_found, root_depth))
-                    root_tte->save(pos.key(), best_value, true, BOUND_EXACT, root_depth, best_move,
-                                   VALUE_INFINITE, TT.generation());
-
-                // The lines report every node searched so far
-                nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
-                last_reported_nodes = local_nodes;
-                prev_depth_nodes = nodes.load(std::memory_order_relaxed) - nodes_at_depth_start;
-
-                auto search_end = std::chrono::steady_clock::now();
-                int t_ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(
-                    search_end - search_start).count());
-                last_iteration_ms = t_ms - iteration_start_ms;
-                uint64_t total_nodes = nodes.load(std::memory_order_relaxed);
-                int report = std::min(params.multi_pv, n_moves);
-                for (int k = 0; k < report; ++k) {
-                    uci_info(pos, root_depth, mv_scores[idx[k]], total_nodes, t_ms,
-                             k + 1, moves[k].move);
-                }
-                last_line = {root_depth, mv_scores[idx[0]], moves[0].move, false};
-            }
-            continue;  // next depth iteration
-        }
-
         // Clean aspiration loop with root PVS (root_iteration, which the
-        // helpers run too)
+        // helpers run too). With MultiPV this is the first line; the others
+        // follow below, once this line has finished.
         const RootIteration iter = root_iteration(pos, moves, end, root_depth, alpha, beta, aspiration_delta);
         Value depth_best_value = iter.best_value;
         Move depth_best_move = iter.best_move;
@@ -3183,6 +3062,32 @@ Move search(Position& pos, const SearchBudget& request) {
         prev_depth_nodes = nodes.load(std::memory_order_relaxed) - nodes_at_depth_start;
         prev_best_nodes = nodes_spent_on_best;
 
+        // MultiPV: lines 2..N are the same root search over the moves no
+        // earlier line took, each with a full window, so each is the best of
+        // the rest. The stop rule reads the first line alone, as with one line;
+        // a stop inside these lines keeps the lines already found.
+        Move line_move[MAX_MOVES];
+        Value line_value[MAX_MOVES];
+        int lines = 0;
+        if (params.multi_pv > 1 && depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
+            for (ScoredMove* it = moves; it != end; ++it)
+                if (it->move == depth_best_move) { std::swap(*moves, *it); break; }
+            line_move[0] = depth_best_move;
+            line_value[0] = depth_best_value;
+            lines = 1;
+            const int want = std::min(params.multi_pv, int(end - moves));
+            while (lines < want) {
+                const RootIteration line = root_iteration(pos, moves + lines, end, root_depth,
+                                                          -VALUE_INFINITE, VALUE_INFINITE, aspiration_delta);
+                if (stop.load(std::memory_order_relaxed) || line.best_move == MOVE_NONE) break;
+                for (ScoredMove* it = moves + lines; it != end; ++it)
+                    if (it->move == line.best_move) { std::swap(moves[lines], *it); break; }
+                line_move[lines] = line.best_move;
+                line_value[lines] = line.best_value;
+                ++lines;
+            }
+        }
+
         // Flush local node count to atomic for accurate reporting
         nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
         last_reported_nodes = local_nodes;
@@ -3195,8 +3100,14 @@ Move search(Position& pos, const SearchBudget& request) {
         // Send UCI info (global counter — helpers' nodes must be included).
         // The PV starts with this iteration's move rather than the root's
         // hash entry, which may hold an older search's deeper result.
-        uci_info(pos, root_depth, depth_best_value, nodes.load(std::memory_order_relaxed), time_ms,
-                 1, depth_best_move);
+        if (lines > 1) {
+            const uint64_t total_nodes = nodes.load(std::memory_order_relaxed);
+            for (int k = 0; k < lines; ++k)
+                uci_info(pos, root_depth, line_value[k], total_nodes, time_ms, k + 1, line_move[k]);
+        } else {
+            uci_info(pos, root_depth, depth_best_value, nodes.load(std::memory_order_relaxed), time_ms,
+                     1, depth_best_move);
+        }
         last_line = {root_depth, depth_best_value, depth_best_move, false};
     }
 
