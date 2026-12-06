@@ -23,10 +23,10 @@ static_assert(feat::NPHASE == 632);
 // rook x-rays to the queen, distant pieces, hanging pawns and more.
 // The values were fitted for Luminex by its own solver.
 //
-//   1. Piece values: classical MG/EG ratios
+//   1. Piece values: one per piece type and phase
 //   2. PST tables: square value by piece type and phase
-//   3. Mobility: linear per-square value
-//   4. Threats: proportional to attacker/target value gap
+//   3. Mobility: a table value for each number of squares a piece reaches
+//   4. Threats: a value for each attacker and target type
 //   5. King safety: quadratic danger curve from attack units
 //   6. Pawn structure: doubled/isolated/backward/connected/phalanx
 //   7. Passed pawns: rank-scaled endgame growth
@@ -1171,7 +1171,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 eg_score += sign * FE_EG[feat::HANG_PIECE] * hang_cnt_arr[c_idx];
             }
             // Pinned enemy pieces: pieces between their king and our sliders
-            // Principle: a pinned piece can't move without exposing its king (Nimzowitsch)
+            // Principle: a pinned piece can't move without exposing its king
             {
                 Square their_ksq = ksq_arr[c_idx ^ 1];
                 Bitboard our_sliders = (pos.pieces(c, ROOK, QUEEN) | pos.pieces(c, BISHOP, QUEEN));
@@ -1261,8 +1261,9 @@ Value evaluate(const Position& pos, bool tactical_only) {
     if (bishop_count[BLACK] >= 2) { mg_score -= FE_MG[feat::BISHOP_PAIR]; eg_score -= FE_EG[feat::BISHOP_PAIR]; }
 
     // -------------------------------------------------------
-    // King safety: sigmoid danger model (Hill equation)
-    // Selective: skip if no enemy minor/major pieces near king zone
+    // King safety: attack units from the enemy pawns and pieces that hit the
+    // king zone, with a middlegame danger quadratic in them. Skipped unless an
+    // enemy knight, bishop, rook or queen stands in the zone.
     // -------------------------------------------------------
     if (!tactical_only) {
     for (int c_idx = 0; c_idx < 2; ++c_idx) {
@@ -1451,11 +1452,9 @@ int scale_factor(const Position& pos, [[maybe_unused]] Value eg) {
     int wb = popcount(pos.pieces(WHITE, BISHOP));
     int bb = popcount(pos.pieces(BLACK, BISHOP));
     if (wb == 1 && bb == 1) {
-        Square wb_sq = lsb(pos.pieces(WHITE, BISHOP));
-        Square bb_sq = lsb(pos.pieces(BLACK, BISHOP));
-        bool wb_light = ((int(wb_sq) + (wb_sq / 8)) % 2) == 0;
-        bool bb_light = ((int(bb_sq) + (bb_sq / 8)) % 2) == 0;
-        if (wb_light != bb_light) {
+        bool wb_dark = DARK_SQUARES & pos.pieces(WHITE, BISHOP);
+        bool bb_dark = DARK_SQUARES & pos.pieces(BLACK, BISHOP);
+        if (wb_dark != bb_dark) {
             int piece_count = popcount(pos.pieces()) - 4;
             if (piece_count > 0) {
                 return std::min(18 + piece_count * 2, 32);

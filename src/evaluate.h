@@ -43,7 +43,8 @@ void sync_eval_params();
 // The HCE feature-index space shared by evaluation.cpp and the fitted coefficients below
 // (gen_fitted.py generated them).
 //
-// The index space IS the solver space: MG block 0..606, EG block 607..1213.
+// The index space IS the solver space: MG block 0..631, EG block 632..1263, then
+// the two tempo features.
 // The fitted coefficients (next) define FE_MG / FE_EG holding the CURRENT coefficient
 // for every feature (engine defaults until a distillation fit is applied).
 // Keeping one numbering across engine + tracer + solver means the --verify
