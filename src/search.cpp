@@ -2967,6 +2967,11 @@ Move search(Position& pos, const SearchBudget& request) {
             if (last_aspiration_attempts >= 3) {
                 stability_reduction = std::min(stability_reduction * 3 / 2, max_time);
             }
+            // MultiPV: the extensions above price one best move's uncertainty
+            // (it keeps changing, its score drops); near-equal lines trading
+            // places and full-window scores swinging between iterations are
+            // not that, so the soft limit is at most the ideal time
+            if (params.multi_pv > 1) stability_reduction = std::min(stability_reduction, ideal_time);
             soft_limit_ms = stability_reduction;
             past_soft_limit = (params.time_schedule > 0 && single_reply) || elapsed > stability_reduction;
             if (!pondering && elapsed > stability_reduction) {
