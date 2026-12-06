@@ -3478,54 +3478,38 @@ void uci_info(const Position& pos, int depth, int seldepth, Value score, uint64_
                                    depth, seldepth, mpv_tag, score_text, bound, wdl, node_count, nps,
                                    TT.hashfull(), tbhits, time_ms);
 
-    // Extract PV from TT (uses std::formatter<luminex::Move> for each move).
-    // MultiPV lines are seeded with their own root move; the TT walk then
-    // continues from the resulting position.
-    // The printed line stops at the first position where the game is over by
-    // the 50-move rule, repetition or insufficient material: moves past it are
-    // what fastchess reports as "PV continues after fifty-move rule". The walk
-    // itself runs on unchanged, because its TT probes refresh entry ages and
-    // stopping it early would change later searches.
+    // The PV (uses std::formatter<luminex::Move> for each move): the seed move,
+    // the iteration's or a MultiPV line's own, then the hash moves from the
+    // position it leads to, up to 64 moves. The table is read with peek():
+    // printing a line changes nothing a later search finds there. The line
+    // ends at a position whose entry holds no legal move (none stored, or a
+    // colliding entry's), at a position it has passed before, and after the
+    // first move into a position where the game is over by the 50-move rule,
+    // repetition or insufficient material: moves past it are what fastchess
+    // reports as "PV continues after fifty-move rule". pv_pos is a copy, left
+    // as the line leaves it.
     Position pv_pos = pos;
-    Move pv_moves[64];
-    int pv_count = 0;
     uint64_t pv_keys[64];
-    bool pv_game_over = false;
+    int pv_count = 0;
+    bool more = true;   // the line may go on from pv_pos
 
     if (seed_move != MOVE_NONE) {
-        pv_keys[0] = pv_pos.key();
-        pv_moves[0] = seed_move;
-        pv_count = 1;
+        pv_keys[pv_count++] = pv_pos.key();
         std::format_to(std::back_inserter(line), " {}", seed_move);
-        pv_pos.do_move(seed_move);
-        pv_game_over = pv_pos.is_draw();
+        // A move do_move refuses (a full state stack) leaves pv_pos where it
+        // was, which the hash moves would not continue
+        more = pv_pos.do_move(seed_move) && !pv_pos.is_draw();
     }
 
-    for (int i = 0; i < 64 - pv_count; ++i) {
-        bool found;
-        TTEntry* pv_tte = TT.probe(pv_pos.key(), found);
-        if (!found || pv_tte->move() == MOVE_NONE) break;
-
-        Move m = pv_tte->move();
-        // Validate move is legal
-        if (!pv_pos.legal(m)) break;
-
-        // Cycle detection
-        for (int j = 0; j < pv_count; ++j) {
-            if (pv_keys[j] == pv_pos.key()) { pv_count = -1; break; }
-        }
-        if (pv_count < 0) break;
-
-        pv_keys[pv_count] = pv_pos.key();
-        pv_moves[pv_count++] = m;
-        if (!pv_game_over) std::format_to(std::back_inserter(line), " {}", m);
-        if (!pv_pos.do_move(m)) break;
-        if (!pv_game_over) pv_game_over = pv_pos.is_draw();
-    }
-
-    // Undo PV moves to restore position
-    for (int i = pv_count - 1; i >= 0; --i) {
-        pv_pos.undo_move(pv_moves[i]);
+    while (more && pv_count < 64) {
+        const TTEntry* entry = TT.peek(pv_pos.key());
+        const Move m = entry ? entry->move() : MOVE_NONE;
+        if (m == MOVE_NONE || !pv_pos.legal(m)
+            || std::find(pv_keys, pv_keys + pv_count, pv_pos.key()) != pv_keys + pv_count)
+            break;
+        pv_keys[pv_count++] = pv_pos.key();
+        std::format_to(std::back_inserter(line), " {}", m);
+        more = pv_pos.do_move(m) && !pv_pos.is_draw();
     }
 
     line += "\n";
