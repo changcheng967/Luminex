@@ -760,9 +760,12 @@ Value evaluate(const Position& pos, bool tactical_only) {
             int their_kdist = distance(their_ksq, promo_sq);
             eg_passer += (their_kdist - our_kdist) * FE_EG[feat::PP_KING_PROX];
 
-            // Free passed pawn: enemy king can't catch it
-            if (their_kdist > our_kdist + (c == pos.side_to_move() ? 0 : 1)) {
-                int unreachable = their_kdist - our_kdist;
+            // Free passed pawn: the enemy king cannot catch it (the rule of the square). The pawn needs one
+            // move a rank to promote, one fewer from its second rank (the double step); the king catches it if
+            // it reaches the promotion square in as many moves, or in one more when it moves first.
+            int pawn_moves = int(RANK_8) - int(r) - (r == RANK_2 ? 1 : 0);
+            if (their_kdist > pawn_moves + (c == pos.side_to_move() ? 0 : 1)) {
+                int unreachable = their_kdist - pawn_moves;
                 eg_passer += unreachable * (unreachable > 4 ? FE_EG[feat::PP_UNREACH_B]
                                                            : FE_EG[feat::PP_UNREACH_S]);
             }
