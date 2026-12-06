@@ -31,14 +31,25 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     search_id_ = TT.search_id();
 }
 
-void TranspositionTable::resize(size_t mb) {
+size_t TranspositionTable::resize(size_t mb) {
     // Exactly the Hash given, 16,384 clusters of 64 bytes a MB: cluster_of()
-    // indexes any number of them, not only powers of two.
+    // indexes any number of them, not only powers of two. The new table is
+    // taken while the old one is held, so a size the system will not give
+    // keeps the old table. When the two do not fit at once, the old one is
+    // freed and the new size tried alone, then the old size again; failing
+    // all of these the table stays empty (probe and save handle that).
     const size_t clusters = mb * 1024 * 1024 / sizeof(TTCluster);
-    pow2_ = std::has_single_bit(clusters);
-    rot_ = clusters > 1 ? 64 - int(std::bit_width(clusters - 1)) : 0;
-    entries = clusters * 3;
-    table.reset(clusters);   // frees the old table first; zeroed
+    const size_t old_clusters = table.size();
+    if (!table.try_reset(clusters)) {
+        table.reset(0);
+        if (!table.try_reset(clusters))
+            table.try_reset(old_clusters);
+    }
+    const size_t n = table.size();
+    pow2_ = std::has_single_bit(n);
+    rot_ = n > 1 ? 64 - int(std::bit_width(n - 1)) : 0;
+    entries = n * 3;
+    return n * sizeof(TTCluster) >> 20;
 }
 
 void TranspositionTable::clear() {

@@ -35,11 +35,9 @@ uint64_t perft(Position& pos, Depth depth) {
 
     uint64_t count = 0;
     for (ScoredMove* it = moves; it != end; ++it) {
-        if (!pos.do_move(it->move)) {
-            // Should never happen with legal move generation
-            // Do NOT call undo_move - do_move guarantees atomic failure
-            continue;
-        }
+        // A legal move fails only on a full state stack; a do_move that fails
+        // changes nothing, so there is no move to undo
+        if (!pos.do_move(it->move)) continue;
         count += perft(pos, depth - 1);
         pos.undo_move(it->move);
     }
@@ -54,11 +52,8 @@ uint64_t perft_divide(Position& pos, Depth depth) {
 
     uint64_t total = 0;
     for (ScoredMove* it = moves; it != end; ++it) {
-        if (!pos.do_move(it->move)) {
-            // Should never happen with legal move generation
-            // Do NOT call undo_move - do_move guarantees atomic failure
-            continue;
-        }
+        // As in perft: a failed do_move changes nothing, there is nothing to undo
+        if (!pos.do_move(it->move)) continue;
         uint64_t count = (depth == 1) ? 1 : perft(pos, depth - 1);
         pos.undo_move(it->move);
 
@@ -166,13 +161,17 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && std::string(argv[1]) == "eval") {
         Position pos;
         if (argc > 2) {
-            // Use provided FEN
+            // Use provided FEN, refused as the position command refuses it
             std::string fen;
             for (int i = 2; i < argc; ++i) {
                 if (i > 2) fen += " ";
                 fen += argv[i];
             }
-            pos.set(fen);
+            std::string why;
+            if (!pos.set(fen, &why)) {
+                std::cerr << "luminex: invalid FEN (" << why << ")" << std::endl;
+                return 1;
+            }
         } else {
             pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
         }
@@ -289,6 +288,11 @@ int main(int argc, char* argv[]) {
     // Check for divide mode
     if (argc > 1 && std::string(argv[1]) == "divide") {
         int depth = (argc > 2) ? std::atoi(argv[2]) : 3;
+        // perft reaches its leaves at depth 0: below 1 it would recurse until the stack ran out
+        if (depth < 1) {
+            std::cerr << "luminex: divide needs a depth of 1 or more" << std::endl;
+            return 1;
+        }
         Position pos;
         pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
 
