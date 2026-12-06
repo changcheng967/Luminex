@@ -3100,6 +3100,48 @@ Move search(Position& pos, const SearchBudget& request) {
             break;
         }
 
+        // Publish this iteration's node-effort numbers for the next
+        // iteration's time-management check (the first line's)
+        prev_depth_nodes = nodes.load(std::memory_order_relaxed) - nodes_at_depth_start;
+        prev_best_nodes = nodes_spent_on_best;
+
+        // MultiPV: lines 2..N are the same root search over the moves no
+        // earlier line took, each with a full window, so each is the best of
+        // the rest. A stop inside these lines keeps the lines already found.
+        // Every line's score is its own search's, so a later line can score
+        // above an earlier one: the lines are ranked by score, and the first
+        // after ranking is this iteration's result, as the one line is without
+        // MultiPV (the stop rule, the root entry and the move played).
+        Move line_move[MAX_MOVES];
+        Value line_value[MAX_MOVES];
+        int lines = 0;
+        if (params.multi_pv > 1 && depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
+            for (ScoredMove* it = moves; it != end; ++it)
+                if (it->move == depth_best_move) { std::swap(*moves, *it); break; }
+            line_move[0] = depth_best_move;
+            line_value[0] = depth_best_value;
+            lines = 1;
+            const int want = std::min(params.multi_pv, int(end - moves));
+            while (lines < want) {
+                const RootIteration line = root_iteration(pos, moves + lines, end, root_depth,
+                                                          -VALUE_INFINITE, VALUE_INFINITE, aspiration_delta);
+                if (stop.load(std::memory_order_relaxed) || line.best_move == MOVE_NONE) break;
+                for (ScoredMove* it = moves + lines; it != end; ++it)
+                    if (it->move == line.best_move) { std::swap(moves[lines], *it); break; }
+                line_move[lines] = line.best_move;
+                line_value[lines] = line.best_value;
+                ++lines;
+            }
+            // Highest score first; equal scores keep the order found
+            for (int i = 1; i < lines; ++i)
+                for (int j = i; j > 0 && line_value[j] > line_value[j - 1]; --j) {
+                    std::swap(line_value[j], line_value[j - 1]);
+                    std::swap(line_move[j], line_move[j - 1]);
+                }
+            depth_best_move = line_move[0];
+            depth_best_value = line_value[0];
+        }
+
         // Update overall best with this depth's result
         if (depth_best_move != MOVE_NONE) {
             // Track best-move stability for time management
@@ -3127,37 +3169,6 @@ Move search(Position& pos, const SearchBudget& request) {
         }
 
         root_score = depth_best_value;
-
-        // Publish this iteration's node-effort numbers for the next
-        // iteration's time-management check
-        prev_depth_nodes = nodes.load(std::memory_order_relaxed) - nodes_at_depth_start;
-        prev_best_nodes = nodes_spent_on_best;
-
-        // MultiPV: lines 2..N are the same root search over the moves no
-        // earlier line took, each with a full window, so each is the best of
-        // the rest. The stop rule reads the first line alone, as with one line;
-        // a stop inside these lines keeps the lines already found.
-        Move line_move[MAX_MOVES];
-        Value line_value[MAX_MOVES];
-        int lines = 0;
-        if (params.multi_pv > 1 && depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
-            for (ScoredMove* it = moves; it != end; ++it)
-                if (it->move == depth_best_move) { std::swap(*moves, *it); break; }
-            line_move[0] = depth_best_move;
-            line_value[0] = depth_best_value;
-            lines = 1;
-            const int want = std::min(params.multi_pv, int(end - moves));
-            while (lines < want) {
-                const RootIteration line = root_iteration(pos, moves + lines, end, root_depth,
-                                                          -VALUE_INFINITE, VALUE_INFINITE, aspiration_delta);
-                if (stop.load(std::memory_order_relaxed) || line.best_move == MOVE_NONE) break;
-                for (ScoredMove* it = moves + lines; it != end; ++it)
-                    if (it->move == line.best_move) { std::swap(moves[lines], *it); break; }
-                line_move[lines] = line.best_move;
-                line_value[lines] = line.best_value;
-                ++lines;
-            }
-        }
 
         // Flush local node count to atomic for accurate reporting
         nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
