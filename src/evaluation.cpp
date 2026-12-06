@@ -666,7 +666,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
 
     // Per-side counts for the razor-interaction features (E2b): enemy pieces
     // we attack, and enemy pieces hanging (attacked + undefended). Filled in
-    // the threat section below, consumed by the king-safety section.
+    // the threat section and the hanging count below, consumed by the
+    // king-safety section.
     int thr_cnt_arr[2]  = {0, 0};
     int hang_cnt_arr[2] = {0, 0};
 
@@ -1156,22 +1157,6 @@ Value evaluate(const Position& pos, bool tactical_only) {
                     eg_score += sign * QueenThreatEG[pt];
                 }
             }
-            // Hanging pawns: enemy pawns undefended and attacked by us
-            Bitboard hanging_pawns = pos.pieces(them, PAWN) & ~all_attacks[them] & all_attacks[c];
-            if (hanging_pawns) {
-                mg_score += sign * FE_MG[feat::HANG_PAWN] * popcount(hanging_pawns);
-                eg_score += sign * FE_EG[feat::HANG_PAWN] * popcount(hanging_pawns);
-            }
-            // Hanging pieces: enemy minor/major pieces undefended and attacked by us
-            // Principle: a loose piece must move or be captured, creating tempo advantage
-            Bitboard hanging_pieces = (pos.pieces(them, KNIGHT) | pos.pieces(them, BISHOP)
-                                     | pos.pieces(them, ROOK) | pos.pieces(them, QUEEN))
-                                     & ~all_attacks[them] & all_attacks[c];
-            if (hanging_pieces) {
-                hang_cnt_arr[c_idx] = popcount(hanging_pieces);
-                mg_score += sign * FE_MG[feat::HANG_PIECE] * hang_cnt_arr[c_idx];
-                eg_score += sign * FE_EG[feat::HANG_PIECE] * hang_cnt_arr[c_idx];
-            }
             // Pinned enemy pieces: pieces between their king and our sliders
             // Principle: a pinned piece can't move without exposing its king
             {
@@ -1194,6 +1179,28 @@ Value evaluate(const Position& pos, bool tactical_only) {
                     eg_score += sign * pin_count * FE_EG[feat::PINNED];
                 }
             }
+        }
+    }
+
+    // Hanging pawns and pieces: enemy men we attack that no enemy man defends. A loose piece must move or
+    // be captured, which gains a tempo. Counted after the loop above, once both sides' attack maps hold
+    // every piece: inside it, White's pass would see only Black's pawn and king attacks.
+    for (int c_idx = 0; c_idx < 2; ++c_idx) {
+        const Color c = Color(c_idx);
+        const Color them = Color(c_idx ^ 1);
+        const Sign sign = (c == WHITE) ? 1 : -1;
+        const Bitboard loose = all_attacks[c] & ~all_attacks[them];
+        const Bitboard hanging_pawns = pos.pieces(them, PAWN) & loose;
+        if (hanging_pawns) {
+            mg_score += sign * FE_MG[feat::HANG_PAWN] * popcount(hanging_pawns);
+            eg_score += sign * FE_EG[feat::HANG_PAWN] * popcount(hanging_pawns);
+        }
+        const Bitboard hanging_pieces = (pos.pieces(them, KNIGHT) | pos.pieces(them, BISHOP)
+                                       | pos.pieces(them, ROOK) | pos.pieces(them, QUEEN)) & loose;
+        if (hanging_pieces) {
+            hang_cnt_arr[c_idx] = popcount(hanging_pieces);
+            mg_score += sign * FE_MG[feat::HANG_PIECE] * hang_cnt_arr[c_idx];
+            eg_score += sign * FE_EG[feat::HANG_PIECE] * hang_cnt_arr[c_idx];
         }
     }
 
