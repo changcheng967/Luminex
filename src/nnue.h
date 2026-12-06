@@ -7,10 +7,11 @@
 // =====================================================================================================================
 
 // Optional NNUE evaluation for Luminex.
-// Toggleable at runtime via the UCI option "UseNNUE". When disabled (default)
-// or when no net is loaded, the engine falls back to the pure HCE eval, so NNUE
-// is fully optional and non-destructive. Net file format written by
-// Luminex-NNUE's trainer/luminex_nnue_train.py (header LNN1 + float32 weights).
+// Toggleable at runtime via the UCI option "UseNNUE" (on by default). When it is
+// off, or when no net is loaded, the engine falls back to the pure HCE eval, so
+// NNUE is fully optional and non-destructive. Net files: the formats load()
+// reads (LNN1, LNI8, LNB8, LNR8, LNT8: nnue.cpp), written by Luminex-NNUE's
+// trainer.
 #include <string>
 #include <vector>
 
@@ -29,8 +30,9 @@ namespace luminex::nnue {
 #endif
 inline constexpr const char* DEFAULT_NET = LUMINEX_DEFAULT_NET;
 
-// Load a .nnue file. Returns true on success. A missing file or bad header
-// keeps the current net; a file that fails part-way leaves no net loaded.
+// Load a .nnue file. Returns true on success. A file that does not load (missing,
+// malformed, or short at any point) changes nothing: the net in use, if any,
+// stays loaded.
 bool load(const std::string& path);
 
 // Load the network built into the binary, under the same rules as load().
@@ -80,15 +82,17 @@ std::string lane_dump(const Position& pos);
 // Full rebuild of the CURRENT state's accumulator from the board. Call from Position::set.
 void refresh(Position& pos);
 
-// Apply the move's feature deltas to the current (child) state's accumulator.
-// The parent→child copy is done in position.cpp's do_move copy block; this applies the delta.
+// Record the move for the current (child) state's accumulator. Nothing is
+// computed here: evaluate() applies the moves recorded since the nearest
+// computed ply when it needs this one (lazy updates).
 //   m        : the move
 //   moved    : the Piece that moved (read from board[from] before mutation)
 //   captured : captured PieceType (PT_NONE if none) = st->captured_piece
 // Call from do_move AFTER board mutation + st_ advance.
 void update(Position& pos, Move m, Piece moved, PieceType captured);
 
-// Null move: board unchanged, so the child accumulator is just a copy of the parent's.
+// Null move: the board is unchanged, so the child's lanes are the parent's;
+// recorded here, copied when an evaluation needs them.
 // Call from do_null_move AFTER st_ advance.
 void copy_for_null(Position& pos);
 
