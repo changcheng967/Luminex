@@ -881,10 +881,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
 
             // Bishop with many same-color pawns: bad bishop penalty
             {
-                static constexpr Bitboard BB_DARK_SQ = 0x55AA55AA55AA55AAULL;
-                static constexpr Bitboard BB_LIGHT_SQ = 0xAA55AA55AA55AA55ULL;
-                bool is_dark = ((int(sq) + rank_of(sq)) % 2) == 0;
-                Bitboard same_color_bb = is_dark ? BB_DARK_SQ : BB_LIGHT_SQ;
+                Bitboard same_color_bb = (DARK_SQUARES & square_bb(sq)) ? DARK_SQUARES : ~DARK_SQUARES;
                 int same_color_pawns = popcount(our_pawns & same_color_bb);
                 same_color_pawns = std::min(same_color_pawns, 6);
                 mg_score += sign * FE_MG[feat::BSC + same_color_pawns];
