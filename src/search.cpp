@@ -2087,11 +2087,24 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Score quiets: killers + counter-moves + history + escape-aware + danger-aware
         Bitboard enemy_pawn_attacks = pawn_attacks_bb(Color(pos.side_to_move() ^ 1), pos.pieces(Color(pos.side_to_move() ^ 1), PAWN));
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
-        // Eval-change ordering: at depth >= 11, each quiet move's change of
-        // the raw static eval (the child's, from our side, less the node's)
-        // joins its score, 150 a cp, clamped to 300 cp; up to 64 moves a
-        // node. The child's eval stays in the eval cache for its own search.
+        // Eval-change ordering: each quiet move's change of the raw static
+        // eval (the child's, from our side, less the node's) joins its score,
+        // 150 a cp, clamped to 300 cp; up to 64 moves a node. At depth >= 11
+        // every child takes part: with the network its raw eval is read from
+        // its hash entry when it has one (every node keeps its raw eval there:
+        // the same value), and otherwise the move is made and evaluated (the
+        // eval stays in the eval cache for the child's own search). At depths
+        // 7 to 10, with the network, only children with a hash entry take
+        // part: a fresh eval for every move costs more there than the order
+        // gains. Not for a move that gives check (qsearch keeps 0 for a node
+        // in check) or castles.
         const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
+        const bool eo_hash_only = !eval_order && depth >= 7 && nnue::enabled() && !pos.is_check() && !known_eg
+                                  && tt_store_eval != VALUE_INFINITE;
+        const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
+        if (eo_peek)
+            for (ScoredMove* it = quiets; it != quiet_end; ++it)
+                if (it->move != tt_move && !it->move.is_castling()) TT.prefetch(pos.key_after(it->move));
         int eval_ordered = 0;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             Move m = it->move;
@@ -2175,11 +2188,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         score += 5000;
                 }
 
-                if (eval_order && eval_ordered < 64 && pos.legal(m, true) && pos.do_move(m)) {
-                    const int delta = -int(eval_cached_raw(pos)) - int(tt_store_eval);
-                    pos.undo_move(m);
-                    ++eval_ordered;
-                    score += 150 * std::clamp(delta, -300, 300);
+                if ((eval_order || eo_hash_only) && eval_ordered < 64 && pos.legal(m, true)) {
+                    Value child = VALUE_INFINITE;
+                    if (eo_peek && !m.is_castling() && !gives_check(m))
+                        if (const TTEntry* ce = TT.peek(pos.key_after(m)); ce && ce->eval() != VALUE_INFINITE)
+                            child = ce->eval();
+                    if (child == VALUE_INFINITE && eval_order && pos.do_move(m)) {
+                        child = eval_cached_raw(pos);
+                        pos.undo_move(m);
+                    }
+                    if (child != VALUE_INFINITE) {
+                        ++eval_ordered;
+                        score += 150 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                    }
                 }
             }
             it->value = score;
