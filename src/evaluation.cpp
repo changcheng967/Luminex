@@ -1343,10 +1343,12 @@ Value evaluate(const Position& pos, bool tactical_only) {
             if (bi_checks & safe) attack_units += 8;
         }
 
-        // Rook attacks + safe check bonus
-        Bitboard enemy_ro = pos.pieces(them, ROOK);
-        while (enemy_ro) {
-            Square rsq = pop_lsb(enemy_ro);
+        // Rook attacks + safe check bonus. The rook and queen scans pop copies, since the no-queen test
+        // after them reads enemy_ro and enemy_qu.
+        const Bitboard enemy_ro = pos.pieces(them, ROOK);
+        Bitboard er = enemy_ro;
+        while (er) {
+            Square rsq = pop_lsb(er);
             Bitboard ro_attacks = rook_attacks_bb(rsq, occupied);
             if (ro_attacks & king_zone) {
                 attack_units += 5;
@@ -1357,9 +1359,10 @@ Value evaluate(const Position& pos, bool tactical_only) {
         }
 
         // Queen attacks + safe check bonus
-        Bitboard enemy_qu = pos.pieces(them, QUEEN);
-        while (enemy_qu) {
-            Square qsq = pop_lsb(enemy_qu);
+        const Bitboard enemy_qu = pos.pieces(them, QUEEN);
+        Bitboard eq = enemy_qu;
+        while (eq) {
+            Square qsq = pop_lsb(eq);
             Bitboard qu_attacks = queen_attacks_bb(qsq, occupied);
             if (qu_attacks & king_zone) {
                 attack_units += 7;
