@@ -1,6 +1,7 @@
 #include "luminex.h"
 // The KPK bitbase (kpk.cpp).
 bool kpk_white_wins(int wk, int bk, int pawn, int stm_white);
+#include <atomic>
 #include <cstring>
 
 namespace luminex {
@@ -331,9 +332,13 @@ static int PassedEG[8] = { 0, 10, 20, 40, 70,120, 200, 0 };
 // ============================================================
 // Pawn hash table
 // ============================================================
+// One table shared by every search thread. An entry is two words, each read and written atomically: the
+// packed scores, and the pawn key XORed with them. Words from two different writes give a key that does not
+// match the probe's, so a probe that meets an entry another thread is overwriting computes the pawns again
+// instead of reading half of each. Relaxed atomics compile to plain loads and stores on 64-bit targets.
 struct PawnEntry {
-    uint64_t key;
-    int32_t mg, eg;
+    std::atomic<uint64_t> check;   // pawn key ^ data
+    std::atomic<uint64_t> data;    // mg in the low 32 bits, eg in the high 32 bits
 };
 static constexpr int PAWN_HASH_SIZE = 16384;
 static PawnEntry pawn_table[PAWN_HASH_SIZE];
@@ -343,10 +348,13 @@ static void evaluate_pawns(const Position& pos, int32_t& mg_out, int32_t& eg_out
     uint64_t pawn_key = pos.pawn_key();
     int idx = int(pawn_key & uint64_t(PAWN_HASH_SIZE - 1));
     PawnEntry& entry = pawn_table[idx];
-    if (entry.key == pawn_key) {
-        mg_out = entry.mg;
-        eg_out = entry.eg;
-        return;
+    {
+        const uint64_t data = entry.data.load(std::memory_order_relaxed);
+        if ((entry.check.load(std::memory_order_relaxed) ^ data) == pawn_key) {
+            mg_out = int32_t(uint32_t(data));
+            eg_out = int32_t(uint32_t(data >> 32));
+            return;
+        }
     }
 
     int32_t mg = 0;
@@ -475,9 +483,9 @@ static void evaluate_pawns(const Position& pos, int32_t& mg_out, int32_t& eg_out
         }
     }
 
-    entry.key = pawn_key;
-    entry.mg = mg;
-    entry.eg = eg;
+    const uint64_t data = uint64_t(uint32_t(mg)) | (uint64_t(uint32_t(eg)) << 32);
+    entry.check.store(pawn_key ^ data, std::memory_order_relaxed);
+    entry.data.store(data, std::memory_order_relaxed);
     mg_out = mg;
     eg_out = eg;
 }
@@ -1529,7 +1537,7 @@ void init_evaluation() {
         }
     }
 
-    std::memset(pawn_table, 0, sizeof(pawn_table));
+    clear_pawn_table();
 }
 
 // Sync mutable arrays from g_params (called by tuner before each MSE computation)
@@ -1565,7 +1573,10 @@ void sync_eval_params() {
 }
 
 void clear_pawn_table() {
-    std::memset(pawn_table, 0, sizeof(pawn_table));
+    for (PawnEntry& e : pawn_table) {
+        e.check.store(0, std::memory_order_relaxed);
+        e.data.store(0, std::memory_order_relaxed);
+    }
 }
 
 } // namespace luminex
