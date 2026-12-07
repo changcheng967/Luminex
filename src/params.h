@@ -7,8 +7,9 @@
 // =====================================================================================================================
 
 // Runtime-tunable search constants for SPSA optimization.
-// The 25 fields from lmr_scale_quiet to corr_weight_max were tuned together by
-// SPSA (80,000 games at 10+0.1); their defaults are its rounded final values.
+// The 22 fields from lmr_scale_quiet to corr_weight_max were tuned together by
+// SPSA (80,000 games at 10+0.1, beside node futility's three, since removed);
+// their defaults are its rounded final values.
 // Each field is also a UCI spin option (see uci.cpp), so OpenBench SPSA can
 // tune it directly. A spsa_params.txt in the working directory (the first 7
 // integers, one per line, in field order) is read once at startup; UCI options
@@ -35,11 +36,6 @@ struct SPSAParams {
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
-    // Futility (quiet moves, depth <= 5): prune if eval + depth * fut_coeff
-    // + (improving ? fut_improving : fut_base) < alpha
-    int fut_coeff        = 134;
-    int fut_base         = 101;
-    int fut_improving    = 27;
     // Late move pruning, in hundredths of a move: the count is
     // (lmp_base + 100 if improving + depth^2 * lmp_coeff) / 100
     int lmp_base         = 233;
@@ -143,9 +139,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
-    {"FutCoeff",        &SPSAParams::fut_coeff,          50,   300},
-    {"FutBase",         &SPSAParams::fut_base,            0,   250},
-    {"FutImproving",    &SPSAParams::fut_improving,       0,   200},
     {"LmpBase",         &SPSAParams::lmp_base,           50,   600},
     {"LmpCoeff",        &SPSAParams::lmp_coeff,          25,   300},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},

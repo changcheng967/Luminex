@@ -342,11 +342,14 @@ static void init_reductions() {
 inline int combined_history(const SearchWorker* w, const Stack* ss, Piece pc, Square to) {
     int score = w->history[int(pc)][int(to)];
 
-    if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
+    // (ss - 1) is a stack entry at every ply, the root's (stack[0], which
+    // holds the root move) at ply 0, and (ss - 2) from ply 1: a reply to the
+    // root move reads the root move's tables, as every reader below does
+    if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
         score += w->counter_moves[int((ss - 1)->moved_piece)][int((ss - 1)->current_move.to())][int(pc)][int(to)];
     }
 
-    if (ss->ply >= 2 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
+    if (ss->ply >= 1 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
         score += w->continuation_history[int((ss - 2)->moved_piece)][int((ss - 2)->current_move.to())][int(pc)][int(to)];
     }
 
@@ -759,8 +762,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         eval = pos.halfmove_clock() > 0 && !known_eg
              ? Value(raw_eval * (200 - pos.halfmove_clock()) / 200) : raw_eval;
 
+        // Stand pat: halfway from beta to the eval (beta itself near known-win
+        // scores), a soft bound that trusts the static eval half
         if (eval >= beta) {
             g_stats.qs_stand_pat_cutoffs++;
+            if (std::abs(int(eval)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
+                return Value((int(eval) + int(beta)) / 2);
             return beta;
         }
         if (eval > alpha) {
@@ -1036,7 +1043,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 }
 
                 // Counter-move history (1-ply)
-                if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
+                if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                     Move prev_move = (ss - 1)->current_move;
                     Piece prev_pc = (ss - 1)->moved_piece;
                     int16_t& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(moved)][int(tt_move.to())];
@@ -1045,7 +1052,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 }
 
                 // Continuation history (2-ply)
-                if (ss->ply >= 2 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
+                if (ss->ply >= 1 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
                     Move prev2_move = (ss - 2)->current_move;
                     Piece prev2_pc = (ss - 2)->moved_piece;
                     int16_t& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(moved)][int(tt_move.to())];
@@ -1097,7 +1104,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // eval is draw-clock damped and drives pruning decisions.
     Value eval = VALUE_ZERO;
     Value tt_store_eval = VALUE_INFINITE;
-    int eval_uncertainty = 0;  // Magnitude of correction history (measures eval unreliability)
     // A known endgame (a bare king on one side) is scored as it is: no damping,
     // no correction, and it teaches the correction history nothing
     bool known_eg = false;
@@ -1124,10 +1130,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // draw nears. Caches and the TT keep the undamped value.
         eval = pos.halfmove_clock() > 0 && !known_eg
              ? Value(base_eval * (200 - pos.halfmove_clock()) / 200) : base_eval;
-        // Correction history magnitude = how wrong the eval has been in similar positions.
-        // High uncertainty → eval is unreliable → search should be less aggressive.
-        // Low uncertainty → eval is reliable → search can be more aggressive.
-        eval_uncertainty = std::abs(total_correction);
     }
     // A node in check has no static eval of its own: eval stays 0 here, and no
     // rule of this node prunes on it. It passes on the one from two plies back,
@@ -1193,10 +1195,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const SPSAParams& sp = SPSAParams::get();
 
     // Reverse futility pruning (static null move): if eval is far above beta, prune immediately
-    // Also less aggressive when eval is uncertain
     {
-        int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving);
-        rev_margin += std::min(eval_uncertainty / 2, 80);  // Up to 80cp extra margin when uncertain
+        const int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving);
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
         if (!pv_node && !pos.is_check() && depth <= 8 && eval - rev_margin >= beta && !ss->excluded_move) {
@@ -1363,9 +1363,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
-    // Don't extend shuffling moves
+    // Don't extend shuffling moves. (ss - 4) is the root's entry at ply 3,
+    // which holds the root move (combined_history)
     bool is_shuffling = false;
-    if (ss->ply >= 4 && !tt_move.is_capture() &&
+    if (ss->ply >= 3 && !tt_move.is_capture() &&
         (ss - 2)->moved_piece != NO_PIECE && (ss - 4)->moved_piece != NO_PIECE) {
         is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
                        (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
@@ -1391,6 +1392,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (singular_value < sBeta - depth * 48 / 16)
                     singular_extension = 3;
             }
+            // The node's other moves are searched a ply deeper too; the TT
+            // move keeps its own depth, its extension less that ply
+            depth++;
+            singular_extension--;
         } else if (singular_value >= beta) {
             // Multi-cut: other moves are also good enough to beat beta
             // Return immediately without searching further
@@ -1467,16 +1472,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction += 1;
 
         // After the opponent's capture the recapture usually decides: reduce quiet moves more
-        if (!m.is_capture() && !m.is_promotion() && depth >= 4 && ss->ply >= 1
+        // (at ply 0 the opponent's move is the root move)
+        if (!m.is_capture() && !m.is_promotion() && depth >= 4
             && (ss - 1)->current_move.is_capture()) {
             reduction += 1;
-        }
-
-        // By the eval's distance from alpha: far above it reduce more, close to it reduce less
-        if (!pos.is_check()) {
-            int eval_margin = int(eval) - int(alpha);
-            if (eval_margin > 250) reduction += 1;
-            else if (eval_margin > -50 && eval_margin < 100) reduction -= 1;
         }
 
         return std::max(1, std::min(reduction, depth - 2));
@@ -1609,21 +1608,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && m != worker->killers[ss->ply][0] && m != worker->killers[ss->ply][1]) {
             g_stats.lmp_prunes++;
             return false;
-        }
-
-        // Futility pruning: skip quiet moves that can't improve alpha
-        if (is_quiet && !pv_node && !pos.is_check() && depth <= 5) {
-            int margin = depth * sp.fut_coeff + (ss->improving ? sp.fut_improving : sp.fut_base);
-            margin += std::min(eval_uncertainty / 3, 50);  // Less pruning when eval uncertain
-            if (eval + margin < alpha) {
-                g_stats.futility_prunes++;
-                // Fail-soft: the pruned move is worth at most eval + margin, so
-                // the node's upper bound must cover it, not the searched moves
-                // alone
-                if (eval + margin > best_value && std::abs(eval) < VALUE_KNOWN_WIN)
-                    best_value = Value(eval + margin);
-                return false;
-            }
         }
 
         // Late Move Reduction: reduce moves that are unlikely to be best
@@ -1878,7 +1862,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         h += bonus - h * abs(bonus) / 16368;
 
                         // Counter-move history (1-ply: opponent's last move)
-                        if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
+                        if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                             Move prev_move = (ss - 1)->current_move;
                             Piece prev_pc = (ss - 1)->moved_piece;
                             int16_t& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(pc)][int(m.to())];
@@ -1887,7 +1871,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         }
 
                         // Continuation history (2-ply: our own previous move)
-                        if (ss->ply >= 2 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
+                        if (ss->ply >= 1 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
                             Move prev2_move = (ss - 2)->current_move;
                             Piece prev2_pc = (ss - 2)->moved_piece;
                             int16_t& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(pc)][int(m.to())];
@@ -1930,13 +1914,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     if (qpc != NO_PIECE) {
                         int16_t& h = worker->history[int(qpc)][int(qm.to())];
                         h += malus - h * abs(malus) / 16368;
-                        if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
+                        if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                             Move prev_move = (ss - 1)->current_move;
                             Piece prev_pc = (ss - 1)->moved_piece;
                             int16_t& cm = worker->counter_moves[int(prev_pc)][int(prev_move.to())][int(qpc)][int(qm.to())];
                             cm += malus - cm * abs(malus) / 16368;
                         }
-                        if (ss->ply >= 2 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
+                        if (ss->ply >= 1 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE) {
                             Move prev2_move = (ss - 2)->current_move;
                             Piece prev2_pc = (ss - 2)->moved_piece;
                             int16_t& ch = worker->continuation_history[int(prev2_pc)][int(prev2_move.to())][int(qpc)][int(qm.to())];
@@ -2129,7 +2113,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // Killer moves bonus ON TOP of history
                 if (m == worker->killers[ss->ply][0]) score += 60000;
                 else if (m == worker->killers[ss->ply][1]) score += 50000;
-                else if (ss->ply >= 1 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
+                else if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                     Move prev_move = (ss - 1)->current_move;
                     Piece prev_pc = (ss - 1)->moved_piece;
                     if (m == worker->counter_move_table[int(prev_pc)][int(prev_move.to())]) {
@@ -2492,6 +2476,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             if (g_stop_requested || stop.load(std::memory_order_relaxed)) break;
             if (check_time()) break;
 
+            // The root's stack entry holds the move it searches, as every
+            // node's entry holds its move, for the replies' histories
+            worker->stack[0].current_move = it->move;
+            worker->stack[0].moved_piece = pos.piece_on(it->move.from());
             if (!pos.do_move(it->move)) continue;
             uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
 
@@ -2753,7 +2741,8 @@ Move search(Position& pos, const SearchBudget& request) {
     }
     worker = main_search_worker;
 
-    // The search stack: stack[0] is a sentinel at ply -1, stack[1] is the root (ply 0)
+    // The search stack: stack[0] is the root's entry at ply -1 (it holds the
+    // root move being searched), stack[1] the root moves' children at ply 0
     for (int i = 0; i < MAX_PLY_PLUS_6; ++i) {
         worker->stack[i].ply = i - 1;  // stack[0].ply = -1, stack[1].ply = 0, etc.
         worker->stack[i].current_move = MOVE_NONE;
