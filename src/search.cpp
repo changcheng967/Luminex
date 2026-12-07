@@ -1393,9 +1393,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (singular_value < sBeta - depth * 48 / 16)
                     singular_extension = 3;
             }
-            // The node's other moves are searched a ply deeper too; the TT
-            // move keeps its own depth, its extension less that ply. The idea
-            // is Stockfish's: it raises depth after the TT move's is set
+            // The node's other moves are searched a ply deeper too. The TT
+            // move's extension is a ply less, so its depth stays, except where
+            // an extension cap (three plies a node, the path cap) clipped it
+            // or the forcing-line extension now applies: there it gains the
+            // ply. Stockfish raises the node's depth here too, after setting
+            // the TT move's depth.
             depth++;
             singular_extension--;
         } else if (singular_value >= beta) {
