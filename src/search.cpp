@@ -763,7 +763,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
              ? Value(raw_eval * (200 - pos.halfmove_clock()) / 200) : raw_eval;
 
         // Stand pat: halfway from beta to the eval (beta itself near known-win
-        // scores), a soft bound that trusts the static eval half
+        // scores), a soft bound that trusts the static eval half. The shape is
+        // Stockfish's (sf_18 returns (bestValue + beta) / 2 here)
         if (eval >= beta) {
             g_stats.qs_stand_pat_cutoffs++;
             if (std::abs(int(eval)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
@@ -1393,7 +1394,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     singular_extension = 3;
             }
             // The node's other moves are searched a ply deeper too; the TT
-            // move keeps its own depth, its extension less that ply
+            // move keeps its own depth, its extension less that ply. The idea
+            // is Stockfish's: it raises depth after the TT move's is set
             depth++;
             singular_extension--;
         } else if (singular_value >= beta) {
