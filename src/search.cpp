@@ -1696,8 +1696,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Futility at the child's depth. A late quiet move whose child would leave on entry by reverse futility,
         // judged with this node's eval at the child's reduced depth, is not made: the child's own test applied
         // here. The shape is Stockfish's futility on the LMR depth; the margin is our reverse-futility margin.
-        // g = alpha - (eval + the child's margin when not improving) must reach child_fut_margin. Fail-soft like
-        // the futility rule above: the skipped move is worth at most eval plus the child's margin.
+        // g = alpha - (eval + the child's margin when not improving) must reach child_fut_margin. Fail-soft: the
+        // skipped move is worth at most eval plus the child's margin.
         if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth >= 1 && new_depth <= 8
