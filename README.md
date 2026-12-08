@@ -152,21 +152,28 @@ passed-pawn paths, king safety and known endgames.
 - **Core.** Principal-variation search with iterative deepening,
   aspiration windows and a hash table. A move prefetches its child's hash
   entry.
-- **Pruning.** Reverse futility, razoring, null move, ProbCut, futility,
-  late-move and history pruning, and SEE pruning of late quiet moves and of
-  losing captures. A late quiet move whose child would fail its own futility
-  test is not made. A null move needs a margin over beta at shallow depth and
-  a piece besides pawns.
+- **Pruning.** Reverse futility, razoring, null move, ProbCut, late-move and
+  history pruning, and SEE pruning of late quiet moves and of losing
+  captures. A late quiet move whose child would fail its own futility test is
+  not made. A null move needs a margin over beta at shallow depth and a piece
+  besides pawns.
 - **Reductions and extensions.** Late-move reductions driven by history and
   node type. Singular extensions of one to three plies, negative extensions
-  and multi-cut. Check extensions and internal iterative reductions.
+  and multi-cut; a node whose hash move is singular searches its other moves
+  a ply deeper too, as Stockfish's does. Check extensions and internal
+  iterative reductions.
 - **Move ordering.** Hash move, captures by capture history, killers,
-  counter moves and continuation history.
+  counter moves and continuation history. From depth 7 a quiet move's change
+  of the static eval also counts: the child's eval is read from its hash
+  entry, and from depth 11 a child without one is evaluated. Stockfish 2.0
+  kept a table of such gains per piece and square; here each move's own
+  change counts.
 - **Correction history.** The static evaluation is corrected by pawn,
   non-pawn, minor-piece, major-piece and king-pawn tables, keyed by side to
   move. They learn by least squares on their sum: each table moves by its
   share of the error the sum still leaves.
-- **Quiescence search** with SEE filtering.
+- **Quiescence search** with SEE filtering. A stand pat at or above beta
+  returns halfway from beta to the eval, as Stockfish 18's does.
 - **Endgame tables.** Our own reader of the Syzygy format. A node right
   after a capture or pawn move probes the WDL tables; a root in the tables
   ranks its moves with the DTZ tables and plays only those that keep its
@@ -228,8 +235,9 @@ before it lands. The server runs a fork,
 [changcheng967/OpenBench](https://github.com/changcheng967/OpenBench)
 (branch `luminex`).
 
-- **SPRT.** Bounds [0, 5] Elo at 10+0.1, one thread, 16 MB hash, 2moves_v1
-  openings. The clock is scaled to each worker's measured speed, so machines
+- **SPRT.** Bounds [0, 5] in normalized Elo at 10+0.1, one thread, 16 MB
+  hash, from the UHO_Lichess_4852_v1 openings (2moves_v1 before 3 December
+  2026). The clock is scaled to each worker's measured speed, so machines
   compare.
 - **SPSA** tunes the search constants.
 - **Gauntlets** against CCRL-rated engines give the rating.
