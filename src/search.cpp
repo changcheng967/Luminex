@@ -2075,7 +2075,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         ScoredMove* quiet_end = generate<MOVES_QUIETS>(pos, quiets);
         g_stats.quiets_generated += (quiet_end - quiets);
 
-        // Score quiets: killers + counter-moves + history + escape-aware + danger-aware
+        // Score quiets: history + counter move + escape-aware + danger-aware
         Bitboard enemy_pawn_attacks = pawn_attacks_bb(Color(pos.side_to_move() ^ 1), pos.pieces(Color(pos.side_to_move() ^ 1), PAWN));
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
         // Eval-change ordering: each quiet move's change of the raw static
@@ -2115,10 +2115,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     }
                 }
 
-                // Killer moves bonus ON TOP of history
-                if (m == worker->killers[ss->ply][0]) score += 60000;
-                else if (m == worker->killers[ss->ply][1]) score += 50000;
-                else if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
+                // The counter move gets a bonus on top of history. Killers get none: history and the eval
+                // change order them like any other quiet move (they keep their pruning exemptions)
+                if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                     Move prev_move = (ss - 1)->current_move;
                     Piece prev_pc = (ss - 1)->moved_piece;
                     if (m == worker->counter_move_table[int(prev_pc)][int(prev_move.to())]) {
