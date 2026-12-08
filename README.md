@@ -235,8 +235,9 @@ before it lands. The server runs a fork,
 [changcheng967/OpenBench](https://github.com/changcheng967/OpenBench)
 (branch `luminex`).
 
-- **SPRT.** Bounds [0, 5] Elo at 10+0.1, one thread, 16 MB hash, 2moves_v1
-  openings. The clock is scaled to each worker's measured speed, so machines
+- **SPRT.** Bounds [0, 5] in normalized Elo at 10+0.1, one thread, 16 MB
+  hash, from the UHO_Lichess_4852_v1 openings (2moves_v1 before 3 December
+  2026). The clock is scaled to each worker's measured speed, so machines
   compare.
 - **SPSA** tunes the search constants.
 - **Gauntlets** against CCRL-rated engines give the rating.
