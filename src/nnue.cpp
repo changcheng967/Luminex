@@ -1834,8 +1834,9 @@ struct Tables {
     u64 patt[2][64];                                                // squares a pawn of colour c on s attacks
     int16_t blk[2][6][2][5];                                        // [attacker side][type][victim side][type] -> block
     int n_blk = 0, n_rel = 0, n_pp = 0;
-    u64 mask[128][64];
-    int boff[128][64];                                              // the block's base + the square's offset
+    // A block's square: the victim squares it relates to, and its first row (the block's base + the square's offset).
+    // rel_row reads both for every row, so they share one 16-byte slot: one cache line a lookup, not two.
+    struct alignas(16) Sq { u64 mask; int boff; } sq[128][64];
     int16_t pp[96][96];
     struct Cls { int16_t blk; uint8_t swap, unordered; } cls[2][12][12];   // [perspective][attacker piece][victim piece]
 
@@ -1916,9 +1917,9 @@ struct Tables {
                         blk[sa][ta][sv][tv] = int16_t(b);
                         int acc = 0;
                         for (int x = 0; x < 64; ++x) {
-                            mask[b][x] = block_mask(sa, ta, sv, tv, x);
-                            boff[b][x] = n_rel + acc;
-                            acc += popc(mask[b][x]);
+                            sq[b][x].mask = block_mask(sa, ta, sv, tv, x);
+                            sq[b][x].boff = n_rel + acc;
+                            acc += popc(sq[b][x].mask);
                         }
                         n_rel += size;
                     }
@@ -1977,7 +1978,8 @@ inline int rel_row(const Tables& t, int p, int ox, int x, int y, int px, int py)
     if (c.blk < 0) return -1;
     int xo = x ^ ox, yo = y ^ ox;
     if (c.swap || (c.unordered && xo > yo)) std::swap(xo, yo);
-    return t.boff[c.blk][xo] + popc(t.mask[c.blk][xo] & (bit(yo) - 1));
+    const Tables::Sq& s = t.sq[c.blk][xo];
+    return s.boff + popc(s.mask & (bit(yo) - 1));
 }
 inline int pair_row(const Tables& t, int p, int ox, int s1, int s2, int p1, int p2) {
     int i = ((p1 / 6) != p) * 48 + (s1 ^ ox) - 8, j = ((p2 / 6) != p) * 48 + (s2 ^ ox) - 8;

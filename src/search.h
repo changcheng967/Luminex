@@ -15,18 +15,15 @@ namespace luminex {
 // Search stack
 class Stack {
 public:
-    Move pv[64];  // Reduced from MAX_PLY + 7 to save stack space
     int ply = 0;
     Move current_move = MOVE_NONE;
     Move excluded_move = MOVE_NONE;
     Piece moved_piece = NO_PIECE;  // Piece that moved at this ply
     Value static_eval = VALUE_ZERO;
-    int move_count = 0;
     int reduction = 0;  // LMR reduction applied at this ply (for hindsight adjustment)
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
     bool improving_deep = false;  // 4-ply eval trajectory (sustained improvement)
-    Stack* previous = nullptr;
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the
@@ -88,66 +85,79 @@ struct SearchParams {
     int tb_probe_limit = 7;
 };
 
+// A search statistic. Counting costs a thread-local update at ~125 sites, most on every node, so only a build with
+// -DLUMINEX_STATS_BUILD counts (LUMINEX_SEARCH_STATS=1 at run time then prints the counts); in every other build a
+// counter is a no-op that reads 0.
+#ifdef LUMINEX_STATS_BUILD
+using StatCount = int64_t;
+#else
+struct StatCount {
+    constexpr StatCount(int64_t = 0) {}
+    constexpr StatCount& operator++() { return *this; }
+    constexpr StatCount operator++(int) { return *this; }
+    constexpr StatCount& operator+=(int64_t) { return *this; }
+    constexpr operator int64_t() const { return 0; }
+};
+#endif
+
 // Search statistics for debugging
 struct SearchStats {
     // Node counts
-    int64_t main_nodes = 0;
-    int64_t qs_nodes = 0;
+    StatCount main_nodes = 0;
+    StatCount qs_nodes = 0;
 
     // TT stats
-    int64_t tt_probes = 0;
-    int64_t tt_hits = 0;
-    int64_t tt_cutoffs = 0;
-    int64_t tt_hit_but_shallow = 0;  // TT hit but depth < current, no cutoff
+    StatCount tt_probes = 0;
+    StatCount tt_hits = 0;
+    StatCount tt_cutoffs = 0;
+    StatCount tt_hit_but_shallow = 0;  // TT hit but depth < current, no cutoff
 
     // Eval cache stats
-    int64_t eval_cache_hits_main = 0;
-    int64_t eval_cache_misses_main = 0;
-    int64_t eval_cache_hits_qs = 0;
-    int64_t eval_cache_misses_qs = 0;
+    StatCount eval_cache_hits_main = 0;
+    StatCount eval_cache_misses_main = 0;
+    StatCount eval_cache_hits_qs = 0;
+    StatCount eval_cache_misses_qs = 0;
 
     // Qsearch depth stats
-    int64_t qs_stand_pat_cutoffs = 0;   // eval >= beta, no captures searched
-    int64_t qs_delta_prunes = 0;        // delta pruning cutoffs
-    int64_t qs_cap_searched = 0;        // nodes where at least 1 capture was searched
-    int64_t qs_cap_cutoffs = 0;         // nodes where a capture caused cutoff
-    int64_t qs_no_moves = 0;            // nodes with no legal captures (all pruned or none)
+    StatCount qs_stand_pat_cutoffs = 0;   // eval >= beta, no captures searched
+    StatCount qs_delta_prunes = 0;        // delta pruning cutoffs
+    StatCount qs_cap_searched = 0;        // nodes where at least 1 capture was searched
+    StatCount qs_cap_cutoffs = 0;         // nodes where a capture caused cutoff
+    StatCount qs_no_moves = 0;            // nodes with no legal captures (all pruned or none)
 
     // Pruning stats
-    int64_t null_move_prunes = 0;
-    int64_t futility_prunes = 0;
-    int64_t rev_futility_prunes = 0;
-    int64_t razoring_prunes = 0;
-    int64_t probcut_prunes = 0;
-    int64_t delta_prunes_qs = 0;
-    int64_t lmp_prunes = 0;
-    int64_t history_prunes = 0;
+    StatCount null_move_prunes = 0;
+    StatCount futility_prunes = 0;
+    StatCount rev_futility_prunes = 0;
+    StatCount razoring_prunes = 0;
+    StatCount probcut_prunes = 0;
+    StatCount delta_prunes_qs = 0;
+    StatCount lmp_prunes = 0;
+    StatCount history_prunes = 0;
 
     // LMR stats
-    int64_t lmr_total = 0;
-    int64_t lmr_researches = 0;
-    int64_t lmr_improved = 0;
+    StatCount lmr_total = 0;
+    StatCount lmr_researches = 0;
+    StatCount lmr_improved = 0;
 
     // Extension stats
-    int64_t singular_extensions = 0;
-    int64_t check_extensions = 0;
-    int64_t recapture_extensions = 0;
+    StatCount singular_extensions = 0;
+    StatCount check_extensions = 0;
+    StatCount recapture_extensions = 0;
 
     // Move ordering stats
-    int64_t captures_generated = 0;
-    int64_t captures_searched = 0;
-    int64_t quiets_generated = 0;
-    int64_t quiets_searched = 0;
-    int64_t first_move_cutoffs = 0;    // Cutoff on first non-TT move searched
-    int64_t iir_reductions = 0;
-
-    int max_depth_reached = 0;
+    StatCount captures_generated = 0;
+    StatCount captures_searched = 0;
+    StatCount quiets_generated = 0;
+    StatCount quiets_searched = 0;
+    StatCount first_move_cutoffs = 0;    // Cutoff on first non-TT move searched
+    StatCount iir_reductions = 0;
 
     // PMG phase statistics
-    int64_t pmg_tt_cutoffs = 0;      // TT move caused cutoff
-    int64_t pmg_capture_cutoffs = 0; // Capture caused cutoff (quiets never generated)
-    int64_t pmg_quiet_generated = 0; // Had to generate quiet moves
-    int64_t pmg_quiet_cutoffs = 0;   // Quiet move caused cutoff
+    StatCount pmg_tt_cutoffs = 0;      // TT move caused cutoff
+    StatCount pmg_capture_cutoffs = 0; // Capture caused cutoff (quiets never generated)
+    StatCount pmg_quiet_generated = 0; // Had to generate quiet moves
+    StatCount pmg_quiet_cutoffs = 0;   // Quiet move caused cutoff
 };
 
 extern thread_local SearchStats g_stats;

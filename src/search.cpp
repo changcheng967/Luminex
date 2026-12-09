@@ -973,9 +973,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return alpha;
     }
 
-    // Prevent stale PV data from being saved to TT on fail-low nodes
-    if (ss->ply < 64) ss->pv[ss->ply] = MOVE_NONE;
-
     // Check stop every node for instant response
     if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
@@ -1569,8 +1566,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY;   // not while every searched move is mated or lost
     };
 
-    // Helper lambda: search a single move, return true if beta cutoff
-    auto search_move = [&](Move m, bool is_quiet) -> bool {
+    // Helper lambda: search a single move, return true if beta cutoff. see0 is pos.see_ge(m, 0) when the
+    // capture phases already know it (1 = true, 0 = false), -1 when unknown
+    auto search_move = [&](Move m, bool is_quiet, int see0 = -1) -> bool {
         if (stop.load(std::memory_order_relaxed)) return false;
 
         // Skip excluded move (used by singular extension)
@@ -1623,7 +1621,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         int lmr_reduction = 0;  // actual reduction, before extensions
         bool gives_chk = gives_check(m);
         bool is_losing_capture = m.is_capture() && !m.is_promotion() && depth >= 1 &&
-                                  !pos.see_ge(m, VALUE_ZERO);
+                                  !(see0 >= 0 ? see0 > 0 : pos.see_ge(m, VALUE_ZERO));
         // A good capture after the first move is reduced too, at a node that is
         // not PV: searched in full it cost most of an expected CUT node's work
         // on moves that rarely cut
@@ -1671,7 +1669,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // piece is simply taken leaves nothing forcing to look deeper into.
         // Recaptures get no extension; they are captures the search already
         // orders first and qsearch resolves.
-        if (gives_chk && pos.see_ge(m, VALUE_ZERO)) {
+        if (gives_chk && (see0 >= 0 ? see0 > 0 : pos.see_ge(m, VALUE_ZERO))) {
             ext_count++;
             g_stats.check_extensions++;
         }
@@ -1841,17 +1839,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (value > alpha) {
                 alpha = value;
 
-                // Update PV (guard against array overflow)
-                if (ss->ply < 63) {
-                    ss->pv[ss->ply] = m;
-                    int i = 0;
-                    for (; (ss + 1)->pv[(ss + 1)->ply + i] != MOVE_NONE && ss->ply + 1 + i < 63; ++i) {
-                        ss->pv[ss->ply + 1 + i] = (ss + 1)->pv[(ss + 1)->ply + i];
-                    }
-                    ss->pv[ss->ply + 1 + i] = MOVE_NONE;
-                }
-
                 if (value >= beta) {
+                // The node's hash entry is stored after the history updates below; the child's subtree has
+                // usually pushed its line out of the near caches since the probe, so it loads while they run
+                __builtin_prefetch(tte, 1, 3);
                 // Beta cutoff - update killers, history and counter-move history
                 if (is_quiet && ss->ply < MAX_PLY) {
                     if (m != worker->killers[ss->ply][0]) {
@@ -2055,7 +2046,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Skip TT move and deferred bad captures
             if (it->value == -1 || it->value == -2) continue;
 
-            if (search_move(it->move, false)) {
+            // Every capture left here passed see_ge(m, 0) when scored, except a promotion (not tested)
+            if (search_move(it->move, false, it->move.is_promotion() ? -1 : 1)) {
                 if (!stop.load(std::memory_order_relaxed)) {
                     g_stats.pmg_capture_cutoffs++;
                     return best_value;
@@ -2277,7 +2269,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        if (search_move(bad_captures[i].move, false)) {
+        if (search_move(bad_captures[i].move, false, 0)) {   // deferred because see_ge(m, 0) failed
             if (!stop.load(std::memory_order_relaxed)) {
                 return best_value;
             }
@@ -2626,8 +2618,6 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
         w->stack[i].ply = i - 1;
         w->stack[i].current_move = MOVE_NONE;
         w->stack[i].moved_piece = NO_PIECE;
-        w->stack[i].previous = i > 0 ? &w->stack[i - 1] : nullptr;
-        w->stack[i].pv[0] = MOVE_NONE;
     }
 
     Move prev_best = MOVE_NONE;
@@ -2752,8 +2742,6 @@ Move search(Position& pos, const SearchBudget& request) {
         worker->stack[i].ply = i - 1;  // stack[0].ply = -1, stack[1].ply = 0, etc.
         worker->stack[i].current_move = MOVE_NONE;
         worker->stack[i].moved_piece = NO_PIECE;
-        worker->stack[i].previous = i > 0 ? &worker->stack[i - 1] : nullptr;
-        worker->stack[i].pv[0] = MOVE_NONE;
     }
 
     // Time management comes before the helpers are spawned: check_time() polls
