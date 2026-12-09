@@ -9,7 +9,9 @@
 // Runtime-tunable search constants for SPSA optimization.
 // The 22 fields from lmr_scale_quiet to corr_weight_max were tuned together by
 // SPSA (80,000 games at 10+0.1, beside node futility's three, since removed);
-// their defaults are its rounded final values.
+// their defaults are its rounded final values, except nmp_base, rev_fut_coeff,
+// aspiration_delta, nmp_depth_div and lmr_hist_div, which factorial 470 moved
+// one step (as it did tt_store_slack and ext_path_cap below).
 // Each field is also a UCI spin option (see uci.cpp), so OpenBench SPSA can
 // tune it directly. A spsa_params.txt in the working directory (the first 7
 // integers, one per line, in field order) is read once at startup; UCI options
