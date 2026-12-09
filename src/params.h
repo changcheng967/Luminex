@@ -20,15 +20,15 @@
 struct SPSAParams {
     // LMR reduction scale (reduction = scale^2 * ln(depth) * ln(moves) / 1024)
     int lmr_scale_quiet  = 30;
-    // Null-move pruning reduction base: R = nmp_base + depth / 3 + min(margin / 200, 3)
-    int nmp_base         = 6;
+    // Null-move pruning reduction base: R = nmp_base + the depth and eval terms below
+    int nmp_base         = 7;
     // Razoring: prune if eval + razor_base + depth^2 * razor_coeff < alpha
     int razor_base       = 285;
     int razor_coeff      = 57;
     // Reverse futility (static null move): prune if eval - rev_fut_coeff * depth >= beta
-    int rev_fut_coeff    = 90;
+    int rev_fut_coeff    = 78;
     // Aspiration window initial half-size
-    int aspiration_delta = 41;
+    int aspiration_delta = 49;
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
     int _singular_margin = 201;
 
@@ -44,11 +44,11 @@ struct SPSAParams {
     int probcut_margin   = 132;
     // Null-move R: the depth term is depth * 100 / nmp_depth_div, the eval
     // term min((eval - beta) / nmp_eval_div, 3)
-    int nmp_depth_div    = 289;
+    int nmp_depth_div    = 239;
     int nmp_eval_div     = 214;
     // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3); the
     // cut-node and ttPv adjustments are in 1024ths of a ply
-    int lmr_hist_div     = 3894;
+    int lmr_hist_div     = 4694;
     int lmr_cut_node     = 1021;
     int lmr_ttpv         = 2101;
     // Double singular extension when the verification fails by more than
@@ -72,11 +72,11 @@ struct SPSAParams {
     // A main-search result replaces a same-key entry when its depth plus
     // this reaches the entry's (0 keeps only results as deep or deeper, and a
     // shallower search of the same position then loses its best move)
-    int tt_store_slack = 3;
+    int tt_store_slack = 4;
     // No extension once a path is this many quarters of the iteration's
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
-    int ext_path_cap = 8;
+    int ext_path_cap = 10;
     // Futility at the child's depth: a late quiet move is not made when alpha - (eval + the child's reverse-futility
     // margin at its reduced depth) reaches this many centipawns, i.e. when the child would leave on entry anyway.
     // At 75 it skips ~5.7% of all nodes at ~0.8 missed cuts per 1000 skipped moves. Never below 0: the skipped
@@ -132,7 +132,7 @@ struct SPSAOption {
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"LmrScale",        &SPSAParams::lmr_scale_quiet,    20,    70},
-    {"NmpBase",         &SPSAParams::nmp_base,            2,     6},
+    {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
     {"RazorCoeff",      &SPSAParams::razor_coeff,        30,   120},
     {"RfpCoeff",        &SPSAParams::rev_fut_coeff,      60,   160},
