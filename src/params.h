@@ -10,8 +10,9 @@
 // The 22 fields from lmr_scale_quiet to corr_weight_max were tuned together by
 // SPSA (80,000 games at 10+0.1, beside node futility's three, since removed);
 // their defaults are its rounded final values, except nmp_base, rev_fut_coeff,
-// aspiration_delta, nmp_depth_div and lmr_hist_div, which factorial 470 moved
-// one step (as it did tt_store_slack and ext_path_cap below).
+// aspiration_delta, nmp_depth_div and lmr_hist_div, which later factorials
+// moved (as they did tt_store_slack and ext_path_cap below): 470 one step each,
+// 474 rev_fut_coeff and tt_store_slack a second.
 // Each field is also a UCI spin option (see uci.cpp), so OpenBench SPSA can
 // tune it directly. A spsa_params.txt in the working directory (the first 7
 // integers, one per line, in field order) is read once at startup; UCI options
@@ -28,7 +29,7 @@ struct SPSAParams {
     int razor_base       = 285;
     int razor_coeff      = 57;
     // Reverse futility (static null move): prune if eval - rev_fut_coeff * depth >= beta
-    int rev_fut_coeff    = 78;
+    int rev_fut_coeff    = 66;
     // Aspiration window initial half-size
     int aspiration_delta = 49;
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
@@ -74,7 +75,7 @@ struct SPSAParams {
     // A main-search result replaces a same-key entry when its depth plus
     // this reaches the entry's (0 keeps only results as deep or deeper, and a
     // shallower search of the same position then loses its best move)
-    int tt_store_slack = 4;
+    int tt_store_slack = 5;
     // No extension once a path is this many quarters of the iteration's
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
