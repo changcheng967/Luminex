@@ -648,6 +648,8 @@ fi
   echo
   echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline) and run the best one the CPU supports; the \`info string\` that reports the network names it. Each binary is about 76 MB, the network included."
   echo
+  echo "The binaries are profile-guided: compiled with a profile of their own search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7 and i9 X-series 7000 and 9000 models), a build of your own may be faster: [Download]($url#download) in the README has the three commands."
+  echo
   echo "## Reporting a result or a bug"
   echo
   echo "The engine names itself \`Luminex $BUILD_ID\` (UCI \`id name\`). Quote that name with any game, rating or bug report, so it can be traced to this exact commit. Search and evaluation changes are measured on [OpenBench](https://bench.luminexchess.com/) before they merge; [luminexchess.com](https://luminexchess.com/) has the project's games and ratings."
@@ -741,6 +743,16 @@ done
 # baseline), use the best the CPU supports, and name it at the end of the
 # `info string` that reports the network. Every level evaluates alike
 # (nnuecheck in CI).
+#
+# Under the table, every release says the binaries are profile-guided and
+# names the one CPU family where profile guidance is known to cost:
+#
+# > The binaries are profile-guided: compiled with a profile of their own
+# > search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs
+# > (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7
+# > and i9 X-series 7000 and 9000 models), a build of your own may be faster:
+# > [Download](https://github.com/changcheng967/Luminex#download) in the README
+# > has the three commands.
 #
 # The first release with these binaries says, under Downloads, that the old
 # x86-64 assets are gone, since the README told users with fast CPUs to take
