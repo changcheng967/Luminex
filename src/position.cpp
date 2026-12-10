@@ -2,11 +2,14 @@
 #include <cassert>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 
 namespace {
 #ifndef NDEBUG
@@ -68,72 +71,177 @@ void init() {
 
 // Position implementation
 
-void Position::set(const std::string& fen) {
-    // Clear all arrays
-    for (int i = 0; i < SQUARE_NONE; ++i) {
-        board[i] = NO_PIECE;
-    }
-    for (int i = 0; i < ALL_PIECES; ++i) {
-        pieces_by_type[i] = 0;
-    }
-    for (int i = 0; i < NO_COLOR; ++i) {
-        pieces_by_color[i] = 0;
-    }
+Position::Position(const Position& other) {
+    *this = other;
+}
 
-    std::fill_n(castling_rights_, NO_COLOR, 0);
+Position& Position::operator=(const Position& other) {
+    if (this == &other) return *this;
+    std::memcpy(pieces_by_type, other.pieces_by_type, sizeof pieces_by_type);
+    std::memcpy(pieces_by_color, other.pieces_by_color, sizeof pieces_by_color);
+    std::memcpy(board, other.board, sizeof board);
+    std::memcpy(king_square, other.king_square, sizeof king_square);
+    side_to_move_ = other.side_to_move_;
+    game_ply_ = other.game_ply_;
+    st_ply = other.st_ply;
+    std::copy(other.state_stack, other.state_stack + st_ply + 1, state_stack);
+    st_ = &state_stack[st_ply];
+    std::memcpy(castling_rights_, other.castling_rights_, sizeof castling_rights_);
+    std::memcpy(castling_rook_square_, other.castling_rook_square_, sizeof castling_rook_square_);
+    std::memcpy(castling_path_, other.castling_path_, sizeof castling_path_);
+    history_size = other.history_size;
+    std::copy(other.position_history, other.position_history + history_size, position_history);
+    root_history_size_ = other.root_history_size_;
+    return *this;
+}
 
-    // No king squares until the FEN places the kings
-    king_square[WHITE] = SQUARE_NONE;
-    king_square[BLACK] = SQUARE_NONE;
+// The FEN is read and checked whole before the position changes, so a refused
+// one leaves it as it was. Refused: a board that is not 8 ranks of 8 squares in
+// piece letters and the digits 1-8, a side to move other than w or b, castling
+// other than '-' or letters of KQkq, an en passant field other than '-' or a
+// square, and clocks no game can have. Refused too are boards no game reaches
+// that the engine's code takes for granted: a side without exactly one king, a
+// pawn on the first or last rank (no game has one; the generator would push a
+// pawn on its last rank off the board), more pieces than a side's missing
+// pawns could have promoted to (move lists
+// are sized for chess), and the side not to move in check (a pseudo-legal
+// move could take its king). Missing trailing fields take their defaults,
+// w - - 0 1. A castling right or an en passant square the board does not
+// support is not a right the position has: it is dropped, as do_move drops it.
+bool Position::set(const std::string& fen, std::string* why) {
+    const auto refuse = [why](const char* reason) {
+        if (why) *why = reason;
+        return false;
+    };
 
     std::istringstream ss(fen);
-    std::string token;
+    std::string field[6];
+    int fields = 0;
+    while (fields < 6 && ss >> field[fields]) ++fields;
+    if (fields == 0) return refuse("no board");
 
-    // Piece placement
-    ss >> token;
-    int sq = 56; // A8
-
-    for (char c : token) {
+    // The board, from a8 rank by rank
+    Piece placed[SQUARE_NONE];
+    std::fill(std::begin(placed), std::end(placed), NO_PIECE);
+    int rank = 7, file = 0;
+    for (const char c : field[0]) {
         if (c == '/') {
-            sq -= 16; // Move to start of next rank
-            continue;
-        }
-
-        if (std::isdigit(c)) {
-            sq += (c - '0'); // Skip empty squares
-            continue;
-        }
-
-        Color color = islower(c) ? BLACK : WHITE;
-        PieceType pt = PT_NONE;
-
-        switch (toupper(c)) {
-            case 'P': pt = PAWN; break;
-            case 'N': pt = KNIGHT; break;
-            case 'B': pt = BISHOP; break;
-            case 'R': pt = ROOK; break;
-            case 'Q': pt = QUEEN; break;
-            case 'K': pt = KING; break;
-        }
-
-        put_piece(color, pt, Square(sq));
-        sq++;
-    }
-
-    // Side to move
-    ss >> token;
-    side_to_move_ = (token == "w") ? WHITE : BLACK;
-
-    // Castling rights
-    ss >> token;
-    for (char ch : token) {
-        switch (ch) {
-            case 'K': castling_rights_[WHITE] |= WHITE_KINGSIDE; break;
-            case 'Q': castling_rights_[WHITE] |= WHITE_QUEENSIDE; break;
-            case 'k': castling_rights_[BLACK] |= BLACK_KINGSIDE; break;
-            case 'q': castling_rights_[BLACK] |= BLACK_QUEENSIDE; break;
+            if (file != 8 || rank == 0) return refuse("the board is not 8 ranks of 8 squares");
+            --rank;
+            file = 0;
+        } else if (c >= '1' && c <= '8') {
+            file += c - '0';
+            if (file > 8) return refuse("the board is not 8 ranks of 8 squares");
+        } else {
+            const size_t letter = std::string_view("PNBRQKpnbrqk").find(c);   // Piece order
+            if (letter == std::string_view::npos)
+                return refuse("the board has a character that is no piece letter, digit 1-8 or '/'");
+            if (file == 8) return refuse("the board is not 8 ranks of 8 squares");
+            placed[rank * 8 + file++] = Piece(letter);
         }
     }
+    if (rank != 0 || file != 8) return refuse("the board is not 8 ranks of 8 squares");
+
+    int count[NO_PIECE] = {};
+    Bitboard by_piece[NO_PIECE] = {};
+    Bitboard occupied = 0;
+    for (int s = 0; s < SQUARE_NONE; ++s) {
+        if (placed[s] == NO_PIECE) continue;
+        ++count[placed[s]];
+        by_piece[placed[s]] |= square_bb(Square(s));
+        occupied |= square_bb(Square(s));
+    }
+    if (count[WHITE_KING] != 1 || count[BLACK_KING] != 1)
+        return refuse("a side has no king or more than one");
+    if ((by_piece[WHITE_PAWN] | by_piece[BLACK_PAWN]) & (BB_RANK_1 | BB_RANK_8))
+        return refuse("a pawn stands on the first or last rank");
+    for (const Color c : {WHITE, BLACK}) {
+        const auto promoted = [&](PieceType pt, int at_start) {
+            return std::max(0, count[make_piece(c, pt)] - at_start);
+        };
+        if (count[make_piece(c, PAWN)] + promoted(KNIGHT, 2) + promoted(BISHOP, 2) + promoted(ROOK, 2)
+            + promoted(QUEEN, 1) > 8)
+            return refuse("a side has more pieces than its missing pawns could have promoted to");
+    }
+
+    const std::string side = fields > 1 ? field[1] : "w";
+    if (side != "w" && side != "b") return refuse("the side to move is not w or b");
+    const Color us = side == "w" ? WHITE : BLACK, them = Color(us ^ 1);
+    const Square their_king = lsb(by_piece[make_piece(them, KING)]);
+    if ((pawn_attacks_bb(them, their_king) & by_piece[make_piece(us, PAWN)])
+        | (knight_attacks_bb(their_king) & by_piece[make_piece(us, KNIGHT)])
+        | (king_attacks_bb(their_king) & by_piece[make_piece(us, KING)])
+        | (bishop_attacks_bb(their_king, occupied) & (by_piece[make_piece(us, BISHOP)] | by_piece[make_piece(us, QUEEN)]))
+        | (rook_attacks_bb(their_king, occupied) & (by_piece[make_piece(us, ROOK)] | by_piece[make_piece(us, QUEEN)])))
+        return refuse("the side not to move is in check");
+
+    int rights = 0;
+    const std::string castling = fields > 2 ? field[2] : "-";
+    if (castling != "-") {
+        for (const char c : castling) {
+            switch (c) {
+                case 'K': rights |= WHITE_KINGSIDE; break;
+                case 'Q': rights |= WHITE_QUEENSIDE; break;
+                case 'k': rights |= BLACK_KINGSIDE; break;
+                case 'q': rights |= BLACK_QUEENSIDE; break;
+                default: return refuse("the castling field is not '-' or letters of KQkq");
+            }
+        }
+    }
+    // A right needs its king and its rook on their squares, as do_move keeps it
+    if (placed[E1] != WHITE_KING) rights &= ~(WHITE_KINGSIDE | WHITE_QUEENSIDE);
+    if (placed[H1] != WHITE_ROOK) rights &= ~WHITE_KINGSIDE;
+    if (placed[A1] != WHITE_ROOK) rights &= ~WHITE_QUEENSIDE;
+    if (placed[E8] != BLACK_KING) rights &= ~(BLACK_KINGSIDE | BLACK_QUEENSIDE);
+    if (placed[H8] != BLACK_ROOK) rights &= ~BLACK_KINGSIDE;
+    if (placed[A8] != BLACK_ROOK) rights &= ~BLACK_QUEENSIDE;
+
+    Square ep = SQUARE_NONE;
+    const std::string ep_field = fields > 3 ? field[3] : "-";
+    if (ep_field != "-") {
+        if (ep_field.size() != 2 || ep_field[0] < 'a' || ep_field[0] > 'h' || ep_field[1] < '1' || ep_field[1] > '8')
+            return refuse("the en passant field is not '-' or a square");
+        ep = make_square(File(ep_field[0] - 'a'), Rank(ep_field[1] - '1'));
+        // As do_move sets it: the square a pawn of the side that just moved
+        // passed in a double push (empty, the pawn's start behind it empty, the
+        // pawn in front of it), when a pawn of the side to move can take there.
+        // Kept for any other, it would be XORed out of the key by the next move
+        // without ever having been XORed in.
+        const int up = us == WHITE ? 8 : -8;   // the way the side to move's pawns go
+        const bool pushed = relative_rank(us, ep) == RANK_6 && placed[ep] == NO_PIECE
+                         && placed[ep + up] == NO_PIECE && placed[ep - up] == make_piece(them, PAWN);
+        if (!pushed || !(pawn_attacks_bb(them, square_bb(ep)) & by_piece[make_piece(us, PAWN)]))
+            ep = SQUARE_NONE;
+    }
+
+    // The clocks are counts. The halfmove clock (plies since the last capture
+    // or pawn move) may hold any count, as the moves of a position command
+    // add to it: from 100 on, every value means the 50-move rule applies. The
+    // move number starts at 1 (a 0, which some tools write, reads as 1), and
+    // no game under the 75-move rule reaches move 10,000.
+    int clocks[2] = {0, 1};
+    for (int i = 0; i < 2 && 4 + i < fields; ++i) {
+        const std::string& text = field[4 + i];
+        int v = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), v);
+        if (error != std::errc() || end != text.data() + text.size() || v < 0 || (i == 1 && v > 10000))
+            return refuse(i == 0 ? "the halfmove clock is not a count"
+                                 : "the move number is not a number from 0 to 10000");
+        clocks[i] = i == 1 ? std::max(v, 1) : v;
+    }
+
+    // The FEN is good: the position becomes it
+    std::fill(std::begin(board), std::end(board), NO_PIECE);
+    std::fill(std::begin(pieces_by_type), std::end(pieces_by_type), Bitboard(0));
+    std::fill(std::begin(pieces_by_color), std::end(pieces_by_color), Bitboard(0));
+    king_square[WHITE] = SQUARE_NONE;
+    king_square[BLACK] = SQUARE_NONE;
+    for (int s = 0; s < SQUARE_NONE; ++s)
+        if (placed[s] != NO_PIECE)
+            put_piece(color_of_piece(placed[s]), piece_type_of(placed[s]), Square(s));
+    side_to_move_ = us;
+    castling_rights_[WHITE] = rights & (WHITE_KINGSIDE | WHITE_QUEENSIDE);
+    castling_rights_[BLACK] = rights & (BLACK_KINGSIDE | BLACK_QUEENSIDE);
 
     // Initialize castling rook squares
     castling_rook_square_[WHITE][0] = H1;
@@ -146,50 +254,16 @@ void Position::set(const std::string& fen) {
     castling_path_[BLACK][0] = 0;
     castling_path_[BLACK][1] = 0;
 
-    // Initialize state stack
+    // The state stack starts over with this position's state
     st_ply = 0;
     st_ = &state_stack[0];
-    st_->key = 0;
-    st_->ply = 0;
-    st_->ep_square = SQUARE_NONE;
-    st_->castling_rights = 0;
-    st_->checkers = 0;
-    st_->pinned = 0;
-    st_->block_checkers = 0;
-    st_->move = MOVE_NONE;
-    st_->captured_piece = PT_NONE;
+    *st_ = StateInfo{};
+    st_->ep_square = ep;
+    st_->castling_rights = rights;
+    st_->halfmove_clock = clocks[0];
 
-    // En passant square. Canonical rule (same one make_move applies): keep it
-    // only when a pawn of the side to move can actually capture there; an
-    // uncapturable square would be XORed out of the key on the next move
-    // without ever having been XORed in.
-    ss >> token;
-    st_->ep_square = (token == "-") ? SQUARE_NONE : Square((token[1] - '1') * 8 + (token[0] - 'a'));
-    if (st_->ep_square != SQUARE_NONE
-        && !(pawn_attacks_bb(Color(side_to_move_ ^ 1), square_bb(st_->ep_square)) & pieces(side_to_move_, PAWN))) {
-        st_->ep_square = SQUARE_NONE;
-    }
-
-    // Halfmove clock (for 50-move rule)
-    int halfmove = 0;
-    if (ss >> halfmove) {
-        st_->halfmove_clock = halfmove;
-    } else {
-        st_->halfmove_clock = 0;
-    }
-
-    // Fullmove number - compute game_ply_ from it
-    // If fullmove is N and it's White's turn, then (N-1)*2 plies have been played
-    // If fullmove is N and it's Black's turn, then (N-1)*2 + 1 plies have been played
-    int fullmove = 1;
-    if (ss >> fullmove) {
-        game_ply_ = (fullmove - 1) * 2 + (side_to_move_ == BLACK ? 1 : 0);
-    } else {
-        game_ply_ = 0;
-    }
-    for (Color c : {WHITE, BLACK}) {
-        st_->castling_rights |= castling_rights_[c];
-    }
+    // Move N with White to move follows (N-1)*2 plies, with Black to move (N-1)*2 + 1
+    game_ply_ = (clocks[1] - 1) * 2 + (side_to_move_ == BLACK ? 1 : 0);
 
     set_check_info(st_);
 
@@ -208,8 +282,8 @@ void Position::set(const std::string& fen) {
         k ^= Zobrist::psq[int(c)][int(pt)][int(s)];
     }
 
-    // ep_square is only ever set when capturable (see FEN parse and
-    // make_move), so its key contribution is unconditional here.
+    // ep_square is only ever set when capturable (see the FEN's check above
+    // and do_move), so its key contribution is unconditional here.
     if (st_->ep_square != SQUARE_NONE) {
         k ^= Zobrist::en_passant[file_of(st_->ep_square)];
     }
@@ -274,6 +348,7 @@ void Position::set(const std::string& fen) {
     // Initialize position history for repetition detection
     history_size = 0;
     position_history[history_size++] = st_->key;
+    return true;
 }
 
 std::string Position::fen() const {
@@ -537,7 +612,6 @@ bool Position::do_move(Move m) {
     next_st.ply = st_->ply;
     next_st.move = m;
     next_st.captured_piece = piece_type_on(to);
-    next_st.move_was_executed = true;  // Assume valid until validation proves otherwise
 
     // Update halfmove clock for 50-move rule
     // Reset to 0 on pawn moves or captures, otherwise increment
@@ -779,15 +853,6 @@ void Position::undo_move(Move m) {
         return;
     }
 
-    // Check if the move was actually executed (vs. being invalid and returning early)
-    if (!st_->move_was_executed) {
-        // Move was not executed, just decrement st_ply and restore state
-        st_ply--;
-        st_ = &state_stack[st_ply];
-        --game_ply_;
-        return;
-    }
-
     Square from = m.from();
     Square to = m.to();
     Color us = Color(side_to_move_ ^ 1);  // side that made the move (opposite of current side)
@@ -924,6 +989,27 @@ void Position::undo_null_move() {
     st_ = &state_stack[st_ply];
     side_to_move_ = Color(side_to_move_ ^ 1);
     --game_ply_;
+}
+
+// A game's moves are never taken back, so the states below the current one
+// are read by nothing: the current state becomes the first. Of the keys,
+// is_draw reads back no further than the last capture or pawn move, and from
+// 100 plies past it the 50-move rule decides first, so the last
+// min(halfmove clock, 99) + 1 are all a later search can read.
+// (repeated_since_zeroing reads as far as the clock goes, but its one reader,
+// the root's table ranking, uses it only below 100.)
+void Position::compact_history() {
+    if (st_ply < MAX_STATES / 2 && history_size < MAX_HISTORY / 2) return;
+    state_stack[0] = *st_;
+    st_ply = 0;
+    st_ = &state_stack[0];
+    const int keep = std::min(history_size, std::min(st_->halfmove_clock, 99) + 1);
+    if (keep < history_size)
+        std::copy(position_history + history_size - keep, position_history + history_size, position_history);
+    history_size = keep;
+    // The network's accumulators are kept per state index: the current state's
+    // index changed
+    if (nnue::loaded()) nnue::refresh(*this);
 }
 
 // Debug builds, after every do_move and undo_move: the board array and the

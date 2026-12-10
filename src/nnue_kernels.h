@@ -23,8 +23,10 @@ namespace luminex::nnue {
 // Compile-time cap on L1 width (the runtime L1, read from the net, may be
 // smaller). The accumulator lanes and the dense input are sized from it.
 inline constexpr int NNUE_L1_MAX = 1024;
-// The widest L2 and L3 a net may have (load() checks it); the dense layers'
-// buffers are sized from it.
+// The widest L2 and L3 a net may have; the dense layers' buffers are sized from
+// it. load() admits L2 and L3 of 16, 32 and 64 only, the sizes every level's
+// dense kernels compute: the AVX-512 VNNI level's small dots load 16, 32 or 64
+// bytes and the ARM dot-product level steps 16 bytes, neither with a tail.
 inline constexpr int NNUE_DENSE_MAX = 64;
 // The largest activation byte a dense layer reads (SCReLU's window top, x127). The int16 sums of the AVX2
 // kernels are exact up to it, and arrange_tails pairs L2's input chunks from it (L2Layout::Pairs).
@@ -106,13 +108,13 @@ struct Kernels {
     const char* name;      // the level: avx512vnni, avx512, avxvnni, avx2, base, dotprod
     L2Layout l2_layout;
     bool l3_batched;       // reads L3 interleaved for batched VNNI when L2 = 16 and L3 % 4 = 0
-    // lanes = the int16-clamped bias, then + rows[0], + rows[1], ... in
-    // wrapping int16 arithmetic (exact whenever the sum fits)
+    // lanes = the bias, then + rows[0], + rows[1], ..., modulo 2^16 (wrapping
+    // int16 arithmetic: exact whenever the sum fits)
     void (*refresh_lanes)(int16_t* lanes, const int32_t* bias, const int16_t* const* rows, int nrows, int n);
     // jobs[0..njobs) as DeltaRows describes
     void (*update_lanes)(const DeltaRows* jobs, int njobs, int n);
-    // exact int32 sums: entry -= sub rows, entry += add rows; lanes = entry
-    // saturated to int16
+    // int32 sums, modulo 2^32: entry -= sub rows, entry += add rows; lanes =
+    // the entry modulo 2^16, as the other two keep them
     void (*refresh_cached)(int32_t* entry, const int16_t* const* sub, int nsub,
                            const int16_t* const* add, int nadd, int16_t* lanes, int n);
     // The forward pass of an int8 tail (LNI8/LNB8/LNR8) or a float one (LNN1)
@@ -190,11 +192,10 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 //   build makes it explicit at every level, one rounding (bias_add below):
 //   hardware FMA from AVX2 up, an exact software version at the base level,
 //   which matches the contracted builds (OpenBench's included).
-// - The accumulator lanes add and subtract rows with wrapping int16 arithmetic
-//   at every level, the SIMD ones and the portable scalar loops (ARM, and x86
-//   builds without AVX2 when LUMINEX_DISPATCH is off) alike, so the lanes are
-//   the same everywhere bit for bit, and exact whenever the sum fits int16
-//   ("accumulator lanes" below).
+// - The accumulator lanes hold their sums modulo 2^16 at every level, the SIMD
+//   ones and the portable scalar loops (ARM, and x86 builds without AVX2 when
+//   LUMINEX_DISPATCH is off) alike, so the lanes are the same everywhere bit
+//   for bit, and exact whenever the sum fits int16 ("accumulator lanes" below).
 // Float (LNN1) nets sum in a different order per level and are not exact
 // across levels.
 
@@ -421,7 +422,6 @@ inline int32_t dot_i8(const int8_t* w, const uint8_t* a, int n) {
 #endif
 #if defined(LK_AVX512VNNI)
 // VPDPBUSD: 64 uint8 × int8 → 16 int32 accumulate in ONE instruction.
-// ~6x throughput vs AVX2 (2x width + 3x fewer instructions per MAC chunk).
 inline int32_t dot_i8_vnni(const int8_t* w, const uint8_t* a, int n) {
     // 4 independent accumulator chains: a single chain serializes on vpdpbusd
     // latency (~4-5 cyc), so a 1024-byte L2 dot alone costs ~70+ cycles of pure
@@ -442,18 +442,18 @@ inline int32_t dot_i8_vnni(const int8_t* w, const uint8_t* a, int n) {
     for (; i < n; ++i) sum += (int32_t)w[i] * (int32_t)a[i];
     return sum;
 }
-// Small-n dot (n <= 64): one VPDPBUSD over zero-extended inputs, then reduce.
-// For L3 (n=L2=16) and out (n=L3=32) this replaces ~512 scalar int muls with a
-// single VNNI instruction — the dominant eval cost after L2.
+// The dot of n = 16, 32 or 64 bytes (L3's rows over L2, the output over L3: load()
+// admits no other size): one VPDPBUSD over the n bytes, zero-extended, then the
+// reduction. Another n would load bytes past the activations and weights.
 inline int32_t dot_i8_vnni_small(const int8_t* w, const uint8_t* a, int n) {
     __m512i av, wv;
-    if (n <= 16) {
+    if (n == 16) {
         av = _mm512_zextsi128_si512(_mm_loadu_si128((const __m128i*)a));
         wv = _mm512_zextsi128_si512(_mm_loadu_si128((const __m128i*)w));
-    } else if (n <= 32) {
+    } else if (n == 32) {
         av = _mm512_zextsi256_si512(_mm256_loadu_si256((const __m256i*)a));
         wv = _mm512_zextsi256_si512(_mm256_loadu_si256((const __m256i*)w));
-    } else {  // 32 < n <= 64: load full 64 bytes (caller guarantees bounds).
+    } else {   // 64
         av = _mm512_loadu_si512((const void*)a);
         wv = _mm512_loadu_si512((const void*)w);
     }
@@ -494,16 +494,18 @@ inline int32_t dot_i8_128(const int8_t* w, const uint8_t* a, int n) {
 #endif
 
 // ---- accumulator lanes ----
-// The lanes are kept modulo 2^16: rows are added and subtracted with wrapping
-// int16 arithmetic at every level, so a lane equals the exact sum of the bias
-// and its rows whenever that sum fits int16 (+-16.0 on the x2048 grid), in
-// whatever order the rows came and however far a partial sum strayed on the
-// way. Saturating after every row, as the lanes did before, clipped a partial
-// sum that left int16 even when the final sum fit, and the clipped lane then
-// stayed wrong for the rest of the line. A sum that does not fit wraps, and the
-// lane is exact again as soon as the sum is back in range (none of the shipped
-// or gate nets has a lane past 12.9). The cached refresh's int32 entries are
-// exact and saturate only on their copy into the lanes (store_saturated).
+// A lane holds its sum, the bias plus the rows of the board's pieces, modulo
+// 2^16 on every path: an update adds and subtracts rows in wrapping int16
+// arithmetic, a rebuild from the board starts from the bias modulo 2^16 and adds
+// the rows alike, and the cached rebuild keeps its sums in int32 (modulo 2^32)
+// and stores their low 16 bits. So a lane is a function of the position alone,
+// whatever path built it and at every level. It is the exact sum whenever that
+// fits int16 (+-16.0 on the x2048 grid), in whatever order the rows came and
+// however far a partial sum strayed on the way. A sum outside int16 is not the
+// network's value: its lane is the sum less a multiple of 2^16 (a sum just past
+// +16.0 reads as one near -16.0, which activates as 0, not 1). No network
+// measured reaches one (the largest lane seen, gen768s_03q's on search leaves,
+// is 12.9); the self-checks count them (sat_events in the NNUE_PROFILE line).
 
 // Add one feature row to a perspective's lanes (wrapping int16).
 inline void add_row(int16_t* acc, const int16_t* w, int n) {
@@ -572,25 +574,28 @@ inline void delta_rows(const int16_t* parent, int16_t* child, const int16_t* add
 #endif
 }
 
-// Lanes of an empty board: the FT bias, clamped to int16.
-inline void init_bias(int16_t* acc, const int32_t* bias, int n) {
+// int32 sums -> int16 lanes modulo 2^16: their low 16 bits.
+inline void store_wrapped(int16_t* dst, const int32_t* src, int n) {
 #if defined(LK_AVX512)
-    {   // vectorized clamped bias init (was 512 scalar stores per refresh);
-        // inputs pre-clamped to int16 range so signed saturation == exact
-        const __m512i lo32 = _mm512_set1_epi32(-32768), hi32 = _mm512_set1_epi32(32767);
-        for (int l = 0; l < n; l += 32) {
-            __m512i b0 = _mm512_min_epi32(hi32, _mm512_max_epi32(lo32, _mm512_loadu_si512((const __m512i*)&bias[l])));
-            __m512i b1 = _mm512_min_epi32(hi32, _mm512_max_epi32(lo32, _mm512_loadu_si512((const __m512i*)&bias[l + 16])));
-            _mm256_storeu_si256((__m256i*)(acc + l),      _mm512_cvtsepi32_epi16(b0));
-            _mm256_storeu_si256((__m256i*)(acc + l + 16), _mm512_cvtsepi32_epi16(b1));
-        }
+    for (int l = 0; l < n; l += 16)
+        _mm256_storeu_si256((__m256i*)(dst + l), _mm512_cvtepi32_epi16(_mm512_loadu_si512((const __m512i*)(src + l))));
+#elif defined(LK_AVX2)
+    const __m256i low = _mm256_set1_epi32(0xFFFF);
+    for (int l = 0; l < n; l += 16) {
+        const __m256i lo = _mm256_and_si256(_mm256_loadu_si256((const __m256i*)(src + l)), low);
+        const __m256i hi = _mm256_and_si256(_mm256_loadu_si256((const __m256i*)(src + l + 8)), low);
+        // the low 16 bits as unsigned values, which packus keeps; it works per
+        // 128-bit half: reorder the 64-bit quarters back
+        _mm256_storeu_si256((__m256i*)(dst + l), _mm256_permute4x64_epi64(_mm256_packus_epi32(lo, hi), 0xD8));
     }
 #else
-    for (int l = 0; l < n; ++l)
-        acc[l] = int16_t(bias[l] < -32768 ? -32768 : (bias[l] > 32767 ? 32767 : bias[l]));
+    for (int l = 0; l < n; ++l) dst[l] = int16_t(src[l]);   // the conversion keeps it modulo 2^16 (C++20)
 #endif
 }
 
+// The int32 sums of the cached refresh, modulo 2^32 like the SIMD adds (unsigned
+// arithmetic: a sum past int32 is not undefined): only their low 16 bits reach
+// the lanes.
 inline void add_row_i32(int32_t* acc, const int16_t* w, int n) {
 #if defined(LK_AVX512)
     for (int l = 0; l < n; l += 16)
@@ -603,7 +608,7 @@ inline void add_row_i32(int32_t* acc, const int16_t* w, int n) {
             _mm256_loadu_si256((const __m256i*)(acc + l)),
             _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(w + l)))));
 #else
-    for (int l = 0; l < n; ++l) acc[l] += w[l];
+    for (int l = 0; l < n; ++l) acc[l] = int32_t(uint32_t(acc[l]) + uint32_t(int32_t(w[l])));
 #endif
 }
 inline void sub_row_i32(int32_t* acc, const int16_t* w, int n) {
@@ -618,31 +623,13 @@ inline void sub_row_i32(int32_t* acc, const int16_t* w, int n) {
             _mm256_loadu_si256((const __m256i*)(acc + l)),
             _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(w + l)))));
 #else
-    for (int l = 0; l < n; ++l) acc[l] -= w[l];
-#endif
-}
-// int32 lanes -> int16 lanes with signed saturation.
-inline void store_saturated(int16_t* dst, const int32_t* src, int n) {
-#if defined(LK_AVX512)
-    for (int l = 0; l < n; l += 16)
-        _mm256_storeu_si256((__m256i*)(dst + l),
-            _mm512_cvtsepi32_epi16(_mm512_loadu_si512((const __m512i*)(src + l))));
-#elif defined(LK_AVX2)
-    for (int l = 0; l < n; l += 16) {
-        __m256i lo = _mm256_loadu_si256((const __m256i*)(src + l));
-        __m256i hi = _mm256_loadu_si256((const __m256i*)(src + l + 8));
-        // packs works per 128-bit half: reorder the 64-bit quarters back
-        __m256i p = _mm256_permute4x64_epi64(_mm256_packs_epi32(lo, hi), 0xD8);
-        _mm256_storeu_si256((__m256i*)(dst + l), p);
-    }
-#else
-    for (int l = 0; l < n; ++l) dst[l] = int16_t(src[l] < -32768 ? -32768 : (src[l] > 32767 ? 32767 : src[l]));
+    for (int l = 0; l < n; ++l) acc[l] = int32_t(uint32_t(acc[l]) - uint32_t(int32_t(w[l])));
 #endif
 }
 
 // ---- the table's entries ----
 void refresh_lanes(int16_t* lanes, const int32_t* bias, const int16_t* const* rows, int nrows, int n) {
-    init_bias(lanes, bias, n);
+    store_wrapped(lanes, bias, n);
     for (int i = 0; i < nrows; ++i) add_row(lanes, rows[i], n);
 }
 
@@ -661,7 +648,7 @@ void update_lanes(const DeltaRows* jobs, int njobs, int n) {
 #if defined(LK_AVX512) || defined(LK_AVX2)
 // R vectors of an entry's int32 lanes from lane l, held in registers through every row of the refresh: the entry is
 // read and written once, where a pass per row read and wrote it once a row (a refresh changes ~10 rows, and those
-// passes were bound by their stores). Then the int16 lanes, saturated as store_saturated does.
+// passes were bound by their stores). Then the int16 lanes, the low 16 bits as store_wrapped stores them.
 template <int R>
 inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
                          const int16_t* const* add, int nadd, int16_t* lanes, int l) {
@@ -676,10 +663,11 @@ inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
             a[k] = _mm512_add_epi32(a[k], _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(add[i] + l + 16 * k))));
     for (int k = 0; k < R; ++k) {
         _mm512_storeu_si512((void*)(entry + l + 16 * k), a[k]);
-        _mm256_storeu_si256((__m256i*)(lanes + l + 16 * k), _mm512_cvtsepi32_epi16(a[k]));
+        _mm256_storeu_si256((__m256i*)(lanes + l + 16 * k), _mm512_cvtepi32_epi16(a[k]));
     }
 #else
     static_assert(R % 2 == 0, "the int16 lanes are packed from pairs of vectors");
+    const __m256i low = _mm256_set1_epi32(0xFFFF);
     __m256i a[R];
     for (int k = 0; k < R; ++k) a[k] = _mm256_loadu_si256((const __m256i*)(entry + l + 8 * k));
     for (int i = 0; i < nsub; ++i)
@@ -691,14 +679,16 @@ inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
     for (int k = 0; k < R; k += 2) {
         _mm256_storeu_si256((__m256i*)(entry + l + 8 * k), a[k]);
         _mm256_storeu_si256((__m256i*)(entry + l + 8 * k + 8), a[k + 1]);
-        // packs works per 128-bit half: reorder the 64-bit quarters back
-        _mm256_storeu_si256((__m256i*)(lanes + l + 8 * k), _mm256_permute4x64_epi64(_mm256_packs_epi32(a[k], a[k + 1]), 0xD8));
+        // the low 16 bits as unsigned values, which packus keeps; it works per 128-bit half: reorder the 64-bit
+        // quarters back
+        _mm256_storeu_si256((__m256i*)(lanes + l + 8 * k), _mm256_permute4x64_epi64(
+            _mm256_packus_epi32(_mm256_and_si256(a[k], low), _mm256_and_si256(a[k + 1], low)), 0xD8));
     }
 #endif
 }
 #endif
 
-// The int32 sums are exact, so the order of the rows does not matter.
+// The int32 sums are exact modulo 2^32, so the order of the rows does not matter.
 void refresh_cached(int32_t* entry, const int16_t* const* sub, int nsub,
                     const int16_t* const* add, int nadd, int16_t* lanes, int n) {
 #if defined(LK_AVX512) || defined(LK_AVX2)
@@ -713,7 +703,7 @@ void refresh_cached(int32_t* entry, const int16_t* const* sub, int nsub,
 #else
     for (int i = 0; i < nsub; ++i) sub_row_i32(entry, sub[i], n);
     for (int i = 0; i < nadd; ++i) add_row_i32(entry, add[i], n);
-    store_saturated(lanes, entry, n);
+    store_wrapped(lanes, entry, n);
 #endif
 }
 
@@ -822,7 +812,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         return (side == 0 ? acc_stm : acc_nstm) + l;
     };
 #if defined(LK_AVX2)
-    // ---- FUSED SCReLU+quant8 (no intermediate h[] — saves 8KB L1 traffic/eval) ----
+    // ---- SCReLU and the quantization to bytes in one pass (no array of activations in between) ----
     uint8_t h_i8[2 * NNUE_L1_MAX];
     const __m256 sc127 = _mm256_set1_ps(127.0f);  // shared for quant8 (L3/out)
 #if defined(LK_AVX512)
@@ -1196,7 +1186,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     uint8_t h2_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L2; ++o) h2_i8[o] = round_u8(h2[o] * 127.0f);
     float h3[NNUE_DENSE_MAX];
-    // L3: same SDOT pattern over L2 inputs
+    // L3: same SDOT pattern over L2 inputs, 16 at a time (L2 is 16, 32 or 64: load() admits no other)
     for (int o = 0; o < L3; ++o) {
         int32x4_t acc = vdupq_n_s32(0);
         const int8_t* w = &t.l3_w[static_cast<size_t>(o) * L2];
@@ -1212,7 +1202,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     }
     uint8_t h3_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L3; ++o) h3_i8[o] = round_u8(h3[o] * 127.0f);
-    // output layer: L3=32 is a multiple of 16, no tail handling needed
+    // output layer: L3 is 16, 32 or 64, a multiple of 16 (load() admits no other)
     int32x4_t acc = vdupq_n_s32(0);
     for (int i = 0; i < L3; i += 16)
         acc = vdotq_s32(acc, vld1q_s8(t.out_w + i), vld1q_u8(h3_i8 + i));

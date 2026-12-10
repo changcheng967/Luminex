@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace luminex {
 
@@ -40,11 +41,16 @@ struct SearchBudget {
     int move_time_ms = 0;    // "movetime": think this long
     int max_depth = 0;       // "depth": stop after this iteration
     uint64_t max_nodes = 0;  // "nodes": stop after this many nodes
+    // "mate": stop once a mate in this many moves or fewer is proven for the
+    // side to move, or at the depth limit that gives it (search.cpp)
+    int mate = 0;
+    // "searchmoves": the only root moves searched; empty: every legal move
+    std::vector<Move> search_moves;
     bool infinite = false;   // "infinite": only "stop" ends the search
     bool ponder = false;     // "ponder": on the opponent's time until ponderhit
 
     // No fixed limit: the time manager decides when to stop
-    bool on_clock() const { return !move_time_ms && !max_depth && !max_nodes && !infinite; }
+    bool on_clock() const { return !move_time_ms && !max_depth && !max_nodes && !mate && !infinite; }
 };
 
 // Search parameters
@@ -186,8 +192,10 @@ int probe_wdl(Position& pos, bool& ok);
 int probe_dtz(Position& pos, bool& ok);
 }
 
-// UCI info output; lower_bound marks the score as a lower bound
-void uci_info(const Position& pos, int depth, Value score, uint64_t nodes, int time,
+// UCI info output; seldepth: the deepest ply from the root the iteration
+// reached; time: milliseconds since the search began; lower_bound marks the
+// score as a lower bound
+void uci_info(const Position& pos, int depth, int seldepth, Value score, uint64_t nodes, int time,
               int multipv = 1, Move seed_move = MOVE_NONE, bool lower_bound = false);
 
 // Search globals

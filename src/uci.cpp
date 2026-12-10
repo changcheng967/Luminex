@@ -16,6 +16,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <atomic>
 #include <memory>
@@ -36,14 +37,15 @@
 
 namespace luminex {
 
-// Global volatile stop flag - defined in search.cpp
-extern volatile bool g_stop_requested;
+// The GUI's stop request - defined in search.cpp
+extern std::atomic<bool> g_stop_requested;
 
 // Per-root-move perft counts; defined at the end of this file (used by "go perft")
 uint64_t perft_divide(Position& pos, Depth depth);
 
 // Position for UCI
 static Position pos;
+static constexpr const char* START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 int g_search_depth = 0;
 int g_nodes_per_move = 0;  // NodesPerMove: >0 = fixed-node search (SPSA tuning, no clock forfeits)
 
@@ -119,15 +121,16 @@ static void wait_for_search_thread() {
     if (search_thread.joinable()) search_thread.join();
 }
 
-// End the search, if one runs, and wait for it. Both stop flags are set: a
-// reply that waits for ponderhit or stop (hold_reply) is released too, for a
-// GUI that sends position without stop.
+// End the search, if one runs, and wait for it. Both stop flags are set: the
+// search reads stop alone, and g_stop_requested releases a reply that waits
+// for ponderhit or stop (hold_reply), for a GUI that sends position without
+// stop.
 static void end_search() {
-    g_stop_requested = true;
     stop.store(true, std::memory_order_seq_cst);
+    g_stop_requested = true;
     wait_for_search_thread();
-    stop.store(false, std::memory_order_seq_cst);
     g_stop_requested = false;
+    stop.store(false, std::memory_order_seq_cst);
 }
 
 // Launch the search on its own thread with a large stack, on every platform: the
@@ -165,8 +168,13 @@ static void search_worker(Position pos_copy, SearchBudget request) {
     // Seed it here (the main thread's Position::set refreshed only the main thread's).
     if (nnue::loaded()) nnue::refresh(pos_copy);
 
-    // Probe opening book first
-    std::string book_move_str = g_book.probe(pos_copy);
+    // The book answers a search whose move is to be played. An infinite search
+    // is an analysis, which must show its search; searchmoves limits the moves
+    // the book does not know about, and a mate search asks for a proof. A
+    // ponder search keeps the book: its move is played at the ponderhit, and
+    // until then no info lines appear.
+    const bool book_answers = !request.infinite && request.search_moves.empty() && !request.mate;
+    const std::string book_move_str = book_answers ? g_book.probe(pos_copy) : std::string();
     Move best_move = MOVE_NONE;
 
     if (!book_move_str.empty()) {
@@ -263,13 +271,15 @@ static bool load_default_net() {
 
 // Load the configured net unless that was already tried for the current
 // setting; force reloads even when a net is loaded (a new NNUEFile value).
-// NNUEFile empty or at its default name selects the default network; any
-// other value names a file. A file that will not load leaves the net in use
-// in place, or the default when there is none yet. Search state learned
-// under the previous eval is cleared on every successful load.
+// Whether a load is due is whether the setting was tried, not whether some
+// net is loaded: a file named while UseNNUE is off is loaded when it is
+// switched on. NNUEFile empty or at its default name selects the default
+// network; any other value names a file. A file that will not load leaves the
+// net in use in place, or the default when there is none yet. Search state
+// learned under the previous eval is cleared on every successful load.
 static void ensure_net_loaded(bool force = false) {
     if (!g_use_nnue) return;
-    if (!force && (g_net_attempted || nnue::loaded())) return;
+    if (!force && g_net_attempted) return;
     g_net_attempted = true;
 
     const bool wants_default = g_net_option.empty() || g_net_option == nnue::DEFAULT_NET;
@@ -319,8 +329,17 @@ struct SpinOption {
     void (*apply)(int value);
 };
 
+// Hash: a size the machine will not give leaves the table resize could keep
+// (the old one, or none), and the GUI is told which
+static void set_hash(int mb) {
+    const size_t in_use = TT.resize(size_t(mb));
+    if (in_use != size_t(mb))
+        safe_output(in_use ? std::format("info string Hash {} MB cannot be allocated; the table stays at {} MB\n", mb, in_use)
+                           : std::format("info string Hash {} MB cannot be allocated\n", mb));
+}
+
 static const SpinOption SPIN_OPTIONS[] = {
-    {"Hash",          int(TranspositionTable::DEFAULT_MB), 1, 1048576, [](int v) { TT.resize(size_t(v)); }},
+    {"Hash",          int(TranspositionTable::DEFAULT_MB), 1, 1048576, [](int v) { set_hash(v); }},
     {"Threads",       1, 1, 64,                               [](int v) { num_threads = v; }},
     {"MultiPV",       SearchParams{}.multi_pv, 1, 256,        [](int v) { params.multi_pv = v; }},
     {"Contempt",      SearchParams{}.contempt, -1000, 1000,   [](int v) { params.contempt = v; }},
@@ -336,9 +355,16 @@ static const SpinOption SPIN_OPTIONS[] = {
     {"NodesPerMove",  0, 0, 100000000,                        [](int v) { g_nodes_per_move = v; }},
 };
 
-static const SpinOption* find_spin_option(const std::string& name) {
-    for (const SpinOption& o : SPIN_OPTIONS)
-        if (name == o.name) return &o;
+// Option names, and the values of check options, are not case sensitive (UCI)
+static bool iequals(std::string_view a, std::string_view b) {
+    return std::ranges::equal(a, b, [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
+}
+
+// The option of table (SPIN_OPTIONS or SPSA_OPTIONS) called name, or null
+template <class Option, size_t N>
+static const Option* find_option(const Option (&table)[N], const std::string& name) {
+    for (const Option& o : table)
+        if (iequals(name, o.name)) return &o;
     return nullptr;
 }
 
@@ -387,65 +413,38 @@ void handle_ucinewgame() {
     clear_correction_history();
     clear_search_history();
     clear_clock_lag();
-    pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+    pos.set(START_FEN);
 }
 
+// "position (startpos | fen <FEN>) [moves <move>...]". A FEN the position
+// refuses (Position::set) leaves the position as it was, and so do the moves
+// after it.
 void handle_position(Position& pos, const std::string& cmd) {
-    size_t pos_idx = cmd.find("position");
-    size_t moves_idx = cmd.find("moves");
-
-    std::string fen;
-
-    if (moves_idx != std::string::npos) {
-        fen = cmd.substr(pos_idx + 8, moves_idx - pos_idx - 9);
-    } else {
-        fen = cmd.substr(pos_idx + 8);
+    std::istringstream ss(cmd);
+    std::string token, kind, fen;
+    ss >> token >> kind;   // "position", then startpos or fen
+    while (ss >> token && token != "moves")
+        fen += (fen.empty() ? "" : " ") + token;
+    if (kind == "startpos" && fen.empty()) {
+        fen = START_FEN;
+    } else if (kind != "fen" || fen.empty()) {
+        safe_output("info string position needs startpos or fen <FEN>; the position is unchanged\n");
+        return;
     }
 
-    size_t start = fen.find_first_not_of(" \t\r\n");
-    if (start != std::string::npos) {
-        fen = fen.substr(start);
+    std::string why;
+    if (!pos.set(fen, &why)) {
+        safe_output("info string invalid FEN (" + why + "); the position is unchanged\n");
+        return;
     }
 
-    size_t end = fen.find_last_not_of(" \t\r\n");
-    if (end != std::string::npos) {
-        fen = fen.substr(0, end + 1);
-    }
-
-    if (fen == "startpos") {
-        fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-    } else if (fen.size() >= 3 && fen.substr(0, 3) == "fen") {
-        size_t fen_start = fen.find_first_not_of(" \t", 3);
-        if (fen_start != std::string::npos) {
-            fen = fen.substr(fen_start);
-        } else {
-            fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-        }
-    }
-
-    // A FEN without both kings is illegal and would crash king-centric code
-    // (set_check_info, NNUE features); reject instead of dying.
-    {
-        std::string board = fen.substr(0, fen.find(' '));
-        size_t wk = std::count(board.begin(), board.end(), 'K');
-        size_t bk = std::count(board.begin(), board.end(), 'k');
-        if (wk != 1 || bk != 1) {
-            safe_output("info string invalid FEN (kings " + std::to_string(wk) +
-                        "/" + std::to_string(bk) + ") - position unchanged\n");
-            return;
-        }
-    }
-
-    pos.set(fen);
-
-    if (moves_idx != std::string::npos) {
-        std::string moves_str = cmd.substr(moves_idx + 5);   // + 6 is past the end of "... moves"
-        std::istringstream ss(moves_str);
-        std::string move_str;
-
-        while (ss >> move_str) {
-            if (move_str.length() < 4) continue;
-
+    // The moves, after "moves" (the stream has failed when there is none). A
+    // game of any length fits: compact_history drops what no later position reads.
+    std::string move_str;
+    while (ss >> move_str) {
+        pos.compact_history();
+        Move matched = MOVE_NONE;
+        if (move_str.length() >= 4) {
             Square from = Square((move_str[1] - '1') * 8 + (move_str[0] - 'a'));
             Square to = Square((move_str[3] - '1') * 8 + (move_str[2] - 'a'));
 
@@ -458,16 +457,15 @@ void handle_position(Position& pos, const std::string& cmd) {
                     case 'n': promo_pt = KNIGHT; break;
                 }
             }
+            matched = find_legal_move(pos, from, to, promo_pt);
+        }
 
-            const Move matched = find_legal_move(pos, from, to, promo_pt);
-
-            // Stop at the first unplayable move and keep the position reached;
-            // resetting to the start position would search a different game.
-            if (matched == MOVE_NONE || !pos.do_move(matched)) {
-                safe_output("info string illegal move " + move_str +
-                            " in position command; it and later moves were ignored\n");
-                return;
-            }
+        // Stop at the first unplayable move and keep the position reached;
+        // resetting to the start position would search a different game.
+        if (matched == MOVE_NONE || !pos.do_move(matched)) {
+            safe_output("info string illegal move " + move_str +
+                        " in position command; it and later moves were ignored\n");
+            return;
         }
     }
 }
@@ -487,6 +485,28 @@ static int go_int(std::istringstream& ss) {
     return int(std::clamp<long long>(go_number(ss), INT_MIN, INT_MAX));
 }
 
+// A token after "searchmoves": nullopt when it is not written as a move
+// (four or five characters: from, to, a promotion piece), which ends the
+// list; MOVE_NONE when it is written as one but no legal move here matches;
+// else the move
+static std::optional<Move> go_move(Position& pos, const std::string& token) {
+    if (token.size() != 4 && token.size() != 5) return std::nullopt;
+    for (int i : {0, 2})
+        if (token[i] < 'a' || token[i] > 'h' || token[i + 1] < '1' || token[i + 1] > '8') return std::nullopt;
+    PieceType promo_pt = PT_NONE;
+    if (token.size() == 5) {
+        switch (std::tolower(static_cast<unsigned char>(token[4]))) {
+            case 'q': promo_pt = QUEEN; break;
+            case 'r': promo_pt = ROOK; break;
+            case 'b': promo_pt = BISHOP; break;
+            case 'n': promo_pt = KNIGHT; break;
+            default: return std::nullopt;
+        }
+    }
+    return find_legal_move(pos, Square((token[1] - '1') * 8 + (token[0] - 'a')),
+                           Square((token[3] - '1') * 8 + (token[2] - 'a')), promo_pt);
+}
+
 void handle_go(Position& pos, const std::string& cmd) {
     // A "go" while a search runs (outside the protocol, but tools send it) ends
     // that search first: waiting for it to end by itself would block this reader
@@ -497,8 +517,8 @@ void handle_go(Position& pos, const std::string& cmd) {
     // The stop flags are cleared here, before the search thread starts, not by
     // the search itself: a "stop" read between the launch and the search's first
     // line would otherwise be erased, and a "go infinite" would never end.
-    stop.store(false, std::memory_order_seq_cst);
     g_stop_requested = false;
+    stop.store(false, std::memory_order_seq_cst);
 
     // "go perft <depth>": per-root-move node counts, then the total. No
     // search state is touched, so no TT reset and no search thread.
@@ -531,7 +551,19 @@ void handle_go(Position& pos, const std::string& cmd) {
     std::string token;
     SearchBudget request;
     int wtime = 0, btime = 0, winc = 0, binc = 0;
+    bool in_searchmoves = false;   // "searchmoves" takes the moves after it, up to the next keyword
     while (ss >> token) {
+        if (in_searchmoves) {
+            if (const std::optional<Move> m = go_move(pos, token)) {
+                if (*m == MOVE_NONE)
+                    safe_output("info string searchmoves: " + token + " is not a legal move here; ignored\n");
+                else if (std::find(request.search_moves.begin(), request.search_moves.end(), *m)
+                         == request.search_moves.end())
+                    request.search_moves.push_back(*m);
+                continue;
+            }
+            in_searchmoves = false;
+        }
         if (token == "depth") request.max_depth = go_int(ss);
         else if (token == "nodes") request.max_nodes = uint64_t(std::max(0LL, go_number(ss)));
         else if (token == "movetime") request.move_time_ms = go_int(ss);
@@ -542,6 +574,8 @@ void handle_go(Position& pos, const std::string& cmd) {
         else if (token == "winc") winc = go_int(ss);
         else if (token == "binc") binc = go_int(ss);
         else if (token == "movestogo") request.moves_to_go = go_int(ss);
+        else if (token == "mate") request.mate = std::max(0, go_int(ss));
+        else if (token == "searchmoves") in_searchmoves = true;
     }
     const bool white = pos.side_to_move() == WHITE;
     request.clock_ms = white ? wtime : btime;
@@ -560,7 +594,7 @@ void handle_go(Position& pos, const std::string& cmd) {
     }
 
     // A go with no limit and neither side's clock searches until "stop"
-    if (!request.max_depth && !request.max_nodes && !request.move_time_ms && !request.infinite &&
+    if (!request.max_depth && !request.max_nodes && !request.move_time_ms && !request.mate && !request.infinite &&
         wtime == 0 && btime == 0)
         request.infinite = true;
 
@@ -584,27 +618,26 @@ static std::expected<int, std::string> parse_spin(const std::string& value) {
     return int(parsed);
 }
 
-// "setoption name <name> [value <value>]". A spin option's value is clamped
-// into its declared range; one that is not an integer is reported and the
-// option left as it was. A name the engine does not declare is reported and
-// ignored.
+// "setoption name <name> [value <value>]". The name is the words between name
+// and value, matched without regard to case; the value is the rest of the line,
+// its inner blanks kept (a path may hold several). A spin option's value is
+// clamped into its declared range; one that is not an integer is reported and
+// the option left as it was. A name the engine does not declare is reported
+// and ignored. Every option but Ponder sets something a search reads (the
+// table, the network, the book, the search's parameters) or starts from (the
+// limits go applies), so a search still running is ended before the option is
+// applied, as position ends it.
 void handle_setoption(const std::string& cmd) {
     std::istringstream ss(cmd);
-    std::string token;
-    ss >> token;
-    ss >> token;
-
-    std::string name;
-    std::string value;
-
-    while (ss >> token && token != "value") {
-        if (!name.empty()) name += " ";
-        name += token;
-    }
-
-    while (ss >> token) {
-        if (!value.empty()) value += " ";
-        value += token;
+    std::string token, name, value;
+    ss >> token >> token;   // "setoption", "name"
+    while (ss >> token && token != "value")
+        name += (name.empty() ? "" : " ") + token;
+    if (ss) {   // stopped at "value"
+        std::getline(ss, value);
+        const size_t first = value.find_first_not_of(" \t");
+        value = first == std::string::npos ? std::string()
+                                           : value.substr(first, value.find_last_not_of(" \t") - first + 1);
     }
 
     // A spin option's value clamped into [min, max], or none (reported)
@@ -617,32 +650,35 @@ void handle_setoption(const std::string& cmd) {
         return std::clamp(*spin, min, max);
     };
 
-    if (const SpinOption* o = find_spin_option(name)) {
-        if (const std::optional<int> v = spin_value(o->min, o->max))
-            o->apply(*v);
-    } else if (const SPSAOption* o = find_spsa_option(name)) {
+    if (const SpinOption* o = find_option(SPIN_OPTIONS, name)) {
         if (const std::optional<int> v = spin_value(o->min, o->max)) {
+            end_search();
+            o->apply(*v);
+        }
+    } else if (const SPSAOption* o = find_option(SPSA_OPTIONS, name)) {
+        if (const std::optional<int> v = spin_value(o->min, o->max)) {
+            end_search();
             SPSAParams::get().*o->field = *v;
             if (o->field == &SPSAParams::lmr_scale_quiet)
                 init_search_params();  // the reduction table is derived from it
         }
-    } else if (name == "Ponder") {
+    } else if (iequals(name, "Ponder")) {
         // The GUI's permission to ponder: it starts each ponder search (go ponder)
-    } else if (name == "UCI_ShowWDL") {
-        params.show_wdl = (value == "true");
-    } else if (name == "Clear Hash") {
+    } else if (iequals(name, "UCI_ShowWDL")) {
+        end_search();
+        params.show_wdl = iequals(value, "true");
+    } else if (iequals(name, "Clear Hash")) {
+        end_search();
         TT.clear();
-    } else if (name == "BookFile") {
+    } else if (iequals(name, "BookFile")) {
+        end_search();
         g_book_path = value;
-        if (!value.empty() && value != "<empty>") {
-            if (!g_book.open(value.c_str())) {
-                g_book.close();
-            }
-        } else {
+        if (value.empty() || value == "<empty>")
             g_book.close();
-        }
-    } else if (name == "UseNNUE") {
-        const bool on = (value == "true");
+        else if (!g_book.open(value.c_str()))
+            safe_output("info string BookFile " + value + " is not a Polyglot book that can be opened; no book\n");
+    } else if (iequals(name, "UseNNUE")) {
+        const bool on = iequals(value, "true");
         if (on != g_use_nnue) {
             // The hash table keeps every node's raw eval, and the search reads
             // it back as that node's static eval and its children's: evals of
@@ -653,16 +689,19 @@ void handle_setoption(const std::string& cmd) {
             TT.new_search();
             clear_correction_history();
             clear_search_history();
+            g_use_nnue = on;
+            nnue::set_enabled(on);
+            ensure_net_loaded();   // a network named while UseNNUE was off loads now
         }
-        g_use_nnue = on;
-        nnue::set_enabled(g_use_nnue);
-    } else if (name == "NNUEFile") {
-        // Every value loads now, the empty one too: it selects the default
-        // network, which must replace a file loaded under an earlier value.
+    } else if (iequals(name, "NNUEFile")) {
+        // Every value loads now (once UseNNUE is on), the empty one too: it
+        // selects the default network, which must replace a file loaded under
+        // an earlier value.
+        end_search();
         g_net_option = (value == "<empty>") ? std::string() : value;
         g_net_attempted = false;
         ensure_net_loaded(true);
-    } else if (name == "SimdLevel") {
+    } else if (iequals(name, "SimdLevel")) {
         // The network's dense layers are rearranged for the new kernels, so
         // no search may be reading them.
         end_search();
@@ -670,7 +709,7 @@ void handle_setoption(const std::string& cmd) {
         std::transform(level.begin(), level.end(), level.begin(),
                        [](unsigned char ch) { return char(std::tolower(ch)); });
         safe_output("info string " + nnue::set_simd_level(level) + "\n");
-    } else if (name == "SyzygyPath") {
+    } else if (iequals(name, "SyzygyPath")) {
         end_search();
         const int files = tb::init(value);
         safe_output(std::format("info string {} endgame table files, up to {} men\n", files, tb::max_men()));
@@ -695,8 +734,14 @@ void uci_loop() {
         if (cmd == "uci") {
             handle_uci();
         } else if (cmd == "isready") {
-            ensure_net_loaded();
-            TT.ensure_allocated();
+            // While a search thread exists (running, or done and not yet
+            // joined), the network and the table are its: go loaded the
+            // network before starting it, and the search allocates the table
+            // when it starts. Setting either up from here too would race with it.
+            if (!search_thread.joinable()) {
+                ensure_net_loaded();
+                TT.ensure_allocated();
+            }
             safe_output("readyok\n");
         } else if (cmd == "ucinewgame") {
             end_search();
@@ -709,17 +754,16 @@ void uci_loop() {
         } else if (cmd == "setoption") {
             handle_setoption(line);
         } else if (cmd == "stop") {
-            g_stop_requested = true;  // Set volatile flag first for immediate visibility
+            // Not joined here: the search thread sees the flags, ends and
+            // replies by itself.
             stop.store(true, std::memory_order_seq_cst);
-            std::atomic_thread_fence(std::memory_order_seq_cst);  // Ensure visibility
-            // Do NOT join here - search thread will see flag and terminate
+            g_stop_requested = true;
         } else if (cmd == "ponderhit") {
             // Opponent played the expected move - switch from ponder to normal mode
             ponderhit_received.store(true, std::memory_order_relaxed);
         } else if (cmd == "quit") {
-            g_stop_requested = true;
             stop.store(true, std::memory_order_seq_cst);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
+            g_stop_requested = true;
             wait_for_search_thread();
             if (nnue::loaded()) nnue::print_stats();
             break;
@@ -765,21 +809,24 @@ void uci_loop() {
             ensure_net_loaded();
             print_net_report();
             safe_output(nnue::lane_dump(pos));
-        } else if (cmd.rfind("evalbench", 0) == 0) {
-            // evalbench <N>: raw evaluate() throughput on the current position
-            // (roofline probe — measures the eval kernel ceiling, no search).
+        } else if (cmd == "evalbench") {
+            // evalbench [N]: N raw evaluate() calls on the current position, a
+            // million when N is not given (roofline probe — measures the eval
+            // kernel ceiling, no search).
             ensure_net_loaded();
             print_net_report();
-            long n = atol(cmd.c_str() + 10);
+            long long n = 0;
+            ss >> n;
             if (n <= 0) n = 1000000;
             auto t0 = std::chrono::steady_clock::now();
-            Value acc = VALUE_ZERO;
-            for (long i = 0; i < n; ++i) acc = Value(acc + evaluate(pos, false));
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - t0).count();
+            uint32_t sink = 0;   // every call's value goes in, so none is dropped; XOR cannot overflow
+            for (long long i = 0; i < n; ++i) sink ^= uint32_t(evaluate(pos, false));
+            // Timed at the clock's resolution, not in whole milliseconds: a
+            // short run takes less than one
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             char buf[128];
-            std::snprintf(buf, sizeof buf, "evalbench %ld in %lldms = %.0f evals/s (sink %d)\n",
-                          n, static_cast<long long>(ms), ms ? n * 1000.0 / ms : 0.0, int(acc) & 1);
+            std::snprintf(buf, sizeof buf, "evalbench %lld in %.3f ms = %.0f evals/s (sink %u)\n",
+                          n, s * 1000.0, s > 0 ? double(n) / s : 0.0, unsigned(sink & 1));
             safe_output(buf);
         }
     }

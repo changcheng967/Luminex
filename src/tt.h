@@ -69,7 +69,9 @@ public:
 
     ~TranspositionTable() { resize(0); }
 
-    void resize(size_t mb);
+    // The table for mb MB; returns the MB in use, which is less (the old size,
+    // or 0) when the system will not give mb
+    size_t resize(size_t mb);
     void clear();
     void new_search();
     // The table is allocated on first use (isready or a search) rather than

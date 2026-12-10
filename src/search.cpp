@@ -15,12 +15,11 @@
 
 namespace luminex {
 
-// Forward declaration - defined in uci.cpp
-extern bool check_for_stop_command();
-
-// Global volatile stop flag for immediate response
-// This is set by the main thread when "stop" is received
-volatile bool g_stop_requested = false;
+// The GUI's "stop" or "quit", or the UCI reader ending a search: the reader
+// thread sets it together with `stop`. The search ends on `stop` alone, which
+// it also sets itself when it is over (to end the helpers); only hold_reply(),
+// which waits for the GUI's word after that, reads this flag.
+std::atomic<bool> g_stop_requested{false};
 
 // Search statistics — THREAD_LOCAL: shared, these counters bounce one cache line
 // across all cores (every node touches several of them) and threads serialize on it
@@ -87,6 +86,24 @@ ScoredMove* tb_filter(ScoredMove* moves, ScoredMove* end) {
     });
 }
 
+// The legal root moves that "go searchmoves" names, kept in generation order;
+// returns the new end (every move when it names none)
+ScoredMove* searchmoves_filter(ScoredMove* moves, ScoredMove* end) {
+    const std::vector<Move>& allowed = budget.search_moves;
+    if (allowed.empty()) return end;
+    return std::remove_if(moves, end, [&](const ScoredMove& sm) {
+        return std::find(allowed.begin(), allowed.end(), sm.move) == allowed.end();
+    });
+}
+
+// The root moves an iteration searches: the legal moves that "go searchmoves"
+// allows, and of those the ones the endgame tables keep (tb_root_moves, ranked
+// from the allowed moves only). The main thread and every helper take their
+// lists from here.
+ScoredMove* generate_root_moves(const Position& pos, ScoredMove* moves) {
+    return tb_filter(moves, searchmoves_filter(moves, generate<MOVES_LEGAL>(pos, moves)));
+}
+
 constexpr int TB_SURE = 1 << 18;   // the rank of a sure win
 
 // Ranks the root moves with the endgame tables and keeps the best in
@@ -96,10 +113,11 @@ constexpr int TB_SURE = 1 << 18;   // the rank of a sure win
 // zeroing move, by its distance; losses alike unless the counter may save
 // them. Without a DTZ table the WDL values rank. The ranking is Stockfish's
 // root probe. Returns 2 if the DTZ tables ranked, 1 if the WDL tables did, 0
-// if neither could; best: the best rank.
+// if neither could; best: the best rank. Only the moves "go searchmoves"
+// allows are ranked.
 int tb_rank_root(Position& pos, int& best) {
     ScoredMove list[MAX_MOVES];
-    const int n = int(generate<MOVES_LEGAL>(pos, list) - list);
+    const int n = int(searchmoves_filter(list, generate<MOVES_LEGAL>(pos, list)) - list);
     const int clock = pos.halfmove_clock();
     const bool repeated = pos.repeated_since_zeroing();
     constexpr int SURE = TB_SURE;
@@ -324,6 +342,12 @@ static inline void corr_sample(int c) {
 static thread_local uint64_t local_nodes = 0;
 static thread_local uint64_t last_reported_nodes = 0;
 
+// The deepest stack ply this thread's nodes have reached in the iteration in
+// progress; search() resets it as each iteration starts. Root moves lead to
+// ply 0, so the main thread's line prints it plus one as UCI "seldepth" (plies
+// from the root).
+static thread_local int max_ply_reached = 0;
+
 // Precomputed LMR reduction table. Only quiet moves take the formula
 // reduction; losing captures use a fixed one (see search_move).
 static int reductions_quiet[64];
@@ -366,8 +390,9 @@ inline Value eval_cached(const Position& pos) {
     uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
 
     // The tactical bit only gates under HCE, where the two eval modes differ;
-    // a loaded net makes both writers store the same value, so any entry hits.
-    if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical == 0)) {
+    // with the network evaluating, both writers store the same value, so any
+    // entry hits. A network loaded with UseNNUE off leaves the HCE evaluating.
+    if (eval_cache[idx].key == key && (nnue::enabled() || eval_cache[idx].tactical == 0)) {
         g_stats.eval_cache_hits_main++;
         int correction = get_total_correction(pos);
         correction = std::max(-200, std::min(200, correction));
@@ -389,7 +414,7 @@ inline Value eval_cached(const Position& pos) {
 inline Value eval_cached_raw(const Position& pos) {
     uint64_t key = pos.key();
     uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-    if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical == 0)) {
+    if (eval_cache[idx].key == key && (nnue::enabled() || eval_cache[idx].tactical == 0)) {
         g_stats.eval_cache_hits_main++;
         return Value(eval_cache[idx].value);
     }
@@ -421,7 +446,12 @@ static bool past_soft_limit = false;
 static bool hit_taken = false;
 // The line the last finished iteration printed (its move is the one played),
 // and whether any line was printed since the ponderhit: report_after_hit
-static struct { int depth = 0; Value value = VALUE_ZERO; Move move = MOVE_NONE; bool lower = false; } last_line;
+static struct {
+    int depth = 0, seldepth = 0;
+    Value value = VALUE_ZERO;
+    Move move = MOVE_NONE;
+    bool lower = false;
+} last_line;
 static bool line_since_hit = false;
 
 static int ms_between(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
@@ -460,11 +490,12 @@ static int max_time = 0;    // Maximum time to use
 // tempered phase values, linear between the phase midpoints. Survival: the
 // game ends after own move k with probability 3.2% x clamp((k - 20) / 50, 0, 1),
 // fitted to 16,732 SPRT game lengths (reaches move 60 / 100 / 150: 0.60 / 0.17
-// / 0.03, measured 0.62 / 0.17 / 0.03).
-static double value_horizon(int m, int last) {
+// / 0.03, measured 0.62 / 0.17 / 0.03). last is 64-bit: a "movestogo" near
+// the int range puts the last move of the block past it.
+static double value_horizon(int m, int64_t last) {
     static constexpr double AT[] = {8, 23, 40, 65, 100};
     static constexpr double BV[] = {1.25, 1.55, 0.80, 0.60, 0.60};
-    auto value = [](int k) {
+    auto value = [](int64_t k) {
         if (k <= AT[0]) return BV[0];
         for (int i = 1; i < 5; ++i)
             if (k <= AT[i])
@@ -472,9 +503,9 @@ static double value_horizon(int m, int last) {
         return BV[4];
     };
     m = std::max(1, m);
-    int end = last > 0 ? last : m + 400;
+    const int64_t end = last > 0 ? last : int64_t(m) + 400;
     double h = 0.0, survive = 1.0, vm = value(m);
-    for (int j = m; j <= end && survive > 1e-4; ++j) {
+    for (int64_t j = m; j <= end && survive > 1e-4; ++j) {
         h += survive * value(j) / vm;
         survive *= 1.0 - 0.032 * std::clamp((j - 20) / 50.0, 0.0, 1.0);
     }
@@ -516,7 +547,8 @@ static struct {
 // This search's clock, committed to prev_clock by finish_clock() if its move is
 // played; a ponder search keeps its sample here until the ponderhit
 static struct {
-    int time_left = 0, inc = 0, ply = -1, sample = 0;
+    int time_left = 0, inc = 0, ply = -1;
+    int64_t sample = 0;   // in 64 bits: a clock near the int range plus its increment overflows an int
     bool timed = false, valid = false, has_sample = false;
 } pending_clock;
 static double lag_ms = 0.0;
@@ -531,8 +563,8 @@ static void reset_clock_lag() {
     lag_samples = 0;
 }
 
-static void add_lag_sample(int sample) {
-    lag_ms += (std::clamp(sample, 0, LAG_SAMPLE_CAP_MS) - lag_ms) / 8.0;
+static void add_lag_sample(int64_t sample) {
+    lag_ms += (std::clamp<int64_t>(sample, 0, LAG_SAMPLE_CAP_MS) - lag_ms) / 8.0;
     ++lag_samples;
 }
 
@@ -543,7 +575,8 @@ static void note_clock(const Position& pos, const SearchBudget& request) {
     const int time_left = std::max(0, request.clock_ms);
     const int inc = std::max(0, request.increment_ms);
     const bool has_sample = timed && prev_clock.timed && pos.game_ply() == prev_clock.ply + 2;
-    const int sample = has_sample ? prev_clock.time_left + prev_clock.inc - time_left - prev_clock.think_ms : 0;
+    const int64_t sample = has_sample
+        ? int64_t(prev_clock.time_left) + prev_clock.inc - time_left - prev_clock.think_ms : 0;
     pending_clock = {time_left, inc, pos.game_ply(), sample, timed, true, has_sample && request.ponder};
     if (has_sample && !request.ponder)
         add_lag_sample(sample);
@@ -569,21 +602,12 @@ static bool take_ponderhit() {
 }
 
 
-// Check time - returns true if time limit exceeded
+// Whether the search must stop: `stop` already set (by a limit, or by the UCI
+// reader), or a limit reached now, which sets it. Every true return leaves
+// `stop` set, the one flag every caller tests before it uses a value.
 bool check_time() {
-    // Check volatile stop flag first for fastest response
-    if (g_stop_requested) {
+    if (stop.load(std::memory_order_relaxed))
         return true;
-    }
-
-    // Check for stop command from GUI (stdin polling)
-    if (check_for_stop_command()) {
-        return true;
-    }
-
-    if (stop.load(std::memory_order_relaxed)) {
-        return true;
-    }
 
     // A node limit, like a clock, lets depth 1 finish: `go nodes 1` would
     // otherwise play the first legal move, never searched
@@ -642,6 +666,8 @@ bool check_time() {
 
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
+    if (ss->ply > max_ply_reached) max_ply_reached = ss->ply;   // the line's seldepth
+
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
         return evaluate(pos, true);
@@ -667,8 +693,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return evaluate(pos, true);
     }
 
-    // Memory barrier for ensure we see the latest stop flag
-    if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+    // A stopped search returns at once: the caller tests the same flag and
+    // discards this value
+    if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
 
@@ -691,12 +718,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // authoritative than what qsearch would produce here, so depth >= 0 accepts.
     bool tt_found = false;
     TTEntry* tte = TT.probe(pos.key(), tt_found);
-    Value tt_value = tt_found ? value_from_tt(tte->value(), ss->ply) : VALUE_ZERO;
+    // The entry is read once, here, and the node uses this copy (tte only to
+    // store): another thread can replace the slot at any time, and fields
+    // read from it at different times could pair this position's value with
+    // another position's bound or eval
+    const TTEntry tt_entry = *tte;
+    Value tt_value = tt_found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     Move tt_move = MOVE_NONE;
     bool in_check = pos.is_check();
 
     if (tt_found) {
-        Move m = tte->move();
+        Move m = tt_entry.move();
         // Only a capture is playable in non-check qsearch; any legal move works
         // as an evasion
         // Full pseudo-legality check: a colliding entry's move may not fit here
@@ -706,9 +738,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         // Mate-range values need repetition context qsearch cannot verify;
         // cutoffs are restricted to bounded non-mate scores
-        if (tte->depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
-            if (tt_value >= beta && (tte->bound() & BOUND_LOWER)) return tt_value;
-            if (tt_value <= alpha && (tte->bound() & BOUND_UPPER)) return tt_value;
+        if (tt_entry.depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
+            if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
+            if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
         }
     }
 
@@ -725,20 +757,20 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // A known endgame's score, without correction (see eval_cached)
             raw_eval = known_value;
             tt_eval_store = raw_eval;
-        } else if (tt_found && tte->eval() != VALUE_INFINITE) {
+        } else if (tt_found && tt_entry.eval() != VALUE_INFINITE) {
             // Stored static eval, uncorrected: the current correction is
             // added on every read (a stored corrected eval kept its first
             // visit's correction for the entry's life)
-            raw_eval = tte->eval();
+            raw_eval = tt_entry.eval();
             tt_eval_store = raw_eval;
             raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos))));
         } else {
             // Qsearch fills the cache itself; the tactical bit gates only under
-            // HCE, preserving full sharing under NNUE. The cache holds the
-            // uncorrected value; correction is applied per read.
+            // HCE, preserving full sharing while the network evaluates. The
+            // cache holds the uncorrected value; correction is applied per read.
             uint64_t key = pos.key();
             uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-            if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical != 0)) {
+            if (eval_cache[idx].key == key && (nnue::enabled() || eval_cache[idx].tactical != 0)) {
                 raw_eval = Value(eval_cache[idx].value);
                 g_stats.eval_cache_hits_qs++;
             } else {
@@ -927,13 +959,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
 
+    if (ss->ply > max_ply_reached) max_ply_reached = ss->ply;   // the line's seldepth
+
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
         return eval_cached(pos);
     }
 
-    // Memory barrier to ensure we see the latest stop flag
-    if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+    // A stopped search returns at once: the caller tests the same flag and
+    // discards this value
+    if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
 
@@ -977,7 +1012,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (ss->ply < 64) ss->pv[ss->ply] = MOVE_NONE;
 
     // Check stop every node for instant response
-    if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+    if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
 
@@ -992,27 +1027,32 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     g_stats.tt_probes++;
     TTEntry* tte = TT.probe(pos.key(), found);
     if (found) g_stats.tt_hits++;
+    // The entry is read once, here, and the node uses this copy (tte only to
+    // store): another thread can replace the slot at any time, and fields
+    // read from it at different times could pair this position's value with
+    // another position's bound or eval
+    const TTEntry tt_entry = *tte;
 
     // Validate TT move with FULL legal check before using it
     Move tt_move = MOVE_NONE;
     if (found) {
-        Move m = tte->move();
+        Move m = tt_entry.move();
         // Full validation: bounds check + legal
         if (m && m.from() < SQUARE_NONE && m.to() < SQUARE_NONE && pos.legal(m)) {
             tt_move = m;
         }
     }
-    Value tt_value = found ? value_from_tt(tte->value(), ss->ply) : VALUE_ZERO;
+    Value tt_value = found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     // depth() is already cross-search aged: probe() decrements the stored byte
     // (2 plies per intervening search, clamped) so stale entries lose BOTH their
     // cutoff authority and their replacement-priority simultaneously.
-    Depth tt_depth = found ? tte->depth() : DEPTH_ZERO;
-    // The bound as probed: the singular test reads this, not the slot, which
-    // the null move or ProbCut may have overwritten since
-    const int tt_bound_probed = found ? int(tte->bound()) : 0;
+    Depth tt_depth = found ? tt_entry.depth() : DEPTH_ZERO;
+    // The bound as probed: the cutoff and the singular test read this, not the
+    // slot, which the null move or ProbCut may overwrite
+    const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
 
     // ttPv: this position was a PV node when stored in TT
-    bool ttPv = found && tte->is_pv();
+    bool ttPv = found && tt_entry.is_pv();
 
     // TT cutoff: require exact or greater depth for safety. Never cut in an
     // excluded node: the singular-verification search probes the same key as
@@ -1021,7 +1061,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // with more clock left does not transfer.
     if (!pv_node && !ss->excluded_move && found && tt_depth >= depth &&
         pos.halfmove_clock() < 88 &&
-        (tt_value >= beta ? (tte->bound() & BOUND_LOWER) : (tte->bound() & BOUND_UPPER))) {
+        (tt_value >= beta ? (tt_bound_probed & BOUND_LOWER) : (tt_bound_probed & BOUND_UPPER))) {
         g_stats.tt_cutoffs++;
         // TT cutoff stat updates: reinforce heuristics even on TT hits
         if (tt_value >= beta && tt_move) {
@@ -1123,7 +1163,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             tt_store_eval = known_value;
             base_eval = known_value;
         } else {
-            tt_store_eval = (found && tte->eval() != VALUE_INFINITE) ? tte->eval() : eval_cached_raw(pos);
+            tt_store_eval = (found && tt_entry.eval() != VALUE_INFINITE) ? tt_entry.eval() : eval_cached_raw(pos);
             total_correction = get_total_correction(pos);
             base_eval = Value(tt_store_eval + std::max(-200, std::min(200, total_correction)));
         }
@@ -2363,7 +2403,7 @@ void hold_reply(const SearchBudget& request) {
 void report_after_hit(const Position& root) {
     if (!hit_taken || line_since_hit || last_line.move == MOVE_NONE)
         return;
-    uci_info(root, last_line.depth, last_line.value, nodes.load(std::memory_order_relaxed),
+    uci_info(root, last_line.depth, last_line.seldepth, last_line.value, nodes.load(std::memory_order_relaxed),
              ms_since(search_start), 1, last_line.move, last_line.lower);
 }
 
@@ -2477,7 +2517,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         Value running_alpha = alpha;  // PVS window only, NOT the aspiration bound
 
         for (ScoredMove* it = moves; it != end; ++it) {
-            if (g_stop_requested || stop.load(std::memory_order_relaxed)) break;
+            if (stop.load(std::memory_order_relaxed)) break;
             if (check_time()) break;
 
             // The root's stack entry holds the move it searches, as every
@@ -2488,7 +2528,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
 
             // Check stop immediately after do_move
-            if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+            if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(it->move);
                 break;
             }
@@ -2503,7 +2543,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
                                        asp_depth, true);
                 // A stopped scout's value is not used
-                if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+                if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(it->move);
                     break;
                 }
@@ -2604,6 +2644,22 @@ static void begin_worker_search(SearchWorker* w) {
                 w->capture_history[p][s][c] /= 2;
 }
 
+// The last iteration the search may start: "go depth", else MAX_PLY. "go
+// mate N" sets no depth: a selective search's nominal depth does not bound
+// the mates it can prove (depth 8 missed a mate in 2 on kbK5/pp6/1P6/8/8/8/8/R7
+// w), so it searches until an iteration proves a mate in N (mate_proven) or
+// the GUI stops it, as "go infinite" does.
+static int depth_limit() {
+    return budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
+}
+
+// "go mate N": v proves a mate in N moves or fewer for the side to move (the
+// move count the info line prints for it)
+static bool mate_proven(Value v) {
+    return budget.mate > 0 && v >= VALUE_MATE_IN_MAX_PLY && v < VALUE_INFINITE
+        && (VALUE_MATE - v + 2) / 2 <= budget.mate;
+}
+
 // Helper thread for lazy SMP: the main thread's iterative deepening without its
 // clock decisions or output. Each iteration is root_iteration with the main
 // thread's window and move order, so the helper's hash entries are entries the
@@ -2631,10 +2687,10 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
 
     Move prev_best = MOVE_NONE;
     Value prev_value = -VALUE_INFINITE;
-    const int effective_depth = budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
+    const int effective_depth = depth_limit();
 
     for (int d = 1; d <= effective_depth; ) {
-        if (stop.load(std::memory_order_relaxed) || g_stop_requested) break;
+        if (stop.load(std::memory_order_relaxed)) break;
 
         // The main thread's aspiration window around this helper's last score
         Value alpha = -VALUE_INFINITE;
@@ -2646,7 +2702,7 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
         }
 
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* end = tb_filter(moves, generate<MOVES_LEGAL>(pos_copy, moves));
+        ScoredMove* end = generate_root_moves(pos_copy, moves);
         order_root_moves(pos_copy, moves, end, d, prev_best, w);
         const RootIteration r = root_iteration(pos_copy, moves, end, d, alpha, beta, aspiration_delta);
         if (stop.load(std::memory_order_relaxed)) break;
@@ -2700,18 +2756,23 @@ Move search(Position& pos, const SearchBudget& request) {
     ScoredMove* initial_end = generate<MOVES_LEGAL>(pos, initial_moves);
 
     if (initial_moves == initial_end) {
-        // No legal moves for us - we are checkmated or stalemated
+        // No legal moves for us - we are checkmated or stalemated. Nothing is
+        // searched: the line has no nodes, and every other field a line has.
+        const std::string rest = std::format(" nodes 0 nps 0 hashfull {} time {}\n", TT.hashfull(), ms_since(search_start));
         bool is_checkmate = pos.is_check();
         if (is_checkmate) {
             // We are checkmated
-            uci_safe_output("info depth 1 score mate 0 nodes 0 nps 0\n");
+            uci_safe_output("info depth 1 seldepth 1 score mate 0" + rest);
         } else {
             // We are stalemated
-            uci_safe_output("info depth 1 score cp 0 nodes 0 nps 0\n");
+            uci_safe_output("info depth 1 seldepth 1 score cp 0" + rest);
         }
 
         return MOVE_NONE;  // No move to make
     }
+    // The moves the search may play: "go searchmoves" can allow fewer (the
+    // reply forced when it allows one, the fallback taken from them)
+    initial_end = searchmoves_filter(initial_moves, initial_end);
     // The endgame tables: nodes probe them, and a root in them ranks its moves
     // (tb_rank_root). Ranked by DTZ, the search needs no probes; ranked by WDL,
     // it probes only for a win.
@@ -2760,14 +2821,15 @@ Move search(Position& pos, const SearchBudget& request) {
     // budget, not the previous one's.
     note_clock(pos, budget);
     if (budget.on_clock()) {
-        int time_left = budget.clock_ms;
-        int time_inc = budget.increment_ms;
-
-        if (time_left < 0) time_left = 0;
-        if (time_inc < 0) time_inc = 0;
-
-        int overhead = std::max(0, params.move_overhead_ms);
-        int move_no  = pos.game_ply() / 2 + 1;
+        // In 64 bits: the clock, the increment and the moves to go each reach
+        // the int range, and the sums and products below of a few hours' clock
+        // (target * 116 from 5.1 hours) already pass it. The results are held
+        // to the clock at the end, so the int limits take them exactly.
+        const int64_t time_left = std::max(0, budget.clock_ms);
+        const int64_t time_inc = std::max(0, budget.increment_ms);
+        const int64_t overhead = std::max(0, params.move_overhead_ms);
+        const int move_no = pos.game_ply() / 2 + 1;
+        int64_t ideal = 0, maximum = 0;
 
         if (budget.moves_to_go > 0 && params.time_moves_to_go > 0) {
             // Moves to go: the clock above a small reserve (it refills after
@@ -2775,16 +2837,16 @@ Move search(Position& pos, const SearchBudget& request) {
             // value-weighted horizon to the block's last move, plus 90% of
             // any increment. Before the last move of the block, one move takes
             // at most 2/3 of the excess.
-            int mtg     = std::max(1, budget.moves_to_go);
-            int excess  = std::max(0, time_left - overhead - std::max(100, 3 * overhead));
-            int target  = int(excess / value_horizon(move_no, move_no + mtg - 1)) + time_inc * 9 / 10;
-            int hard    = (mtg > 1 ? excess * 2 / 3 : excess) + time_inc * 9 / 10;
-            ideal_time  = std::min(target * 116 / 100, hard);
-            max_time    = std::min(hard, std::max(ideal_time * 2, time_inc + 50));
+            const int64_t mtg = budget.moves_to_go;
+            const int64_t excess = std::max<int64_t>(0, time_left - overhead - std::max<int64_t>(100, 3 * overhead));
+            const int64_t target = int64_t(excess / value_horizon(move_no, move_no + mtg - 1)) + time_inc * 9 / 10;
+            const int64_t hard = (mtg > 1 ? excess * 2 / 3 : excess) + time_inc * 9 / 10;
+            ideal   = std::min(target * 116 / 100, hard);
+            maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
         } else if (budget.moves_to_go > 0) {
-            int mtg = std::max(1, budget.moves_to_go);
-            ideal_time = time_left / mtg + time_inc - overhead;
-            max_time = time_left / std::max(1, mtg / 2) + time_inc - overhead;
+            const int64_t mtg = budget.moves_to_go;
+            ideal   = time_left / mtg + time_inc - overhead;
+            maximum = time_left / std::max<int64_t>(1, mtg / 2) + time_inc - overhead;
         } else if (time_inc == 0 && params.time_zero_inc > 0) {
             // No increment: the clock above a reserve spread over the
             // value-weighted horizon to the end of the game. The reserve pays
@@ -2797,13 +2859,13 @@ Move search(Position& pos, const SearchBudget& request) {
             // 12 ms + lag, so the 1 s that kept the tail at 12 ms a move becomes
             // 1 s x (12 + lag) / 12 for the same number of moves. At no lag
             // both terms are the reserve above exactly.
-            int lag     = params.time_lag > 0 ? lag_estimate() : 0;
-            int tail    = std::max({1000, 30 * overhead, 1000 * (12 + lag) / 12});
-            int excess  = std::max(0, time_left - overhead - tail - int(lag * moves_horizon(move_no)));
-            int target  = int(excess / value_horizon(move_no, 0));
-            int hard    = excess / 2;
-            ideal_time  = std::min(target * 116 / 100, hard);
-            max_time    = std::min(hard, std::max(ideal_time * 2, 50));
+            const int lag = params.time_lag > 0 ? lag_estimate() : 0;
+            const int64_t tail = std::max<int64_t>({1000, 30 * overhead, 1000 * (12 + lag) / 12});
+            const int64_t excess = std::max<int64_t>(0, time_left - overhead - tail - int64_t(lag * moves_horizon(move_no)));
+            const int64_t target = int64_t(excess / value_horizon(move_no, 0));
+            const int64_t hard = excess / 2;
+            ideal   = std::min(target * 116 / 100, hard);
+            maximum = std::min<int64_t>(hard, std::max<int64_t>(ideal * 2, 50));
         } else if (time_inc > 0 && params.time_schedule > 0) {
             // Solved schedule: dynamic programming over own move number x
             // clock, with the lengths of 16,732 SPRT games and a safety floor
@@ -2813,31 +2875,31 @@ Move search(Position& pos, const SearchBudget& request) {
             // floor the engine moves at the increment's pace and the clock
             // holds. The stop rule below spends about 0.86 of ideal_time on
             // average, hence ideal_time = target / 0.86.
-            int excess  = std::max(0, time_left - overhead - 10 * time_inc);
-            int horizon = params.time_schedule == 1 ? std::max(800, 5200 - 72 * move_no)
-                                                    : std::max(1000, 4200 - 120 * move_no);
-            int target  = int(int64_t(excess) * 100 / horizon) + time_inc * 9 / 10;
-            int hard    = excess / 2 + time_inc * 9 / 10;
-            ideal_time  = std::min(target * 116 / 100, hard);
-            max_time    = std::min(hard, std::max(ideal_time * 2, time_inc + 50));
+            const int64_t excess = std::max<int64_t>(0, time_left - overhead - 10 * time_inc);
+            const int horizon = params.time_schedule == 1 ? std::max(800, 5200 - 72 * move_no)
+                                                          : std::max(1000, 4200 - 120 * move_no);
+            const int64_t target = excess * 100 / horizon + time_inc * 9 / 10;
+            const int64_t hard = excess / 2 + time_inc * 9 / 10;
+            ideal   = std::min(target * 116 / 100, hard);
+            maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
         } else {
             // Sudden death with a reserve that scales with the increment,
             // floored at time_left/6 so zero-increment formats also hold back
             // ~17% of the clock. max_time is independently capped at usable/2.
-            int mtg     = 30;
-            int reserve = std::max(std::min(time_left / 3, 20 * time_inc + 300), time_left / 6);
-            int usable  = std::max(1, time_left - overhead - reserve);
+            const int64_t mtg = 30;
+            const int64_t reserve = std::max(std::min(time_left / 3, 20 * time_inc + 300), time_left / 6);
+            const int64_t usable = std::max<int64_t>(1, time_left - overhead - reserve);
 
-            int opt_time = (usable + time_inc * mtg * 3 / 4) / mtg;
-            ideal_time   = std::min(opt_time, usable / 3);
-            max_time     = std::min(usable / 2, std::max(ideal_time * 2, time_inc + 50));
+            const int64_t opt_time = (usable + time_inc * mtg * 3 / 4) / mtg;
+            ideal   = std::min(opt_time, usable / 3);
+            maximum = std::min(usable / 2, std::max(ideal * 2, time_inc + 50));
         }
 
-        ideal_time = std::max(10, ideal_time);
-        max_time = std::max(ideal_time, max_time);
-        int cap = std::max(1, time_left - overhead);
-        ideal_time = std::min(ideal_time, cap);
-        max_time   = std::min(max_time, cap);
+        ideal = std::max<int64_t>(10, ideal);
+        maximum = std::max(ideal, maximum);
+        const int64_t cap = std::max<int64_t>(1, time_left - overhead);
+        ideal_time = int(std::min(ideal, cap));
+        max_time   = int(std::min(maximum, cap));
     } else {
         ideal_time = 0;
         max_time = 0;
@@ -2870,7 +2932,7 @@ Move search(Position& pos, const SearchBudget& request) {
     // When depth=0, search until time runs out (tournament time control)
     // When depth>0, search to that specific depth
     // Always start from depth 1 for proper iterative deepening
-    int effective_depth = budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
+    int effective_depth = depth_limit();
     int start_depth = 1;
     int last_aspiration_attempts = 1;  // root sharpness signal for time mgmt
     // Node-effort signals from the PREVIOUS depth iteration: the values are
@@ -2883,7 +2945,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
     for (root_depth = start_depth; root_depth <= effective_depth; ++root_depth) {
         // Check stop at the very start of each depth iteration
-        if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+        if (stop.load(std::memory_order_relaxed)) {
             break;
         }
 
@@ -2909,13 +2971,16 @@ Move search(Position& pos, const SearchBudget& request) {
             // that would end past the hard limit even if it took no longer
             // than the last one is not started (it would be cut off there and
             // its result thrown away)
-            if (!pondering && params.time_schedule > 0 && (single_reply || own + last_iteration_ms > max_time)) {
+            if (!pondering && params.time_schedule > 0
+                && (single_reply || int64_t(own) + last_iteration_ms > max_time)) {
                 break;
             }
-            // Reduce ideal time when best move is very stable
-            int stability_reduction = (best_move_stability >= 4) ? ideal_time * 3 / 5
-                                    : (best_move_stability >= 3) ? ideal_time * 3 / 4
-                                    : ideal_time;
+            // Reduce ideal time when best move is very stable. In 64 bits, as
+            // the budget is: the factors below take a clock near the int
+            // range past it.
+            int64_t stability_reduction = (best_move_stability >= 4) ? int64_t(ideal_time) * 3 / 5
+                                        : (best_move_stability >= 3) ? int64_t(ideal_time) * 3 / 4
+                                        : int64_t(ideal_time);
             if (params.time_stability > 0) {
                 // Measured stop rule: on 6,000 positions from SPRT games, each
                 // searched to 2M nodes with every iteration's move scored by
@@ -2926,7 +2991,7 @@ Move search(Position& pos, const SearchBudget& request) {
                 // ratios, scaled x1.25 so the average spend matches the fixed
                 // factors above on the recorded searches (200-400K-node budgets).
                 static constexpr int STAB_PCT[] = {240, 170, 140, 105, 90, 90, 50};
-                stability_reduction = int(int64_t(ideal_time) * STAB_PCT[std::min(best_move_stability, 6)] / 100);
+                stability_reduction = int64_t(ideal_time) * STAB_PCT[std::min(best_move_stability, 6)] / 100;
                 if (std::abs(int(best_value)) > 4 * PAWN_VALUE)
                     stability_reduction /= 2;   // decided: more time changes nothing
             }
@@ -2937,12 +3002,12 @@ Move search(Position& pos, const SearchBudget& request) {
             }
             // Score-drop extension: when eval drops sharply, spend more time investigating
             if (score_dropped_sharply) {
-                stability_reduction = std::min(stability_reduction * 3 / 2, max_time);
+                stability_reduction = std::min<int64_t>(stability_reduction * 3 / 2, max_time);
             }
             // Sharp-root extension: repeated aspiration widening at the last depth
             // means the top moves are razor-close (the measured punch-loss regime)
             if (last_aspiration_attempts >= 3) {
-                stability_reduction = std::min(stability_reduction * 3 / 2, max_time);
+                stability_reduction = std::min<int64_t>(stability_reduction * 3 / 2, max_time);
             }
             past_soft_limit = (params.time_schedule > 0 && single_reply) || elapsed > stability_reduction;
             if (!pondering && elapsed > stability_reduction) {
@@ -2955,7 +3020,7 @@ Move search(Position& pos, const SearchBudget& request) {
         // the move played was the first legal one, never searched.
         if (budget.move_time_ms && depth1_done.load(std::memory_order_relaxed)
             && !ponder_mode.load(std::memory_order_relaxed)) {
-            if (ms_since(clock_start) >= (budget.move_time_ms * 7) / 10) {
+            if (ms_since(clock_start) >= int64_t(budget.move_time_ms) * 7 / 10) {
                 break;
             }
         }
@@ -2965,6 +3030,7 @@ Move search(Position& pos, const SearchBudget& request) {
         if (stop.load(std::memory_order_relaxed)) break;
         const int iteration_start_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - search_start).count());
+        max_ply_reached = 0;   // this iteration's seldepth
 
         // Aspiration window - use previous depth's score
         // Start with very wide window for stability
@@ -2982,7 +3048,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
         // Generate moves and order them for the root
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* end = tb_filter(moves, generate<MOVES_LEGAL>(pos, moves));
+        ScoredMove* end = generate_root_moves(pos, moves);
         order_root_moves(pos, moves, end, root_depth, best_move, worker);
 
         // Clean aspiration loop with root PVS (root_iteration, which the
@@ -3012,14 +3078,56 @@ Move search(Position& pos, const SearchBudget& request) {
                     last_reported_nodes = local_nodes;
                     const int t_ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::steady_clock::now() - search_start).count());
-                    uci_info(pos, root_depth, proven_value, nodes.load(std::memory_order_relaxed), t_ms,
-                             1, proven_move, true);
-                    last_line = {root_depth, proven_value, proven_move, true};
+                    uci_info(pos, root_depth, max_ply_reached + 1, proven_value,
+                             nodes.load(std::memory_order_relaxed), t_ms, 1, proven_move, true);
+                    last_line = {root_depth, max_ply_reached + 1, proven_value, proven_move, true};
                 }
                 best_move = proven_move;
                 best_value = proven_value;
             }
             break;
+        }
+
+        // Publish this iteration's node-effort numbers for the next
+        // iteration's time-management check (the first line's)
+        prev_depth_nodes = nodes.load(std::memory_order_relaxed) - nodes_at_depth_start;
+        prev_best_nodes = nodes_spent_on_best;
+
+        // MultiPV: lines 2..N are the same root search over the moves no
+        // earlier line took, each with a full window, so each is the best of
+        // the rest. A stop inside these lines keeps the lines already found.
+        // Every line's score is its own search's, so a later line can score
+        // above an earlier one: the lines are ranked by score, and the first
+        // after ranking is this iteration's result, as the one line is without
+        // MultiPV (the stop rule, the root entry and the move played).
+        Move line_move[MAX_MOVES];
+        Value line_value[MAX_MOVES];
+        int lines = 0;
+        if (params.multi_pv > 1 && depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
+            for (ScoredMove* it = moves; it != end; ++it)
+                if (it->move == depth_best_move) { std::swap(*moves, *it); break; }
+            line_move[0] = depth_best_move;
+            line_value[0] = depth_best_value;
+            lines = 1;
+            const int want = std::min(params.multi_pv, int(end - moves));
+            while (lines < want) {
+                const RootIteration line = root_iteration(pos, moves + lines, end, root_depth,
+                                                          -VALUE_INFINITE, VALUE_INFINITE, aspiration_delta);
+                if (stop.load(std::memory_order_relaxed) || line.best_move == MOVE_NONE) break;
+                for (ScoredMove* it = moves + lines; it != end; ++it)
+                    if (it->move == line.best_move) { std::swap(moves[lines], *it); break; }
+                line_move[lines] = line.best_move;
+                line_value[lines] = line.best_value;
+                ++lines;
+            }
+            // Highest score first; equal scores keep the order found
+            for (int i = 1; i < lines; ++i)
+                for (int j = i; j > 0 && line_value[j] > line_value[j - 1]; --j) {
+                    std::swap(line_value[j], line_value[j - 1]);
+                    std::swap(line_move[j], line_move[j - 1]);
+                }
+            depth_best_move = line_move[0];
+            depth_best_value = line_value[0];
         }
 
         // Update overall best with this depth's result
@@ -3050,37 +3158,6 @@ Move search(Position& pos, const SearchBudget& request) {
 
         root_score = depth_best_value;
 
-        // Publish this iteration's node-effort numbers for the next
-        // iteration's time-management check
-        prev_depth_nodes = nodes.load(std::memory_order_relaxed) - nodes_at_depth_start;
-        prev_best_nodes = nodes_spent_on_best;
-
-        // MultiPV: lines 2..N are the same root search over the moves no
-        // earlier line took, each with a full window, so each is the best of
-        // the rest. The stop rule reads the first line alone, as with one line;
-        // a stop inside these lines keeps the lines already found.
-        Move line_move[MAX_MOVES];
-        Value line_value[MAX_MOVES];
-        int lines = 0;
-        if (params.multi_pv > 1 && depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
-            for (ScoredMove* it = moves; it != end; ++it)
-                if (it->move == depth_best_move) { std::swap(*moves, *it); break; }
-            line_move[0] = depth_best_move;
-            line_value[0] = depth_best_value;
-            lines = 1;
-            const int want = std::min(params.multi_pv, int(end - moves));
-            while (lines < want) {
-                const RootIteration line = root_iteration(pos, moves + lines, end, root_depth,
-                                                          -VALUE_INFINITE, VALUE_INFINITE, aspiration_delta);
-                if (stop.load(std::memory_order_relaxed) || line.best_move == MOVE_NONE) break;
-                for (ScoredMove* it = moves + lines; it != end; ++it)
-                    if (it->move == line.best_move) { std::swap(moves[lines], *it); break; }
-                line_move[lines] = line.best_move;
-                line_value[lines] = line.best_value;
-                ++lines;
-            }
-        }
-
         // Flush local node count to atomic for accurate reporting
         nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
         last_reported_nodes = local_nodes;
@@ -3093,15 +3170,19 @@ Move search(Position& pos, const SearchBudget& request) {
         // Send UCI info (global counter — helpers' nodes must be included).
         // The PV starts with this iteration's move rather than the root's
         // hash entry, which may hold an older search's deeper result.
+        const int seldepth = max_ply_reached + 1;
         if (lines > 1) {
             const uint64_t total_nodes = nodes.load(std::memory_order_relaxed);
             for (int k = 0; k < lines; ++k)
-                uci_info(pos, root_depth, line_value[k], total_nodes, time_ms, k + 1, line_move[k]);
+                uci_info(pos, root_depth, seldepth, line_value[k], total_nodes, time_ms, k + 1, line_move[k]);
         } else {
-            uci_info(pos, root_depth, depth_best_value, nodes.load(std::memory_order_relaxed), time_ms,
+            uci_info(pos, root_depth, seldepth, depth_best_value, nodes.load(std::memory_order_relaxed), time_ms,
                      1, depth_best_move);
         }
-        last_line = {root_depth, depth_best_value, depth_best_move, false};
+        last_line = {root_depth, seldepth, depth_best_value, depth_best_move, false};
+
+        // "go mate N": a finished iteration proved the mate
+        if (mate_proven(depth_best_value)) break;
     }
 
     // Fallback: if best_move is still MOVE_NONE, use the first legal move we found
@@ -3351,10 +3432,9 @@ Move search(Position& pos, const SearchBudget& request) {
     return best_move;
 }
 
-void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, int time_ms,
+void uci_info(const Position& pos, int depth, int seldepth, Value score, uint64_t node_count, int time_ms,
               int multipv, Move seed_move, bool lower_bound) {
     line_since_hit = true;
-    std::string line;
     uint64_t nps = time_ms > 0 ? node_count * 1000 / uint64_t(time_ms) : 0;
     // In MultiPV mode every line names its index, the best one too (UCI: "for
     // the best move/pv add multipv 1 in the string"); with one line, none does
@@ -3364,22 +3444,20 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
     const std::string tbhits = tb::max_men() ? std::format(" tbhits {}", tb_hits.load(std::memory_order_relaxed)) : "";
     if (tb_root_shown && std::abs(score) < VALUE_MATE_IN_MAX_PLY) score = tb_root_value;
 
-    // Handle mate scores
+    // The score: a mate in moves, or centipawns with the WDL estimate when asked
     // Note: -VALUE_INFINITE is not a mate score, it means no valid search result
+    std::string score_text;
+    std::string wdl;
     if (score >= VALUE_MATE_IN_MAX_PLY && score < VALUE_INFINITE) {
         // Root moves are searched at ply 0, so a mate found at ply p is p + 1
         // plies from the root position.
-        int mate_in = (VALUE_MATE - score + 2) / 2;                       // Mate in N moves
-        std::format_to(std::back_inserter(line), "info depth {}{} score mate {}{} nodes {} nps {}{} pv", depth,
-                       mpv_tag, mate_in, bound, node_count, nps, tbhits);
+        score_text = std::format("mate {}", (VALUE_MATE - score + 2) / 2);    // Mate in N moves
     } else if (score <= -VALUE_MATE_IN_MAX_PLY && score > -VALUE_INFINITE) {
-        int mate_in = -(VALUE_MATE + score + 1) / 2;                      // Being mated in N moves
-        std::format_to(std::back_inserter(line), "info depth {}{} score mate {}{} nodes {} nps {}{} pv", depth,
-                       mpv_tag, mate_in, bound, node_count, nps, tbhits);
+        score_text = std::format("mate {}", -(VALUE_MATE + score + 1) / 2);   // Being mated in N moves
     } else {
         // Normal score in centipawns (score is side-to-move relative, like evaluate())
         int score_cp = score * 100 / PAWN_VALUE;
-        std::string wdl;
+        score_text = std::format("cp {}", score_cp);
         if (params.show_wdl) {
             // Approximate per-mille model: logistic win curve over the eval;
             // draw share falls as the eval leaves zero and as the board
@@ -3392,58 +3470,45 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
             double loss = 1.0 - draw - win;
             wdl = std::format(" wdl {} {} {}", int(win * 1000), int(draw * 1000), int(loss * 1000));
         }
-        std::format_to(std::back_inserter(line), "info depth {}{} score cp {}{}{} nodes {} nps {}{} pv", depth,
-                       mpv_tag, score_cp, bound, wdl, node_count, nps, tbhits);
     }
+    // time: milliseconds since the search began; hashfull: the permille of the
+    // table this search has written or refreshed
+    std::string line = std::format("info depth {} seldepth {}{} score {}{}{} nodes {} nps {} hashfull {}{} time {} pv",
+                                   depth, seldepth, mpv_tag, score_text, bound, wdl, node_count, nps,
+                                   TT.hashfull(), tbhits, time_ms);
 
-    // Extract PV from TT (uses std::formatter<luminex::Move> for each move).
-    // MultiPV lines are seeded with their own root move; the TT walk then
-    // continues from the resulting position.
-    // The printed line stops at the first position where the game is over by
-    // the 50-move rule, repetition or insufficient material: moves past it are
-    // what fastchess reports as "PV continues after fifty-move rule". The walk
-    // itself runs on unchanged, because its TT probes refresh entry ages and
-    // stopping it early would change later searches.
+    // The PV (uses std::formatter<luminex::Move> for each move): the seed move,
+    // the iteration's or a MultiPV line's own, then the hash moves from the
+    // position it leads to, up to 64 moves. The table is read with peek():
+    // printing a line changes nothing a later search finds there. The line
+    // ends at a position whose entry holds no legal move (none stored, or a
+    // colliding entry's), at a position it has passed before, and after the
+    // first move into a position where the game is over by the 50-move rule,
+    // repetition or insufficient material: moves past it are what fastchess
+    // reports as "PV continues after fifty-move rule". pv_pos is a copy, left
+    // as the line leaves it.
     Position pv_pos = pos;
-    Move pv_moves[64];
-    int pv_count = 0;
     uint64_t pv_keys[64];
-    bool pv_game_over = false;
+    int pv_count = 0;
+    bool more = true;   // the line may go on from pv_pos
 
     if (seed_move != MOVE_NONE) {
-        pv_keys[0] = pv_pos.key();
-        pv_moves[0] = seed_move;
-        pv_count = 1;
+        pv_keys[pv_count++] = pv_pos.key();
         std::format_to(std::back_inserter(line), " {}", seed_move);
-        pv_pos.do_move(seed_move);
-        pv_game_over = pv_pos.is_draw();
+        // A move do_move refuses (a full state stack) leaves pv_pos where it
+        // was, which the hash moves would not continue
+        more = pv_pos.do_move(seed_move) && !pv_pos.is_draw();
     }
 
-    for (int i = 0; i < 64 - pv_count; ++i) {
-        bool found;
-        TTEntry* pv_tte = TT.probe(pv_pos.key(), found);
-        if (!found || pv_tte->move() == MOVE_NONE) break;
-
-        Move m = pv_tte->move();
-        // Validate move is legal
-        if (!pv_pos.legal(m)) break;
-
-        // Cycle detection
-        for (int j = 0; j < pv_count; ++j) {
-            if (pv_keys[j] == pv_pos.key()) { pv_count = -1; break; }
-        }
-        if (pv_count < 0) break;
-
-        pv_keys[pv_count] = pv_pos.key();
-        pv_moves[pv_count++] = m;
-        if (!pv_game_over) std::format_to(std::back_inserter(line), " {}", m);
-        if (!pv_pos.do_move(m)) break;
-        if (!pv_game_over) pv_game_over = pv_pos.is_draw();
-    }
-
-    // Undo PV moves to restore position
-    for (int i = pv_count - 1; i >= 0; --i) {
-        pv_pos.undo_move(pv_moves[i]);
+    while (more && pv_count < 64) {
+        const TTEntry* entry = TT.peek(pv_pos.key());
+        const Move m = entry ? entry->move() : MOVE_NONE;
+        if (m == MOVE_NONE || !pv_pos.legal(m)
+            || std::find(pv_keys, pv_keys + pv_count, pv_pos.key()) != pv_keys + pv_count)
+            break;
+        pv_keys[pv_count++] = pv_pos.key();
+        std::format_to(std::back_inserter(line), " {}", m);
+        more = pv_pos.do_move(m) && !pv_pos.is_draw();
     }
 
     line += "\n";

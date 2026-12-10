@@ -25,13 +25,12 @@ struct StateInfo {
     int ply = 0;
     Move move = MOVE_NONE;
     PieceType captured_piece = PT_NONE;
-    bool move_was_executed = true;  // Tracks if do_move actually executed the move (vs. returning early)
     int halfmove_clock = 0;  // Half-moves since last pawn push or capture (for 50-move rule)
 };
 
 class Position {
 public:
-    Position() : st_(&dummy_state), st_ply(0) {
+    Position() : st_(&state_stack[0]), st_ply(0) {
         // An empty board is NO_PIECE everywhere (0 is WHITE_PAWN)
         for (int i = 0; i < SQUARE_NONE; ++i) {
             board[i] = NO_PIECE;
@@ -51,16 +50,18 @@ public:
         }
         side_to_move_ = WHITE;
         game_ply_ = 0;
-        dummy_state.key = 0;
-        dummy_state.checkers = 0;
-        dummy_state.pinned = 0;
-        dummy_state.block_checkers = 0;
-        dummy_state.ep_square = SQUARE_NONE;
-        dummy_state.castling_rights = 0;
-        dummy_state.ply = 0;
     }
 
-    void set(const std::string& fen);
+    // A copy's state pointer is into its own state stack, never its source's:
+    // the copy is a position of its own from the start, whatever its source
+    // does afterwards. Only the used part of the stack and the history is copied.
+    Position(const Position& other);
+    Position& operator=(const Position& other);
+
+    // The position the FEN describes. A FEN that does not describe one the
+    // engine can play from (position.cpp lists the rules) leaves the position
+    // as it was and returns false, with the reason in *why.
+    bool set(const std::string& fen, std::string* why = nullptr);
     std::string fen() const;
 
     Bitboard pieces() const;
@@ -105,8 +106,18 @@ public:
     void mark_root() { root_history_size_ = history_size; }
     bool is_check() const;
 
-    bool do_move(Move m);  // Returns true if move executed, false if failed
+    // do_move makes m and returns true, or changes nothing and returns false
+    // (no piece of the side to move on m's from-square, or a full state
+    // stack). undo_move takes back the move of the last do_move that returned
+    // true, and only that.
+    bool do_move(Move m);
     void undo_move(Move m);
+
+    // Between the moves of a game (the UCI position command), never inside a
+    // search: once the game fills the half of the state stack that is its
+    // share, the states and keys no later position can read are dropped, so
+    // a game of any length leaves the search the other half.
+    void compact_history();
 
     void do_null_move();
     void undo_null_move();
@@ -137,6 +148,8 @@ private:
 
     Bitboard xray_blockers(Bitboard& pinners) const;
 
+    // Every member below is copied by the copy assignment (position.cpp): a
+    // member added here is added there too.
     Bitboard pieces_by_type[ALL_PIECES] = {};
     Bitboard pieces_by_color[NO_COLOR] = {};
     Piece board[SQUARE_NONE];  // Initialized in constructor to NO_PIECE
@@ -144,13 +157,15 @@ private:
     Square king_square[NO_COLOR] = {};
 
     Color side_to_move_ = WHITE;
-    StateInfo* st_ = nullptr;
+    StateInfo* st_ = nullptr;  // always &state_stack[st_ply]
     int game_ply_ = 0;
     int st_ply = 0;  // Index into state_stack
 
-    static constexpr int MAX_STATES = 2048;  // Must support long games (not just search depth)
+    // One state per move made since the position was set, for undo_move. The
+    // game's moves use at most half of it (compact_history), the search the
+    // rest; the network's accumulator stack (nnue.cpp) has as many entries.
+    static constexpr int MAX_STATES = 2048;
     StateInfo state_stack[MAX_STATES] = {};
-    StateInfo dummy_state;  // For default initialization
 
     int castling_rights_[NO_COLOR] = {};
     Square castling_rook_square_[NO_COLOR][2] = {};
@@ -160,6 +175,7 @@ private:
     // As deep as the state stack: a game plus its search can never outgrow it, so
     // every do_move records its key and every undo_move removes one (at 1024, a
     // game past ~775 plies stopped recording while undo_move kept removing).
+    // compact_history keeps the game's part within half of it, as the stack's.
     static constexpr int MAX_HISTORY = MAX_STATES;
     Key position_history[MAX_HISTORY];
     int history_size = 0;

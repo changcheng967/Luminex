@@ -2,13 +2,14 @@
 //
 // A full feature-transformer rebuild per eval is ~15x slower than this design
 // (measured 135K nps on the first prototype). The accumulator lives in a
-// per-thread stack (acc_stack[], indexed by Position::st_ply()) and is updated
-// incrementally on make_move, so evaluate() just reads it. The debug self-check
-// validates it against the full-refresh reference exactly.
+// per-thread stack (nnue_acc_stack(), indexed by Position::state_ply()): do_move
+// records each move, and evaluate() brings its own ply up to date from the
+// nearest computed one (make_current). The debug self-check compares every
+// evaluated ply with its sums from the board.
 //
-// The accumulator lives in a thread_local global (NOT in StateInfo) — putting it in
-// StateInfo bloated state_stack[2048] to ~8MB and overflowed the stack (Position is
-// stack-local). thread_local also makes it safe across Luminex's helper threads.
+// The stack is per thread (thread_local), NOT in StateInfo: there it would add
+// 2,048 x 7,168 bytes to every Position, which lives on the stack.
+// thread_local also makes it safe across Luminex's helper threads.
 //
 // HalfKAv2_hm feature indexer mirrored EXACTLY from Luminex-NNUE's trainer/luminex_nnue_train.py.
 //
@@ -224,7 +225,7 @@ static Stat st_catchup;   // make_current: bringing a ply up to date before an e
 static Stat st_rel_find, st_rel_apply, st_rel_rebuild;   // gen768t: rows found, rows applied, lanes rebuilt
 static long long g_rel_rows = 0, g_rel_plies = 0, g_rel_checks = 0, g_psq_checked = 0, g_psq_mismatch = 0;
 static long long g_act_nz = 0, g_act_tot = 0;   // activation sparsity (non-zero L1 outputs after SCReLU)
-static long long g_sat_events = 0;              // exact accumulator leaving int16 range (self-check only)
+static long long g_sat_events = 0;              // lane sums outside int16, seen by the self-checks
 static bool g_profile = false;
 static bool g_profile_inited = false;
 static inline bool profile_on() {
@@ -306,18 +307,14 @@ static inline int halfka_idx(bool white_pov, int king_sq, int sq, Piece p) {
 
 static int g_L1 = 0, g_L2 = 0, g_L3 = 0;
 // FT weights stored as int16 (half the memory traffic vs float → fewer L3 misses on
-// feature delta). The accumulator stays full float32 (no SCReLU precision loss).
+// feature delta). The accumulator lanes are int16 on the same grid.
 static constexpr float FT_WSCALE = NNUE_FT_SCALE;
-[[maybe_unused]] static constexpr float FT_WINV = 1.0f / FT_WSCALE;   // the debug self-check's; the kernels have their own
-// In 2 MiB pages where the system allows (LargeArray): the updates read its
-// rows at random.
-static LargeArray<int16_t> ft_w;
+// The feature rows, [block][feature][L1], in 2 MiB pages where the system allows
+// (LargeArray): the updates read them at random. ft_w points into the table the
+// network in use owns.
+static std::unique_ptr<LargeArray<int16_t>> g_ft_table;
+static const int16_t* ft_w = nullptr;
 static std::vector<int32_t> ft_b_i32;   // integer-domain FT bias (b*FT_WSCALE)
-// DOSL linear head (Step-0): per-feature scalar weights over the SAME HalfKAv2_hg
-// indices; accumulator keeps one int32 per perspective (O(1) qsearch stand-pat).
-// Weights stored in 1/32 cp units: a queen feature (~900cp) still fits int16.
-
-static std::vector<float> ft_b;   // (L1,)
 static std::vector<float> l2_w, l3_w, out_w;   // float dense weights (LNN1 nets)
 static bool g_int8 = false;
 static bool g_loaded = false;
@@ -327,18 +324,20 @@ static std::string g_report;
 // 2^g_rel_rs on the feature grid, summed into int16 relation lanes of their own and added into the first
 // g_rel_T lanes of the feature layer at evaluation (RelLanes). g_rel_T = 0 for every other format.
 static int g_rel_T = 0, g_rel_rs = 0, g_rel_ppm = 0;
-static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
+static std::unique_ptr<LargeArray<int8_t>> g_rel_table;
+static const int8_t* g_rel_w = nullptr;   // [rows][T] in g_rel_table, one row per relation or pawn-pair feature
 // LUMINEX_REL_CHECK (read at load): 1 = every evaluation rebuilds the relation lanes from the board and
-// aborts on a difference; 2 = also compares every piece-square lane with its exact int32 sum and counts the
-// differences (print_stats); 3 = also evaluates through the spec's formula for the relation term in plain
-// integers and aborts unless the output equals the kernel's. A test, not a timing.
+// aborts on a difference; 2 = also compares every piece-square lane with its sum from the board modulo 2^16 and
+// counts the differences and the sums outside int16 (print_stats); 3 = also evaluates through the spec's formula
+// for the relation term in plain integers and aborts unless the output equals the kernel's. A test, not a timing.
 static int g_rel_check = 0;
 
 // The dense tail after the feature transformer: L2/L3/out biases, and for int8
-// nets the int8 weights with their scales (the FT stays float on disk). LNN1
-// and LNI8 nets have one tail; LNB8 and LNR8 nets have one per output bucket,
-// chosen by the number of pieces on the board (bucket_of). LNI8 and LNB8 hold
-// one weight scale per layer, LNR8 one per row (output neuron) of L2 and L3.
+// nets the int8 weights with their scales (the FT is float on disk, int16 in
+// LNT8). LNN1 and LNI8 nets have one tail; LNB8, LNR8 and LNT8 nets have one
+// per output bucket, chosen by the number of pieces on the board (bucket_of).
+// LNI8 and LNB8 hold one weight scale per layer, LNR8 and LNT8 one per row
+// (output neuron) of L2 and L3.
 // The dense weights start on cache lines (LargeArray): the kernels read them
 // 32 or 64 bytes at a time.
 using WeightBytes = std::vector<int8_t, CacheAligned<int8_t>>;
@@ -371,14 +370,16 @@ static inline int bucket_of(const Position& pos) {
 static bool g_enabled = true;
 static uint32_t g_net_id = 0;   // incremented by every successful load(); keys the refresh cache
 
-// Per-thread accumulator stack, indexed by Position::st_ply(). v[perspective][neuron].
+// Per-thread accumulator stack, indexed by Position::state_ply(). v[perspective][neuron].
 // Cache-line aligned for clean loads during the SCReLU/quant8 pass.
-// int16 accumulator: exact integer sums as long as every lane's sum stays inside
-// int16, which on the x2048 grid (FT_WSCALE) is +-16.0 window units against the
-// 11.5 of the largest sum measured on games (gen768s_03q; 12.9 on search leaves).
-// The updates wrap, so a partial sum that leaves int16 within one update cannot
-// change the result; the grid, not the SCReLU clip, is what keeps the lanes exact.
-// Halves copy/update/eval traffic vs the int32 accumulator.
+// int16 accumulator: every lane holds its sum modulo 2^16, on whichever path
+// built it (the kernels' "accumulator lanes"), so it is the exact sum whenever
+// that fits int16, which on the x2048 grid (FT_WSCALE) is +-16.0 window units
+// against the 11.5 of the largest sum measured on games (gen768s_03q; 12.9 on
+// search leaves). A partial sum that leaves int16 on the way cannot change the
+// result; the grid, not the SCReLU clip, is what keeps the lanes exact. A sum
+// outside int16 gives a lane that is not the network's value, the same on every
+// path. Halves copy/update/eval traffic vs the int32 accumulator.
 // Padded so consecutive plies' entries sit 7,168 bytes apart (3,072 past a 4 KB
 // multiple): a child built from its parent then never stores to an address whose
 // low 12 bits match a parent load just ahead (4,160 bytes apart they matched 64
@@ -389,13 +390,14 @@ static uint32_t g_net_id = 0;   // incremented by every successful load(); keys 
 // zeroed, so copying a whole Accumulator never reads indeterminate bytes, but
 // nothing should copy one: a copy moves its 3 KB of padding too. Every use is
 // a reference, and the null move copies the lanes only.
-struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; int32_t lin[2]; char pad_[7168 - 2 * NNUE_L1_MAX * 2 - 8] = {}; };
+struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; char pad_[7168 - 2 * NNUE_L1_MAX * 2] = {}; };
 static_assert(sizeof(Accumulator) % 4096 == 3072, "accumulator stride: see above");
 
-// Heap-allocated per thread, NOT a thread_local C-array: an 8MB thread_local array
-// reserves 8MB of *static TLS* for every thread and overflows the stack at creation.
-// The vector object is ~24 bytes of TLS; its 8MB buffer lives on the heap and is freed
-// when the thread exits (RAII).
+// Heap-allocated per thread, NOT a thread_local C-array: a thread_local array of
+// 14.7 MB would be static TLS, reserved in every thread (glibc carves it out of
+// the thread's stack). The vector object is ~24 bytes of TLS; its buffer lives on
+// the heap, allocated and zeroed at the thread's first use, and freed when the
+// thread exits (RAII).
 static inline Accumulator* nnue_acc_stack() {
     thread_local std::vector<Accumulator> store(NNUE_MAX_PLY);
     return store.data();
@@ -752,23 +754,56 @@ static void arrange_tails() {
     }
 }
 
-static bool read_tensor(std::istream& f, std::vector<float>& v, int expected) {
-    int32_t n = 0;
-    f.read(reinterpret_cast<char*>(&n), 4);
-    if (n != expected) { std::fprintf(stderr, "nnue: size mismatch %d != %d\n", n, expected); return false; }
-    v.resize(n);
-    f.read(reinterpret_cast<char*>(v.data()), sizeof(float) * n);
-    return f.good();
+static bool truncated() {
+    std::fprintf(stderr, "nnue: the file ends early\n");
+    return false;
 }
 
-// l2_w(i8), l2_b(i32), l3_w(i8), l3_b(i32), out_w(i8), s_out(f32), out_b(i32).
+// A float tensor: its int32 element count, which must be `expected`, then the
+// floats. A value that is not finite is no network's, and would reach the
+// evaluation as NaN.
+static bool read_tensor(std::istream& f, std::vector<float>& v, int expected) {
+    int32_t n = 0;
+    if (!f.read(reinterpret_cast<char*>(&n), 4)) return truncated();
+    if (n != expected) { std::fprintf(stderr, "nnue: size mismatch %d != %d\n", n, expected); return false; }
+    v.resize(n);
+    if (!f.read(reinterpret_cast<char*>(v.data()), std::streamsize(sizeof(float) * size_t(n)))) return truncated();
+    for (const float x : v)
+        if (!std::isfinite(x)) { std::fprintf(stderr, "nnue: a tensor holds %g\n", double(x)); return false; }
+    return true;
+}
+
+// How far a dense layer's output before its activation, b + factor x sum w_i x_i
+// (x unit), can reach for inputs x_i in [0, top]: |b| + top x factor x sum |w_i|.
+// Every layer's must stay below LAYER_REACH for any inputs, the last layer's in
+// centipawns (unit = OUT_SCALE): far past any network's, and the output must
+// convert to a Value. A file whose weights, biases or scales reach further is
+// not a network.
+constexpr double LAYER_REACH = double(1 << 30);
+template <class W>
+static double layer_reach(float b, const W* w, int n, double top, double factor, double unit) {
+    double s = 0;
+    for (int i = 0; i < n; ++i) s += std::fabs(double(w[i]));
+    return (std::fabs(double(b)) + top * factor * s) * unit;
+}
+
+// A network read from a file, before it replaces the one in use: load_stream
+// fills one and commits it to the globals only once the whole file is read and
+// checked, so a file that fails at any point leaves the network in use as it was.
+struct NetFile {
+    std::unique_ptr<LargeArray<int16_t>> ft_w = std::make_unique<LargeArray<int16_t>>();
+    std::vector<int32_t> ft_b_i32;
+    std::unique_ptr<LargeArray<int8_t>> rel_w = std::make_unique<LargeArray<int8_t>>();
+    std::vector<float> l2_w, l3_w, out_w;   // LNN1
+    std::vector<DenseTail> tails;
+};
 
 // Read a network from f, a file or the copy built into the binary; name is
 // what the report calls it.
 static bool load_stream(std::istream& f, const std::string& name) {
-    char magic[4];
-    f.read(magic, 4);
-    std::string mg(magic, 4);
+    char magic[4] = {};
+    if (!f.read(magic, 4)) { std::fprintf(stderr, "nnue: truncated header\n"); return false; }
+    const std::string mg(magic, 4);
     // LNN1: float tail. LNI8: int8 tail. LNB8: int8 tails, one per output
     // bucket; its header carries the bucket count after the four sizes. LNR8:
     // LNB8 with a scale per row of L2 and L3 instead of one per layer. LNT8
@@ -782,21 +817,19 @@ static bool load_stream(std::istream& f, const std::string& name) {
     const bool lnt8 = (mg == "LNT8");
     if (mg != "LNN1" && mg != "LNI8" && mg != "LNB8" && mg != "LNR8" && !lnt8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
     const bool rows = (mg == "LNR8" || lnt8);
-    int32_t hdr[4];
-    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
-    if (!f) { std::fprintf(stderr, "nnue: truncated header\n"); return false; }
-    int L1 = hdr[0], L2 = hdr[1], L3 = hdr[2], NI = hdr[3];
+    int32_t hdr[4] = {};
+    if (!f.read(reinterpret_cast<char*>(hdr), sizeof(hdr))) { std::fprintf(stderr, "nnue: truncated header\n"); return false; }
+    const int L1 = hdr[0], L2 = hdr[1], L3 = hdr[2], NI = hdr[3];
     int32_t NB = 1;
     if (mg == "LNB8" || mg == "LNR8" || lnt8) {
-        f.read(reinterpret_cast<char*>(&NB), 4);
-        if (!f || NB < 1 || NB > MAX_BUCKETS) { std::fprintf(stderr, "nnue: bucket count %d out of range\n", NB); return false; }
+        if (!f.read(reinterpret_cast<char*>(&NB), 4)) { std::fprintf(stderr, "nnue: truncated header\n"); return false; }
+        if (NB < 1 || NB > MAX_BUCKETS) { std::fprintf(stderr, "nnue: bucket count %d out of range\n", NB); return false; }
     }
     // LNT8: T (relation lanes), NR (rows), FS (the feature grid is x 2^FS), RS (a relation step is 2^RS units of
     // it), PPM (pawn pairs: 0 in contact, 1 all on the same or adjacent files), LAYOUT (1: the v5rel index)
     int32_t rh[6] = {0, 0, 0, 0, 0, 0};
     if (lnt8) {
-        f.read(reinterpret_cast<char*>(rh), sizeof(rh));
-        if (!f) { std::fprintf(stderr, "nnue: truncated LNT8 header\n"); return false; }
+        if (!f.read(reinterpret_cast<char*>(rh), sizeof(rh))) { std::fprintf(stderr, "nnue: truncated LNT8 header\n"); return false; }
         v5rel::init();
         if ((1 << std::clamp(rh[2], 0, 30)) != int(NNUE_FT_SCALE)) {
             std::fprintf(stderr, "nnue: LNT8 feature grid x2^%d, this engine's is x%d\n", rh[2], int(NNUE_FT_SCALE));
@@ -815,113 +848,148 @@ static bool load_stream(std::istream& f, const std::string& name) {
     const int blocks = NI == NUM_INPUTS ? 1 : (lnt8 && NI == NUM_INPUTS * PHASE_BLOCKS_MAX ? PHASE_BLOCKS_MAX : 0);
     if (!blocks) { std::fprintf(stderr, "nnue: NUM_INPUTS mismatch %d\n", NI); return false; }
     if (L1 <= 0 || L1 > NNUE_L1_MAX) { std::fprintf(stderr, "nnue: L1=%d out of range (max %d)\n", L1, NNUE_L1_MAX); return false; }
-    // The SIMD loops step L1 in 32-lane blocks and L2/L3 in 8-lane blocks, and
-    // the small VNNI dots read at most 64 bytes.
-    if (L1 % 32 != 0 || L2 <= 0 || L2 > 64 || L2 % 8 != 0 || L3 <= 0 || L3 > 64 || L3 % 8 != 0) {
-        std::fprintf(stderr, "nnue: unsupported layer sizes L1=%d L2=%d L3=%d\n", L1, L2, L3);
+    // The sizes every level's kernels compute: L1 in 32-lane blocks, L2 and L3 of
+    // 16, 32 or 64 (the AVX-512 VNNI level's small dots load 16, 32 or 64 bytes,
+    // and the ARM dot-product level steps 16 bytes, neither with a tail).
+    const auto dense_ok = [](int n) { return n == 16 || n == 32 || n == 64; };
+    if (L1 % 32 != 0 || !dense_ok(L2) || !dense_ok(L3)) {
+        std::fprintf(stderr, "nnue: layer sizes L1=%d L2=%d L3=%d; this engine computes L1 a multiple of 32, "
+                             "L2 and L3 of 16, 32 or 64\n", L1, L2, L3);
         return false;
     }
     if (lnt8 && (rh[0] <= 0 || rh[0] % 64 != 0 || rh[0] > L1)) {
         std::fprintf(stderr, "nnue: LNT8 relation lanes T=%d: a multiple of 64 up to L1=%d\n", rh[0], L1);
         return false;
     }
-    // From here on the globals are overwritten; a failure part-way must not
-    // leave a half-loaded net marked usable.
-    g_loaded = false;
-    g_int8 = (mg != "LNN1");
-    g_tails.assign(NB, DenseTail{});
-    g_buckets = NB;
-    g_L1 = L1; g_L2 = L2; g_L3 = L3;
-    g_blocks = blocks;
-    g_rel_T = 0;   // an LNT8 net sets it again once it has loaded whole
+    // Everything is read into net and checked; the network in use is replaced
+    // only at the end, so a file that fails at any point leaves it as it was.
+    NetFile net;
+    const bool int8_net = (mg != "LNN1");
+    net.tails.assign(NB, DenseTail{});
     long long clamped = 0;
     if (lnt8) {
-        // The feature layer as the engine holds it: int16 rows, feature-major, on the grid; the bias in int32.
+        // The feature layer as the engine holds it: int16 rows, feature-major, on the grid; the bias in int32 (any
+        // value: the lanes keep their sums modulo 2^16, the bias included).
         auto read_count = [&](int32_t expected, const char* what) -> bool {
             int32_t n = 0;
-            f.read(reinterpret_cast<char*>(&n), 4);
-            if (!f || n != expected) { std::fprintf(stderr, "nnue: LNT8 %s size %d != %d\n", what, n, expected); return false; }
+            if (!f.read(reinterpret_cast<char*>(&n), 4)) return truncated();
+            if (n != expected) { std::fprintf(stderr, "nnue: LNT8 %s size %d != %d\n", what, n, expected); return false; }
             return true; };
         if (!read_count(NI * L1, "piece-square table")) return false;
-        ft_w.reset(static_cast<size_t>(NI) * L1);
-        f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(sizeof(int16_t) * size_t(NI) * size_t(L1)));
+        net.ft_w->reset(static_cast<size_t>(NI) * L1);
+        if (!f.read(reinterpret_cast<char*>(net.ft_w->data()), std::streamsize(sizeof(int16_t) * size_t(NI) * size_t(L1))))
+            return truncated();
         if (!read_count(L1, "bias")) return false;
-        ft_b_i32.resize(L1);
-        f.read(reinterpret_cast<char*>(ft_b_i32.data()), std::streamsize(sizeof(int32_t) * size_t(L1)));
-        ft_b.resize(L1);
-        for (int l = 0; l < L1; ++l) ft_b[l] = float(ft_b_i32[l]) / FT_WSCALE;
+        net.ft_b_i32.resize(L1);
+        if (!f.read(reinterpret_cast<char*>(net.ft_b_i32.data()), std::streamsize(sizeof(int32_t) * size_t(L1))))
+            return truncated();
         if (!read_count(rh[1] * rh[0], "relation table")) return false;
-        g_rel_w.reset(size_t(rh[1]) * size_t(rh[0]));
-        f.read(reinterpret_cast<char*>(g_rel_w.data()), std::streamsize(size_t(rh[1]) * size_t(rh[0])));
-        if (!f) { std::fprintf(stderr, "nnue: truncated LNT8 tables\n"); return false; }
+        net.rel_w->reset(size_t(rh[1]) * size_t(rh[0]));
+        if (!f.read(reinterpret_cast<char*>(net.rel_w->data()), std::streamsize(size_t(rh[1]) * size_t(rh[0]))))
+            return truncated();
     } else {
-    std::vector<float> ft_w_raw;
-    if (!read_tensor(f, ft_w_raw, L1 * NUM_INPUTS)) return false;
-    ft_w.reset(static_cast<size_t>(NUM_INPUTS) * L1);
-    // int16 at x2048 holds |w| < 16.0; clamp instead of letting the cast wrap.
-    for (int i = 0; i < NUM_INPUTS; ++i)
+        std::vector<float> ft_w_raw, ft_b;
+        if (!read_tensor(f, ft_w_raw, L1 * NUM_INPUTS)) return false;
+        net.ft_w->reset(static_cast<size_t>(NUM_INPUTS) * L1);
+        int16_t* const w = net.ft_w->data();
+        // int16 at x2048 holds |w| < 16.0; clamp instead of letting the cast wrap. The comparison is made on the
+        // float, which rounds to past +-32767 exactly when it is at least 32767.5 in magnitude: every finite value
+        // converts.
+        for (int i = 0; i < NUM_INPUTS; ++i)
+            for (int l = 0; l < L1; ++l) {
+                const float x = ft_w_raw[l * NUM_INPUTS + i] * FT_WSCALE;
+                long long q;
+                if (x >= 32767.5f || x <= -32767.5f) { q = x > 0 ? 32767 : -32767; ++clamped; }
+                else q = std::llround(x);
+                w[i * L1 + l] = (int16_t)q;
+            }
+        if (!read_tensor(f, ft_b, L1)) return false;
+        net.ft_b_i32.resize(L1);
         for (int l = 0; l < L1; ++l) {
-            long long q = std::llround(ft_w_raw[l * NUM_INPUTS + i] * FT_WSCALE);
-            if (q > 32767 || q < -32767) { q = q > 0 ? 32767 : -32767; ++clamped; }
-            ft_w[i * L1 + l] = (int16_t)q;
+            // on the grid the bias is an int32, as the lanes' sums are
+            const float b = ft_b[l] * FT_WSCALE;
+            if (!(std::fabs(b) < 2147483648.0f)) {
+                std::fprintf(stderr, "nnue: feature bias %g does not fit the grid's int32\n", double(ft_b[l]));
+                return false;
+            }
+            net.ft_b_i32[l] = int32_t(std::lround(b));
         }
-    if (!read_tensor(f, ft_b, L1)) return false;
-    ft_b_i32.resize(L1);
-    for (int l = 0; l < L1; ++l) ft_b_i32[l] = std::lround(ft_b[l] * FT_WSCALE);
     }
-    if (g_int8) {
+    if (int8_net) {
         // LNI8 / LNB8: per tail, int8 weights + float bias + float scale per layer.
         // LNR8: the L2 and L3 scales are float tensors, one per row.
         auto read_i8 = [&](auto& v, int expected) -> bool {
-            int32_t n = 0; f.read(reinterpret_cast<char*>(&n), 4);
+            int32_t n = 0;
+            if (!f.read(reinterpret_cast<char*>(&n), 4)) return truncated();
             if (n != expected) { std::fprintf(stderr, "nnue: i8 size %d != %d\n", n, expected); return false; }
-            v.resize(n); f.read(reinterpret_cast<char*>(v.data()), n); return f.good(); };
+            v.resize(n);
+            if (!f.read(reinterpret_cast<char*>(v.data()), n)) return truncated();
+            return true; };
         // L2 and L3 are kept as stored; arrange_tails lays them out for the kernels.
         // The factor 1 / (s x 127) of each output, computed once here (the same
-        // floats, bit for bit, as computing it at every evaluation).
+        // floats, bit for bit, as computing it at every evaluation). A scale is
+        // the trainer's 127 / max |w| of its row: positive, with a finite factor;
+        // a zero one would make the factor infinite and the output NaN.
         auto read_scales = [&](std::vector<float>& ics, int rows_n, bool per_row) -> bool {
             std::vector<float> sc;
             if (per_row) { if (!read_tensor(f, sc, rows_n)) return false; }
-            else { float one = 1.0f; f.read(reinterpret_cast<char*>(&one), 4); sc.assign(rows_n, one); }
+            else {
+                float one = 0.0f;
+                if (!f.read(reinterpret_cast<char*>(&one), 4)) return truncated();
+                sc.assign(rows_n, one);
+            }
             ics.resize(rows_n);
             for (int o = 0; o < rows_n; ++o) {
                 const float cs = sc[o] * 127.0f;
                 ics[o] = 1.0f / cs;
+                if (!(sc[o] > 0.0f && std::isfinite(sc[o]) && std::isfinite(ics[o]))) {
+                    std::fprintf(stderr, "nnue: weight scale %g\n", double(sc[o]));
+                    return false;
+                }
             }
-            return f.good(); };
-        for (DenseTail& t : g_tails) {
-        if (!read_i8(t.l2_w_file, L2 * 2 * L1)) return false;
-        if (!read_tensor(f, t.l2_b, L2)) return false;
-        if (!read_scales(t.ics2, L2, rows)) return false;
-        if (!read_i8(t.l3_w_file, L3 * L2)) return false;
-        if (!read_tensor(f, t.l3_b, L3)) return false;
-        if (!read_scales(t.ics3, L3, rows)) return false;
-        if (!read_i8(t.out_w_i8, L3)) return false;
-        std::vector<float> ob;
-        if (!read_tensor(f, ob, 1)) return false;
-        t.out_b = ob[0];
-        {   // the output layer has one row: its scale is a single float in every format
-            std::vector<float> ico;
-            if (!read_scales(ico, 1, false)) return false;
-            t.icso = ico[0];
-        }
-        if (!f) { std::fprintf(stderr, "nnue: truncated dense tail\n"); return false; }
+            return true; };
+        for (DenseTail& t : net.tails) {
+            if (!read_i8(t.l2_w_file, L2 * 2 * L1)) return false;
+            if (!read_tensor(f, t.l2_b, L2)) return false;
+            if (!read_scales(t.ics2, L2, rows)) return false;
+            if (!read_i8(t.l3_w_file, L3 * L2)) return false;
+            if (!read_tensor(f, t.l3_b, L3)) return false;
+            if (!read_scales(t.ics3, L3, rows)) return false;
+            if (!read_i8(t.out_w_i8, L3)) return false;
+            std::vector<float> ob;
+            if (!read_tensor(f, ob, 1)) return false;
+            t.out_b = ob[0];
+            {   // the output layer has one row: its scale is a single float in every format
+                std::vector<float> ico;
+                if (!read_scales(ico, 1, false)) return false;
+                t.icso = ico[0];
+            }
+            // the activations a layer reads are bytes in [0, 127]
+            bool fits = layer_reach(t.out_b, t.out_w_i8.data(), L3, 127, t.icso, OUT_SCALE) < LAYER_REACH;
+            for (int o = 0; o < L2 && fits; ++o)
+                fits = layer_reach(t.l2_b[o], &t.l2_w_file[size_t(o) * 2 * L1], 2 * L1, 127, t.ics2[o], 1) < LAYER_REACH;
+            for (int o = 0; o < L3 && fits; ++o)
+                fits = layer_reach(t.l3_b[o], &t.l3_w_file[size_t(o) * L2], L2, 127, t.ics3[o], 1) < LAYER_REACH;
+            if (!fits) { std::fprintf(stderr, "nnue: a dense layer's output can reach past 2^30\n"); return false; }
         }
     } else {
-        DenseTail& t = g_tails[0];
-        if (!read_tensor(f, l2_w, L2 * 2 * L1)) return false;
-        if (!read_tensor(f, t.l2_b, L2)) return false;
-        if (!read_tensor(f, l3_w, L3 * L2)) return false;
-        if (!read_tensor(f, t.l3_b, L3)) return false;
-        std::vector<float> out_w_raw;
-        if (!read_tensor(f, out_w_raw, L3)) return false;
-        out_w = out_w_raw;
-        int32_t ob_n;
-        f.read(reinterpret_cast<char*>(&ob_n), 4);
-        if (ob_n != 1) { std::fprintf(stderr, "nnue: out.bias size %d\n", ob_n); return false; }
-        f.read(reinterpret_cast<char*>(&t.out_b), sizeof(float));
+        // the output bias is a tensor of one element, as in the int8 formats
+        DenseTail& t = net.tails[0];
+        std::vector<float> ob;
+        if (!read_tensor(f, net.l2_w, L2 * 2 * L1) || !read_tensor(f, t.l2_b, L2) || !read_tensor(f, net.l3_w, L3 * L2)
+            || !read_tensor(f, t.l3_b, L3) || !read_tensor(f, net.out_w, L3) || !read_tensor(f, ob, 1))
+            return false;
+        t.out_b = ob[0];
+        // the activations a layer reads are in [0, 1]
+        bool fits = layer_reach(t.out_b, net.out_w.data(), L3, 1, 1, OUT_SCALE) < LAYER_REACH;
+        for (int o = 0; o < L2 && fits; ++o)
+            fits = layer_reach(t.l2_b[o], &net.l2_w[size_t(o) * 2 * L1], 2 * L1, 1, 1, 1) < LAYER_REACH;
+        for (int o = 0; o < L3 && fits; ++o)
+            fits = layer_reach(t.l3_b[o], &net.l3_w[size_t(o) * L2], L2, 1, 1, 1) < LAYER_REACH;
+        if (!fits) { std::fprintf(stderr, "nnue: a dense layer's output can reach past 2^30\n"); return false; }
     }
-    // Optional DOSL linear head (older nets simply end here).
+    // An older trainer appended a LINH section (a linear head this engine does not
+    // use) after the tails: skipped. Nothing is read after it.
     {
         char tag[4] = {0,0,0,0};
         std::streampos save = f.tellg();
@@ -936,22 +1004,36 @@ static bool load_stream(std::istream& f, const std::string& name) {
             f.seekg(save);   // not a LINH section — rewind (older net format)
         }
     }
-    choose_kernels();
-    arrange_tails();
+    // The whole file is read and checked: it replaces the network in use.
+    g_L1 = L1; g_L2 = L2; g_L3 = L3;
+    g_blocks = blocks;
+    g_buckets = NB;
+    g_int8 = int8_net;
+    g_ft_table = std::move(net.ft_w);
+    ft_w = g_ft_table->data();
+    ft_b_i32 = std::move(net.ft_b_i32);
+    g_rel_table = std::move(net.rel_w);
+    g_rel_w = g_rel_table->data();
+    l2_w = std::move(net.l2_w);
+    l3_w = std::move(net.l3_w);
+    out_w = std::move(net.out_w);
+    g_tails = std::move(net.tails);
+    g_rel_T = lnt8 ? rh[0] : 0;
     if (lnt8) {
-        g_rel_T = rh[0];
         g_rel_rs = rh[3];
         g_rel_ppm = rh[4];
         const char* chk = std::getenv("LUMINEX_REL_CHECK");
         g_rel_check = chk ? std::atoi(chk) : 0;
     }
+    choose_kernels();
+    arrange_tails();
     g_loaded = true;
     ++g_net_id;   // refresh-cache entries of the previous net are stale
     // The report: an info string (stdout carries UCI traffic) ending with the
     // kernels' instruction-set level (SimdLevel), then any warning. It is kept
     // for take_report(), not printed here.
     if (lnt8)
-        g_report = std::format("info string NNUE evaluation using {} (gen768t{}: int8 L1={} L2={} L3={}, {} output buckets, "
+        g_report = std::format("info string NNUE evaluation using {} (LNT8{}: int8 L1={} L2={} L3={}, {} output buckets, "
                                "a scale per row; relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
                                name, g_blocks > 1 ? ", PB3: 3 phase blocks" : "", L1, L2, L3, NB, g_rel_T, rh[1],
                                g_rel_rs, g_rel_ppm ? "all" : "in contact", g_rel_check ? ", LUMINEX_REL_CHECK on" : "",
@@ -1001,8 +1083,7 @@ protected:
 bool has_embedded() { return embedded_net().size > 0; }
 
 std::string take_report() {
-    std::string report = std::exchange(g_report, std::string());
-    return g_loaded ? report : std::string();   // a load that failed part-way left no net to report
+    return std::exchange(g_report, std::string());   // only a load that succeeded writes one
 }
 
 bool load_embedded() {
@@ -1023,8 +1104,8 @@ static inline const int16_t* feature_row(bool white_pov, int ksq, int sq, Piece 
 }
 
 // Rebuild side p's lanes from the board: the bias, then every piece's row in
-// square order, in wrapping int16 arithmetic (refresh_lanes): the exact sum
-// whenever it fits int16.
+// square order, modulo 2^16 as every path keeps them (refresh_lanes): the exact
+// sum whenever it fits int16.
 static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
     bool white_pov = (p == 0);
     int ksq = static_cast<int>(pos.king_sq(white_pov ? WHITE : BLACK));
@@ -1042,9 +1123,10 @@ static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
 // Refresh cache: per perspective, own-king square and phase block, the lanes
 // of the board that king square last saw in that block. A king move then applies only the pieces that
 // differ from that board instead of rebuilding from every piece. The cached
-// sums are exact int32, saturated only on the copy into the int16
-// accumulator, so an entry reused for a whole game never drifts. Entries
-// built under a different net (net_id) start over from the bias.
+// sums are int32, exact modulo 2^32, and the lanes get their low 16 bits: the
+// sum modulo 2^16, as the updates keep it, so an entry reused for a whole game
+// never drifts. Entries built under a different net (net_id) start over from
+// the bias.
 struct alignas(64) RefreshEntry {
     int32_t acc[NNUE_L1_MAX];
     Bitboard pieces[2][6];   // [color][piece type] of the board acc describes
@@ -1057,10 +1139,10 @@ static inline RefreshEntry* refresh_cache() {
 }
 
 // Rebuild side p from the board `pieces` with its king on ksq, through the
-// refresh cache. The entry's int32 lanes are the exact sum for the board it
-// holds, so after the diff they are the exact sum for `pieces`, saturated once
-// here: the result does not depend on what the entry held before, which is
-// what lets a rebuild wait until an evaluation needs it.
+// refresh cache. The entry's int32 lanes are the sum for the board it holds
+// (modulo 2^32), so after the diff they are the sum for `pieces`, stored into
+// the lanes modulo 2^16: the result does not depend on what the entry held
+// before, which is what lets a rebuild wait until an evaluation needs it.
 static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumulator& a, int p, int block) {
     bool white_pov = (p == 0);
     RefreshEntry& e = refresh_cache()[(block * 2 + p) * NUM_SQ + ksq];
@@ -1142,11 +1224,6 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
     NNUE_K(update_lanes)(jobs, njobs, g_L1);
 }
 
-// Bring both sides of the accumulator at pos's ply up to date. Each side walks
-// back to the latest ply that is computed or rebuilds that side (its own king
-// moved there) and rebuilds that one from its board snapshot if needed; then
-// the later plies are replayed in order, both sides together where both need
-// them, and marked computed so siblings reuse them.
 // ---- gen768t: the relation lanes ----
 // A ply's relation lanes come from its parent's and the rows its move adds and removes, which the finder reads
 // off the board before the move (the board after each move is kept per ply). A side whose own king crossed the
@@ -1167,7 +1244,7 @@ static inline void rel_snapshot(const Position& pos, v5rel::Bd& b) {
 static inline void rel_apply(const int16_t* parent, int16_t* child, const uint16_t* add, int na, const uint16_t* sub, int ns) {
     const int8_t* ra[v5rel::MAX_ACTIVE];
     const int8_t* rs[v5rel::MAX_ROWS];
-    const int8_t* const W = g_rel_w.data();
+    const int8_t* const W = g_rel_w;
     const size_t T = size_t(g_rel_T);
     for (int i = 0; i < na; ++i) ra[i] = W + size_t(add[i]) * T;
     for (int i = 0; i < ns; ++i) rs[i] = W + size_t(sub[i]) * T;
@@ -1263,7 +1340,8 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
 }
 
 // LUMINEX_REL_CHECK: the lanes kept move by move against a rebuild from the board (relation lanes, exact: abort on
-// a difference) and, at 2, every piece-square lane against its exact int32 sum (counted, for print_stats).
+// a difference) and, at 2, every piece-square lane against its sum from the board modulo 2^16, what every path
+// keeps (counted for print_stats: lanes checked, lanes that differ, and in sat_events the sums outside int16).
 // LUMINEX_REL_CHECK=3: the kernel's combination against the spec's formula, lane by lane in plain integers, both
 // through the same tail: the outputs must be the same float. Out of line, so evaluate() stays as it was.
 [[gnu::noinline]] static void rel_check_output(const Position& pos, const int16_t* acc_stm, const int16_t* acc_nstm,
@@ -1307,18 +1385,26 @@ static void rel_check(const Position& pos) {
     for (int p = 0; p < 2; ++p) {
         const bool white_pov = (p == 0);
         const int ksq = static_cast<int>(pos.king_sq(white_pov ? WHITE : BLACK));
-        std::vector<int32_t> ref(ft_b_i32.begin(), ft_b_i32.end());
+        std::vector<int64_t> ref(ft_b_i32.begin(), ft_b_i32.end());
         for (int sq = 0; sq < NUM_SQ; ++sq) {
             const Piece pc = pos.piece_on(Square(sq));
             if (pc == NO_PIECE) continue;
             const int16_t* row = feature_row(white_pov, ksq, sq, pc, phase_block(popcount(pos.pieces())));
             for (int l = 0; l < g_L1; ++l) ref[l] += row[l];
         }
-        for (int l = 0; l < g_L1; ++l)
-            if (ref[l] >= -32768 && ref[l] <= 32767) { ++g_psq_checked; g_psq_mismatch += (ref[l] != a.v[p][l]); }
+        for (int l = 0; l < g_L1; ++l) {
+            ++g_psq_checked;
+            g_psq_mismatch += (int16_t(ref[l]) != a.v[p][l]);
+            g_sat_events += (ref[l] < -32768 || ref[l] > 32767);
+        }
     }
 }
 
+// Bring both sides of the accumulator at pos's ply up to date. Each side walks
+// back to the latest ply that is computed or rebuilds that side (its own king
+// moved there) and rebuilds that one from its board snapshot if needed; then
+// the later plies are replayed in order, both sides together where both need
+// them, and marked computed so siblings reuse them.
 static void make_current(const Position& pos) {
     const int ply = pos.state_ply();
     PlyDelta* const ds = nnue_deltas();
@@ -1475,23 +1561,21 @@ Value evaluate(const Position& pos) {
             bool white_pov = (p == 0);
             int ksq = static_cast<int>(pos.king_sq(white_pov ? WHITE : BLACK));
             for (int l = 0; l < g_L1; ++l) {
-                int32_t ref = ft_b_i32[l];
+                int64_t ref = ft_b_i32[l];
                 for (int sq = 0; sq < NUM_SQ; ++sq) {
                     Piece pc = pos.piece_on(Square(sq));
                     if (pc == NO_PIECE) continue;
-                    // the loop once computed idx and discarded it: the "reference"
-                    // was the bias alone, so any real position aborted here
                     ref += feature_row(white_pov, ksq, sq, pc, phase_block(popcount(pos.pieces())))[l];
                 }
-                // The lane must be the exact sum whenever that fits int16: the
-                // updates wrap, so a partial sum that left int16 on the way
-                // cannot have changed it. g_sat_events counts sums that do not
-                // fit (none on the x2048 grid so far); such a lane wraps until
-                // its sum is back in range, and is not compared.
-                if (ref < -32768 || ref > 32767) { ++g_sat_events; continue; }
-                if (inc.v[p][l] != ref) {
-                    std::fprintf(stderr, "NNUE ACC MISMATCH ply=%d p=%d l=%d ref=%d inc=%d\n",
-                                 pos.state_ply(), p, l, int(ref), int(inc.v[p][l]));
+                // Every path keeps a lane at its sum modulo 2^16 (the kernels'
+                // "accumulator lanes"), so the lane must equal it however the ply
+                // was reached: the exact sum whenever that fits int16.
+                // g_sat_events counts the sums that do not (none on the x2048
+                // grid so far), whose lanes are not the network's values.
+                if (ref < -32768 || ref > 32767) ++g_sat_events;
+                if (inc.v[p][l] != int16_t(ref)) {
+                    std::fprintf(stderr, "NNUE ACC MISMATCH ply=%d p=%d l=%d ref=%lld inc=%d\n",
+                                 pos.state_ply(), p, l, (long long)ref, int(inc.v[p][l]));
                     std::abort();
                 }
             }

@@ -257,9 +257,27 @@ uint64_t compute_polyglot_key(const Position& pos) {
     return key;
 }
 
-Book::Entry Book::read_entry(int index) {
-    fseek(file_, index * 16, SEEK_SET);
+// File positions in 64 bits on every platform: fseek and ftell take a long,
+// which is 32 bits on Windows
+static bool seek64(FILE* f, int64_t offset, int whence) {
+#ifdef _WIN32
+    return _fseeki64(f, offset, whence) == 0;
+#else
+    return fseeko(f, off_t(offset), whence) == 0;
+#endif
+}
+
+static int64_t tell64(FILE* f) {
+#ifdef _WIN32
+    return _ftelli64(f);
+#else
+    return int64_t(ftello(f));
+#endif
+}
+
+Book::Entry Book::read_entry(int64_t index) {
     Entry e{};  // zero-initialised (key=0 signals "not found" on truncated read)
+    if (!seek64(file_, index * 16, SEEK_SET)) return e;
     // Polyglot book entries are stored big-endian. Read raw and byte-swap on
     // little-endian hosts (all current CI/cloud targets); pass through on big-endian.
     uint64_t k = 0; uint16_t mv = 0, wt = 0; uint32_t ln = 0;
@@ -280,11 +298,11 @@ Book::Entry Book::read_entry(int index) {
     return e;
 }
 
-int Book::find_pos(uint64_t key) {
+int64_t Book::find_pos(uint64_t key) {
     if (size_ == 0) return 0;
-    int left = 0, right = size_ - 1;
+    int64_t left = 0, right = size_ - 1;
     while (left < right) {
-        int mid = (left + right) / 2;
+        int64_t mid = (left + right) / 2;
         if (key <= read_entry(mid).key) right = mid;
         else left = mid + 1;
     }
@@ -296,8 +314,9 @@ bool Book::open(const char* path) {
     close();
     file_ = fopen(path, "rb");
     if (!file_) return false;
-    fseek(file_, 0, SEEK_END);
-    size_ = ftell(file_) / 16;
+    const int64_t bytes = seek64(file_, 0, SEEK_END) ? tell64(file_) : -1;
+    size_ = bytes > 0 ? bytes / 16 : 0;
+    if (size_ == 0) close();
     return size_ > 0;
 }
 
@@ -310,7 +329,7 @@ std::string Book::probe(const Position& pos) {
     if (!file_ || size_ == 0) return "";
 
     uint64_t key = compute_polyglot_key(pos);
-    int pos_idx = find_pos(key);
+    int64_t pos_idx = find_pos(key);
 
     // Each entry is chosen with probability weight / (sum of the position's
     // weights): the k-th entry replaces the pick with probability weight_k over
@@ -321,7 +340,7 @@ std::string Book::probe(const Position& pos) {
     uint16_t best_move = 0;
     uint64_t weight_sum = 0;
 
-    for (int i = pos_idx; i < size_; i++) {
+    for (int64_t i = pos_idx; i < size_; i++) {
         Entry e = read_entry(i);
         if (e.key != key) break;
         if (e.weight == 0) continue;

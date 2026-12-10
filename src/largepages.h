@@ -36,28 +36,42 @@ namespace luminex {
 
 inline constexpr std::size_t LARGE_PAGE = std::size_t(2) << 20;
 
-// The engine builds without exceptions, so a failed allocation ends it, as
-// std::vector's did.
+// The engine builds without exceptions, so a failed allocation of memory it
+// cannot run without ends it, as std::vector's did.
 [[noreturn]] inline void large_alloc_failed(std::size_t bytes) {
     std::fprintf(stderr, "luminex: cannot allocate %zu MB\n", (bytes + (1u << 20) - 1) >> 20);
     std::abort();
 }
 
-// bytes of zeroed memory, aligned to LARGE_PAGE and rounded up to whole large
-// pages (on Windows aligned to 64 bytes)
-inline void* large_alloc(std::size_t bytes) {
+// The bytes an allocation of bytes takes: whole large pages (on Windows, bytes)
+inline std::size_t large_bytes(std::size_t bytes) {
+#if defined(_WIN32)
+    return bytes;
+#else
+    return (bytes + LARGE_PAGE - 1) / LARGE_PAGE * LARGE_PAGE;
+#endif
+}
+
+// large_bytes(bytes) of memory aligned to LARGE_PAGE (on Windows to 64 bytes)
+// and not yet written, or null when the system will not give it
+inline void* large_try_alloc(std::size_t bytes) {
     void* p = nullptr;
 #if defined(_WIN32)
     p = _aligned_malloc(bytes, 64);
-    if (!p) large_alloc_failed(bytes);
 #else
-    bytes = (bytes + LARGE_PAGE - 1) / LARGE_PAGE * LARGE_PAGE;
-    if (posix_memalign(&p, LARGE_PAGE, bytes) != 0) large_alloc_failed(bytes);
+    if (posix_memalign(&p, LARGE_PAGE, large_bytes(bytes)) != 0) return nullptr;
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    madvise(p, bytes, MADV_HUGEPAGE);   // advice: refused, the pages stay 4 KiB
+    madvise(p, large_bytes(bytes), MADV_HUGEPAGE);   // advice: refused, the pages stay 4 KiB
 #endif
 #endif
-    std::memset(p, 0, bytes);
+    return p;
+}
+
+// large_try_alloc's memory, zeroed; failing to get it ends the engine
+inline void* large_alloc(std::size_t bytes) {
+    void* p = large_try_alloc(bytes);
+    if (!p) large_alloc_failed(large_bytes(bytes));
+    std::memset(p, 0, large_bytes(bytes));
     return p;
 }
 
@@ -70,7 +84,7 @@ inline void large_free(void* p) {
 }
 
 // n zeroed elements of T in large_alloc memory, not copyable: the part of
-// std::vector these tables used, with reset() for resize().
+// std::vector these tables used, with reset() and try_reset() for resize().
 template <class T>
 class LargeArray {
     static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>,
@@ -81,7 +95,8 @@ public:
     LargeArray(const LargeArray&) = delete;
     LargeArray& operator=(const LargeArray&) = delete;
 
-    // n zero elements in place of the old ones, which are freed first; none for n = 0
+    // n zero elements in place of the old ones, which are freed first; none for
+    // n = 0. Failing to get them ends the engine: for tables it cannot run without.
     void reset(std::size_t n) {
         large_free(p_);
         p_ = nullptr;
@@ -90,6 +105,23 @@ public:
             p_ = static_cast<T*>(large_alloc(n * sizeof(T)));
             n_ = n;
         }
+    }
+
+    // n zero elements in place of the old ones, or false, the old ones kept,
+    // when the system will not give the memory. The new memory is obtained
+    // while the old is held and written only after the old is freed, so a
+    // system that commits pages at their first write (Linux) never holds both.
+    bool try_reset(std::size_t n) {
+        T* p = nullptr;
+        if (n) {
+            p = static_cast<T*>(large_try_alloc(n * sizeof(T)));
+            if (!p) return false;
+        }
+        large_free(p_);
+        if (p) std::memset(p, 0, large_bytes(n * sizeof(T)));
+        p_ = p;
+        n_ = n;
+        return true;
     }
     std::size_t size() const { return n_; }
     bool empty() const { return n_ == 0; }
