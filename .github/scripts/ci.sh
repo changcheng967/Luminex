@@ -395,14 +395,15 @@ echo "$dir/$pkg/$exe"
 # fork trains its builds on, and what every run executed is merged into
 # OUTFILE, the .profdata the release build is configured with. The workload is
 # the bench, then the positions below (pgo_search), each from a new game and
-# searched to 300,000 nodes on one thread with 16 MB of hash. A universal
-# x86-64 build searches them at its avx2 level, which every x86-64 runner has,
-# then once more to 30,000 nodes at each of its levels (SimdLevel) under Intel
-# SDE as Sapphire Rapids, which has them all. So every level's kernels are
-# trained (a level the runner lacks would have no counts, and be compiled as
-# cold code for the CPUs that run it), and the profile is the same whatever
-# CPU the runner has. A build with one level (Apple silicon) searches the
-# positions natively only.
+# searched to 300,000 nodes on one thread with 16 MB of hash, at each of the
+# build's kernel levels (SimdLevel). A universal x86-64 build searches them
+# under Intel SDE as Sapphire Rapids, which has every level, one process a
+# level, side by side. So each level's kernels are trained as a CPU with that
+# level would train them: none is left without counts, compiled as cold code
+# for the CPUs that run it, as a level the runner lacks would be, nor trained
+# less deeply (that changed the kernels' code), and the runner's CPU does not
+# change the searches. A build with one level (Apple silicon) searches the
+# positions natively.
 #
 #   ci.sh pgo-train BINARY OUTFILE
 cmd_pgo_train() {
@@ -440,6 +441,7 @@ echo "$out: sha256 ${sum%% *}"
 #   pgo_search BINARY RAW_DIR SDE [LEVEL...]
 pgo_search() {
 "$py" - "$@" <<'PY'
+import concurrent.futures
 import os
 import subprocess
 import sys
@@ -510,11 +512,12 @@ def search(name, cmd, level, nodes):
 if not levels:
     search("native", [binary], None, 300000)
 else:
-    if search("native", [binary], "avx2", 300000) != "avx2":
-        print("::warning::this runner has no AVX2: the 300,000-node searches ran another level")
-    for level in levels:
-        if search("sde-" + level, [sde, "-spr", "--", binary], level, 30000) != level:
-            sys.exit("SDE as Sapphire Rapids did not run the %s kernels" % level)
+    # Best level first: the levels a runner lacks, which SDE emulates and which take longest, start first
+    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
+        runs = [pool.submit(search, "sde-" + level, [sde, "-spr", "--", binary], level, 300000) for level in levels]
+        for level, run in zip(levels, runs):
+            if run.result() != level:
+                sys.exit("SDE as Sapphire Rapids did not run the %s kernels" % level)
 PY
 }
 
