@@ -161,6 +161,51 @@ else()
     endif()
 endif()
 
+# Profile-guided optimization, as the release binaries are built (build.yml):
+# "generate" builds an instrumented binary, whose runs (ci.sh pgo-train) write
+# what they executed to LLVM_PROFILE_FILE; a .profdata file, llvm-profdata's
+# merge of those runs, builds with that profile. Hot call sites are inlined no
+# more than an inline hint allows (-hot-callsite-threshold=325, LLVM's default
+# 3000), at the compile and in the LTO link, which lld runs: on GitHub's
+# runners this beat full PGO on every CPU measured, whose hot inlining grows
+# the hot code. Clang and clang-cl only. Empty, the default and OpenBench's
+# build, builds without a profile.
+set(LUMINEX_PGO "" CACHE STRING "Profile-guided optimization: empty (none), generate (an instrumented build) or a .profdata file")
+if(LUMINEX_PGO)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR "LUMINEX_PGO needs clang or clang-cl, not ${CMAKE_CXX_COMPILER_ID}")
+    endif()
+    if(LUMINEX_PGO STREQUAL "generate")
+        add_compile_options(-fprofile-instr-generate)
+        if(MSVC)
+            # clang-cl names its profile runtime in every object; the linker
+            # MSBuild runs looks for it only in its own folders
+            execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-file-name=clang_rt.profile-x86_64.lib
+                            OUTPUT_VARIABLE _lux_prof_rt OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if(NOT IS_ABSOLUTE "${_lux_prof_rt}")
+                message(FATAL_ERROR "LUMINEX_PGO: ${CMAKE_CXX_COMPILER} has no profile runtime (clang_rt.profile-x86_64.lib)")
+            endif()
+            get_filename_component(_lux_prof_rt_dir "${_lux_prof_rt}" DIRECTORY)
+            add_link_options("/LIBPATH:${_lux_prof_rt_dir}")
+        else()
+            add_link_options(-fprofile-instr-generate)
+        endif()
+        message(STATUS "Instrumented build: every run writes its profile to LLVM_PROFILE_FILE")
+    else()
+        get_filename_component(_lux_prof "${LUMINEX_PGO}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+        if(NOT EXISTS "${_lux_prof}")
+            message(FATAL_ERROR "LUMINEX_PGO: ${_lux_prof} does not exist")
+        endif()
+        add_compile_options("-fprofile-instr-use=${_lux_prof}" -Wno-profile-instr-unprofiled
+                            -Wno-profile-instr-out-of-date "SHELL:-mllvm -hot-callsite-threshold=325")
+        # clang-cl ignores /GL: the Windows build has no LTO link
+        if(NOT MSVC)
+            add_link_options("LINKER:-mllvm,-hot-callsite-threshold=325")
+        endif()
+        message(STATUS "Profile-guided build with ${_lux_prof}")
+    endif()
+endif()
+
 # The network: nnue.cpp, and in the universal build the kernels once per
 # instruction-set level, best first, each with the flags of its level: the
 # file written here for a level compiles src/nnue_kernels.h in that level's

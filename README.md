@@ -67,6 +67,17 @@ level and use the best the CPU supports: AVX-512 VNNI, AVX-512, AVX-VNNI,
 AVX2 or a baseline. Every level evaluates alike, bit for bit. The `info
 string` that names the network ends with the level in use.
 
+The release binaries are profile-guided: compiled with a profile of their
+own search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs
+(AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7
+and i9 X-series 7000 and 9000 models), a build of your own may be faster:
+
+```bash
+bash .github/scripts/ci.sh fetch-net
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++-23 -DLUMINEX_EMBED_PINNED=ON
+cmake --build build --config Release -j
+```
+
 ## Usage
 
 Luminex speaks UCI. Any UCI GUI, cutechess-cli, fastchess or a lichess bot

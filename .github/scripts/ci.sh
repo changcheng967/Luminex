@@ -8,6 +8,7 @@
 #   net [--no-embed] BINARY           the built-in network loads and is the pinned one
 #   simd BINARY [--net FILE] [CHIP "LEVELS"]   every kernel level evaluates alike
 #   sde                               fetch Intel SDE, print the launcher's path
+#   pgo-train BINARY OUTFILE          an instrumented build's training runs, merged into OUTFILE (.profdata)
 #   dev-release DIST                  publish the rolling luminex-dev pre-release
 #   deps BINARY ASSET                 the binary needs no more from the system than its notes say
 #   bench-line SHA BENCH              the commit's last Bench: line is the node count the builds measured
@@ -64,8 +65,9 @@ echo "$out (OpenBench id $(printf '%s' "${pin_sha256:0:8}" | tr a-f A-F)), sha25
 #   ci.sh clang check DIR   fail unless the compiler CMake found for DIR is clang 23
 #
 # install, per runner OS, and what it writes to $GITHUB_ENV:
-#   Linux    clang 23, lld 23 and libc++ 23 from apt.llvm.org (Ubuntu 22.04's
-#            libstdc++ has no <format>; no gcc is installed): CC, CXX
+#   Linux    clang 23, lld 23, libc++ 23 and LLVM 23's tools (llvm-profdata,
+#            for pgo-train) from apt.llvm.org (Ubuntu 22.04's libstdc++ has no
+#            <format>; no gcc is installed): CC, CXX
 #   Windows  LLVM's own Windows tarball (LLVM 23 ships no installer) unpacked
 #            into C:\LLVM23: LLVMInstallDir and LLVMToolsVersion, which MSBuild
 #            reads, so Visual Studio's ClangCL toolset (cmake -T ClangCL)
@@ -74,6 +76,8 @@ echo "$out (OpenBench id $(printf '%s' "${pin_sha256:0:8}" | tr a-f A-F)), sha25
 #            linker reads only Apple clang's bitcode): CXX and LUMINEX_SDK, the
 #            SDK whose libc++ the build compiles against so macOS 13.3 holds;
 #            lld's folder goes to $GITHUB_PATH
+# Each one also checks for llvm-profdata, which merges the release builds'
+# profile (pgo-train).
 # Each install ends by running the compiler: apt takes a name it has no
 # package for as a pattern, and a half-loaded index once made "g++-13" install
 # clang-13 and its kin with exit code 0 (2026-11-17).
@@ -85,9 +89,10 @@ install_linux() {
         if curl -fsSL --retry 3 --max-time 60 https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh \
             && sudo bash /tmp/llvm.sh "$V" \
             && apt-cache pkgnames "libc++-$V-dev" | grep -xF "libc++-$V-dev" > /dev/null \
-            && sudo apt-get install -y -q "clang-$V" "lld-$V" "libc++-$V-dev" "libc++abi-$V-dev" \
+            && sudo apt-get install -y -q "clang-$V" "lld-$V" "llvm-$V" "libc++-$V-dev" "libc++abi-$V-dev" \
             && "clang++-$V" --version | sed -n 1p | grep -E "clang version $V\." \
-            && "ld.lld-$V" --version | sed -n 1p; then
+            && "ld.lld-$V" --version | sed -n 1p \
+            && "llvm-profdata-$V" --version | grep -E "LLVM version $V\."; then
             echo "CC=clang-$V" >> "$GITHUB_ENV"
             echo "CXX=clang++-$V" >> "$GITHUB_ENV"
             return 0
@@ -114,6 +119,7 @@ install_windows() {
     # a POSIX path: GNU tar reads "D:\a\..." as a remote host D
     tar -xJf "$(cygpath -u "$RUNNER_TEMP")/$asset" -C /c/LLVM23 --strip-components=1 || return 1
     /c/LLVM23/bin/clang-cl.exe --version | sed -n 1p | grep -E "clang version $V\." || return 1
+    /c/LLVM23/bin/llvm-profdata.exe --version | grep -E "LLVM version $V\." || return 1
     ls /c/LLVM23/bin/lld-link.exe "/c/LLVM23/lib/clang/$V" > /dev/null || return 1
     echo 'LLVMInstallDir=C:\LLVM23' >> "$GITHUB_ENV"
     echo "LLVMToolsVersion=$V" >> "$GITHUB_ENV"
@@ -131,6 +137,7 @@ install_macos() {
         llvm=$(brew --prefix "llvm@$V")
     fi
     "$llvm/bin/clang++" --version | sed -n 1p | grep -E "clang version $V\." || return 1
+    "$llvm/bin/llvm-profdata" --version | grep -E "LLVM version $V\." || return 1
     lld=$(brew --prefix lld)/bin
     "$lld/ld64.lld" --version | sed -n 1p || return 1
     echo "$lld" >> "$GITHUB_PATH"
@@ -380,6 +387,136 @@ if [ ! -f "$dir/$pkg/$exe" ]; then
   rm -f "$dir/$pkg.tar.xz"
 fi
 echo "$dir/$pkg/$exe"
+}
+
+# ----- pgo-train
+# Train the profile the release binaries are built with (CMake LUMINEX_PGO).
+# An instrumented build (LUMINEX_PGO=generate) runs the workload OpenBench's
+# fork trains its builds on, and what every run executed is merged into
+# OUTFILE, the .profdata the release build is configured with. The workload is
+# the bench, then the positions below (pgo_search), each from a new game and
+# searched to 300,000 nodes on one thread with 16 MB of hash. A universal
+# x86-64 build searches them at its avx2 level, which every x86-64 runner has,
+# then once more to 30,000 nodes at each of its levels (SimdLevel) under Intel
+# SDE as Sapphire Rapids, which has them all. So every level's kernels are
+# trained (a level the runner lacks would have no counts, and be compiled as
+# cold code for the CPUs that run it), and the profile is the same whatever
+# CPU the runner has. A build with one level (Apple silicon) searches the
+# positions natively only.
+#
+#   ci.sh pgo-train BINARY OUTFILE
+cmd_pgo_train() {
+set -euo pipefail
+bin=$1
+out=$2
+py=python3
+profdata=llvm-profdata-$V
+case "${RUNNER_OS:-}" in
+  Windows) py=python; profdata=/c/LLVM23/bin/llvm-profdata.exe ;;
+  macOS) profdata=$(dirname "$CXX")/llvm-profdata ;;
+esac
+# Every run writes its own profile: a pid in the name (%p) can repeat
+raw=$(mktemp -d)
+start=$SECONDS
+log=$(LLVM_PROFILE_FILE="$raw/bench.profraw" "$bin" bench 2>&1) || { printf '%s\n' "$log" | tail -n 20; exit 1; }
+echo "bench: $(printf '%s\n' "$log" | tr -d '\r' | sed -n 's/^Nodes searched //p') nodes in $((SECONDS - start)) s"
+# A universal build's kernel levels, best first: SimdLevel's values
+levels=$(printf 'uci\nquit\n' | LLVM_PROFILE_FILE="$raw/uci.profraw" "$bin" | tr -d '\r' \
+         | sed -n 's/^option name SimdLevel type combo default auto var auto//p')
+levels=${levels// var / }
+sde=
+[ -z "$levels" ] || sde=$(cmd_sde)
+pgo_search "$bin" "$raw" "$sde" $levels
+"$profdata" merge -o "$out" "$raw"/*.profraw
+rm -rf "$raw"
+echo "$out:"
+"$profdata" show "$out"
+}
+
+# The positions OpenBench's fork trains on (its Client/utils.py), from
+# Luminex's own games, middlegame to endgame, each searched by one engine
+# process as described above.
+#   pgo_search BINARY RAW_DIR SDE [LEVEL...]
+pgo_search() {
+"$py" - "$@" <<'PY'
+import os
+import subprocess
+import sys
+import time
+
+FENS = [
+    "r2n1rk1/ppq1ppbp/6p1/1PP2n2/Q1Pp3P/5B2/PB1NPP2/R3K2R w KQ - 1 15",
+    "r2qkb1r/1pp1pppp/p1n2n2/3p1b2/P2P4/2P2N2/1P2PPPP/RNBQKB1R w KQkq - 1 6",
+    "r3k2r/pp1nqp2/2pbpnpp/3p4/2PP4/N2QP3/PP1N1PPP/R1B2RK1 w kq - 4 12",
+    "r3k1nr/pp1n1pp1/1qp1b3/2b1p2p/2B5/P3PN2/1PQN1PPP/R1B1K2R b KQkq - 3 10",
+    "rnbqkb1r/p4ppp/2p1pn2/1p1p4/2P5/1P3NP1/P2PPPBP/RNBQK2R w KQkq - 0 6",
+    "3r1r2/2qbb2k/1pp1p2p/p1n1Ppp1/2PN1P2/4QBPP/P3P3/B1R2RK1 b - - 0 24",
+    "rnb1k2r/pp2bpp1/2pp1nqp/4p3/4P3/1BNP1Q2/PPP1NPPP/R1B1K2R b KQkq - 4 9",
+    "r1bqkb1r/p3pppp/n1p2n2/3p4/P7/2P2N2/1P1NPPPP/R1BQKB1R w KQkq - 0 8",
+    "8/2b1k3/p1p2p2/n1Pp1p1p/P2P3P/2RNrNP1/r4PK1/1R6 w - - 4 45",
+    "1k1r3r/1p3pp1/p2n4/3pN2p/P2PpP2/1Pq1P2P/6P1/R2Q1RK1 w - - 1 21",
+    "r4rk1/1ppn2bp/p3q1p1/P3pp2/4P3/2P1B3/1PQN1PPP/R4RK1 w - - 0 17",
+    "8/pp4k1/2p2np1/q2p3p/3P1QbP/2P2NP1/PP3P2/6K1 w - - 0 37",
+    "4r1k1/p5p1/7p/1bP1Bp2/5P2/8/6PP/4R1K1 b - - 0 39",
+    "8/1p3k2/4p1p1/3p4/p2B2PP/P4PK1/1P6/3b4 w - - 18 62",
+]
+binary, raw, sde, levels = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
+
+
+def search(name, cmd, level, nodes):
+    """One engine process: every position from a new game, searched to `nodes` at the kernel level `level` (None: the
+    build's only one). Returns the level the engine ran."""
+    profile = os.path.join(raw, name + ".profraw")
+    start = time.time()
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         bufsize=1, env=dict(os.environ, LLVM_PROFILE_FILE=profile))
+
+    def send(line):
+        p.stdin.write(line + "\n")
+        p.stdin.flush()
+
+    def until(prefix):   # the engine's lines up to the first that starts with prefix
+        lines = []
+        for line in p.stdout:
+            lines.append(line.rstrip())
+            if line.startswith(prefix):
+                return lines
+        sys.exit("%s: %s stopped before '%s'; its last lines:\n%s" % (name, " ".join(cmd), prefix, "\n".join(lines[-20:])))
+
+    send("uci")
+    until("uciok")
+    ran = level
+    if level:
+        send("setoption name SimdLevel value " + level)
+        ran = until("info string SIMD level ")[-1][len("info string SIMD level "):]
+    send("setoption name Threads value 1")
+    send("setoption name Hash value 16")
+    total = 0
+    for fen in FENS:
+        send("ucinewgame")
+        send("position fen " + fen)
+        send("go nodes %d" % nodes)
+        info = [l.split() for l in until("bestmove") if l.startswith("info ") and " nodes " in l]
+        total += int(info[-1][info[-1].index("nodes") + 1]) if info else 0
+    send("quit")
+    p.stdin.close()
+    p.stdout.read()
+    if p.wait() != 0 or not os.path.isfile(profile) or os.path.getsize(profile) == 0:
+        sys.exit("%s: exit status %d, profile %s" % (name, p.returncode, profile))
+    print("%s: %d positions, %d nodes at %s in %.0f s" % (name, len(FENS), total, ran or "its level", time.time() - start),
+          flush=True)
+    return ran
+
+
+if not levels:
+    search("native", [binary], None, 300000)
+else:
+    if search("native", [binary], "avx2", 300000) != "avx2":
+        print("::warning::this runner has no AVX2: the 300,000-node searches ran another level")
+    for level in levels:
+        if search("sde-" + level, [sde, "-spr", "--", binary], level, 30000) != level:
+            sys.exit("SDE as Sapphire Rapids did not run the %s kernels" % level)
+PY
 }
 
 # ----- dev-release
@@ -888,6 +1025,6 @@ PY
 cmd=${1:-}
 shift || true
 case "$cmd" in
-    clang|fetch-net|isa|name|net|simd|sde|dev-release|deps|bench-line) "cmd_${cmd//-/_}" "$@" ;;
-    *) sed -n '2,15p' "$0" >&2; exit 2 ;;
+    clang|fetch-net|pgo-train|isa|name|net|simd|sde|dev-release|deps|bench-line) "cmd_${cmd//-/_}" "$@" ;;
+    *) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac
