@@ -193,8 +193,13 @@ def main():
         # the AVX2 kernels on this core: L2 in pairs (#127, made for Zen 2's one multiply pipe) v in 32-input chunks
         try_build("v3", extra=["-DLUMINEX_MARCH=x86-64-v3"])
         try_build("v3_chunk", "-DLUMINEX_NO_L2_PAIRS", extra=["-DLUMINEX_MARCH=x86-64-v3"])
+        # PGO on the x86-64-v3 build (the fleet's recipe), trained on its own instrumented build: on Skylake-SP it read
+        # x1.025 where the universal build's read x0.930
+        v3 = ["-DLUMINEX_MARCH=x86-64-v3"]
+        v3_c, v3_l = pgo("v3", extra=v3)
+        try_build("v3_pgo", v3_c, v3_l, extra=v3)
         pairs = [("univ", n) for n in ("univ_jcc", "univ_pgo", "univ_pgo_jcc", "univ_pgo_lite", "univ_pgo_mfs",
-                                       "native")] + [("v3", "v3_chunk")]
+                                       "native", "v3", "v3_pgo")] + [("v3", "v3_chunk"), ("v3", "v3_pgo")]
         pairs = [(a, b) for a, b in pairs if a in bins and b in bins]
         levels, in_use = levels_of(bins["univ"])
         log("kernel levels %s, in use %s" % (" ".join(levels), in_use))
