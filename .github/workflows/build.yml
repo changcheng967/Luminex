@@ -29,6 +29,13 @@ on:
 # and, under Intel SDE (ci.sh sde), as the CPUs that have the levels the
 # runner lacks; simd-digests then checks that both binaries and the build
 # OpenBench runs (the makefile job) evaluate those games alike too.
+#
+# The binaries are profile-guided (CMake LUMINEX_PGO). Each job configures its
+# build once, builds it instrumented, trains it (ci.sh pgo-train: the bench
+# and OpenBench's training positions, the x86-64 builds at every kernel level
+# under SDE), then configures the same build with the profile and builds it
+# again, so the two share every other setting. Every check runs on the
+# profile-guided binary.
 
 # actions/checkout runs git init, which otherwise prints its hint on the
 # unset init.defaultBranch in every job
@@ -84,11 +91,18 @@ jobs:
     - name: Fetch the network
       run: bash .github/scripts/ci.sh fetch-net
     - name: Configure
-      run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCI=ON -DCMAKE_CXX_COMPILER="$CXX" -DLUMINEX_DISPATCH=ON -DCMAKE_CXX_FLAGS="-stdlib=libc++" -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++ -static-libstdc++ -static-libgcc -Wl,-Bstatic -lc++abi -Wl,-Bdynamic" -DLUMINEX_EMBED_PINNED=ON -DLUMINEX_BUILD_ID=${{ needs.meta.outputs.build_id }}
+      run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCI=ON -DCMAKE_CXX_COMPILER="$CXX" -DLUMINEX_DISPATCH=ON -DCMAKE_CXX_FLAGS="-stdlib=libc++" -DCMAKE_EXE_LINKER_FLAGS="-stdlib=libc++ -static-libstdc++ -static-libgcc -Wl,-Bstatic -lc++abi -Wl,-Bdynamic" -DLUMINEX_EMBED_PINNED=ON -DLUMINEX_BUILD_ID=${{ needs.meta.outputs.build_id }} -DLUMINEX_PGO=generate
     - name: Check the compiler is clang 23
       run: bash .github/scripts/ci.sh clang check build
-    - name: Build
+    - name: Build the instrumented binary
       run: cmake --build build --config Release
+    - name: Train the profile
+      timeout-minutes: 30
+      run: bash .github/scripts/ci.sh pgo-train build/luminex luminex.profdata
+    - name: Configure with the profile
+      run: cmake -B build -DLUMINEX_PGO=luminex.profdata
+    - name: Build
+      run: cmake --build build --config Release --clean-first
     - name: Check instruction set
       run: bash .github/scripts/ci.sh isa build/luminex universal
     - name: Run Bench
@@ -165,12 +179,20 @@ jobs:
       shell: bash
       run: bash .github/scripts/ci.sh fetch-net
     - name: Configure
-      run: cmake -B build -G "Visual Studio 17 2022" -A x64 -T ClangCL -DLUMINEX_DISPATCH=ON -DLUMINEX_EMBED_PINNED=ON -DLUMINEX_BUILD_ID=${{ needs.meta.outputs.build_id }}
+      run: cmake -B build -G "Visual Studio 17 2022" -A x64 -T ClangCL -DLUMINEX_DISPATCH=ON -DLUMINEX_EMBED_PINNED=ON -DLUMINEX_BUILD_ID=${{ needs.meta.outputs.build_id }} -DLUMINEX_PGO=generate
     - name: Check the compiler is clang 23
       shell: bash
       run: bash .github/scripts/ci.sh clang check build
-    - name: Build
+    - name: Build the instrumented binary
       run: cmake --build build --config Release
+    - name: Train the profile
+      shell: bash
+      timeout-minutes: 30
+      run: bash .github/scripts/ci.sh pgo-train build/Release/luminex.exe luminex.profdata
+    - name: Configure with the profile
+      run: cmake -B build -DLUMINEX_PGO=luminex.profdata
+    - name: Build
+      run: cmake --build build --config Release --clean-first
     - name: Check instruction set
       shell: bash
       run: bash .github/scripts/ci.sh isa build/Release/luminex.exe universal
@@ -230,11 +252,18 @@ jobs:
     - name: Fetch the network
       run: bash .github/scripts/ci.sh fetch-net
     - name: Configure
-      run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$CXX" -DCMAKE_CXX_FLAGS="-nostdinc++ -isystem $LUMINEX_SDK/usr/include/c++/v1" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DLUMINEX_EMBED_PINNED=ON -DLUMINEX_BUILD_ID=${{ needs.meta.outputs.build_id }}
+      run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$CXX" -DCMAKE_CXX_FLAGS="-nostdinc++ -isystem $LUMINEX_SDK/usr/include/c++/v1" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" -DLUMINEX_EMBED_PINNED=ON -DLUMINEX_BUILD_ID=${{ needs.meta.outputs.build_id }} -DLUMINEX_PGO=generate
     - name: Check the compiler is clang 23
       run: bash .github/scripts/ci.sh clang check build
-    - name: Build
+    - name: Build the instrumented binary
       run: cmake --build build --config Release
+    - name: Train the profile
+      timeout-minutes: 30
+      run: bash .github/scripts/ci.sh pgo-train build/luminex luminex.profdata
+    - name: Configure with the profile
+      run: cmake -B build -DLUMINEX_PGO=luminex.profdata
+    - name: Build
+      run: cmake --build build --config Release --clean-first
     - name: Check instruction set
       run: bash .github/scripts/ci.sh isa build/luminex dotprod
     - name: Run Bench
