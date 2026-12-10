@@ -100,10 +100,13 @@ jobs:
       timeout-minutes: 30
       run: bash .github/scripts/ci.sh pgo-train build/luminex luminex.profdata
     - name: Compare a level's kernel code by its training weight (temporary)
+      timeout-minutes: 40
       run: |
         SDE=$(bash .github/scripts/ci.sh sde)
-        # avx512vnni searched to 300,000 nodes too, as the avx2 level is: heavy.profdata
-        LLVM_PROFILE_FILE=$PWD/extra.profraw python3 - "$SDE" build/luminex <<'PY'
+        bash .github/scripts/ci.sh simd build/luminex | tail -n 1
+        # every level but avx2 searched to 300,000 nodes too, as the avx2 level is: heavy.profdata
+        for level in avx512vnni avx512 avxvnni base; do
+        LLVM_PROFILE_FILE=$PWD/extra-$level.profraw python3 - "$SDE" build/luminex $level <<'PY'
         import subprocess, sys, time
         FENS = [l.split('"')[1] for l in open(".github/scripts/ci.sh") if l.startswith('    "') and l.rstrip().endswith('",') and "/" in l]
         assert len(FENS) == 14, FENS
@@ -115,17 +118,18 @@ jobs:
                 if line.startswith(pre): return line.strip()
             sys.exit("engine ended")
         send("uci"); until("uciok")
-        send("setoption name SimdLevel value avx512vnni"); print(until("info string SIMD level"))
+        send("setoption name SimdLevel value " + sys.argv[3]); print(until("info string SIMD level"))
         send("setoption name Hash value 16")
         for fen in FENS:
             send("ucinewgame"); send("position fen " + fen); send("go nodes 300000"); until("bestmove")
         send("quit"); p.stdin.close(); p.stdout.read(); p.wait()
-        print("avx512vnni to 300,000 nodes under SDE in %.0f s" % (time.time() - t))
+        print("%s to 300,000 nodes under SDE in %.0f s" % (sys.argv[3], time.time() - t))
         PY
-        llvm-profdata-23 merge -o heavy.profdata luminex.profdata extra.profraw
+        done
+        llvm-profdata-23 merge -o heavy.profdata luminex.profdata extra-*.profraw
         python3 - <<'PY'
-        import json, os, shlex, subprocess
-        for level in ("avx512vnni", "avx2"):
+        import difflib, json, os, shlex, subprocess
+        for level in ("avx512vnni", "avx512", "avxvnni", "base", "avx2"):
             cc = [e for e in json.load(open("build/compile_commands.json")) if e["file"].endswith("nnue_k_%s.cpp" % level)][0]
             args = [a for a in shlex.split(cc["command"]) if a != "-fprofile-instr-generate"]
             o = args.index("-o")
@@ -142,6 +146,9 @@ jobs:
                 print(level, prof, "size:", size)
             print(level, "kernel code identical" if asm["luminex"] == asm["heavy"] else "kernel code DIFFERS",
                   "(%d v %d lines)" % (asm["luminex"].count("\n"), asm["heavy"].count("\n")))
+            if level == "avx512vnni" and asm["luminex"] != asm["heavy"]:
+                d = list(difflib.unified_diff(asm["luminex"].split("\n"), asm["heavy"].split("\n"), "light", "heavy", n=1, lineterm=""))
+                print("\n".join(d[:150]))
         PY
     - name: Configure with the profile
       run: cmake -B build -DLUMINEX_PGO=luminex.profdata
