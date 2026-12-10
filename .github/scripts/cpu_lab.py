@@ -7,9 +7,14 @@ every ratio is speed only. x86-64 variants:
   univ_jcc      + -mbranches-within-32B-boundaries (Intel's JCC-erratum mitigation; compile and LTO link)
   univ_pgo      + PGO trained here (bench + the 14 positions OpenBench's fork trains on, every native kernel level)
   univ_pgo_jcc  both
+  univ_pgo_lite PGO with hot call sites inlined no more than an inline hint (-hot-callsite-threshold=325, not 3000):
+                the profile's layout and branch weights without its code growth (Skylake's 1.5K-uop cache read x0.93)
+  univ_pgo_mfs  PGO with cold blocks split out of hot functions (machine function splitting; Linux only)
   native        -march=native without dispatch (the engine and kernels for this CPU)
+  v3, v3_chunk  x86-64-v3 builds: the AVX2 kernels' L2 in #127's pairs v in 32-input chunks
+x86: Linux runners (libc++ linked in, as CI); macx86: the Intel macOS runner (the SDK's libc++, as the macOS release).
 aarch64 variants: base (armv8.2-a+dotprod), pgo, native.
-usage: cpu_lab.py x86|arm   (results to stdout and $GITHUB_STEP_SUMMARY)"""
+usage: cpu_lab.py x86|macx86|arm   (results to stdout and $GITHUB_STEP_SUMMARY)"""
 import math
 import os
 import platform
@@ -21,7 +26,8 @@ import time
 
 ARCH = sys.argv[1]
 CXX = os.environ.get("CXX", "clang++")
-PROFDATA = shutil.which("llvm-profdata-23") or shutil.which("llvm-profdata")
+PROFDATA = (shutil.which("llvm-profdata-23") or shutil.which("llvm-profdata")
+            or os.path.join(os.path.dirname(CXX), "llvm-profdata"))   # Homebrew's LLVM sits beside its clang
 ROOT = os.getcwd()
 PGO_NODES = 300000
 PGO_FENS = [  # OpenBench's fork (Client/utils.py): positions of Luminex's own games, middlegame to endgame
@@ -59,6 +65,9 @@ def log(msg):
 
 
 def cpu_name():
+    if sys.platform == "darwin":
+        return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], stdout=subprocess.PIPE,
+                              text=True).stdout.strip()
     try:
         for line in open("/proc/cpuinfo"):
             if line.startswith("model name") or line.startswith("Model") or line.startswith("CPU part"):
@@ -76,6 +85,11 @@ def build(name, cxxflags="", ldflags="", extra=()):
         cxx = "-stdlib=libc++ " + cxxflags
         ld = "-stdlib=libc++ -static-libstdc++ -static-libgcc -Wl,-Bstatic -lc++abi -Wl,-Bdynamic " + ldflags
         args = common + ["-DCMAKE_CXX_FLAGS=" + cxx, "-DCMAKE_EXE_LINKER_FLAGS=" + ld]
+        if name.startswith("univ"):
+            args += ["-DCI=ON", "-DLUMINEX_DISPATCH=ON"]
+    elif ARCH == "macx86":   # the macOS release's toolchain: the SDK's libc++, ld64.lld
+        cxx = "-nostdinc++ -isystem %s/usr/include/c++/v1 %s" % (os.environ["LUMINEX_SDK"], cxxflags)
+        args = common + ["-DCMAKE_CXX_FLAGS=" + cxx, "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld " + ldflags]
         if name.startswith("univ"):
             args += ["-DCI=ON", "-DLUMINEX_DISPATCH=ON"]
     else:
@@ -138,7 +152,7 @@ def pgo(name, cxxflags="", ldflags="", extra=()):
     os.makedirs(pdir)
     env = dict(os.environ, LLVM_PROFILE_FILE=os.path.join(pdir, "%p.profraw"))
     subprocess.run([gen, "bench"], env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    levels = levels_of(gen)[0] if ARCH == "x86" else [None]
+    levels = levels_of(gen)[0] if ARCH in ("x86", "macx86") else [None]
     for level in levels:   # every kernel level this CPU runs, so none is cold in the profile
         uci_run(gen, PGO_FENS, PGO_NODES, env=env, level=level)
     prof = os.path.join(ROOT, "lab-%s.profdata" % name)
@@ -152,21 +166,36 @@ def main():
     cpu = cpu_name()
     log("CPU: %s (%s, %d logical CPUs)" % (cpu, platform.machine(), os.cpu_count()))
     bins = {}
-    if ARCH == "x86":
-        # the LTO code generation runs in lld, which takes the option as -mllvm (CMake's compiler check links
-        # before CMakeLists.txt picks lld, so the variant names lld itself)
+
+    def try_build(name, *a, **k):   # an experimental variant that does not build is skipped, not fatal
+        try:
+            bins[name] = build(name, *a, **k)
+        except subprocess.CalledProcessError as e:
+            log("variant %s did not build (%s): skipped" % (name, e.cmd[-1] if e.cmd else "?"))
+
+    if ARCH in ("x86", "macx86"):
+        # the LTO code generation runs in lld, which takes the options as -mllvm (CMake's compiler check links
+        # before CMakeLists.txt picks lld, so the variants name lld themselves)
         jcc_c = "-mbranches-within-32B-boundaries"
         jcc_l = "-fuse-ld=lld -Wl,-mllvm,-x86-branches-within-32B-boundaries"
+        lite_c, lite_l = "-mllvm -hot-callsite-threshold=325", "-fuse-ld=lld -Wl,-mllvm,-hot-callsite-threshold=325"
+        mfs_c = "-fsplit-machine-functions"
+        mfs_l = "-fuse-ld=lld -Wl,-mllvm,-enable-split-machine-functions -Wl,-z,keep-text-section-prefix"
         bins["univ"] = build("univ")
-        bins["univ_jcc"] = build("univ_jcc", jcc_c, jcc_l)
+        try_build("univ_jcc", jcc_c, jcc_l)
         use_c, use_l = pgo("univ")
-        bins["univ_pgo"] = build("univ_pgo", use_c, use_l)
-        bins["univ_pgo_jcc"] = build("univ_pgo_jcc", use_c + " " + jcc_c, use_l + " " + jcc_l)
-        bins["native"] = build("native", extra=["-DLUMINEX_MARCH=native"])
+        try_build("univ_pgo", use_c, use_l)
+        try_build("univ_pgo_jcc", use_c + " " + jcc_c, use_l + " " + jcc_l)
+        try_build("univ_pgo_lite", use_c + " " + lite_c, use_l + " " + lite_l)
+        if ARCH == "x86":   # ELF only
+            try_build("univ_pgo_mfs", use_c + " " + mfs_c, use_l + " " + mfs_l)
+        try_build("native", extra=["-DLUMINEX_MARCH=native"])
         # the AVX2 kernels on this core: L2 in pairs (#127, made for Zen 2's one multiply pipe) v in 32-input chunks
-        bins["v3"] = build("v3", extra=["-DLUMINEX_MARCH=x86-64-v3"])
-        bins["v3_chunk"] = build("v3_chunk", "-DLUMINEX_NO_L2_PAIRS", extra=["-DLUMINEX_MARCH=x86-64-v3"])
-        pairs = [("univ", n) for n in ("univ_jcc", "univ_pgo", "univ_pgo_jcc", "native")] + [("v3", "v3_chunk")]
+        try_build("v3", extra=["-DLUMINEX_MARCH=x86-64-v3"])
+        try_build("v3_chunk", "-DLUMINEX_NO_L2_PAIRS", extra=["-DLUMINEX_MARCH=x86-64-v3"])
+        pairs = [("univ", n) for n in ("univ_jcc", "univ_pgo", "univ_pgo_jcc", "univ_pgo_lite", "univ_pgo_mfs",
+                                       "native")] + [("v3", "v3_chunk")]
+        pairs = [(a, b) for a, b in pairs if a in bins and b in bins]
         levels, in_use = levels_of(bins["univ"])
         log("kernel levels %s, in use %s" % (" ".join(levels), in_use))
     else:
