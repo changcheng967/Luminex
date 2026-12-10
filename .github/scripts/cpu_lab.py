@@ -151,7 +151,10 @@ def main():
     log("CPU: %s (%s, %d logical CPUs)" % (cpu, platform.machine(), os.cpu_count()))
     bins = {}
     if ARCH == "x86":
-        jcc_c, jcc_l = "-mbranches-within-32B-boundaries", "-Wl,-mllvm,-x86-branches-within-32B-boundaries"
+        # the LTO code generation runs in lld, which takes the option as -mllvm (CMake's compiler check links
+        # before CMakeLists.txt picks lld, so the variant names lld itself)
+        jcc_c = "-mbranches-within-32B-boundaries"
+        jcc_l = "-fuse-ld=lld -Wl,-mllvm,-x86-branches-within-32B-boundaries"
         bins["univ"] = build("univ")
         bins["univ_jcc"] = build("univ_jcc", jcc_c, jcc_l)
         use_c, use_l = pgo("univ")
