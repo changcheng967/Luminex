@@ -397,12 +397,12 @@ echo "$dir/$pkg/$exe"
 # the bench, then the positions below (pgo_search), each from a new game and
 # searched to 300,000 nodes on one thread with 16 MB of hash, at each of the
 # build's kernel levels (SimdLevel). A universal x86-64 build searches them
-# under Intel SDE as Sapphire Rapids, which has every level, one process a
-# level, side by side: every level's kernels are trained as deeply as on a CPU
-# that has the level, whatever CPU the runner has. Trained natively, a level
-# the runner lacks would have no counts and be compiled as cold code for the
-# CPUs that run it; trained to 30,000 nodes, four levels' kernels compiled to
-# other code. A build with one level (Apple silicon) searches natively.
+# under Intel SDE as Sapphire Rapids, which has every level, in processes side
+# by side: every level's kernels are trained as deeply as on a CPU that has
+# the level, whatever CPU the runner has. Trained natively, a level the runner
+# lacks would have no counts and be compiled as cold code for the CPUs that
+# run it; trained to 30,000 nodes, four levels' kernels compiled to other
+# code. A build with one level (Apple silicon) searches natively.
 #
 #   ci.sh pgo-train BINARY OUTFILE
 cmd_pgo_train() {
@@ -464,8 +464,8 @@ FENS = [
 binary, raw, sde, levels = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
 
 
-def search(name, cmd, level, nodes):
-    """One engine process: every position from a new game, searched to `nodes` at the kernel level `level` (None: the
+def search(name, cmd, level, nodes, fens):
+    """One engine process: each of `fens` from a new game, searched to `nodes` at the kernel level `level` (None: the
     build's only one). Returns the level the engine ran."""
     profile = os.path.join(raw, name + ".profraw")
     start = time.time()
@@ -492,7 +492,7 @@ def search(name, cmd, level, nodes):
         ran = until("info string SIMD level ")[-1][len("info string SIMD level "):]
     send("setoption name Threads value 1")
     send("setoption name Hash value 16")
-    for fen in FENS:
+    for fen in fens:
         send("ucinewgame")
         send("position fen " + fen)
         send("go nodes %d" % nodes)
@@ -502,18 +502,22 @@ def search(name, cmd, level, nodes):
     p.stdout.read()
     if p.wait() != 0 or not os.path.isfile(profile) or os.path.getsize(profile) == 0:
         sys.exit("%s: exit status %d, profile %s" % (name, p.returncode, profile))
-    print("%s: %d positions to %d nodes at %s in %.0f s" % (name, len(FENS), nodes, ran or "its level",
+    print("%s: %d positions to %d nodes at %s in %.0f s" % (name, len(fens), nodes, ran or "its level",
                                                             time.time() - start), flush=True)
     return ran
 
 
 if not levels:
-    search("native", [binary], None, 300000)
+    search("native", [binary], None, 300000, FENS)
 else:
-    # Best level first: the levels a runner lacks, which SDE emulates and which take longest, start first
+    # Each level's positions in two processes (every other one), so that the runner's CPUs share the levels SDE
+    # emulates, which take longest (a runner without AVX-512 took 7.5 minutes with a process a level); the best levels,
+    # those a runner lacks, start first
+    work = [(level, part) for level in levels for part in (0, 1)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
-        runs = [pool.submit(search, "sde-" + level, [sde, "-spr", "--", binary], level, 300000) for level in levels]
-        for level, run in zip(levels, runs):
+        runs = [pool.submit(search, "sde-%s-%d" % (level, part), [sde, "-spr", "--", binary], level, 300000,
+                            FENS[part::2]) for level, part in work]
+        for (level, part), run in zip(work, runs):
             if run.result() != level:
                 sys.exit("SDE as Sapphire Rapids did not run the %s kernels" % level)
 PY
