@@ -1,7 +1,9 @@
 name: CPU lab
 
 # (Measurement branch cpu-lab, not for main.) This commit built several ways and timed against the release build on
-# the runner's CPU (.github/scripts/cpu_lab.py); several runs of a job sample the runner pool's CPU models.
+# the runner's CPU (.github/scripts/cpu_lab.py); several runs of a job sample the runner pool's CPU models. The Intel
+# macOS runner (macos-15-intel, GitHub's last x86_64 macOS image) is the only Intel x86 CPU GitHub's standard runners
+# have given us: its Mac hardware is of the Skylake generation, where PGO read x0.93 on a Skylake-SP pod.
 
 on:
   push:
@@ -13,12 +15,29 @@ env:
   GIT_CONFIG_VALUE_0: main
 
 jobs:
+  mac-x86:
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@v5
+    - name: Install clang 23
+      run: bash .github/scripts/ci.sh clang install
+    - name: Fetch the network
+      run: bash .github/scripts/ci.sh fetch-net
+    - name: Build and time
+      run: python3 .github/scripts/cpu_lab.py macx86
+
   x86:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2, 3, 4, 5, 6]
+        sample: [1, 2, 3]
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     steps:
     - uses: actions/checkout@v5
     - name: Install clang 23 and llvm-profdata
@@ -29,20 +48,3 @@ jobs:
       run: bash .github/scripts/ci.sh fetch-net
     - name: Build and time
       run: python3 .github/scripts/cpu_lab.py x86
-
-  arm:
-    strategy:
-      fail-fast: false
-      matrix:
-        sample: [1, 2]
-    runs-on: ubuntu-24.04-arm
-    steps:
-    - uses: actions/checkout@v5
-    - name: Install clang 23 and llvm-profdata
-      run: |
-        bash .github/scripts/ci.sh clang install
-        sudo apt-get install -y -q llvm-23
-    - name: Fetch the network
-      run: bash .github/scripts/ci.sh fetch-net
-    - name: Build and time
-      run: python3 .github/scripts/cpu_lab.py arm
