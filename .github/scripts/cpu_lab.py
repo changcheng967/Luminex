@@ -72,7 +72,7 @@ def build(name, cxxflags="", ldflags="", extra=()):
     d = os.path.join(ROOT, "lab-" + name)
     common = ["cmake", "-S", ROOT, "-B", d, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=" + CXX,
               "-DLUMINEX_EMBED_PINNED=ON"]
-    if ARCH == "x86" and name != "native":
+    if ARCH == "x86" and not (name == "native" or name.startswith("v3")):
         cxx = "-stdlib=libc++ " + cxxflags
         ld = "-stdlib=libc++ -static-libstdc++ -static-libgcc -Wl,-Bstatic -lc++abi -Wl,-Bdynamic " + ldflags
         args = common + ["-DCI=ON", "-DLUMINEX_DISPATCH=ON", "-DCMAKE_CXX_FLAGS=" + cxx, "-DCMAKE_EXE_LINKER_FLAGS=" + ld]
@@ -161,7 +161,10 @@ def main():
         bins["univ_pgo"] = build("univ_pgo", use_c, use_l)
         bins["univ_pgo_jcc"] = build("univ_pgo_jcc", use_c + " " + jcc_c, use_l + " " + jcc_l)
         bins["native"] = build("native", extra=["-DLUMINEX_MARCH=native"])
-        ref = "univ"
+        # the AVX2 kernels on this core: L2 in pairs (#127, made for Zen 2's one multiply pipe) v in 32-input chunks
+        bins["v3"] = build("v3", extra=["-DLUMINEX_MARCH=x86-64-v3"])
+        bins["v3_chunk"] = build("v3_chunk", "-DLUMINEX_NO_L2_PAIRS", extra=["-DLUMINEX_MARCH=x86-64-v3"])
+        pairs = [("univ", n) for n in ("univ_jcc", "univ_pgo", "univ_pgo_jcc", "native")] + [("v3", "v3_chunk")]
         levels, in_use = levels_of(bins["univ"])
         log("kernel levels %s, in use %s" % (" ".join(levels), in_use))
     else:
@@ -170,11 +173,9 @@ def main():
         use_c, use_l = pgo("base", extra=march)
         bins["pgo"] = build("pgo", use_c, use_l, extra=march)
         bins["native"] = build("native", extra=["-DLUMINEX_MARCH=native"])
-        ref = "base"
+        pairs = [("base", "pgo"), ("base", "native")]
     rows = []
-    for name, b in bins.items():
-        if name == ref:
-            continue
+    for ref, name in pairs:
         logs, bad = [], 0
         for r in range(ROUNDS):
             order = (ref, name) if r % 2 == 0 else (name, ref)
@@ -184,11 +185,11 @@ def main():
         m = sum(logs) / len(logs)
         sd = math.sqrt(sum((x - m) ** 2 for x in logs) / (len(logs) - 1))
         ci = 1.96 * sd / math.sqrt(len(logs))
-        rows.append((name, math.exp(m), math.exp(m - ci), math.exp(m + ci), 100 * sd, bad))
+        rows.append((name, ref, math.exp(m), math.exp(m - ci), math.exp(m + ci), 100 * sd, bad))
         log("%-13s / %s: x%.4f (95%% %.4f .. %.4f), pair sd %.2f%%, %d pairs with other node counts" % (
             name, ref, math.exp(m), math.exp(m - ci), math.exp(m + ci), 100 * sd, bad))
-    summary = ["### %s" % cpu, "", "| build | speed v %s | 95%% | pair sd | node mismatches |" % ref, "|---|---|---|---|---|"]
-    summary += ["| %s | x%.4f | %.4f .. %.4f | %.2f%% | %d |" % r for r in rows]
+    summary = ["### %s" % cpu, "", "| build | over | speed | 95% | pair sd | node mismatches |", "|---|---|---|---|---|---|"]
+    summary += ["| %s | %s | x%.4f | %.4f .. %.4f | %.2f%% | %d |" % r for r in rows]
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
             f.write("\n".join(summary) + "\n")

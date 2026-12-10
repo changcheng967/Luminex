@@ -256,9 +256,9 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 #if defined(LK_DISPATCH) && defined(LK_X86) && !defined(LK_AVX2)
 #define LK_SSE2_LANES 1        // the universal build's base level: SSE2 lane kernels
 #endif
-#if defined(LK_AVX2) && !defined(LK_AVX512) && !defined(LK_AVXVNNI)
+#if defined(LK_AVX2) && !defined(LK_AVX512) && !defined(LK_AVXVNNI) && !defined(LUMINEX_NO_L2_PAIRS)
 #define LK_L2_PAIRS 1          // L2 over paired input chunks (L2Layout::Pairs): AVX2 alone, which Zen 2 runs
-#endif
+#endif                         // (LUMINEX_NO_L2_PAIRS, cpu-lab only: AVX2 with Chunk32, to time both per CPU)
 
 namespace luminex::nnue::LK_NAMESPACE {
 namespace {
