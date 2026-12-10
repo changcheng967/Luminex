@@ -429,8 +429,7 @@ sde=
 pgo_search "$bin" "$raw" "$sde" $levels
 "$profdata" merge -o "$out" "$raw"/*.profraw
 rm -rf "$raw"
-if command -v sha256sum > /dev/null; then sum=$(sha256sum "$out"); else sum=$(shasum -a 256 "$out"); fi
-echo "$out: sha256 ${sum%% *}"
+echo "$out:"
 "$profdata" show "$out"
 }
 
