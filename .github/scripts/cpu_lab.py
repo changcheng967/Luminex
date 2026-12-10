@@ -72,10 +72,12 @@ def build(name, cxxflags="", ldflags="", extra=()):
     d = os.path.join(ROOT, "lab-" + name)
     common = ["cmake", "-S", ROOT, "-B", d, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_COMPILER=" + CXX,
               "-DLUMINEX_EMBED_PINNED=ON"]
-    if ARCH == "x86" and not (name == "native" or name.startswith("v3")):
+    if ARCH == "x86":   # libc++ everywhere, as CI (Ubuntu 22.04's libstdc++ has no C++23 <format>)
         cxx = "-stdlib=libc++ " + cxxflags
         ld = "-stdlib=libc++ -static-libstdc++ -static-libgcc -Wl,-Bstatic -lc++abi -Wl,-Bdynamic " + ldflags
-        args = common + ["-DCI=ON", "-DLUMINEX_DISPATCH=ON", "-DCMAKE_CXX_FLAGS=" + cxx, "-DCMAKE_EXE_LINKER_FLAGS=" + ld]
+        args = common + ["-DCMAKE_CXX_FLAGS=" + cxx, "-DCMAKE_EXE_LINKER_FLAGS=" + ld]
+        if name.startswith("univ"):
+            args += ["-DCI=ON", "-DLUMINEX_DISPATCH=ON"]
     else:
         args = common + ["-DCMAKE_CXX_FLAGS=" + cxxflags, "-DCMAKE_EXE_LINKER_FLAGS=" + ldflags]
     args += list(extra)
