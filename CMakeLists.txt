@@ -166,10 +166,10 @@ endif()
 # what they executed to LLVM_PROFILE_FILE; a .profdata file, llvm-profdata's
 # merge of those runs, builds with that profile. Hot call sites are inlined no
 # more than an inline hint allows (-hot-callsite-threshold=325, LLVM's default
-# 3000), at the compile and in the LTO link, which lld runs: on GitHub's
-# runners this beat full PGO on every CPU measured, whose hot inlining grows
-# the hot code. Clang and clang-cl only. Empty, the default and OpenBench's
-# build, builds without a profile.
+# 3000), at the compile and in the LTO link, which lld runs: that keeps the
+# hot code small, and beat full PGO on every CPU of GitHub's runners measured.
+# Clang and clang-cl only. Empty, the default and OpenBench's build, builds
+# without a profile.
 set(LUMINEX_PGO "" CACHE STRING "Profile-guided optimization: empty (none), generate (an instrumented build) or a .profdata file")
 if(LUMINEX_PGO)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -198,7 +198,7 @@ if(LUMINEX_PGO)
         endif()
         add_compile_options("-fprofile-instr-use=${_lux_prof}" -Wno-profile-instr-unprofiled
                             -Wno-profile-instr-out-of-date "SHELL:-mllvm -hot-callsite-threshold=325")
-        # clang-cl ignores /GL: the Windows build has no LTO link
+        # The Windows build has no LTO link: clang-cl ignores /GL
         if(NOT MSVC)
             add_link_options("LINKER:-mllvm,-hot-callsite-threshold=325")
         endif()

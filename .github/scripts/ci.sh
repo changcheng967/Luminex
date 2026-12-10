@@ -398,12 +398,11 @@ echo "$dir/$pkg/$exe"
 # searched to 300,000 nodes on one thread with 16 MB of hash, at each of the
 # build's kernel levels (SimdLevel). A universal x86-64 build searches them
 # under Intel SDE as Sapphire Rapids, which has every level, one process a
-# level, side by side. So each level's kernels are trained as a CPU with that
-# level would train them: none is left without counts, compiled as cold code
-# for the CPUs that run it, as a level the runner lacks would be, nor trained
-# less deeply (that changed the kernels' code), and the runner's CPU does not
-# change the searches. A build with one level (Apple silicon) searches the
-# positions natively.
+# level, side by side: every level's kernels are trained as deeply as on a CPU
+# that has the level, whatever CPU the runner has. Trained natively, a level
+# the runner lacks would have no counts and be compiled as cold code for the
+# CPUs that run it; trained to 30,000 nodes, four levels' kernels compiled to
+# other code. A build with one level (Apple silicon) searches natively.
 #
 #   ci.sh pgo-train BINARY OUTFILE
 cmd_pgo_train() {
