@@ -429,7 +429,8 @@ sde=
 pgo_search "$bin" "$raw" "$sde" $levels
 "$profdata" merge -o "$out" "$raw"/*.profraw
 rm -rf "$raw"
-echo "$out:"
+if command -v sha256sum > /dev/null; then sum=$(sha256sum "$out"); else sum=$(shasum -a 256 "$out"); fi
+echo "$out: sha256 ${sum%% *}"
 "$profdata" show "$out"
 }
 
@@ -491,20 +492,18 @@ def search(name, cmd, level, nodes):
         ran = until("info string SIMD level ")[-1][len("info string SIMD level "):]
     send("setoption name Threads value 1")
     send("setoption name Hash value 16")
-    total = 0
     for fen in FENS:
         send("ucinewgame")
         send("position fen " + fen)
         send("go nodes %d" % nodes)
-        info = [l.split() for l in until("bestmove") if l.startswith("info ") and " nodes " in l]
-        total += int(info[-1][info[-1].index("nodes") + 1]) if info else 0
+        until("bestmove")
     send("quit")
     p.stdin.close()
     p.stdout.read()
     if p.wait() != 0 or not os.path.isfile(profile) or os.path.getsize(profile) == 0:
         sys.exit("%s: exit status %d, profile %s" % (name, p.returncode, profile))
-    print("%s: %d positions, %d nodes at %s in %.0f s" % (name, len(FENS), total, ran or "its level", time.time() - start),
-          flush=True)
+    print("%s: %d positions to %d nodes at %s in %.0f s" % (name, len(FENS), nodes, ran or "its level",
+                                                            time.time() - start), flush=True)
     return ran
 
 
