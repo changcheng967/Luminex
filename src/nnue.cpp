@@ -2092,6 +2092,14 @@ void refresh(Position& pos) {
     bool pr = profile_on();
     long long t0 = pr ? rdtsc() : 0;
     if (g_v7) {
+        // V7's codes read each king's square, so a board without one king a side has none: the UCI position before
+        // its first "position" command (a GUI sets the network first), whose kings' squares are SQUARE_NONE. No
+        // evaluation reads that board; its ply stays uncomputed until a position is set.
+        if (popcount(pos.pieces(WHITE, KING)) != 1 || popcount(pos.pieces(BLACK, KING)) != 1) {
+            PlyDelta& d = nnue_deltas()[pos.state_ply()];
+            d.current[0] = d.current[1] = false;
+            return;
+        }
         v7::Ply& o = v7::plies()[pos.state_ply()];
         v7::extract(pos, o);
         v7::lookup_all(o);
