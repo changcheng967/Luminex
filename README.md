@@ -126,7 +126,7 @@ If something goes wrong:
 
 - **A solved clock.** The time management is solved from data, not tuned by
   hand. A dynamic program over move number and clock, fed by what a doubling of
-  thinking time was worth in 6,000 recorded searches, decides where the time
+  thinking time was worth in 1,500 recorded searches, decides where the time
   goes ([+72.22 ± 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1).
   The same program in closed form plays games without an increment
   ([+5.60 ± 4.17](https://bench.luminexchess.com/test/56/)) and with moves to

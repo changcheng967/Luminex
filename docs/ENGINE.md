@@ -79,10 +79,11 @@ passed-pawn paths, king safety and known endgames.
 
 The time management is measured and then solved, not hand-picked:
 
-1. **Value of time.** We recorded the searches of 6,000 positions from SPRT
-   games, and Stockfish 19 scored every move proposed along the way. That
-   gives the gain from doubling the thinking time, by game phase and by how
-   stable the best move is.
+1. **Value of time.** We recorded searches of positions from SPRT games, and
+   Stockfish 19 scored every move proposed along the way. That gives the gain
+   from doubling the thinking time: by game phase from 1,500 positions (the
+   schedule's values), by how stable the best move is from 6,000 (the stop
+   rule's).
 2. **Schedule** (`TimeSchedule 2`). A dynamic program over move number and
    clock, on the lengths of 16,732 games, spends the clock where time is
    worth most:
