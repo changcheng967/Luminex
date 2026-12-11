@@ -7,12 +7,9 @@
 // =====================================================================================================================
 
 // Runtime-tunable search constants for SPSA optimization.
-// The 22 fields from lmr_scale_quiet to corr_weight_max were tuned together by
-// SPSA (80,000 games at 10+0.1, beside node futility's three, since removed);
-// their defaults are its rounded final values, except nmp_base, rev_fut_coeff,
-// aspiration_delta, nmp_depth_div and lmr_hist_div, which later factorials
-// moved (as they did tt_store_slack and ext_path_cap below): 470 one step each,
-// 474 rev_fut_coeff and tt_store_slack a second.
+// The fields from lmr_scale_quiet to corr_weight_max were tuned together by
+// SPSA at 10+0.1; their defaults are its rounded final values unless a later
+// tuning moved them.
 // Each field is also a UCI spin option (see uci.cpp), so OpenBench SPSA can
 // tune it directly. A spsa_params.txt in the working directory (the first 7
 // integers, one per line, in field order) is read once at startup; UCI options
@@ -82,9 +79,8 @@ struct SPSAParams {
     int ext_path_cap = 10;
     // Futility at the child's depth: a late quiet move is not made when alpha - (eval + the child's reverse-futility
     // margin at its reduced depth) reaches this many centipawns, i.e. when the child would leave on entry anyway.
-    // At 75 it skips ~5.7% of all nodes at ~0.8 missed cuts per 1000 skipped moves. Never below 0: the skipped
-    // move's bound, eval plus the child's margin, is then at most alpha. Below 0 it can exceed beta, and the node
-    // claims a cutoff that no searched move made.
+    // Never below 0: the skipped move's bound, eval plus the child's margin, is then at most alpha. Below 0 it can
+    // exceed beta, and the node claims a cutoff that no searched move made.
     int child_fut_margin = 75;
     // Quiet SEE pruning at the child's depth: a late quiet move whose static exchange is below its child depth
     // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8; a deeper child is never
@@ -138,7 +134,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
     {"RazorCoeff",      &SPSAParams::razor_coeff,        30,   120},
-    {"RfpCoeff",        &SPSAParams::rev_fut_coeff,      60,   160},
+    {"RfpCoeff",        &SPSAParams::rev_fut_coeff,      30,   160},
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},

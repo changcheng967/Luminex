@@ -198,8 +198,12 @@ if(LUMINEX_PGO)
         endif()
         add_compile_options("-fprofile-instr-use=${_lux_prof}" -Wno-profile-instr-unprofiled
                             -Wno-profile-instr-out-of-date "SHELL:-mllvm -hot-callsite-threshold=325")
-        # The Windows build has no LTO link: clang-cl ignores /GL
-        if(NOT MSVC)
+        # The Windows build has no LTO link: clang-cl ignores /GL. clang++ for
+        # the MSVC ABI (Ninja) links with lld-link, which takes the option as
+        # one argument, -mllvm:<option>; in two it drops both with a warning
+        if(CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC" AND NOT MSVC)
+            add_link_options("LINKER:-mllvm:-hot-callsite-threshold=325")
+        elseif(NOT MSVC)
             add_link_options("LINKER:-mllvm,-hot-callsite-threshold=325")
         endif()
         message(STATUS "Profile-guided build with ${_lux_prof}")
