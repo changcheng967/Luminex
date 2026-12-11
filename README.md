@@ -171,9 +171,7 @@ passed-pawn paths, king safety and known endgames.
   ply, are exempt from the late-move, futility and SEE rules.
 - **Reductions and extensions.** Late-move reductions driven by history and
   node type. Singular extensions of one to three plies, negative extensions
-  and multi-cut; a node whose hash move is singular searches its other moves
-  a ply deeper too, as Stockfish's does. Check extensions and internal
-  iterative reductions.
+  and multi-cut. Check extensions and internal iterative reductions.
 - **Move ordering.** Hash move, captures by capture history, counter moves
   and continuation history. From depth 7 a quiet move's change
   of the static eval also counts: the child's eval is read from its hash
