@@ -167,14 +167,15 @@ passed-pawn paths, king safety and known endgames.
   history pruning, and SEE pruning of late quiet moves and of losing
   captures. A late quiet move whose child would fail its own futility test is
   not made. A null move needs a margin over beta at shallow depth and a piece
-  besides pawns.
+  besides pawns. The two killers, the last quiet moves to cut at the same
+  ply, are exempt from the late-move, futility and SEE rules.
 - **Reductions and extensions.** Late-move reductions driven by history and
   node type. Singular extensions of one to three plies, negative extensions
   and multi-cut; a node whose hash move is singular searches its other moves
   a ply deeper too, as Stockfish's does. Check extensions and internal
   iterative reductions.
-- **Move ordering.** Hash move, captures by capture history, killers,
-  counter moves and continuation history. From depth 7 a quiet move's change
+- **Move ordering.** Hash move, captures by capture history, counter moves
+  and continuation history. From depth 7 a quiet move's change
   of the static eval also counts: the child's eval is read from its hash
   entry, and from depth 11 a child without one is evaluated. Stockfish 2.0
   kept a table of such gains per piece and square; here each move's own
