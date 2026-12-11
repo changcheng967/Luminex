@@ -226,8 +226,10 @@ static long long g_rel_rows = 0, g_rel_plies = 0, g_rel_checks = 0, g_psq_checke
 static long long g_act_nz = 0, g_act_tot = 0;   // activation sparsity (non-zero L1 outputs after SCReLU)
 static long long g_sat_events = 0;              // exact accumulator leaving int16 range (self-check only)
 static Stat st_v7_extract, st_v7_lanes;         // gen768v: an evaluated ply's codes, then its lanes
+static Stat st_v7_sum;                          // ... of the lanes, the rows' sums (the rest: base, diff, lookups)
 static long long g_v7_steps = 0, g_v7_rebuilds = 0, g_v7_rows = 0;   // ... per view: from a base, from the bias
 static long long g_v7_from_line = 0, g_v7_from_self = 0;             // ... per ply: the base chosen
+static long long g_v7_lookups = 0, g_v7_lookup_misses = 0;           // ... codes' rows, and those not in the cache
 static bool g_profile = false;
 static bool g_profile_inited = false;
 static inline bool profile_on() {
@@ -264,10 +266,14 @@ void print_stats() {
                      g_psq_checked, g_psq_mismatch);
     if (st_v7_extract.n)
         std::fprintf(stderr, "NNUE V7: %lld plies brought current (from the line %lld, from the ply's last position %lld): "
-                     "codes %.0f cyc, lanes %.0f cyc each | views stepped %lld, rebuilt %lld, %.2f rows a view\n",
+                     "codes %.0f cyc, lanes %.0f cyc each (of them the sums %.0f) | views stepped %lld, rebuilt %lld, "
+                     "%.2f rows a view | %.2f lookups a ply, %.1f%% not in the cache\n",
                      st_v7_extract.n, g_v7_from_line, g_v7_from_self, double(st_v7_extract.cyc) / st_v7_extract.n,
-                     double(st_v7_lanes.cyc) / st_v7_lanes.n, g_v7_steps, g_v7_rebuilds,
-                     g_v7_steps + g_v7_rebuilds ? double(g_v7_rows) / double(g_v7_steps + g_v7_rebuilds) : 0.0);
+                     double(st_v7_lanes.cyc) / st_v7_lanes.n, double(st_v7_sum.cyc) / st_v7_lanes.n, g_v7_steps,
+                     g_v7_rebuilds,
+                     g_v7_steps + g_v7_rebuilds ? double(g_v7_rows) / double(g_v7_steps + g_v7_rebuilds) : 0.0,
+                     double(g_v7_lookups) / st_v7_extract.n,
+                     g_v7_lookups ? 100.0 * double(g_v7_lookup_misses) / double(g_v7_lookups) : 0.0);
 }
 
 constexpr int NUM_SQ = 64;
@@ -369,6 +375,7 @@ static bool g_v7 = false;                  // an LNV8 net is loaded
 static LargeArray<int8_t> g_v7_q8;         // LAYOUT 2: V7's rows as int8, [NV][L1]; else V7's rows follow the board's in ft_w
 static std::vector<uint8_t> g_v7_k;        // LAYOUT 2: row r adds as q << g_v7_k[r]
 static std::vector<int16_t> g_v7_bias16;   // the bias in int16: the lanes a rebuild starts from
+static uint32_t g_v7_vocab_id = 0;         // counts vocabulary loads: the threads' row caches start over
 
 namespace v7 {
 
@@ -406,11 +413,14 @@ static inline uint64_t coarse(int fam, uint64_t code, int level) {
     return (1ull << 40) | (((m1 * 41 + m2) * 9 + p1) * 9 + p2);
 }
 
-// A family's keys, its three levels' in one open-addressed table of row numbers.
+// A family's keys, its three levels' in one open-addressed table. A slot holds a key, below 2^42 (a code is below
+// 2^31, a coarser level's key carries its level at bit 40), and the key's row above it: one load a probe. Rows fit
+// the 22 bits left: the loader keeps NV below 2^21.
 struct Vocab {
-    static constexpr uint64_t EMPTY = ~0ull;   // no key: every key is below 2^42
-    std::vector<uint64_t> key;
-    std::vector<uint32_t> row;
+    static constexpr int KEY_BITS = 42;
+    static constexpr uint64_t KEY_MASK = (uint64_t(1) << KEY_BITS) - 1;
+    static constexpr uint64_t EMPTY = ~0ull;   // its key part, level 3 at bit 40, is no key
+    std::vector<uint64_t> slots;
     uint64_t mask = 0;
     int shift = 64;
     uint32_t last = 0;   // the family's last row: codes no level kept
@@ -418,32 +428,56 @@ struct Vocab {
     void build(size_t n) {   // at most half full
         int bits = 1;
         while ((size_t(1) << bits) < 2 * n) ++bits;
-        key.assign(size_t(1) << bits, EMPTY);
-        row.assign(size_t(1) << bits, 0);
+        slots.assign(size_t(1) << bits, EMPTY);
         mask = (uint64_t(1) << bits) - 1;
         shift = 64 - bits;
     }
     void put(uint64_t k, uint32_t r) {
         size_t s = slot(k);
-        while (key[s] != EMPTY) s = (s + 1) & mask;
-        key[s] = k;
-        row[s] = r;
+        while (slots[s] != EMPTY) s = (s + 1) & mask;
+        slots[s] = k | (uint64_t(r) << KEY_BITS);
     }
     bool find(uint64_t k, uint32_t& r) const {
         for (size_t s = slot(k);; s = (s + 1) & mask) {
-            if (key[s] == k) { r = row[s]; return true; }
-            if (key[s] == EMPTY) return false;
+            const uint64_t e = slots[s];
+            if ((e & KEY_MASK) == k) { r = uint32_t(e >> KEY_BITS); return true; }
+            if (e == EMPTY) return false;
         }
     }
 };
 static Vocab g_vocab[3];
 
+// Each thread's latest rows by code, direct-mapped: a search meets the same codes again and again, and a probe of
+// the vocabulary's tables (a megabyte and more) misses the near caches. Kept per vocabulary load.
+struct RowCache {
+    static constexpr int BITS = 12;
+    uint64_t tag[1 << BITS];   // (code << 2 | family) + 1; 0 where empty
+    uint32_t row[1 << BITS];
+    uint32_t vocab = 0;
+};
+static inline RowCache& row_cache() {
+    thread_local std::vector<RowCache> store(1);
+    return store[0];
+}
+
 static inline uint32_t row_of(int fam, uint64_t code) {
+    RowCache& c = row_cache();
+    if (c.vocab != g_v7_vocab_id) {
+        std::memset(c.tag, 0, sizeof c.tag);
+        c.vocab = g_v7_vocab_id;
+    }
+    const uint64_t tag = ((code << 2) | uint64_t(fam)) + 1;
+    const size_t i = size_t((tag * 0x9E3779B97F4A7C15ull) >> (64 - RowCache::BITS));
+    if (g_profile) ++g_v7_lookups;
+    if (c.tag[i] == tag) return c.row[i];
+    if (g_profile) ++g_v7_lookup_misses;
     const Vocab& v = g_vocab[fam];
-    uint32_t r;
+    uint32_t r = v.last;
     for (int level = 0; level < 3; ++level)
-        if (v.find(coarse(fam, code, level), r)) return r;
-    return v.last;
+        if (v.find(coarse(fam, code, level), r)) break;
+    c.tag[i] = tag;
+    c.row[i] = r;
+    return r;
 }
 
 // A ply's inputs, kept for each ply whose lanes are computed: the board, V7's codes, and their rows in both views.
@@ -515,7 +549,8 @@ static inline uint32_t msrx(const Ply& p, int view) { return p.mat[view] * 16384
 constexpr Bitboard LIGHT = 0x55AA55AA55AA55AAULL;   // the light squares
 
 // out[s] for each square: bit i = bit s of b[i], i < n <= 8. With AVX2, one 32-square half at a time: the half's 4
-// bytes broadcast, a shuffle gives byte s the byte holding square s, and a compare against 1 << (s % 8) tests it.
+// bytes broadcast, a shuffle gives byte s the byte holding square s, and a compare against 1 << (s % 8) tests it;
+// with SSSE3 (x86-64-v2, the release binaries' engine code) the same a 16-square quarter at a time.
 static inline void bits_to_bytes(const Bitboard* b, int n, uint8_t* out) {
 #if defined(__AVX2__)
     const __m256i sel = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -532,6 +567,17 @@ static inline void bits_to_bytes(const Bitboard* b, int n, uint8_t* out) {
     }
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), lo);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 32), hi);
+#elif defined(__SSSE3__)
+    const __m128i sel = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    const __m128i bitm = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, char(128), 1, 2, 4, 8, 16, 32, 64, char(128));
+    for (int q = 0; q < 4; ++q) {
+        __m128i acc = _mm_setzero_si128();
+        for (int i = 0; i < n; ++i) {
+            const __m128i v = _mm_shuffle_epi8(_mm_set1_epi16(short(uint16_t(b[i] >> (16 * q)))), sel);
+            acc = _mm_or_si128(acc, _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(v, bitm), bitm), _mm_set1_epi8(char(1 << i))));
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 16 * q), acc);
+    }
 #else
     for (int s = 0; s < 64; ++s) {
         uint8_t v = 0;
@@ -1248,6 +1294,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
                 for (size_t j = 0; j < keys[level].size(); ++j) voc.put(keys[level][j], uint32_t(first[level]) + uint32_t(j));
             voc.last = uint32_t(last);
         }
+        ++g_v7_vocab_id;
         if (vh[2] == 1) {
             if (!read_count((NI + NV) * L1, "board and V7 rows")) return false;
             ft_w.reset(size_t(NI + NV) * size_t(L1));
@@ -1849,6 +1896,7 @@ static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const A
         r[v].change(old.mrow[v], now.mrow[v]);
     }
     const int rebuild_rows = 2 * popcount(now.coded) + 5;   // the board's rows (the kings' too) and V7's
+    const long long t0 = pr ? rdtsc() : 0;
     for (int v = 0; v < 2; ++v) {
         const bool rebuild = r[v].count() > rebuild_rows;
         if (rebuild) v7_rebuild(now, to, v);
@@ -1858,6 +1906,7 @@ static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const A
             g_v7_rows += rebuild ? rebuild_rows : r[v].count();
         }
     }
+    if (pr) { st_v7_sum.cyc += rdtsc() - t0; st_v7_sum.n++; }
 }
 
 // The base a ply's lanes step from: any ply whose codes and lanes were computed together serves, not only an

@@ -785,36 +785,63 @@ void rel_rows(const int16_t* parent, int16_t* child, const int8_t* const* add, i
 #endif
 }
 
-// gen768v (LNV8 nets): child = parent + the rows r adds - the rows it subtracts. A block of lanes is loaded and
-// stored once and each row read once, whatever the number of rows; wrapping int16 arithmetic, as everywhere, so the
-// lanes are the exact sum whenever it fits, in any order of rows.
-void rows_lanes(const int16_t* parent, int16_t* child, const RowSet& r, int n) {
+// gen768v (LNV8 nets): child = parent + the rows r adds - the rows it subtracts, in wrapping int16 arithmetic as
+// everywhere, so the lanes are the exact sum whenever it fits, in any order of rows. With AVX2 and AVX-512 a tile of
+// R vectors stays in registers through every row (768 lanes are four tiles of 12 ymm, or one of 24 zmm): each row
+// is read in runs of R x 32 or 64 contiguous bytes, and the lanes are loaded and stored once.
+#if defined(LK_AVX512) || defined(LK_AVX2)
 #if defined(LK_AVX512)
-    for (int l = 0; l < n; l += 32) {
-        __m512i v = _mm512_loadu_si512((const void*)(parent + l));
-        for (int i = 0; i < r.na; ++i) v = _mm512_add_epi16(v, _mm512_loadu_si512((const void*)(r.add[i] + l)));
-        for (int i = 0; i < r.ns; ++i) v = _mm512_sub_epi16(v, _mm512_loadu_si512((const void*)(r.sub[i] + l)));
-        for (int i = 0; i < r.na8; ++i)
-            v = _mm512_add_epi16(v, _mm512_sll_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(r.add8[i] + l))),
-                                                     _mm_cvtsi32_si128(r.add8k[i])));
-        for (int i = 0; i < r.ns8; ++i)
-            v = _mm512_sub_epi16(v, _mm512_sll_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(r.sub8[i] + l))),
-                                                     _mm_cvtsi32_si128(r.sub8k[i])));
-        _mm512_storeu_si512((void*)(child + l), v);
+using RowVec = __m512i;
+constexpr int ROW_VW = 32;   // int16 lanes a vector
+inline RowVec rv_load(const int16_t* p) { return _mm512_loadu_si512((const void*)p); }
+inline void rv_store(int16_t* p, RowVec v) { _mm512_storeu_si512((void*)p, v); }
+inline RowVec rv_add(RowVec a, RowVec b) { return _mm512_add_epi16(a, b); }
+inline RowVec rv_sub(RowVec a, RowVec b) { return _mm512_sub_epi16(a, b); }
+inline RowVec rv_load8(const int8_t* p, __m128i k) {
+    return _mm512_sll_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)p)), k);
+}
+#else
+using RowVec = __m256i;
+constexpr int ROW_VW = 16;
+inline RowVec rv_load(const int16_t* p) { return _mm256_loadu_si256((const __m256i*)p); }
+inline void rv_store(int16_t* p, RowVec v) { _mm256_storeu_si256((__m256i*)p, v); }
+inline RowVec rv_add(RowVec a, RowVec b) { return _mm256_add_epi16(a, b); }
+inline RowVec rv_sub(RowVec a, RowVec b) { return _mm256_sub_epi16(a, b); }
+inline RowVec rv_load8(const int8_t* p, __m128i k) {
+    return _mm256_sll_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)p)), k);
+}
+#endif
+template <int R>
+inline void rows_tile(const int16_t* parent, int16_t* child, const RowSet& r, int l) {
+    RowVec a[R];
+    for (int k = 0; k < R; ++k) a[k] = rv_load(parent + l + ROW_VW * k);
+    for (int i = 0; i < r.na; ++i)
+        for (int k = 0; k < R; ++k) a[k] = rv_add(a[k], rv_load(r.add[i] + l + ROW_VW * k));
+    for (int i = 0; i < r.ns; ++i)
+        for (int k = 0; k < R; ++k) a[k] = rv_sub(a[k], rv_load(r.sub[i] + l + ROW_VW * k));
+    for (int i = 0; i < r.na8; ++i) {
+        const __m128i sh = _mm_cvtsi32_si128(r.add8k[i]);
+        for (int k = 0; k < R; ++k) a[k] = rv_add(a[k], rv_load8(r.add8[i] + l + ROW_VW * k, sh));
     }
-#elif defined(LK_AVX2)
-    for (int l = 0; l < n; l += 16) {
-        __m256i v = _mm256_loadu_si256((const __m256i*)(parent + l));
-        for (int i = 0; i < r.na; ++i) v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(r.add[i] + l)));
-        for (int i = 0; i < r.ns; ++i) v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(r.sub[i] + l)));
-        for (int i = 0; i < r.na8; ++i)
-            v = _mm256_add_epi16(v, _mm256_sll_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(r.add8[i] + l))),
-                                                     _mm_cvtsi32_si128(r.add8k[i])));
-        for (int i = 0; i < r.ns8; ++i)
-            v = _mm256_sub_epi16(v, _mm256_sll_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(r.sub8[i] + l))),
-                                                     _mm_cvtsi32_si128(r.sub8k[i])));
-        _mm256_storeu_si256((__m256i*)(child + l), v);
+    for (int i = 0; i < r.ns8; ++i) {
+        const __m128i sh = _mm_cvtsi32_si128(r.sub8k[i]);
+        for (int k = 0; k < R; ++k) a[k] = rv_sub(a[k], rv_load8(r.sub8[i] + l + ROW_VW * k, sh));
     }
+    for (int k = 0; k < R; ++k) rv_store(child + l + ROW_VW * k, a[k]);
+}
+#endif
+
+void rows_lanes(const int16_t* parent, int16_t* child, const RowSet& r, int n) {
+#if defined(LK_AVX512) || defined(LK_AVX2)
+#if defined(LK_AVX512)
+    constexpr int R = 24;
+#else
+    constexpr int R = 12;
+#endif
+    int l = 0;
+    for (; l + R * ROW_VW <= n; l += R * ROW_VW) rows_tile<R>(parent, child, r, l);
+    for (; l + 4 * ROW_VW <= n; l += 4 * ROW_VW) rows_tile<4>(parent, child, r, l);
+    for (; l < n; l += ROW_VW) rows_tile<1>(parent, child, r, l);
 #elif defined(LK_SSE2_LANES)
     // SSE2 has no sign-extending byte load: each byte doubled into a word and shifted back down
     for (int l = 0; l < n; l += 8) {
