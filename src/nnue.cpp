@@ -528,7 +528,18 @@ struct Diff {
 
 static Diff diff(const Ply& a, const Ply& b) {
     Bitboard same_pc = 0, same_code = 0;   // codes compared on every square: only the pieces both hold count
-#if defined(__SSE2__)
+#if defined(__AVX2__)
+    for (int i = 0; i < 2; ++i) {
+        const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.pc + 32 * i));
+        const __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.pc + 32 * i));
+        same_pc |= Bitboard(uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)))) << (32 * i);
+    }
+    for (int i = 0; i < 8; ++i) {
+        const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.code + 8 * i));
+        const __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.code + 8 * i));
+        same_code |= Bitboard(uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(x, y))))) << (8 * i);
+    }
+#elif defined(__SSE2__)
     for (int i = 0; i < 4; ++i) {
         const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.pc + 16 * i));
         const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.pc + 16 * i));
@@ -658,18 +669,30 @@ static inline void side_maps(const Position& pos, int c, Bitboard occ, Bitboard*
     A = all;
 }
 
-// Colour c's pieces pinned to its king: its king's lines with c's own first blockers lifted reach exactly the enemy
-// sliders that stand one own piece behind them.
+// The squares a rook ([0]) or a bishop ([1]) reaches from a square on an empty board
+constexpr std::array<std::array<Bitboard, 64>, 2> LINES = [] {
+    std::array<std::array<Bitboard, 64>, 2> t{};
+    constexpr int DF[8] = {1, -1, 0, 0, 1, 1, -1, -1}, DR[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    for (int s = 0; s < 64; ++s)
+        for (int d = 0; d < 8; ++d)
+            for (int f = s % 8 + DF[d], r = s / 8 + DR[d]; f >= 0 && f < 8 && r >= 0 && r < 8; f += DF[d], r += DR[d])
+                t[d / 4][s] |= Bitboard(1) << (r * 8 + f);
+    return t;
+}();
+
+// Colour c's pieces pinned to its king: an enemy slider on one of the king's lines of its kind, with exactly one
+// piece between them and that piece c's own, pins it. No slider table is read: the lines and the squares between
+// are small tables.
 static inline Bitboard pins(const Position& pos, Color c, Bitboard occ) {
     const Square k = pos.king_sq(c);
     const Color e = ~c;
-    const Bitboard own = pos.pieces(c);
-    const Bitboard rq = pos.pieces(e, ROOK) | pos.pieces(e, QUEEN), bq = pos.pieces(e, BISHOP) | pos.pieces(e, QUEEN);
+    const Bitboard own = pos.pieces(c), q = pos.pieces(e, QUEEN);
     Bitboard pinned = 0;
-    const Bitboard r1 = rook_attacks_bb(k, occ);
-    for (Bitboard p = rook_attacks_bb(k, occ ^ (r1 & own)) & ~r1 & rq; p;) pinned |= between_bb(k, pop_lsb(p)) & own;
-    const Bitboard b1 = bishop_attacks_bb(k, occ);
-    for (Bitboard p = bishop_attacks_bb(k, occ ^ (b1 & own)) & ~b1 & bq; p;) pinned |= between_bb(k, pop_lsb(p)) & own;
+    for (Bitboard x = ((pos.pieces(e, ROOK) | q) & LINES[0][int(k)]) | ((pos.pieces(e, BISHOP) | q) & LINES[1][int(k)]);
+         x;) {
+        const Bitboard b = between_bb(k, pop_lsb(x)) & occ;
+        if ((b & own) && !more_than_one(b)) pinned |= b;
+    }
     return pinned;
 }
 
@@ -690,29 +713,60 @@ static void extract(const Position& pos, Ply& o) {
     const Bitboard kz[2] = {king_attacks_bb(Square(o.ks[0])) | square_bb(Square(o.ks[0])),
                             king_attacks_bb(Square(o.ks[1])) | square_bb(Square(o.ks[1]))};
     const Bitboard pin[2] = {pins(pos, WHITE, occ), pins(pos, BLACK, occ)};
+    // Bits 0-7 of each piece's code, by square: its attacks reach the enemy king's zone (0), an enemy piece nobody
+    // defends (1), each enemy piece type (2-6); it is pinned (7). Pawns setwise: the squares from which a pawn of
+    // one colour attacks a set are the other colour's pawn attacks of that set. The other pieces one by one.
+    alignas(32) uint8_t lo[64];
+    {
+        Bitboard B[8] = {};
+        for (int c = 0; c < 2; ++c) {
+            const Color e = Color(c ^ 1);
+            const Bitboard P = pos.pieces(Color(c), PAWN);
+            B[0] |= P & pawn_attacks_bb(e, kz[e]);
+            B[1] |= P & pawn_attacks_bb(e, pos.pieces(e) & ~kings & ~A[e]);
+            for (int t = 0; t < 5; ++t) B[2 + t] |= P & pawn_attacks_bb(e, pos.pieces(e, PieceType(t)));
+            B[7] |= P & pin[c];
+        }
+        bits_to_bytes(B, 8, lo);
+    }
     for (int c = 0; c < 2; ++c) {
         const int e = c ^ 1;
         const Bitboard t0 = pos.pieces(Color(e), PAWN), t1 = pos.pieces(Color(e), KNIGHT), t2 = pos.pieces(Color(e), BISHOP),
                        t3 = pos.pieces(Color(e), ROOK), t4 = pos.pieces(Color(e), QUEEN);
         const Bitboard bare = (t0 | t1 | t2 | t3 | t4) & ~A[e];   // the enemy's non-king pieces nobody defends
         const Bitboard kze = kz[e], pinc = pin[c];
-        const uint8_t* const me = m[e];
-        const uint8_t* const mc = m[c];
-        for (int t = 0; t < 5; ++t) {
-            const uint32_t base = uint32_t(t) << 22;
-            for (Bitboard b = pos.pieces(Color(c), PieceType(t)); b;) {
-                const Square s = pop_lsb(b);
-                const Bitboard a = t == int(PAWN) ? pawn_attacks_bb(Color(c), s) : att[int(s)];
-                const uint32_t tgt = uint32_t((a & t0) != 0) | uint32_t((a & t1) != 0) << 1 | uint32_t((a & t2) != 0) << 2
-                                   | uint32_t((a & t3) != 0) << 3 | uint32_t((a & t4) != 0) << 4;
-                o.code[int(s)] = base | uint32_t(me[int(s)]) << 15 | uint32_t(mc[int(s)]) << 8
-                               | uint32_t((pinc >> int(s)) & 1) << 7 | tgt << 2 | uint32_t((a & bare) != 0) << 1
-                               | uint32_t((a & kze) != 0);
-            }
+        for (Bitboard b = pos.pieces(Color(c)) & ~pos.pieces(PAWN) & ~kings; b;) {
+            const int s = int(pop_lsb(b));
+            const Bitboard a = att[s];
+            lo[s] = uint8_t(uint32_t((a & kze) != 0) | uint32_t((a & bare) != 0) << 1 | uint32_t((a & t0) != 0) << 2
+                          | uint32_t((a & t1) != 0) << 3 | uint32_t((a & t2) != 0) << 4 | uint32_t((a & t3) != 0) << 5
+                          | uint32_t((a & t4) != 0) << 6 | uint32_t((pinc >> s) & 1) << 7);
         }
     }
     o.coded = occ & ~kings;
     o.white = o.coded & pos.pieces(WHITE);
+    // A piece's code: its type << 22 | the enemy's attack byte << 15 | its own side's << 8 | bits 0-7. With AVX2 on
+    // every square, eight at a time (a square without a non-king piece gets a code nothing reads).
+#if defined(__AVX2__)
+    for (int i = 0; i < 8; ++i) {
+        const auto widen = [i](const uint8_t* p) {
+            return _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 8 * i)));
+        };
+        const __m256i pc = widen(o.pc), white = _mm256_cmpgt_epi32(_mm256_set1_epi32(6), pc);   // Piece < 6: White's
+        const __m256i type = _mm256_sub_epi32(pc, _mm256_andnot_si256(white, _mm256_set1_epi32(6)));
+        const __m256i m0 = widen(m[0]), m1 = widen(m[1]);
+        const __m256i me = _mm256_blendv_epi8(m0, m1, white), mc = _mm256_blendv_epi8(m1, m0, white);
+        const __m256i code = _mm256_or_si256(_mm256_or_si256(_mm256_slli_epi32(type, 22), _mm256_slli_epi32(me, 15)),
+                                             _mm256_or_si256(_mm256_slli_epi32(mc, 8), widen(lo)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(o.code + 8 * i), code);
+    }
+#else
+    for (Bitboard b = o.coded; b;) {
+        const int s = int(pop_lsb(b));
+        const int w = int((o.white >> s) & 1);
+        o.code[s] = uint32_t(o.pc[s] % 6) << 22 | uint32_t(m[w][s]) << 15 | uint32_t(m[w ^ 1][s]) << 8 | lo[s];
+    }
+#endif
     for (int c = 0; c < 2; ++c) {
         const int e = c ^ 1;
         uint32_t zb = 0;
