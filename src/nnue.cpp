@@ -447,12 +447,30 @@ struct Vocab {
 };
 static Vocab g_vocab[3];
 
+// A code's row in the vocabulary
+static inline uint32_t lookup(int fam, uint64_t code) {
+    const Vocab& v = g_vocab[fam];
+    uint32_t r = v.last;
+    for (int level = 0; level < 3; ++level)
+        if (v.find(coarse(fam, code, level), r)) break;
+    return r;
+}
+
+// An object's code in Black's view from its code in White's: a piece is the other side's there (bit 30), and so is
+// a king (bit 22), on the rank-flipped square (bits 19-21); the material's two sides swap
+static inline uint64_t black_view(int fam, uint64_t code) {
+    if (fam == PSRX) return code ^ (uint64_t(1) << 30);
+    if (fam == KSRX) return code ^ (uint64_t(64 ^ 56) << 16);
+    return (code % 16384) * 16384 + code / 16384;
+}
+
 // Each thread's latest rows by code, direct-mapped: a search meets the same codes again and again, and a probe of
-// the vocabulary's tables (a megabyte and more) misses the near caches. Kept per vocabulary load.
+// the vocabulary's tables (a megabyte and more) misses the near caches. An entry holds an object's rows in both
+// views. Kept per vocabulary load.
 struct RowCache {
     static constexpr int BITS = 12;
-    uint64_t tag[1 << BITS];   // (code << 2 | family) + 1; 0 where empty
-    uint32_t row[1 << BITS];
+    uint64_t tag[1 << BITS];      // (White's code << 2 | family) + 1; 0 where empty
+    uint32_t row[1 << BITS][2];   // [White's view, Black's]
     uint32_t vocab = 0;
 };
 static inline RowCache& row_cache() {
@@ -460,7 +478,8 @@ static inline RowCache& row_cache() {
     return store[0];
 }
 
-static inline uint32_t row_of(int fam, uint64_t code) {
+// The rows of an object whose code in White's view is `code`: out[0] White's, out[1] Black's
+static inline void rows_of(int fam, uint64_t code, uint32_t out[2]) {
     RowCache& c = row_cache();
     if (c.vocab != g_v7_vocab_id) {
         std::memset(c.tag, 0, sizeof c.tag);
@@ -469,15 +488,14 @@ static inline uint32_t row_of(int fam, uint64_t code) {
     const uint64_t tag = ((code << 2) | uint64_t(fam)) + 1;
     const size_t i = size_t((tag * 0x9E3779B97F4A7C15ull) >> (64 - RowCache::BITS));
     if (g_profile) ++g_v7_lookups;
-    if (c.tag[i] == tag) return c.row[i];
-    if (g_profile) ++g_v7_lookup_misses;
-    const Vocab& v = g_vocab[fam];
-    uint32_t r = v.last;
-    for (int level = 0; level < 3; ++level)
-        if (v.find(coarse(fam, code, level), r)) break;
-    c.tag[i] = tag;
-    c.row[i] = r;
-    return r;
+    if (c.tag[i] != tag) {
+        if (g_profile) ++g_v7_lookup_misses;
+        c.tag[i] = tag;
+        c.row[i][0] = lookup(fam, code);
+        c.row[i][1] = lookup(fam, black_view(fam, code));
+    }
+    out[0] = c.row[i][0];
+    out[1] = c.row[i][1];
 }
 
 // A ply's inputs, kept for each ply whose lanes are computed: the board, V7's codes, and their rows in both views.
@@ -530,21 +548,30 @@ static Diff diff(const Ply& a, const Ply& b) {
     return d;
 }
 
-static inline Ply* plies() {
-    thread_local std::vector<Ply> store;
-    if (store.empty()) store.resize(NNUE_MAX_PLY);
-    return store.data();
+// A thread's plies: entry slot[ply] is ply's, and a spare takes an evaluation's extraction, so that ply's own last
+// entry can still serve as its base; the two then swap.
+struct Plies {
+    std::vector<Ply> pool;
+    std::vector<uint16_t> slot;
+    uint16_t spare = 0;
+    Ply& operator[](int ply) { return pool[slot[ply]]; }
+};
+static inline Plies& plies() {
+    thread_local Plies p = [] {
+        Plies q;
+        q.pool.resize(NNUE_MAX_PLY + 1);
+        q.slot.resize(NNUE_MAX_PLY);
+        for (int i = 0; i < NNUE_MAX_PLY; ++i) q.slot[i] = uint16_t(i);
+        q.spare = uint16_t(NNUE_MAX_PLY);
+        return q;
+    }();
+    return p;
 }
 
-static inline uint32_t psrx(const Ply& p, int s, int view) {
-    const uint32_t black = uint32_t(((p.white >> s) & 1) == 0);
-    return (uint32_t(black != uint32_t(view)) << 30) | p.code[s];
-}
-static inline uint32_t ksrx(const Ply& p, int view, int c) {
-    const uint32_t sq = uint32_t(view == 0 ? p.ks[c] : p.ks[c] ^ 56);
-    return ((uint32_t(c != view) * 64 + sq) << 16) | p.kb[c];
-}
-static inline uint32_t msrx(const Ply& p, int view) { return p.mat[view] * 16384 + p.mat[view ^ 1]; }
+// The codes in White's view (black_view gives Black's)
+static inline uint32_t psrx(const Ply& p, int s) { return (uint32_t(((p.white >> s) & 1) == 0) << 30) | p.code[s]; }
+static inline uint32_t ksrx(const Ply& p, int c) { return ((uint32_t(c) * 64 + uint32_t(p.ks[c])) << 16) | p.kb[c]; }
+static inline uint32_t msrx(const Ply& p) { return p.mat[0] * 16384 + p.mat[1]; }
 
 constexpr Bitboard LIGHT = 0x55AA55AA55AA55AAULL;   // the light squares
 
@@ -706,16 +733,21 @@ static void extract(const Position& pos, Ply& o) {
 
 // Every row of o, looked up.
 static void lookup_all(Ply& o) {
+    uint32_t r[2];
     for (Bitboard b = o.coded; b;) {
         const int s = int(pop_lsb(b));
-        o.row[0][s] = row_of(PSRX, psrx(o, s, 0));
-        o.row[1][s] = row_of(PSRX, psrx(o, s, 1));
+        rows_of(PSRX, psrx(o, s), r);
+        o.row[0][s] = r[0];
+        o.row[1][s] = r[1];
     }
-    for (int v = 0; v < 2; ++v) {
-        o.krow[v][0] = row_of(KSRX, ksrx(o, v, 0));
-        o.krow[v][1] = row_of(KSRX, ksrx(o, v, 1));
-        o.mrow[v] = row_of(MSRX, msrx(o, v));
+    for (int c = 0; c < 2; ++c) {
+        rows_of(KSRX, ksrx(o, c), r);
+        o.krow[0][c] = r[0];
+        o.krow[1][c] = r[1];
     }
+    rows_of(MSRX, msrx(o), r);
+    o.mrow[0] = r[0];
+    o.mrow[1] = r[1];
 }
 
 }  // namespace v7
@@ -1866,14 +1898,21 @@ static void v7_rebuild(const v7::Ply& o, Accumulator& a, int view) {
 static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const Accumulator& from, Accumulator& to,
                     bool pr) {
     std::memcpy(now.row, old.row, sizeof now.row);
+    std::memcpy(now.krow, old.krow, sizeof now.krow);
+    std::memcpy(now.mrow, old.mrow, sizeof now.mrow);
     V7Rows r[2];
+    uint32_t nr[2];
     for (Bitboard b = d.moved; b;) {
         const int s = int(pop_lsb(b));
         const bool was = (old.coded >> s) & 1, is = (now.coded >> s) & 1;
+        if (is) {
+            v7::rows_of(v7::PSRX, v7::psrx(now, s), nr);
+            now.row[0][s] = nr[0];
+            now.row[1][s] = nr[1];
+        }
         for (int v = 0; v < 2; ++v) {
             if (old.pc[s] != NO_PIECE) r[v].board(v, s, old.pc[s], false);
             if (now.pc[s] != NO_PIECE) r[v].board(v, s, now.pc[s], true);
-            if (is) now.row[v][s] = v7::row_of(v7::PSRX, v7::psrx(now, s, v));
             if (was && is) r[v].change(old.row[v][s], now.row[v][s]);
             else if (was) r[v].v7(old.row[v][s], false);
             else if (is) r[v].v7(now.row[v][s], true);
@@ -1881,19 +1920,26 @@ static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const A
     }
     for (Bitboard b = d.recoded; b;) {
         const int s = int(pop_lsb(b));
+        v7::rows_of(v7::PSRX, v7::psrx(now, s), nr);
         for (int v = 0; v < 2; ++v) {
-            now.row[v][s] = v7::row_of(v7::PSRX, v7::psrx(now, s, v));
-            r[v].change(old.row[v][s], now.row[v][s]);
+            now.row[v][s] = nr[v];
+            r[v].change(old.row[v][s], nr[v]);
         }
     }
     for (int c = 0; c < 2; ++c)
-        for (int v = 0; v < 2; ++v) {
-            now.krow[v][c] = d.king[c] ? v7::row_of(v7::KSRX, v7::ksrx(now, v, c)) : old.krow[v][c];
-            r[v].change(old.krow[v][c], now.krow[v][c]);
+        if (d.king[c]) {
+            v7::rows_of(v7::KSRX, v7::ksrx(now, c), nr);
+            for (int v = 0; v < 2; ++v) {
+                now.krow[v][c] = nr[v];
+                r[v].change(old.krow[v][c], nr[v]);
+            }
         }
-    for (int v = 0; v < 2; ++v) {
-        now.mrow[v] = d.mat ? v7::row_of(v7::MSRX, v7::msrx(now, v)) : old.mrow[v];
-        r[v].change(old.mrow[v], now.mrow[v]);
+    if (d.mat) {
+        v7::rows_of(v7::MSRX, v7::msrx(now), nr);
+        for (int v = 0; v < 2; ++v) {
+            now.mrow[v] = nr[v];
+            r[v].change(old.mrow[v], nr[v]);
+        }
     }
     const int rebuild_rows = 2 * popcount(now.coded) + 5;   // the board's rows (the kings' too) and V7's
     const long long t0 = pr ? rdtsc() : 0;
@@ -1920,8 +1966,8 @@ static void v7_make_current(const Position& pos) {
     if (ds[ply].current[0]) return;
     const bool pr = profile_on();
     const long long t0 = pr ? rdtsc() : 0;
-    v7::Ply* const P = v7::plies();
-    thread_local v7::Ply now;   // not P[ply] itself: that may be the base
+    v7::Plies& P = v7::plies();
+    v7::Ply& now = P.pool[P.spare];   // not P[ply] itself: that may be the base
     v7::extract(pos, now);
     const long long t1 = pr ? rdtsc() : 0;
     int j = ply - 1;
@@ -1944,7 +1990,7 @@ static void v7_make_current(const Position& pos) {
         if (pr) g_v7_rebuilds += 2;
     }
     now.net = g_net_id;
-    P[ply] = now;
+    std::swap(P.slot[ply], P.spare);
     ds[ply].current[0] = ds[ply].current[1] = true;
     if (pr) {
         const long long t2 = rdtsc();
