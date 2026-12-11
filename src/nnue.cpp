@@ -475,18 +475,20 @@ struct RowCache {
     uint32_t row[1 << BITS][2];   // [White's view, Black's]
     uint32_t vocab = 0;
 };
+// This thread's cache, emptied when another vocabulary has loaded since its last use
 static inline RowCache& row_cache() {
     thread_local std::vector<RowCache> store(1);
-    return store[0];
-}
-
-// The rows of an object whose code in White's view is `code`: out[0] White's, out[1] Black's
-static inline void rows_of(int fam, uint64_t code, uint32_t out[2]) {
-    RowCache& c = row_cache();
+    RowCache& c = store[0];
     if (c.vocab != g_v7_vocab_id) {
         std::memset(c.tag, 0, sizeof c.tag);
         c.vocab = g_v7_vocab_id;
     }
+    return c;
+}
+
+// The rows of an object whose code in White's view is `code`, through c (row_cache(), fetched once a ply):
+// out[0] White's, out[1] Black's
+static inline void rows_of(RowCache& c, int fam, uint64_t code, uint32_t out[2]) {
     const uint64_t tag = ((code << 2) | uint64_t(fam)) + 1;
     const size_t i = size_t((tag * 0x9E3779B97F4A7C15ull) >> (64 - RowCache::BITS));
     if (g_profile) ++g_v7_lookups;
@@ -526,39 +528,48 @@ struct Diff {
     }
 };
 
-static Diff diff(const Ply& a, const Ply& b) {
-    Bitboard same_pc = 0, same_code = 0;   // codes compared on every square: only the pieces both hold count
+// The squares whose piece differs between two plies' positions
+static inline Bitboard moved(const Ply& a, const Ply& b) {
+    Bitboard same = 0;
 #if defined(__AVX2__)
     for (int i = 0; i < 2; ++i) {
         const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.pc + 32 * i));
         const __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.pc + 32 * i));
-        same_pc |= Bitboard(uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)))) << (32 * i);
+        same |= Bitboard(uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)))) << (32 * i);
     }
+#elif defined(__SSE2__)
+    for (int i = 0; i < 4; ++i) {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.pc + 16 * i));
+        const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.pc + 16 * i));
+        same |= Bitboard(uint32_t(_mm_movemask_epi8(_mm_cmpeq_epi8(x, y)))) << (16 * i);
+    }
+#else
+    for (int s = 0; s < 64; ++s) same |= Bitboard(a.pc[s] == b.pc[s]) << s;
+#endif
+    return ~same;
+}
+
+// What differs from a to b, mv being moved(a, b)
+static Diff diff(const Ply& a, const Ply& b, Bitboard mv) {
+    Bitboard same_code = 0;   // codes compared on every square: only the pieces both hold count
+#if defined(__AVX2__)
     for (int i = 0; i < 8; ++i) {
         const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a.code + 8 * i));
         const __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.code + 8 * i));
         same_code |= Bitboard(uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(x, y))))) << (8 * i);
     }
 #elif defined(__SSE2__)
-    for (int i = 0; i < 4; ++i) {
-        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.pc + 16 * i));
-        const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.pc + 16 * i));
-        same_pc |= Bitboard(uint32_t(_mm_movemask_epi8(_mm_cmpeq_epi8(x, y)))) << (16 * i);
-    }
     for (int i = 0; i < 16; ++i) {
         const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.code + 4 * i));
         const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.code + 4 * i));
         same_code |= Bitboard(uint32_t(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(x, y))))) << (4 * i);
     }
 #else
-    for (int s = 0; s < 64; ++s) {
-        same_pc |= Bitboard(a.pc[s] == b.pc[s]) << s;
-        same_code |= Bitboard(a.code[s] == b.code[s]) << s;
-    }
+    for (int s = 0; s < 64; ++s) same_code |= Bitboard(a.code[s] == b.code[s]) << s;
 #endif
     Diff d;
-    d.moved = ~same_pc;
-    d.recoded = b.coded & same_pc & ~same_code;
+    d.moved = mv;
+    d.recoded = b.coded & ~mv & ~same_code;
     for (int c = 0; c < 2; ++c) d.king[c] = a.ks[c] != b.ks[c] || a.kb[c] != b.kb[c];
     d.mat = a.mat[0] != b.mat[0] || a.mat[1] != b.mat[1];
     return d;
@@ -792,19 +803,20 @@ static void extract(const Position& pos, Ply& o) {
 
 // Every row of o, looked up.
 static void lookup_all(Ply& o) {
+    RowCache& rc = row_cache();
     uint32_t r[2];
     for (Bitboard b = o.coded; b;) {
         const int s = int(pop_lsb(b));
-        rows_of(PSRX, psrx(o, s), r);
+        rows_of(rc, PSRX, psrx(o, s), r);
         o.row[0][s] = r[0];
         o.row[1][s] = r[1];
     }
     for (int c = 0; c < 2; ++c) {
-        rows_of(KSRX, ksrx(o, c), r);
+        rows_of(rc, KSRX, ksrx(o, c), r);
         o.krow[0][c] = r[0];
         o.krow[1][c] = r[1];
     }
-    rows_of(MSRX, msrx(o), r);
+    rows_of(rc, MSRX, msrx(o), r);
     o.mrow[0] = r[0];
     o.mrow[1] = r[1];
 }
@@ -1975,13 +1987,14 @@ static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const A
     std::memcpy(now.row, old.row, sizeof now.row);
     std::memcpy(now.krow, old.krow, sizeof now.krow);
     std::memcpy(now.mrow, old.mrow, sizeof now.mrow);
+    v7::RowCache& rc = v7::row_cache();
     V7Rows r[2];
     uint32_t nr[2];
     for (Bitboard b = d.moved; b;) {
         const int s = int(pop_lsb(b));
         const bool was = (old.coded >> s) & 1, is = (now.coded >> s) & 1;
         if (is) {
-            v7::rows_of(v7::PSRX, v7::psrx(now, s), nr);
+            v7::rows_of(rc, v7::PSRX, v7::psrx(now, s), nr);
             now.row[0][s] = nr[0];
             now.row[1][s] = nr[1];
         }
@@ -1995,7 +2008,7 @@ static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const A
     }
     for (Bitboard b = d.recoded; b;) {
         const int s = int(pop_lsb(b));
-        v7::rows_of(v7::PSRX, v7::psrx(now, s), nr);
+        v7::rows_of(rc, v7::PSRX, v7::psrx(now, s), nr);
         for (int v = 0; v < 2; ++v) {
             now.row[v][s] = nr[v];
             r[v].change(old.row[v][s], nr[v]);
@@ -2003,14 +2016,14 @@ static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const A
     }
     for (int c = 0; c < 2; ++c)
         if (d.king[c]) {
-            v7::rows_of(v7::KSRX, v7::ksrx(now, c), nr);
+            v7::rows_of(rc, v7::KSRX, v7::ksrx(now, c), nr);
             for (int v = 0; v < 2; ++v) {
                 now.krow[v][c] = nr[v];
                 r[v].change(old.krow[v][c], nr[v]);
             }
         }
     if (d.mat) {
-        v7::rows_of(v7::MSRX, v7::msrx(now), nr);
+        v7::rows_of(rc, v7::MSRX, v7::msrx(now), nr);
         for (int v = 0; v < 2; ++v) {
             now.mrow[v] = nr[v];
             r[v].change(old.mrow[v], nr[v]);
@@ -2035,8 +2048,8 @@ static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const A
 // The base a ply's lanes step from: any ply whose codes and lanes were computed together serves, not only an
 // ancestor. The candidates are the latest computed ply of this line and this ply's own last computed position
 // (after the search's first move from a parent, as a rule the previous sibling: two moves away), whichever differs
-// less. The search takes most interior nodes' evaluations from the hash table, so the line's latest computed ply is
-// often several moves up.
+// on fewer squares, its codes compared then; on a tie both are, and the cheaper step wins. The search takes most
+// interior nodes' evaluations from the hash table, so the line's latest computed ply is often several moves up.
 static void v7_make_current(const Position& pos) {
     const int ply = pos.state_ply();
     PlyDelta* const ds = nnue_deltas();
@@ -2051,10 +2064,24 @@ static void v7_make_current(const Position& pos) {
     while (j >= 0 && !ds[j].current[0]) --j;
     int base = j;
     v7::Diff d;
-    if (j >= 0) d = v7::diff(P[j], now);
-    if (P[ply].net == g_net_id) {
-        const v7::Diff own = v7::diff(P[ply], now);
-        if (j < 0 || own.cost(g_L1, g_v7_T) < d.cost(g_L1, g_v7_T)) { base = ply; d = own; }
+    if (P[ply].net != g_net_id) {
+        if (j >= 0) d = v7::diff(P[j], now, v7::moved(P[j], now));
+    } else if (j < 0) {
+        base = ply;
+        d = v7::diff(P[ply], now, v7::moved(P[ply], now));
+    } else {
+        const Bitboard mj = v7::moved(P[j], now), mo = v7::moved(P[ply], now);
+        const int nj = popcount(mj), no = popcount(mo);
+        if (no < nj) {
+            base = ply;
+            d = v7::diff(P[ply], now, mo);
+        } else {
+            d = v7::diff(P[j], now, mj);
+            if (no == nj) {
+                const v7::Diff own = v7::diff(P[ply], now, mo);
+                if (own.cost(g_L1, g_v7_T) < d.cost(g_L1, g_v7_T)) { base = ply; d = own; }
+            }
+        }
     }
     Accumulator* const acc = nnue_acc_stack();
     if (base >= 0) {
