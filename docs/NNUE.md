@@ -10,6 +10,7 @@ the network name in its section (README, "Networks are named").
 - [V4-GEN768S](#v4-gen768s): gen768s
 - [V5-GEN768T](#v5-gen768t): gen768t
 - [V6-GEN768U](#v6-gen768u): gen768u
+- [V7-GEN768V](#v7-gen768v): gen768v
 - [The template](#the-template)
 
 ---
@@ -624,6 +625,105 @@ Value tail (per bucket, every evaluation):
                                                                                                              │
                                                                                                              ▼
                                                                                                  [ Evaluation Output ]
+```
+
+---
+
+## V7-GEN768V
+
+### 1. General Metadata
+- **Network Name**: gen768v
+- **Target Engine / Application**: Luminex, from its LNV8 reader (net format: a plain board table, V7's vocabulary and rows, one value tail as in LNR8); no release yet
+- **Primary Use Case**: Chess Position Evaluation
+- **Weight Quantization Scheme**: QAT (board and V7 rows int16 on the engine's x2048 grid; dense layers int8 with one scale per row, `f32` biases)
+- **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine)
+
+---
+
+### 2. Input Features & Transformer Layer
+- **Feature Set Name**: Board + V7 (piece, king and material states, each bound into one row)
+- **Input Feature Dimension**: `[768]` + `[64823]` per perspective (Sparse boolean vector; V7's row count is its vocabulary's, 64,823 in gen768v_01)
+- **Feature Breakdown**:
+  1. **Feature Group 1**: Piece-square (12 piece types x 64 squares), kings included, without king buckets or mirroring: index = sq' + 64 x (2 x type + 1 if the piece is the other side's), sq' = sq in White's view and sq ^ 56 in Black's; at most 32 active rows
+  2. **Feature Group 2**: V7's states, a code read off the board for each piece and one for the material, every attack direct under the current occupancy:
+     - PSRX (27,501 rows), each non-king piece: whose it is, its type, the types of each side's pieces that attack its square and whether two or more do, whether it is pinned to its king, the enemy's non-king types it attacks, whether it attacks an enemy piece no enemy piece defends, whether it attacks the enemy king's zone
+     - KSRX (20,945 rows), each king: whose it is, its square, the types of the enemy's pieces that attack its zone (its square and neighbours), how many zone squares they attack, its own pawns on the three squares in front of it
+     - MSRX (16,377 rows), once: each side's queens, rooks, bishops and knights (to 3 each), pawns (to 8) and bishop square colours
+
+     A code picks the row of the vocabulary's finest level that kept it (the code itself, then two coarser projections of it), else its family's last row; 3 + at most 30 active rows
+- **Perspective Symmetry**: Dual Perspective (`side-to-move` / `other-side`)
+
+---
+
+### 3. Perspective Accumulator Subnet
+- **Input Dimension**: `[768]` + `[64823]` (Sparse boolean)
+- **Output Dimension**: `[1536]` (Combined `[768]` side-to-move + `[768]` other side)
+- **Layer Breakdown**:
+  - `Sparse Linear (board)`: Input `[768]` -> Output `[768]` per perspective | Weights: `FP<i16, x2048>`, Bias: `FP<i32, x2048>`
+  - `Sparse Linear (V7)`: Input `[64823]` -> Output `[768]` per perspective, summed into the board's lanes | Weights: `FP<i16, x2048>`, no bias
+  - `Activation`: SCReLU `clamp(in, 0, 1)^2` after the stm / nstm concatenation, requantized to `u8` (x127)
+
+---
+
+### 4. Subnet Selection & Bucketing Logic
+- **Routing Factor**: None
+- **Bucket Selection Logic**: None
+- **Number of Buckets**: `1`
+- **Combined Perspective State**: Concatenated `[1536]` tensor fed into the value tail
+
+---
+
+### 5. Main Subnet Architecture
+
+| Layer Index | Layer Type | Input Shape | Output Shape | Activation / Operation | Fixed-Point Type |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **L2** | Dense Linear | `[1536]` | `[16]` | SCReLU `clamp(in, 0, 1)^2`, requantized to `u8` (x127) | `i8` weights (one scale per row), `f32` bias |
+| **L3** | Dense Linear | `[16]` | `[32]` | SCReLU `clamp(in, 0, 1)^2`, requantized to `u8` (x127) | `i8` weights (one scale per row), `f32` bias |
+| **Out** | Dense Linear | `[32]` | `[1]` | None | `i8` weights (own scale), `f32` bias |
+
+---
+
+### 6. Output Conversion & Post-Processing
+- **Perspective Average Shortcut**: None
+- **Output Addition**: None
+- **Final Rescaling Formula**:
+  $$
+  \text{Value} = \text{round}(out \times 300)
+  $$
+- **Final Return Type**: Signed Integer (`int32`) / Centipawns, side-to-move relative
+
+---
+
+### 7. Dataflow Execution Diagram (Text Pipeline)
+
+```text
+[ Board State ] ──► codes: PSRX per non-king piece, KSRX per king, MSRX once ──► rows by the vocabulary
+│
+├──► Side-To-Move Perspective ──┬──► Board: Sparse Linear [768 -> 768] ─────┐
+│                               └──► V7: Sparse Linear [64823 -> 768] ──────┤ (summed)
+│                                                                           ├─► Accumulator [1536]
+└──► Opponent Perspective ──────┬──► Board: Sparse Linear [768 -> 768] ─────┤         │
+                                └──► V7: Sparse Linear [64823 -> 768] ──────┘         │
+                                                                                      ▼
+                                                                       SCReLU clamp(0,1)^2 -> u8
+                                                                                      │
+                                                                                      ▼
+                                                                                [ Value tail ]
+                                                                                      │
+                                                                              Dense Linear (16)
+                                                                                      │
+                                                                              SCReLU clamp(0,1)^2
+                                                                                      │
+                                                                              Dense Linear (32)
+                                                                                      │
+                                                                              SCReLU clamp(0,1)^2
+                                                                                      │
+                                                                              Dense Linear (1)
+                                                                                      │
+                                                                                x 300 -> int32
+                                                                                      │
+                                                                                      ▼
+                                                                          [ Evaluation Output ]
 ```
 
 ---

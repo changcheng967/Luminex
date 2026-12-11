@@ -101,6 +101,22 @@ struct RelLanes {
     int rs;                // a relation step is 2^rs units of the feature grid
 };
 
+// gen768v (LNV8 nets, docs/NNUE.md, V7-GEN768V): the rows that take one side's lanes from a computed ply's to
+// another ply's, or from the bias to a position's. int16 rows on the feature grid, and in LAYOUT 2 V7's int8
+// rows, row i added as q << k[i] (k at most 8, so the shifted row fits int16).
+struct RowSet {
+    const int16_t* const* add;
+    int na;
+    const int16_t* const* sub;
+    int ns;
+    const int8_t* const* add8;
+    const uint8_t* add8k;
+    int na8;
+    const int8_t* const* sub8;
+    const uint8_t* sub8k;
+    int ns8;
+};
+
 // A kernel set. n is the lane count (L1, a multiple of 32).
 struct Kernels {
     const char* name;      // the level: avx512vnni, avx512, avxvnni, avx2, base, dotprod
@@ -137,6 +153,8 @@ struct Kernels {
     // it always ran.
     float (*forward_int8_rel)(const int16_t* stm, const int16_t* nstm, const RelLanes& rel, const TailView& t,
                               int L1, int L2, int L3, long long* act_nonzero);
+    // gen768v: child = parent + the rows r adds - the rows it subtracts (RowSet), in wrapping int16 arithmetic
+    void (*rows_lanes)(const int16_t* parent, int16_t* child, const RowSet& r, int n);
 };
 
 #if defined(LUMINEX_NNUE_DISPATCH)
@@ -767,6 +785,73 @@ void rel_rows(const int16_t* parent, int16_t* child, const int8_t* const* add, i
 #endif
 }
 
+// gen768v (LNV8 nets): child = parent + the rows r adds - the rows it subtracts. A block of lanes is loaded and
+// stored once and each row read once, whatever the number of rows; wrapping int16 arithmetic, as everywhere, so the
+// lanes are the exact sum whenever it fits, in any order of rows.
+void rows_lanes(const int16_t* parent, int16_t* child, const RowSet& r, int n) {
+#if defined(LK_AVX512)
+    for (int l = 0; l < n; l += 32) {
+        __m512i v = _mm512_loadu_si512((const void*)(parent + l));
+        for (int i = 0; i < r.na; ++i) v = _mm512_add_epi16(v, _mm512_loadu_si512((const void*)(r.add[i] + l)));
+        for (int i = 0; i < r.ns; ++i) v = _mm512_sub_epi16(v, _mm512_loadu_si512((const void*)(r.sub[i] + l)));
+        for (int i = 0; i < r.na8; ++i)
+            v = _mm512_add_epi16(v, _mm512_sll_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(r.add8[i] + l))),
+                                                     _mm_cvtsi32_si128(r.add8k[i])));
+        for (int i = 0; i < r.ns8; ++i)
+            v = _mm512_sub_epi16(v, _mm512_sll_epi16(_mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(r.sub8[i] + l))),
+                                                     _mm_cvtsi32_si128(r.sub8k[i])));
+        _mm512_storeu_si512((void*)(child + l), v);
+    }
+#elif defined(LK_AVX2)
+    for (int l = 0; l < n; l += 16) {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(parent + l));
+        for (int i = 0; i < r.na; ++i) v = _mm256_add_epi16(v, _mm256_loadu_si256((const __m256i*)(r.add[i] + l)));
+        for (int i = 0; i < r.ns; ++i) v = _mm256_sub_epi16(v, _mm256_loadu_si256((const __m256i*)(r.sub[i] + l)));
+        for (int i = 0; i < r.na8; ++i)
+            v = _mm256_add_epi16(v, _mm256_sll_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(r.add8[i] + l))),
+                                                     _mm_cvtsi32_si128(r.add8k[i])));
+        for (int i = 0; i < r.ns8; ++i)
+            v = _mm256_sub_epi16(v, _mm256_sll_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(r.sub8[i] + l))),
+                                                     _mm_cvtsi32_si128(r.sub8k[i])));
+        _mm256_storeu_si256((__m256i*)(child + l), v);
+    }
+#elif defined(LK_SSE2_LANES)
+    // SSE2 has no sign-extending byte load: each byte doubled into a word and shifted back down
+    for (int l = 0; l < n; l += 8) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(parent + l));
+        for (int i = 0; i < r.na; ++i) v = _mm_add_epi16(v, _mm_loadu_si128((const __m128i*)(r.add[i] + l)));
+        for (int i = 0; i < r.ns; ++i) v = _mm_sub_epi16(v, _mm_loadu_si128((const __m128i*)(r.sub[i] + l)));
+        for (int i = 0; i < r.na8; ++i) {
+            const __m128i b = _mm_loadl_epi64((const __m128i*)(r.add8[i] + l));
+            v = _mm_add_epi16(v, _mm_sll_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(b, b), 8), _mm_cvtsi32_si128(r.add8k[i])));
+        }
+        for (int i = 0; i < r.ns8; ++i) {
+            const __m128i b = _mm_loadl_epi64((const __m128i*)(r.sub8[i] + l));
+            v = _mm_sub_epi16(v, _mm_sll_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(b, b), 8), _mm_cvtsi32_si128(r.sub8k[i])));
+        }
+        _mm_storeu_si128((__m128i*)(child + l), v);
+    }
+#elif defined(LK_DOTPROD)
+    for (int l = 0; l < n; l += 8) {
+        int16x8_t v = vld1q_s16(parent + l);
+        for (int i = 0; i < r.na; ++i) v = vaddq_s16(v, vld1q_s16(r.add[i] + l));
+        for (int i = 0; i < r.ns; ++i) v = vsubq_s16(v, vld1q_s16(r.sub[i] + l));
+        for (int i = 0; i < r.na8; ++i) v = vaddq_s16(v, vshlq_s16(vmovl_s8(vld1_s8(r.add8[i] + l)), vdupq_n_s16(int16_t(r.add8k[i]))));
+        for (int i = 0; i < r.ns8; ++i) v = vsubq_s16(v, vshlq_s16(vmovl_s8(vld1_s8(r.sub8[i] + l)), vdupq_n_s16(int16_t(r.sub8k[i]))));
+        vst1q_s16(child + l, v);
+    }
+#else
+    for (int l = 0; l < n; ++l) {
+        int v = parent[l];
+        for (int i = 0; i < r.na; ++i) v += r.add[i][l];
+        for (int i = 0; i < r.ns; ++i) v -= r.sub[i][l];
+        for (int i = 0; i < r.na8; ++i) v += int(r.add8[i][l]) * (1 << r.add8k[i]);
+        for (int i = 0; i < r.ns8; ++i) v -= int(r.sub8[i][l]) * (1 << r.sub8k[i]);
+        child[l] = int16_t(v);   // modulo 2^16, as the SIMD levels wrap
+    }
+#endif
+}
+
 // gen768t (LNT8 nets): out = the saturating int16 sum psq + clamp(rel, -L, L) * 2^rs, lane by lane, for
 // lanes 0..T-1 (RelLanes). Integer steps only, so every level computes the same lanes; rs <= 6 keeps the
 // shifted term inside int16.
@@ -1341,6 +1426,7 @@ constexpr Kernels kernels = {
     &refresh_lanes, &update_lanes, &refresh_cached,
     &forward_int8, &forward_float, &bias_add,
     &rel_rows, &forward_int8_rel,
+    &rows_lanes,
 };
 
 } // namespace luminex::nnue::LK_NAMESPACE

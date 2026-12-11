@@ -225,6 +225,9 @@ static Stat st_rel_find, st_rel_apply, st_rel_rebuild;   // gen768t: rows found,
 static long long g_rel_rows = 0, g_rel_plies = 0, g_rel_checks = 0, g_psq_checked = 0, g_psq_mismatch = 0;
 static long long g_act_nz = 0, g_act_tot = 0;   // activation sparsity (non-zero L1 outputs after SCReLU)
 static long long g_sat_events = 0;              // exact accumulator leaving int16 range (self-check only)
+static Stat st_v7_extract, st_v7_lanes;         // gen768v: an evaluated ply's codes, then its lanes
+static long long g_v7_steps = 0, g_v7_rebuilds = 0, g_v7_rows = 0;   // ... per view: from a base, from the bias
+static long long g_v7_from_line = 0, g_v7_from_self = 0;             // ... per ply: the base chosen
 static bool g_profile = false;
 static bool g_profile_inited = false;
 static inline bool profile_on() {
@@ -259,6 +262,12 @@ void print_stats() {
                      g_rel_plies ? double(g_rel_rows)/g_rel_plies : 0.0, st_rel_rebuild.n,
                      st_rel_rebuild.n ? double(st_rel_rebuild.cyc)/st_rel_rebuild.n : 0.0, g_rel_checks,
                      g_psq_checked, g_psq_mismatch);
+    if (st_v7_extract.n)
+        std::fprintf(stderr, "NNUE V7: %lld plies brought current (from the line %lld, from the ply's last position %lld): "
+                     "codes %.0f cyc, lanes %.0f cyc each | views stepped %lld, rebuilt %lld, %.2f rows a view\n",
+                     st_v7_extract.n, g_v7_from_line, g_v7_from_self, double(st_v7_extract.cyc) / st_v7_extract.n,
+                     double(st_v7_lanes.cyc) / st_v7_lanes.n, g_v7_steps, g_v7_rebuilds,
+                     g_v7_steps + g_v7_rebuilds ? double(g_v7_rows) / double(g_v7_steps + g_v7_rebuilds) : 0.0);
 }
 
 constexpr int NUM_SQ = 64;
@@ -333,6 +342,337 @@ static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-
 // differences (print_stats); 3 = also evaluates through the spec's formula for the relation term in plain
 // integers and aborts unless the output equals the kernel's. A test, not a timing.
 static int g_rel_check = 0;
+
+// ---- gen768v (LNV8 nets, docs/NNUE.md, V7-GEN768V): the board, and V7's codes and rows ----
+// The board is 768 inputs a side: (sq, or sq ^ 56 in Black's view) + 64 x (2 x type + 1 if the piece is the other
+// side's), kings included, with no king buckets. V7 binds each piece's state before anything is summed: a code read
+// off the board for each non-king piece (PSRX), each king (KSRX) and the two sides' material (MSRX) picks one row of
+// the vocabulary the trainer kept, and the rows add into the board's lanes. A code's row is the one of the finest
+// level that kept it (coarse below), else its family's last row.
+//
+// The codes, in view v (0 White's, 1 Black's), every attack direct under the current occupancy (a pawn on its two
+// capture squares, a slider up to and including the first occupied square):
+// - PSRX, a non-king piece of colour c on square s: bit 30 (c != v); bits 22-24 its type (P N B R Q = 0-4); bits
+//   16-21 the types of the enemy's pieces that attack s (bit 16 + type, the king's included), bit 15 two or more of
+//   them do; bits 9-14 and bit 8 the same of c's own pieces; bit 7 it is pinned to c's king (the one piece between
+//   the king and an enemy slider on that line); bits 2-6 the enemy's non-king types it attacks; bit 1 it attacks an
+//   enemy non-king piece that no enemy piece defends; bit 0 it attacks the enemy king's zone (the king's square and
+//   its neighbours).
+// - KSRX, the king of colour c: ((c != v) x 64 + its square, ^ 56 in Black's view) << 16 | its state, the state
+//   being (types x 10 + squares) x 8 + shelter: the types (a bit each, the king's included) of the enemy's pieces
+//   that attack its zone, how many of the zone's squares they attack, and c's pawns on the three squares in front of
+//   the king (bit i: file f - 1 + i, one rank toward the enemy).
+// - MSRX: own x 16384 + the other side's, a side's being ((((q x 4 + r) x 4 + b) x 4 + n) x 9 + p) x 4 + light x 2
+//   + dark: its queens, rooks, bishops and knights, each counted to 3, pawns to 8, and whether it has a bishop on a
+//   light and on a dark square.
+static bool g_v7 = false;                  // an LNV8 net is loaded
+static LargeArray<int8_t> g_v7_q8;         // LAYOUT 2: V7's rows as int8, [NV][L1]; else V7's rows follow the board's in ft_w
+static std::vector<uint8_t> g_v7_k;        // LAYOUT 2: row r adds as q << g_v7_k[r]
+static std::vector<int16_t> g_v7_bias16;   // the bias in int16: the lanes a rebuild starts from
+
+namespace v7 {
+
+enum Family { PSRX, KSRX, MSRX };
+
+// The trainer's coarse(fam, code, level) (Luminex-NNUE, V7's gate script): level 0 is the code itself; levels 1 and
+// 2 keep less of it, and carry their level at bit 40 or 41, so no two levels' keys are equal.
+static inline uint64_t coarse(int fam, uint64_t code, int level) {
+    if (level == 0) return code;
+    if (fam == PSRX) {   // level 1: without its targets; level 2: its type, and whether it is attacked and defended
+        const uint64_t rc = code >> 30, rest = (code & ((1ull << 30) - 1)) >> 7;
+        if (level == 1) return (1ull << 40) | (rc << 30) | rest;
+        const uint64_t r2 = rest >> 1;
+        return (2ull << 40) | (rc << 30) | ((r2 >> 14) << 2) | (uint64_t(((r2 >> 8) & 63) != 0) << 1)
+             | uint64_t(((r2 >> 1) & 63) != 0);
+    }
+    if (fam == KSRX) {   // level 1: whose king, its square and shelter; level 2: whose king and its square
+        const uint64_t head = code >> 16;
+        return level == 1 ? ((1ull << 40) | (head << 16) | (code & 7)) : ((2ull << 40) | (head << 16));
+    }
+    if (level == 2) return 2ull << 40;   // MSRX: one key
+    // MSRX level 1: each side's material without its pieces (9 5 3 3, at most 40) and its pawns
+    auto material = [](uint64_t x, uint64_t& pawns) {
+        x /= 4;
+        pawns = x % 9;
+        x /= 9;
+        const uint64_t n = x % 4;
+        x /= 4;
+        const uint64_t b = x % 4;
+        x /= 4;
+        return std::min<uint64_t>(9 * (x / 4) + 5 * (x % 4) + 3 * (b + n), 40);
+    };
+    uint64_t p1, p2;
+    const uint64_t m1 = material(code / 16384, p1), m2 = material(code % 16384, p2);
+    return (1ull << 40) | (((m1 * 41 + m2) * 9 + p1) * 9 + p2);
+}
+
+// A family's keys, its three levels' in one open-addressed table of row numbers.
+struct Vocab {
+    static constexpr uint64_t EMPTY = ~0ull;   // no key: every key is below 2^42
+    std::vector<uint64_t> key;
+    std::vector<uint32_t> row;
+    uint64_t mask = 0;
+    int shift = 64;
+    uint32_t last = 0;   // the family's last row: codes no level kept
+    size_t slot(uint64_t k) const { return size_t((k * 0x9E3779B97F4A7C15ull) >> shift); }
+    void build(size_t n) {   // at most half full
+        int bits = 1;
+        while ((size_t(1) << bits) < 2 * n) ++bits;
+        key.assign(size_t(1) << bits, EMPTY);
+        row.assign(size_t(1) << bits, 0);
+        mask = (uint64_t(1) << bits) - 1;
+        shift = 64 - bits;
+    }
+    void put(uint64_t k, uint32_t r) {
+        size_t s = slot(k);
+        while (key[s] != EMPTY) s = (s + 1) & mask;
+        key[s] = k;
+        row[s] = r;
+    }
+    bool find(uint64_t k, uint32_t& r) const {
+        for (size_t s = slot(k);; s = (s + 1) & mask) {
+            if (key[s] == k) { r = row[s]; return true; }
+            if (key[s] == EMPTY) return false;
+        }
+    }
+};
+static Vocab g_vocab[3];
+
+static inline uint32_t row_of(int fam, uint64_t code) {
+    const Vocab& v = g_vocab[fam];
+    uint32_t r;
+    for (int level = 0; level < 3; ++level)
+        if (v.find(coarse(fam, code, level), r)) return r;
+    return v.last;
+}
+
+// A ply's inputs, kept for each ply whose lanes are computed: the board, V7's codes, and their rows in both views.
+struct Ply {
+    uint32_t code[64];        // the PSRX code of the non-king piece on a square, without bit 30 (squares in coded)
+    uint32_t row[2][64];      // its row in White's view and in Black's
+    uint8_t pc[64];           // the board, a Piece a square (NO_PIECE: empty)
+    Bitboard coded, white;    // the squares of the non-king pieces; of those, White's
+    uint32_t kb[2], mat[2];   // each king's state, each side's material
+    int ks[2];                // the kings' squares
+    uint32_t krow[2][2];      // [view][White's king, Black's]: their rows
+    uint32_t mrow[2];         // [view]: the material's row
+    uint32_t net;             // the load (g_net_id) the ply's lanes were computed under; 0: never
+};
+
+// What differs from one ply's position to another's: the squares whose piece changed, the non-king pieces that
+// stayed and whose code changed, each king's code, the material's
+struct Diff {
+    Bitboard moved = 0, recoded = 0;
+    bool king[2] = {false, false}, mat = false;
+    // About how many rows of a view it takes: a moved piece's board and V7 rows out and in, a changed code's row
+    // out and in, a king's or the material's
+    int rows() const { return 4 * popcount(moved) + 2 * popcount(recoded) + 2 * (int(king[0]) + int(king[1]) + int(mat)); }
+};
+
+static Diff diff(const Ply& a, const Ply& b) {
+    Bitboard same_pc = 0, same_code = 0;   // codes compared on every square: only the pieces both hold count
+#if defined(__SSE2__)
+    for (int i = 0; i < 4; ++i) {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.pc + 16 * i));
+        const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.pc + 16 * i));
+        same_pc |= Bitboard(uint32_t(_mm_movemask_epi8(_mm_cmpeq_epi8(x, y)))) << (16 * i);
+    }
+    for (int i = 0; i < 16; ++i) {
+        const __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a.code + 4 * i));
+        const __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b.code + 4 * i));
+        same_code |= Bitboard(uint32_t(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(x, y))))) << (4 * i);
+    }
+#else
+    for (int s = 0; s < 64; ++s) {
+        same_pc |= Bitboard(a.pc[s] == b.pc[s]) << s;
+        same_code |= Bitboard(a.code[s] == b.code[s]) << s;
+    }
+#endif
+    Diff d;
+    d.moved = ~same_pc;
+    d.recoded = b.coded & same_pc & ~same_code;
+    for (int c = 0; c < 2; ++c) d.king[c] = a.ks[c] != b.ks[c] || a.kb[c] != b.kb[c];
+    d.mat = a.mat[0] != b.mat[0] || a.mat[1] != b.mat[1];
+    return d;
+}
+
+static inline Ply* plies() {
+    thread_local std::vector<Ply> store;
+    if (store.empty()) store.resize(NNUE_MAX_PLY);
+    return store.data();
+}
+
+static inline uint32_t psrx(const Ply& p, int s, int view) {
+    const uint32_t black = uint32_t(((p.white >> s) & 1) == 0);
+    return (uint32_t(black != uint32_t(view)) << 30) | p.code[s];
+}
+static inline uint32_t ksrx(const Ply& p, int view, int c) {
+    const uint32_t sq = uint32_t(view == 0 ? p.ks[c] : p.ks[c] ^ 56);
+    return ((uint32_t(c != view) * 64 + sq) << 16) | p.kb[c];
+}
+static inline uint32_t msrx(const Ply& p, int view) { return p.mat[view] * 16384 + p.mat[view ^ 1]; }
+
+constexpr Bitboard LIGHT = 0x55AA55AA55AA55AAULL;   // the light squares
+
+// out[s] for each square: bit i = bit s of b[i], i < n <= 8. With AVX2, one 32-square half at a time: the half's 4
+// bytes broadcast, a shuffle gives byte s the byte holding square s, and a compare against 1 << (s % 8) tests it.
+static inline void bits_to_bytes(const Bitboard* b, int n, uint8_t* out) {
+#if defined(__AVX2__)
+    const __m256i sel = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+                                         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const __m256i bitm = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, char(128), 1, 2, 4, 8, 16, 32, 64, char(128),
+                                          1, 2, 4, 8, 16, 32, 64, char(128), 1, 2, 4, 8, 16, 32, 64, char(128));
+    __m256i lo = _mm256_setzero_si256(), hi = _mm256_setzero_si256();
+    for (int i = 0; i < n; ++i) {
+        const __m256i bit_i = _mm256_set1_epi8(char(1 << i));
+        const __m256i vlo = _mm256_shuffle_epi8(_mm256_set1_epi32(int(uint32_t(b[i]))), sel);
+        const __m256i vhi = _mm256_shuffle_epi8(_mm256_set1_epi32(int(uint32_t(b[i] >> 32))), sel);
+        lo = _mm256_or_si256(lo, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(vlo, bitm), bitm), bit_i));
+        hi = _mm256_or_si256(hi, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(vhi, bitm), bitm), bit_i));
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), lo);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + 32), hi);
+#else
+    for (int s = 0; s < 64; ++s) {
+        uint8_t v = 0;
+        for (int i = 0; i < n; ++i) v |= uint8_t(((b[i] >> s) & 1) << i);
+        out[s] = v;
+    }
+#endif
+}
+
+// One side's attacks by piece type, and A2, the squares two or more of its pieces attack: pawns setwise in their two
+// capture directions (a square both reach is attacked twice), the other pieces a lookup each (att[s], by square).
+static inline void side_maps(const Position& pos, int c, Bitboard occ, Bitboard* tm /* [7]: types, then A2 */,
+                             Bitboard& A, Bitboard* att) {
+    constexpr Bitboard FILE_A = 0x0101010101010101ULL, FILE_H = 0x8080808080808080ULL;
+    const Color col = Color(c);
+    const Bitboard pw = pos.pieces(col, PAWN);
+    const Bitboard l = c == 0 ? (pw & ~FILE_A) << 7 : (pw & ~FILE_A) >> 9;
+    const Bitboard r = c == 0 ? (pw & ~FILE_H) << 9 : (pw & ~FILE_H) >> 7;
+    tm[PAWN] = l | r;
+    Bitboard a2 = l & r, all = l | r;
+    for (Bitboard b = pos.pieces(col, KNIGHT); b;) {
+        const Square s = pop_lsb(b);
+        const Bitboard a = knight_attacks_bb(s);
+        att[int(s)] = a; tm[KNIGHT] |= a; a2 |= all & a; all |= a;
+    }
+    for (Bitboard b = pos.pieces(col, BISHOP); b;) {
+        const Square s = pop_lsb(b);
+        const Bitboard a = bishop_attacks_bb(s, occ);
+        att[int(s)] = a; tm[BISHOP] |= a; a2 |= all & a; all |= a;
+    }
+    for (Bitboard b = pos.pieces(col, ROOK); b;) {
+        const Square s = pop_lsb(b);
+        const Bitboard a = rook_attacks_bb(s, occ);
+        att[int(s)] = a; tm[ROOK] |= a; a2 |= all & a; all |= a;
+    }
+    for (Bitboard b = pos.pieces(col, QUEEN); b;) {
+        const Square s = pop_lsb(b);
+        const Bitboard a = queen_attacks_bb(s, occ);
+        att[int(s)] = a; tm[QUEEN] |= a; a2 |= all & a; all |= a;
+    }
+    const Bitboard k = king_attacks_bb(pos.king_sq(col));
+    tm[KING] = k;
+    a2 |= all & k;
+    all |= k;
+    tm[6] = a2;
+    A = all;
+}
+
+// Colour c's pieces pinned to its king: its king's lines with c's own first blockers lifted reach exactly the enemy
+// sliders that stand one own piece behind them.
+static inline Bitboard pins(const Position& pos, Color c, Bitboard occ) {
+    const Square k = pos.king_sq(c);
+    const Color e = ~c;
+    const Bitboard own = pos.pieces(c);
+    const Bitboard rq = pos.pieces(e, ROOK) | pos.pieces(e, QUEEN), bq = pos.pieces(e, BISHOP) | pos.pieces(e, QUEEN);
+    Bitboard pinned = 0;
+    const Bitboard r1 = rook_attacks_bb(k, occ);
+    for (Bitboard p = rook_attacks_bb(k, occ ^ (r1 & own)) & ~r1 & rq; p;) pinned |= between_bb(k, pop_lsb(p)) & own;
+    const Bitboard b1 = bishop_attacks_bb(k, occ);
+    for (Bitboard p = bishop_attacks_bb(k, occ ^ (b1 & own)) & ~b1 & bq; p;) pinned |= between_bb(k, pop_lsb(p)) & own;
+    return pinned;
+}
+
+// The position's board and codes into o (its rows are left to the caller).
+static void extract(const Position& pos, Ply& o) {
+    std::memcpy(o.pc, pos.mailbox(), 64);
+    const Bitboard occ = pos.pieces(), kings = pos.pieces(KING);
+    Bitboard tm[2][7] = {}, A[2], att[64];
+    side_maps(pos, 0, occ, tm[0], A[0], att);
+    side_maps(pos, 1, occ, tm[1], A[1], att);
+    alignas(32) uint8_t m[2][64];   // per square: bit 0 two or more of that colour attack it, bits 1-6 their types
+    for (int c = 0; c < 2; ++c) {
+        const Bitboard order[7] = {tm[c][6], tm[c][0], tm[c][1], tm[c][2], tm[c][3], tm[c][4], tm[c][5]};
+        bits_to_bytes(order, 7, m[c]);
+    }
+    o.ks[0] = int(pos.king_sq(WHITE));
+    o.ks[1] = int(pos.king_sq(BLACK));
+    const Bitboard kz[2] = {king_attacks_bb(Square(o.ks[0])) | square_bb(Square(o.ks[0])),
+                            king_attacks_bb(Square(o.ks[1])) | square_bb(Square(o.ks[1]))};
+    const Bitboard pin[2] = {pins(pos, WHITE, occ), pins(pos, BLACK, occ)};
+    for (int c = 0; c < 2; ++c) {
+        const int e = c ^ 1;
+        const Bitboard t0 = pos.pieces(Color(e), PAWN), t1 = pos.pieces(Color(e), KNIGHT), t2 = pos.pieces(Color(e), BISHOP),
+                       t3 = pos.pieces(Color(e), ROOK), t4 = pos.pieces(Color(e), QUEEN);
+        const Bitboard bare = (t0 | t1 | t2 | t3 | t4) & ~A[e];   // the enemy's non-king pieces nobody defends
+        const Bitboard kze = kz[e], pinc = pin[c];
+        const uint8_t* const me = m[e];
+        const uint8_t* const mc = m[c];
+        for (int t = 0; t < 5; ++t) {
+            const uint32_t base = uint32_t(t) << 22;
+            for (Bitboard b = pos.pieces(Color(c), PieceType(t)); b;) {
+                const Square s = pop_lsb(b);
+                const Bitboard a = t == int(PAWN) ? pawn_attacks_bb(Color(c), s) : att[int(s)];
+                const uint32_t tgt = uint32_t((a & t0) != 0) | uint32_t((a & t1) != 0) << 1 | uint32_t((a & t2) != 0) << 2
+                                   | uint32_t((a & t3) != 0) << 3 | uint32_t((a & t4) != 0) << 4;
+                o.code[int(s)] = base | uint32_t(me[int(s)]) << 15 | uint32_t(mc[int(s)]) << 8
+                               | uint32_t((pinc >> int(s)) & 1) << 7 | tgt << 2 | uint32_t((a & bare) != 0) << 1
+                               | uint32_t((a & kze) != 0);
+            }
+        }
+    }
+    o.coded = occ & ~kings;
+    o.white = o.coded & pos.pieces(WHITE);
+    for (int c = 0; c < 2; ++c) {
+        const int e = c ^ 1;
+        uint32_t zb = 0;
+        for (Bitboard z = kz[c]; z;) zb |= m[e][pop_lsb(z)];
+        zb = (zb >> 1) & 63;
+        const uint32_t nsq = uint32_t(popcount(kz[c] & A[e]));
+        const int f = o.ks[c] & 7, fr = (o.ks[c] >> 3) + (c == 0 ? 1 : -1);
+        uint32_t sh = 0;
+        if (fr >= 0 && fr <= 7) {   // the three squares in front of the king: a 3-bit window of that rank's pawns
+            const uint32_t rankp = uint32_t((pos.pieces(Color(c), PAWN) >> (fr * 8)) & 0xFF);
+            sh = ((rankp << 1) >> f) & 7;   // bit i: file f - 1 + i (bit 0 of rankp << 1 is file -1, always empty)
+        }
+        o.kb[c] = (zb * 10 + nsq) * 8 + sh;
+        const Bitboard bs = pos.pieces(Color(c), BISHOP);
+        const uint32_t q = uint32_t(std::min(3, popcount(pos.pieces(Color(c), QUEEN))));
+        const uint32_t r = uint32_t(std::min(3, popcount(pos.pieces(Color(c), ROOK))));
+        const uint32_t b = uint32_t(std::min(3, popcount(bs)));
+        const uint32_t n = uint32_t(std::min(3, popcount(pos.pieces(Color(c), KNIGHT))));
+        const uint32_t p = uint32_t(std::min(8, popcount(pos.pieces(Color(c), PAWN))));
+        o.mat[c] = ((((q * 4 + r) * 4 + b) * 4 + n) * 9 + p) * 4 + uint32_t((bs & LIGHT) != 0) * 2 + uint32_t((bs & ~LIGHT) != 0);
+    }
+}
+
+// Every row of o, looked up.
+static void lookup_all(Ply& o) {
+    for (Bitboard b = o.coded; b;) {
+        const int s = int(pop_lsb(b));
+        o.row[0][s] = row_of(PSRX, psrx(o, s, 0));
+        o.row[1][s] = row_of(PSRX, psrx(o, s, 1));
+    }
+    for (int v = 0; v < 2; ++v) {
+        o.krow[v][0] = row_of(KSRX, ksrx(o, v, 0));
+        o.krow[v][1] = row_of(KSRX, ksrx(o, v, 1));
+        o.mrow[v] = row_of(MSRX, msrx(o, v));
+    }
+}
+
+}  // namespace v7
 
 // The dense tail after the feature transformer: L2/L3/out biases, and for int8
 // nets the int8 weights with their scales (the FT stays float on disk). LNN1
@@ -779,15 +1119,28 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // pairs: 0 in contact, 1 all), LAYOUT (1: the v5rel index); int16
     // psq[NI][L1] (feature-major, x 2^FS); int32 psq_bias[L1]; int8 rel[NR][T];
     // then the NB tails and any tagged sections exactly as in LNR8.
-    const bool lnt8 = (mg == "LNT8");
-    if (mg != "LNN1" && mg != "LNI8" && mg != "LNB8" && mg != "LNR8" && !lnt8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
-    const bool rows = (mg == "LNR8" || lnt8);
+    // LNV8 (gen768v, docs/NNUE.md, V7-GEN768V; the codes above v7::coarse),
+    // little-endian, every tensor after its int32 element count:
+    // 1. "LNV8"; int32 L1, L2, L3, NI (768: the board's inputs), NB
+    // 2. int32 NV (V7's rows), FS (the feature grid is x 2^FS), LAYOUT
+    // 3. the vocabulary of PSRX, KSRX and MSRX in turn: int32 last_row; then
+    //    for each of its 3 levels, finest first, int32 first_row and the
+    //    level's keys, an int64 tensor in ascending order (key j of a level is
+    //    row first_row + j; rows are numbered 0 to NV - 1)
+    // 4. LAYOUT 1: int16 ft[NI + NV][L1], the board's rows then V7's, x 2^FS.
+    //    LAYOUT 2: int16 board[NI][L1]; int8 shift[NV]; int8 v7[NV][L1], row r
+    //    adding as q << shift[r] on the grid (shift at most 8)
+    // 5. int32 ft_bias[L1], x 2^FS
+    // 6. the NB tails as in LNR8.
+    const bool lnt8 = (mg == "LNT8"), lnv8 = (mg == "LNV8");
+    if (mg != "LNN1" && mg != "LNI8" && mg != "LNB8" && mg != "LNR8" && !lnt8 && !lnv8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
+    const bool rows = (mg == "LNR8" || lnt8 || lnv8);
     int32_t hdr[4];
     f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
     if (!f) { std::fprintf(stderr, "nnue: truncated header\n"); return false; }
     int L1 = hdr[0], L2 = hdr[1], L3 = hdr[2], NI = hdr[3];
     int32_t NB = 1;
-    if (mg == "LNB8" || mg == "LNR8" || lnt8) {
+    if (mg == "LNB8" || mg == "LNR8" || lnt8 || lnv8) {
         f.read(reinterpret_cast<char*>(&NB), 4);
         if (!f || NB < 1 || NB > MAX_BUCKETS) { std::fprintf(stderr, "nnue: bucket count %d out of range\n", NB); return false; }
     }
@@ -811,8 +1164,24 @@ static bool load_stream(std::istream& f, const std::string& name) {
             return false;
         }
     }
-    // One block, or PB3's three (an LNT8 net with NI = 3 x NUM_INPUTS)
-    const int blocks = NI == NUM_INPUTS ? 1 : (lnt8 && NI == NUM_INPUTS * PHASE_BLOCKS_MAX ? PHASE_BLOCKS_MAX : 0);
+    // LNV8: NV (V7's rows), FS (the feature grid is x 2^FS), LAYOUT (1: V7's rows int16, 2: int8 with a shift each)
+    int32_t vh[3] = {0, 0, 0};
+    if (lnv8) {
+        f.read(reinterpret_cast<char*>(vh), sizeof(vh));
+        if (!f) { std::fprintf(stderr, "nnue: truncated LNV8 header\n"); return false; }
+        if ((1 << std::clamp(vh[1], 0, 30)) != int(NNUE_FT_SCALE)) {
+            std::fprintf(stderr, "nnue: LNV8 feature grid x2^%d, this engine's is x%d\n", vh[1], int(NNUE_FT_SCALE));
+            return false;
+        }
+        // NI + NV rows of L1 lanes must fit an int32 element count (L1 <= NNUE_L1_MAX)
+        if (vh[0] <= 0 || (int64_t(NI) + vh[0]) * NNUE_L1_MAX > INT32_MAX || vh[2] < 1 || vh[2] > 2) {
+            std::fprintf(stderr, "nnue: LNV8 with %d V7 rows in layout %d\n", vh[0], vh[2]);
+            return false;
+        }
+    }
+    // One block, or PB3's three (an LNT8 net with NI = 3 x NUM_INPUTS); an LNV8 net's board has NUM_PLANES inputs
+    const int blocks = lnv8 ? (NI == NUM_PLANES ? 1 : 0)
+                     : NI == NUM_INPUTS ? 1 : (lnt8 && NI == NUM_INPUTS * PHASE_BLOCKS_MAX ? PHASE_BLOCKS_MAX : 0);
     if (!blocks) { std::fprintf(stderr, "nnue: NUM_INPUTS mismatch %d\n", NI); return false; }
     if (L1 <= 0 || L1 > NNUE_L1_MAX) { std::fprintf(stderr, "nnue: L1=%d out of range (max %d)\n", L1, NNUE_L1_MAX); return false; }
     // The SIMD loops step L1 in 32-lane blocks and L2/L3 in 8-lane blocks, and
@@ -834,14 +1203,79 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_L1 = L1; g_L2 = L2; g_L3 = L3;
     g_blocks = blocks;
     g_rel_T = 0;   // an LNT8 net sets it again once it has loaded whole
+    g_v7 = false;   // and an LNV8 net this
+    g_v7_q8.reset(0);
+    g_v7_k.clear();
     long long clamped = 0;
-    if (lnt8) {
-        // The feature layer as the engine holds it: int16 rows, feature-major, on the grid; the bias in int32.
-        auto read_count = [&](int32_t expected, const char* what) -> bool {
-            int32_t n = 0;
-            f.read(reinterpret_cast<char*>(&n), 4);
-            if (!f || n != expected) { std::fprintf(stderr, "nnue: LNT8 %s size %d != %d\n", what, n, expected); return false; }
-            return true; };
+    // The feature layer as LNT8 and LNV8 store it, as the engine holds it: int16 rows, feature-major, on the grid;
+    // the bias in int32. Every tensor after its element count.
+    auto read_count = [&](int32_t expected, const char* what) -> bool {
+        int32_t n = 0;
+        f.read(reinterpret_cast<char*>(&n), 4);
+        if (!f || n != expected) { std::fprintf(stderr, "nnue: %s %s size %d != %d\n", mg.c_str(), what, n, expected); return false; }
+        return true; };
+    if (lnv8) {
+        const int NV = vh[0];
+        for (int fam = 0; fam < 3; ++fam) {
+            int32_t last = 0;
+            f.read(reinterpret_cast<char*>(&last), 4);
+            std::vector<uint64_t> keys[3];
+            int32_t first[3] = {0, 0, 0};
+            size_t total = 0;
+            for (int level = 0; level < 3; ++level) {
+                int32_t n = 0;
+                f.read(reinterpret_cast<char*>(&first[level]), 4);
+                f.read(reinterpret_cast<char*>(&n), 4);
+                if (!f || n < 0 || first[level] < 0 || int64_t(first[level]) + n > NV) {
+                    std::fprintf(stderr, "nnue: LNV8 vocabulary %d level %d: rows %d + %d outside %d\n", fam, level, first[level], n, NV);
+                    return false;
+                }
+                keys[level].resize(size_t(n));
+                f.read(reinterpret_cast<char*>(keys[level].data()), std::streamsize(sizeof(uint64_t) * size_t(n)));
+                if (!f) { std::fprintf(stderr, "nnue: truncated LNV8 vocabulary\n"); return false; }
+                // Ascending, and of their level (v7::coarse's tag at bit 40): another key form is another engine's
+                for (int j = 0; j < n; ++j)
+                    if ((keys[level][j] >> 40) != uint64_t(level) || (j > 0 && keys[level][j] <= keys[level][j - 1])) {
+                        std::fprintf(stderr, "nnue: LNV8 vocabulary %d level %d: key %d out of order or of another level\n", fam, level, j);
+                        return false;
+                    }
+                total += size_t(n);
+            }
+            if (last < 0 || last >= NV) { std::fprintf(stderr, "nnue: LNV8 vocabulary %d: last row %d outside %d\n", fam, last, NV); return false; }
+            v7::Vocab& voc = v7::g_vocab[fam];
+            voc.build(total);
+            for (int level = 0; level < 3; ++level)
+                for (size_t j = 0; j < keys[level].size(); ++j) voc.put(keys[level][j], uint32_t(first[level]) + uint32_t(j));
+            voc.last = uint32_t(last);
+        }
+        if (vh[2] == 1) {
+            if (!read_count((NI + NV) * L1, "board and V7 rows")) return false;
+            ft_w.reset(size_t(NI + NV) * size_t(L1));
+            f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(sizeof(int16_t) * size_t(NI + NV) * size_t(L1)));
+        } else {
+            if (!read_count(NI * L1, "board rows")) return false;
+            ft_w.reset(size_t(NI) * size_t(L1));
+            f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(sizeof(int16_t) * size_t(NI) * size_t(L1)));
+            if (!read_count(NV, "V7 shifts")) return false;
+            g_v7_k.resize(size_t(NV));
+            f.read(reinterpret_cast<char*>(g_v7_k.data()), std::streamsize(NV));
+            for (int r = 0; r < NV; ++r)
+                if (g_v7_k[r] > 8) { std::fprintf(stderr, "nnue: LNV8 V7 row %d shifted by %d (at most 8)\n", r, int(g_v7_k[r])); return false; }
+            if (!read_count(NV * L1, "V7 rows")) return false;
+            g_v7_q8.reset(size_t(NV) * size_t(L1));
+            f.read(reinterpret_cast<char*>(g_v7_q8.data()), std::streamsize(size_t(NV) * size_t(L1)));
+        }
+        if (!read_count(L1, "bias")) return false;
+        ft_b_i32.resize(L1);
+        f.read(reinterpret_cast<char*>(ft_b_i32.data()), std::streamsize(sizeof(int32_t) * size_t(L1)));
+        ft_b.resize(L1);
+        g_v7_bias16.resize(L1);
+        for (int l = 0; l < L1; ++l) {
+            ft_b[l] = float(ft_b_i32[l]) / FT_WSCALE;
+            g_v7_bias16[l] = int16_t(std::clamp(ft_b_i32[l], -32768, 32767));
+        }
+        if (!f) { std::fprintf(stderr, "nnue: truncated LNV8 tables\n"); return false; }
+    } else if (lnt8) {
         if (!read_count(NI * L1, "piece-square table")) return false;
         ft_w.reset(static_cast<size_t>(NI) * L1);
         f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(sizeof(int16_t) * size_t(NI) * size_t(L1)));
@@ -945,12 +1379,18 @@ static bool load_stream(std::istream& f, const std::string& name) {
         const char* chk = std::getenv("LUMINEX_REL_CHECK");
         g_rel_check = chk ? std::atoi(chk) : 0;
     }
+    g_v7 = lnv8;
     g_loaded = true;
     ++g_net_id;   // refresh-cache entries of the previous net are stale
     // The report: an info string (stdout carries UCI traffic) ending with the
     // kernels' instruction-set level (SimdLevel), then any warning. It is kept
     // for take_report(), not printed here.
-    if (lnt8)
+    if (lnv8)
+        g_report = std::format("info string NNUE evaluation using {} (gen768v: int8 L1={} L2={} L3={}, {} output bucket{}, "
+                               "a scale per row; V7's {} rows in {}), SIMD level {}\n",
+                               name, L1, L2, L3, NB, NB > 1 ? "s" : "", vh[0],
+                               g_v7_q8.empty() ? "int16" : "int8 with a shift each", g_k->name);
+    else if (lnt8)
         g_report = std::format("info string NNUE evaluation using {} (gen768t{}: int8 L1={} L2={} L3={}, {} output buckets, "
                                "a scale per row; relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
                                name, g_blocks > 1 ? ", PB3: 3 phase blocks" : "", L1, L2, L3, NB, g_rel_T, rh[1],
@@ -1319,7 +1759,174 @@ static void rel_check(const Position& pos) {
     }
 }
 
+// ---- gen768v: the lanes ----
+// A ply's lanes hold the board's rows and V7's together. V7's codes change wherever a move changes an attack, so a
+// ply's update is not the move's: an evaluation extracts its own ply's board and codes, picks a computed ply as its
+// base (v7_make_current), and applies what differs between the two, the board's rows of the squares whose piece
+// changed and V7's rows of the codes that changed, looking up only those. A view whose difference takes more rows
+// than its rebuild from the bias is rebuilt. update() records nothing.
+
+static inline const int16_t* v7_board_row(int view, int s, int pc) {
+    return &ft_w[size_t((view ? s ^ 56 : s) + 64 * (2 * (pc % 6) + int(pc / 6 != view))) * size_t(g_L1)];
+}
+
+// One view's rows to add and remove, room for the most a position has (a rebuild: 64 board rows, 67 of V7's)
+struct V7Rows {
+    static constexpr int MAX = 136;
+    const int16_t* add[MAX];
+    const int16_t* sub[MAX];
+    const int8_t* add8[MAX];
+    const int8_t* sub8[MAX];
+    uint8_t add8k[MAX], sub8k[MAX];
+    int na = 0, ns = 0, na8 = 0, ns8 = 0;
+    void board(int view, int s, int pc, bool plus) {
+        const int16_t* r = v7_board_row(view, s, pc);
+        if (plus) add[na++] = r;
+        else sub[ns++] = r;
+    }
+    void v7(uint32_t row, bool plus) {
+        if (g_v7_q8.empty()) {   // LAYOUT 1: V7's rows follow the board's in ft_w
+            const int16_t* r = &ft_w[(size_t(NUM_PLANES) + row) * size_t(g_L1)];
+            if (plus) add[na++] = r;
+            else sub[ns++] = r;
+            return;
+        }
+        const int8_t* q = &g_v7_q8[size_t(row) * size_t(g_L1)];
+        if (plus) { add8[na8] = q; add8k[na8++] = g_v7_k[row]; }
+        else { sub8[ns8] = q; sub8k[ns8++] = g_v7_k[row]; }
+    }
+    void change(uint32_t was, uint32_t is) {
+        if (was != is) { v7(was, false); v7(is, true); }
+    }
+    int count() const { return na + ns + na8 + ns8; }
+    RowSet set() const { return {add, na, sub, ns, add8, add8k, na8, sub8, sub8k, ns8}; }
+};
+
+// One view's lanes from the bias and every row of o (its rows looked up)
+static void v7_rebuild(const v7::Ply& o, Accumulator& a, int view) {
+    V7Rows r;
+    for (int s = 0; s < 64; ++s)
+        if (o.pc[s] != NO_PIECE) r.board(view, s, o.pc[s], true);
+    for (Bitboard b = o.coded; b;) r.v7(o.row[view][int(pop_lsb(b))], true);
+    r.v7(o.krow[view][0], true);
+    r.v7(o.krow[view][1], true);
+    r.v7(o.mrow[view], true);
+    NNUE_K(rows_lanes)(g_v7_bias16.data(), a.v[view], r.set(), g_L1);
+}
+
+// Ply `now` (extracted) from `old`, a computed ply whose lanes are `from`, d what differs: now's rows (those of the
+// codes that changed looked up, the rest copied) and lanes.
+static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const Accumulator& from, Accumulator& to,
+                    bool pr) {
+    std::memcpy(now.row, old.row, sizeof now.row);
+    V7Rows r[2];
+    for (Bitboard b = d.moved; b;) {
+        const int s = int(pop_lsb(b));
+        const bool was = (old.coded >> s) & 1, is = (now.coded >> s) & 1;
+        for (int v = 0; v < 2; ++v) {
+            if (old.pc[s] != NO_PIECE) r[v].board(v, s, old.pc[s], false);
+            if (now.pc[s] != NO_PIECE) r[v].board(v, s, now.pc[s], true);
+            if (is) now.row[v][s] = v7::row_of(v7::PSRX, v7::psrx(now, s, v));
+            if (was && is) r[v].change(old.row[v][s], now.row[v][s]);
+            else if (was) r[v].v7(old.row[v][s], false);
+            else if (is) r[v].v7(now.row[v][s], true);
+        }
+    }
+    for (Bitboard b = d.recoded; b;) {
+        const int s = int(pop_lsb(b));
+        for (int v = 0; v < 2; ++v) {
+            now.row[v][s] = v7::row_of(v7::PSRX, v7::psrx(now, s, v));
+            r[v].change(old.row[v][s], now.row[v][s]);
+        }
+    }
+    for (int c = 0; c < 2; ++c)
+        for (int v = 0; v < 2; ++v) {
+            now.krow[v][c] = d.king[c] ? v7::row_of(v7::KSRX, v7::ksrx(now, v, c)) : old.krow[v][c];
+            r[v].change(old.krow[v][c], now.krow[v][c]);
+        }
+    for (int v = 0; v < 2; ++v) {
+        now.mrow[v] = d.mat ? v7::row_of(v7::MSRX, v7::msrx(now, v)) : old.mrow[v];
+        r[v].change(old.mrow[v], now.mrow[v]);
+    }
+    const int rebuild_rows = 2 * popcount(now.coded) + 5;   // the board's rows (the kings' too) and V7's
+    for (int v = 0; v < 2; ++v) {
+        const bool rebuild = r[v].count() > rebuild_rows;
+        if (rebuild) v7_rebuild(now, to, v);
+        else NNUE_K(rows_lanes)(from.v[v], to.v[v], r[v].set(), g_L1);
+        if (pr) {
+            ++(rebuild ? g_v7_rebuilds : g_v7_steps);
+            g_v7_rows += rebuild ? rebuild_rows : r[v].count();
+        }
+    }
+}
+
+// The base a ply's lanes step from: any ply whose codes and lanes were computed together serves, not only an
+// ancestor. The candidates are the latest computed ply of this line and this ply's own last computed position
+// (after the search's first move from a parent, as a rule the previous sibling: two moves away), whichever differs
+// less. The search takes most interior nodes' evaluations from the hash table, so the line's latest computed ply is
+// often several moves up.
+static void v7_make_current(const Position& pos) {
+    const int ply = pos.state_ply();
+    PlyDelta* const ds = nnue_deltas();
+    if (ds[ply].current[0]) return;
+    const bool pr = profile_on();
+    const long long t0 = pr ? rdtsc() : 0;
+    v7::Ply* const P = v7::plies();
+    thread_local v7::Ply now;   // not P[ply] itself: that may be the base
+    v7::extract(pos, now);
+    const long long t1 = pr ? rdtsc() : 0;
+    int j = ply - 1;
+    while (j >= 0 && !ds[j].current[0]) --j;
+    int base = j;
+    v7::Diff d;
+    if (j >= 0) d = v7::diff(P[j], now);
+    if (P[ply].net == g_net_id) {
+        const v7::Diff own = v7::diff(P[ply], now);
+        if (j < 0 || own.rows() < d.rows()) { base = ply; d = own; }
+    }
+    Accumulator* const acc = nnue_acc_stack();
+    if (base >= 0) {
+        v7_step(P[base], now, d, acc[base], acc[ply], pr);
+        if (pr) ++(base == ply ? g_v7_from_self : g_v7_from_line);
+    } else {   // nothing computed on this thread: from the board
+        v7::lookup_all(now);
+        v7_rebuild(now, acc[ply], 0);
+        v7_rebuild(now, acc[ply], 1);
+        if (pr) g_v7_rebuilds += 2;
+    }
+    now.net = g_net_id;
+    P[ply] = now;
+    ds[ply].current[0] = ds[ply].current[1] = true;
+    if (pr) {
+        const long long t2 = rdtsc();
+        st_v7_extract.cyc += t1 - t0; st_v7_extract.n++;
+        st_v7_lanes.cyc += t2 - t1; st_v7_lanes.n++;
+    }
+}
+
+#if !defined(NDEBUG) || defined(NNUE_FORCE_SELFCHECK)
+// Debug builds and NNUE_FORCE_SELFCHECK: the lanes kept ply by ply against a rebuild from the board. Both are the
+// same rows' sum, so they must be equal bit for bit, whatever the sums' range.
+[[gnu::noinline]] static void v7_selfcheck(const Position& pos) {
+    auto o = std::make_unique<v7::Ply>();
+    auto a = std::make_unique<Accumulator>();
+    v7::extract(pos, *o);
+    v7::lookup_all(*o);
+    v7_rebuild(*o, *a, 0);
+    v7_rebuild(*o, *a, 1);
+    const Accumulator& kept = nnue_acc_stack()[pos.state_ply()];
+    for (int v = 0; v < 2; ++v)
+        for (int l = 0; l < g_L1; ++l)
+            if (a->v[v][l] != kept.v[v][l]) {
+                std::fprintf(stderr, "NNUE V7 LANES MISMATCH ply=%d view=%d lane=%d rebuilt=%d kept=%d fen=%s\n",
+                             pos.state_ply(), v, l, int(a->v[v][l]), int(kept.v[v][l]), pos.fen().c_str());
+                std::abort();
+            }
+}
+#endif
+
 static void make_current(const Position& pos) {
+    if (g_v7) { v7_make_current(pos); return; }
     const int ply = pos.state_ply();
     PlyDelta* const ds = nnue_deltas();
     if (ds[ply].current[0] && ds[ply].current[1] && (!g_rel_T || (ds[ply].relc[0] && ds[ply].relc[1]))) return;
@@ -1366,6 +1973,19 @@ void refresh(Position& pos) {
     if (!g_loaded) return;
     bool pr = profile_on();
     long long t0 = pr ? rdtsc() : 0;
+    if (g_v7) {
+        v7::Ply& o = v7::plies()[pos.state_ply()];
+        v7::extract(pos, o);
+        v7::lookup_all(o);
+        o.net = g_net_id;
+        Accumulator& a = nnue_acc_stack()[pos.state_ply()];
+        v7_rebuild(o, a, 0);
+        v7_rebuild(o, a, 1);
+        PlyDelta& d = nnue_deltas()[pos.state_ply()];
+        d.current[0] = d.current[1] = true;
+        if (pr) { st_refresh.cyc += rdtsc() - t0; st_refresh.n++; }
+        return;
+    }
     Accumulator* const acc_stack = nnue_acc_stack();
     Accumulator& a = acc_stack[pos.state_ply()];
     refresh_perspective(pos, a, 0);
@@ -1392,6 +2012,10 @@ void copy_for_null(Position& pos) {
     // The board is unchanged: the child's lanes will be a copy of the parent's,
     // made when an evaluation needs them.
     PlyDelta& d = nnue_deltas()[pos.state_ply()];
+    if (g_v7) {   // gen768v: the evaluation reads its own board
+        d.current[0] = d.current[1] = false;
+        return;
+    }
     d.null_move = true;
     d.rebuild = 0;
     d.block = uint8_t(phase_block(popcount(pos.pieces())));
@@ -1406,6 +2030,11 @@ void copy_for_null(Position& pos) {
 
 void update(Position& pos, Move m, Piece moved, PieceType captured) {
     if (!g_loaded) return;
+    if (g_v7) {   // gen768v: the evaluation reads its own board
+        PlyDelta& d = nnue_deltas()[pos.state_ply()];
+        d.current[0] = d.current[1] = false;
+        return;
+    }
 
     bool pr = profile_on();
     long long t0 = pr ? rdtsc() : 0;
@@ -1469,7 +2098,8 @@ Value evaluate(const Position& pos) {
     // Self-check (debug builds, or release with -DNNUE_FORCE_SELFCHECK): recompute the
     // accumulator from scratch and compare to the incrementally-maintained one. Catches
     // any bug in update()'s feature deltas immediately.
-    if (g_loaded) {
+    if (g_loaded && g_v7) v7_selfcheck(pos);
+    if (g_loaded && !g_v7) {
         const Accumulator& inc = acc_stack[pos.state_ply()];
         for (int p = 0; p < 2; ++p) {
             bool white_pov = (p == 0);
