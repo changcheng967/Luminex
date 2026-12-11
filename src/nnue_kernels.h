@@ -102,19 +102,25 @@ struct RelLanes {
 };
 
 // gen768v (LNV8 nets, docs/NNUE.md, V7-GEN768V): the rows that take one side's lanes from a computed ply's to
-// another ply's, or from the bias to a position's. int16 rows on the feature grid, and in LAYOUT 2 V7's int8
-// rows, row i added as q << k[i] (k at most 8, so the shifted row fits int16).
+// another ply's, or from the bias to a position's. The board's int16 rows span every lane; V7's rows span lanes
+// 0..T-1 (T a multiple of 32), int16 on the feature grid, or in LAYOUT 2 int8, row i added as q << k[i] (k at most
+// 8, so the shifted row fits int16).
 struct RowSet {
-    const int16_t* const* add;
+    const int16_t* const* add;   // the board's
     int na;
     const int16_t* const* sub;
     int ns;
-    const int8_t* const* add8;
+    const int16_t* const* addv;  // V7's, int16
+    int nav;
+    const int16_t* const* subv;
+    int nsv;
+    const int8_t* const* add8;   // V7's, int8
     const uint8_t* add8k;
     int na8;
     const int8_t* const* sub8;
     const uint8_t* sub8k;
     int ns8;
+    int T;                       // V7's lanes
 };
 
 // A kernel set. n is the lane count (L1, a multiple of 32).
@@ -785,10 +791,11 @@ void rel_rows(const int16_t* parent, int16_t* child, const int8_t* const* add, i
 #endif
 }
 
-// gen768v (LNV8 nets): child = parent + the rows r adds - the rows it subtracts, in wrapping int16 arithmetic as
-// everywhere, so the lanes are the exact sum whenever it fits, in any order of rows. With AVX2 and AVX-512 a tile of
-// R vectors stays in registers through every row (768 lanes are four tiles of 12 ymm, or one of 24 zmm): each row
-// is read in runs of R x 32 or 64 contiguous bytes, and the lanes are loaded and stored once.
+// gen768v (LNV8 nets): child = parent + the rows r adds - the rows it subtracts, V7's on lanes 0..T-1 only, in
+// wrapping int16 arithmetic as everywhere, so the lanes are the exact sum whenever it fits, in any order of rows.
+// With AVX2 and AVX-512 a tile of R vectors stays in registers through every row (768 lanes are four tiles of 12
+// ymm, or one of 24 zmm): each row is read in runs of R x 32 or 64 contiguous bytes, and the lanes are loaded and
+// stored once.
 #if defined(LK_AVX512) || defined(LK_AVX2)
 #if defined(LK_AVX512)
 using RowVec = __m512i;
@@ -811,7 +818,7 @@ inline RowVec rv_load8(const int8_t* p, __m128i k) {
     return _mm256_sll_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)p)), k);
 }
 #endif
-template <int R>
+template <int R, bool V7>
 inline void rows_tile(const int16_t* parent, int16_t* child, const RowSet& r, int l) {
     RowVec a[R];
     for (int k = 0; k < R; ++k) a[k] = rv_load(parent + l + ROW_VW * k);
@@ -819,42 +826,59 @@ inline void rows_tile(const int16_t* parent, int16_t* child, const RowSet& r, in
         for (int k = 0; k < R; ++k) a[k] = rv_add(a[k], rv_load(r.add[i] + l + ROW_VW * k));
     for (int i = 0; i < r.ns; ++i)
         for (int k = 0; k < R; ++k) a[k] = rv_sub(a[k], rv_load(r.sub[i] + l + ROW_VW * k));
-    for (int i = 0; i < r.na8; ++i) {
-        const __m128i sh = _mm_cvtsi32_si128(r.add8k[i]);
-        for (int k = 0; k < R; ++k) a[k] = rv_add(a[k], rv_load8(r.add8[i] + l + ROW_VW * k, sh));
-    }
-    for (int i = 0; i < r.ns8; ++i) {
-        const __m128i sh = _mm_cvtsi32_si128(r.sub8k[i]);
-        for (int k = 0; k < R; ++k) a[k] = rv_sub(a[k], rv_load8(r.sub8[i] + l + ROW_VW * k, sh));
+    if constexpr (V7) {
+        for (int i = 0; i < r.nav; ++i)
+            for (int k = 0; k < R; ++k) a[k] = rv_add(a[k], rv_load(r.addv[i] + l + ROW_VW * k));
+        for (int i = 0; i < r.nsv; ++i)
+            for (int k = 0; k < R; ++k) a[k] = rv_sub(a[k], rv_load(r.subv[i] + l + ROW_VW * k));
+        for (int i = 0; i < r.na8; ++i) {
+            const __m128i sh = _mm_cvtsi32_si128(r.add8k[i]);
+            for (int k = 0; k < R; ++k) a[k] = rv_add(a[k], rv_load8(r.add8[i] + l + ROW_VW * k, sh));
+        }
+        for (int i = 0; i < r.ns8; ++i) {
+            const __m128i sh = _mm_cvtsi32_si128(r.sub8k[i]);
+            for (int k = 0; k < R; ++k) a[k] = rv_sub(a[k], rv_load8(r.sub8[i] + l + ROW_VW * k, sh));
+        }
     }
     for (int k = 0; k < R; ++k) rv_store(child + l + ROW_VW * k, a[k]);
 }
-#endif
 
-void rows_lanes(const int16_t* parent, int16_t* child, const RowSet& r, int n) {
-#if defined(LK_AVX512) || defined(LK_AVX2)
+// Lanes lo..hi-1 (multiples of 32), V7's rows included or not
+template <bool V7>
+inline void rows_span(const int16_t* parent, int16_t* child, const RowSet& r, int lo, int hi) {
 #if defined(LK_AVX512)
     constexpr int R = 24;
 #else
     constexpr int R = 12;
 #endif
-    int l = 0;
-    for (; l + R * ROW_VW <= n; l += R * ROW_VW) rows_tile<R>(parent, child, r, l);
-    for (; l + 4 * ROW_VW <= n; l += 4 * ROW_VW) rows_tile<4>(parent, child, r, l);
-    for (; l < n; l += ROW_VW) rows_tile<1>(parent, child, r, l);
+    int l = lo;
+    for (; l + R * ROW_VW <= hi; l += R * ROW_VW) rows_tile<R, V7>(parent, child, r, l);
+    for (; l + 4 * ROW_VW <= hi; l += 4 * ROW_VW) rows_tile<4, V7>(parent, child, r, l);
+    for (; l < hi; l += ROW_VW) rows_tile<1, V7>(parent, child, r, l);
+}
+#endif
+
+void rows_lanes(const int16_t* parent, int16_t* child, const RowSet& r, int n) {
+#if defined(LK_AVX512) || defined(LK_AVX2)
+    rows_span<true>(parent, child, r, 0, r.T);
+    rows_span<false>(parent, child, r, r.T, n);
 #elif defined(LK_SSE2_LANES)
     // SSE2 has no sign-extending byte load: each byte doubled into a word and shifted back down
     for (int l = 0; l < n; l += 8) {
         __m128i v = _mm_loadu_si128((const __m128i*)(parent + l));
         for (int i = 0; i < r.na; ++i) v = _mm_add_epi16(v, _mm_loadu_si128((const __m128i*)(r.add[i] + l)));
         for (int i = 0; i < r.ns; ++i) v = _mm_sub_epi16(v, _mm_loadu_si128((const __m128i*)(r.sub[i] + l)));
-        for (int i = 0; i < r.na8; ++i) {
-            const __m128i b = _mm_loadl_epi64((const __m128i*)(r.add8[i] + l));
-            v = _mm_add_epi16(v, _mm_sll_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(b, b), 8), _mm_cvtsi32_si128(r.add8k[i])));
-        }
-        for (int i = 0; i < r.ns8; ++i) {
-            const __m128i b = _mm_loadl_epi64((const __m128i*)(r.sub8[i] + l));
-            v = _mm_sub_epi16(v, _mm_sll_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(b, b), 8), _mm_cvtsi32_si128(r.sub8k[i])));
+        if (l < r.T) {
+            for (int i = 0; i < r.nav; ++i) v = _mm_add_epi16(v, _mm_loadu_si128((const __m128i*)(r.addv[i] + l)));
+            for (int i = 0; i < r.nsv; ++i) v = _mm_sub_epi16(v, _mm_loadu_si128((const __m128i*)(r.subv[i] + l)));
+            for (int i = 0; i < r.na8; ++i) {
+                const __m128i b = _mm_loadl_epi64((const __m128i*)(r.add8[i] + l));
+                v = _mm_add_epi16(v, _mm_sll_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(b, b), 8), _mm_cvtsi32_si128(r.add8k[i])));
+            }
+            for (int i = 0; i < r.ns8; ++i) {
+                const __m128i b = _mm_loadl_epi64((const __m128i*)(r.sub8[i] + l));
+                v = _mm_sub_epi16(v, _mm_sll_epi16(_mm_srai_epi16(_mm_unpacklo_epi8(b, b), 8), _mm_cvtsi32_si128(r.sub8k[i])));
+            }
         }
         _mm_storeu_si128((__m128i*)(child + l), v);
     }
@@ -863,8 +887,12 @@ void rows_lanes(const int16_t* parent, int16_t* child, const RowSet& r, int n) {
         int16x8_t v = vld1q_s16(parent + l);
         for (int i = 0; i < r.na; ++i) v = vaddq_s16(v, vld1q_s16(r.add[i] + l));
         for (int i = 0; i < r.ns; ++i) v = vsubq_s16(v, vld1q_s16(r.sub[i] + l));
-        for (int i = 0; i < r.na8; ++i) v = vaddq_s16(v, vshlq_s16(vmovl_s8(vld1_s8(r.add8[i] + l)), vdupq_n_s16(int16_t(r.add8k[i]))));
-        for (int i = 0; i < r.ns8; ++i) v = vsubq_s16(v, vshlq_s16(vmovl_s8(vld1_s8(r.sub8[i] + l)), vdupq_n_s16(int16_t(r.sub8k[i]))));
+        if (l < r.T) {
+            for (int i = 0; i < r.nav; ++i) v = vaddq_s16(v, vld1q_s16(r.addv[i] + l));
+            for (int i = 0; i < r.nsv; ++i) v = vsubq_s16(v, vld1q_s16(r.subv[i] + l));
+            for (int i = 0; i < r.na8; ++i) v = vaddq_s16(v, vshlq_s16(vmovl_s8(vld1_s8(r.add8[i] + l)), vdupq_n_s16(int16_t(r.add8k[i]))));
+            for (int i = 0; i < r.ns8; ++i) v = vsubq_s16(v, vshlq_s16(vmovl_s8(vld1_s8(r.sub8[i] + l)), vdupq_n_s16(int16_t(r.sub8k[i]))));
+        }
         vst1q_s16(child + l, v);
     }
 #else
@@ -872,8 +900,12 @@ void rows_lanes(const int16_t* parent, int16_t* child, const RowSet& r, int n) {
         int v = parent[l];
         for (int i = 0; i < r.na; ++i) v += r.add[i][l];
         for (int i = 0; i < r.ns; ++i) v -= r.sub[i][l];
-        for (int i = 0; i < r.na8; ++i) v += int(r.add8[i][l]) * (1 << r.add8k[i]);
-        for (int i = 0; i < r.ns8; ++i) v -= int(r.sub8[i][l]) * (1 << r.sub8k[i]);
+        if (l < r.T) {
+            for (int i = 0; i < r.nav; ++i) v += r.addv[i][l];
+            for (int i = 0; i < r.nsv; ++i) v -= r.subv[i][l];
+            for (int i = 0; i < r.na8; ++i) v += int(r.add8[i][l]) * (1 << r.add8k[i]);
+            for (int i = 0; i < r.ns8; ++i) v -= int(r.sub8[i][l]) * (1 << r.sub8k[i]);
+        }
         child[l] = int16_t(v);   // modulo 2^16, as the SIMD levels wrap
     }
 #endif

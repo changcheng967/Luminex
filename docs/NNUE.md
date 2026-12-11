@@ -633,7 +633,7 @@ Value tail (per bucket, every evaluation):
 
 ### 1. General Metadata
 - **Network Name**: gen768v
-- **Target Engine / Application**: Luminex, from its LNV8 reader (net format: a plain board table, V7's vocabulary and rows, one value tail as in LNR8); no release yet
+- **Target Engine / Application**: Luminex, from its LNV8 reader (net format: a plain board table, V7's vocabulary and rows T lanes wide, one value tail as in LNR8); no release yet
 - **Primary Use Case**: Chess Position Evaluation
 - **Weight Quantization Scheme**: QAT (board and V7 rows int16 on the engine's x2048 grid; dense layers int8 with one scale per row, `f32` biases)
 - **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine)
@@ -660,7 +660,7 @@ Value tail (per bucket, every evaluation):
 - **Output Dimension**: `[1536]` (Combined `[768]` side-to-move + `[768]` other side)
 - **Layer Breakdown**:
   - `Sparse Linear (board)`: Input `[768]` -> Output `[768]` per perspective | Weights: `FP<i16, x2048>`, Bias: `FP<i32, x2048>`
-  - `Sparse Linear (V7)`: Input `[64823]` -> Output `[768]` per perspective, summed into the board's lanes | Weights: `FP<i16, x2048>`, no bias
+  - `Sparse Linear (V7)`: Input `[64823]` -> Output `[T]` per perspective, summed into the board's lanes `0..T-1` (T a multiple of 64 up to 768, given by the file) | Weights: `FP<i16, x2048>`, no bias
   - `Activation`: SCReLU `clamp(in, 0, 1)^2` after the stm / nstm concatenation, requantized to `u8` (x127)
 
 ---
@@ -700,10 +700,10 @@ Value tail (per bucket, every evaluation):
 [ Board State ] ──► codes: PSRX per non-king piece, KSRX per king, MSRX once ──► rows by the vocabulary
 │
 ├──► Side-To-Move Perspective ──┬──► Board: Sparse Linear [768 -> 768] ─────┐
-│                               └──► V7: Sparse Linear [64823 -> 768] ──────┤ (summed)
+│                               └──► V7: Sparse Linear [64823 -> T] ────────┤ (summed into lanes 0..T-1)
 │                                                                           ├─► Accumulator [1536]
 └──► Opponent Perspective ──────┬──► Board: Sparse Linear [768 -> 768] ─────┤         │
-                                └──► V7: Sparse Linear [64823 -> 768] ──────┘         │
+                                └──► V7: Sparse Linear [64823 -> T] ────────┘         │
                                                                                       ▼
                                                                        SCReLU clamp(0,1)^2 -> u8
                                                                                       │

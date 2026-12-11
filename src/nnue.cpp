@@ -353,8 +353,8 @@ static int g_rel_check = 0;
 // The board is 768 inputs a side: (sq, or sq ^ 56 in Black's view) + 64 x (2 x type + 1 if the piece is the other
 // side's), kings included, with no king buckets. V7 binds each piece's state before anything is summed: a code read
 // off the board for each non-king piece (PSRX), each king (KSRX) and the two sides' material (MSRX) picks one row of
-// the vocabulary the trainer kept, and the rows add into the board's lanes. A code's row is the one of the finest
-// level that kept it (coarse below), else its family's last row.
+// the vocabulary the trainer kept, and the rows add into the board's first T lanes (the file says T). A code's row is
+// the one of the finest level that kept it (coarse below), else its family's last row.
 //
 // The codes, in view v (0 White's, 1 Black's), every attack direct under the current occupancy (a pawn on its two
 // capture squares, a slider up to and including the first occupied square):
@@ -371,8 +371,10 @@ static int g_rel_check = 0;
 // - MSRX: own x 16384 + the other side's, a side's being ((((q x 4 + r) x 4 + b) x 4 + n) x 9 + p) x 4 + light x 2
 //   + dark: its queens, rooks, bishops and knights, each counted to 3, pawns to 8, and whether it has a bishop on a
 //   light and on a dark square.
-static bool g_v7 = false;                  // an LNV8 net is loaded
-static LargeArray<int8_t> g_v7_q8;         // LAYOUT 2: V7's rows as int8, [NV][L1]; else V7's rows follow the board's in ft_w
+static bool g_v7 = false;                  // an LNV8 net is loaded (ft_w then holds the board's rows alone)
+static int g_v7_T = 0;                     // V7's lanes: its rows add into lanes 0..T-1
+static LargeArray<int16_t> g_v7_w;         // LAYOUT 1: V7's rows, [NV][T]
+static LargeArray<int8_t> g_v7_q8;         // LAYOUT 2: V7's rows as int8, [NV][T]
 static std::vector<uint8_t> g_v7_k;        // LAYOUT 2: row r adds as q << g_v7_k[r]
 static std::vector<int16_t> g_v7_bias16;   // the bias in int16: the lanes a rebuild starts from
 static uint32_t g_v7_vocab_id = 0;         // counts vocabulary loads: the threads' row caches start over
@@ -516,9 +518,12 @@ struct Ply {
 struct Diff {
     Bitboard moved = 0, recoded = 0;
     bool king[2] = {false, false}, mat = false;
-    // About how many rows of a view it takes: a moved piece's board and V7 rows out and in, a changed code's row
-    // out and in, a king's or the material's
-    int rows() const { return 4 * popcount(moved) + 2 * popcount(recoded) + 2 * (int(king[0]) + int(king[1]) + int(mat)); }
+    // About how many lanes a view's update covers: a moved piece's board row (L1 lanes) and V7 row (T) out and in,
+    // a changed code's V7 row out and in, a king's or the material's
+    long cost(int L1, int T) const {
+        return long(popcount(moved)) * 2 * (L1 + T)
+             + long(2 * popcount(recoded) + 2 * (int(king[0]) + int(king[1]) + int(mat))) * T;
+    }
 };
 
 static Diff diff(const Ply& a, const Ply& b) {
@@ -1200,14 +1205,16 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // LNV8 (gen768v, docs/NNUE.md, V7-GEN768V; the codes above v7::coarse),
     // little-endian, every tensor after its int32 element count:
     // 1. "LNV8"; int32 L1, L2, L3, NI (768: the board's inputs), NB
-    // 2. int32 NV (V7's rows), FS (the feature grid is x 2^FS), LAYOUT
+    // 2. int32 NV (V7's rows), FS (the feature grid is x 2^FS), LAYOUT, T
+    //    (V7's lanes, a multiple of 64 up to L1: its rows add into lanes
+    //    0..T-1)
     // 3. the vocabulary of PSRX, KSRX and MSRX in turn: int32 last_row; then
     //    for each of its 3 levels, finest first, int32 first_row and the
     //    level's keys, an int64 tensor in ascending order (key j of a level is
     //    row first_row + j; rows are numbered 0 to NV - 1)
-    // 4. LAYOUT 1: int16 ft[NI + NV][L1], the board's rows then V7's, x 2^FS.
-    //    LAYOUT 2: int16 board[NI][L1]; int8 shift[NV]; int8 v7[NV][L1], row r
-    //    adding as q << shift[r] on the grid (shift at most 8)
+    // 4. int16 board[NI][L1], x 2^FS; then LAYOUT 1: int16 v7[NV][T], x 2^FS;
+    //    LAYOUT 2: int8 shift[NV], int8 v7[NV][T], row r adding as
+    //    q << shift[r] on the grid (shift at most 8)
     // 5. int32 ft_bias[L1], x 2^FS
     // 6. the NB tails as in LNR8.
     const bool lnt8 = (mg == "LNT8"), lnv8 = (mg == "LNV8");
@@ -1242,8 +1249,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
             return false;
         }
     }
-    // LNV8: NV (V7's rows), FS (the feature grid is x 2^FS), LAYOUT (1: V7's rows int16, 2: int8 with a shift each)
-    int32_t vh[3] = {0, 0, 0};
+    // LNV8: NV (V7's rows), FS (the feature grid is x 2^FS), LAYOUT (1: V7's rows int16, 2: int8 with a shift each),
+    // T (V7's lanes)
+    int32_t vh[4] = {0, 0, 0, 0};
     if (lnv8) {
         f.read(reinterpret_cast<char*>(vh), sizeof(vh));
         if (!f) { std::fprintf(stderr, "nnue: truncated LNV8 header\n"); return false; }
@@ -1251,7 +1259,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
             std::fprintf(stderr, "nnue: LNV8 feature grid x2^%d, this engine's is x%d\n", vh[1], int(NNUE_FT_SCALE));
             return false;
         }
-        // NI + NV rows of L1 lanes must fit an int32 element count (L1 <= NNUE_L1_MAX)
+        // A table's rows of at most NNUE_L1_MAX lanes must fit an int32 element count (which keeps NV below 2^21, the
+        // vocabulary's row numbers)
         if (vh[0] <= 0 || (int64_t(NI) + vh[0]) * NNUE_L1_MAX > INT32_MAX || vh[2] < 1 || vh[2] > 2) {
             std::fprintf(stderr, "nnue: LNV8 with %d V7 rows in layout %d\n", vh[0], vh[2]);
             return false;
@@ -1272,6 +1281,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
         std::fprintf(stderr, "nnue: LNT8 relation lanes T=%d: a multiple of 64 up to L1=%d\n", rh[0], L1);
         return false;
     }
+    if (lnv8 && (vh[3] <= 0 || vh[3] % 64 != 0 || vh[3] > L1)) {
+        std::fprintf(stderr, "nnue: LNV8 V7 lanes T=%d: a multiple of 64 up to L1=%d\n", vh[3], L1);
+        return false;
+    }
     // From here on the globals are overwritten; a failure part-way must not
     // leave a half-loaded net marked usable.
     g_loaded = false;
@@ -1282,6 +1295,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_blocks = blocks;
     g_rel_T = 0;   // an LNT8 net sets it again once it has loaded whole
     g_v7 = false;   // and an LNV8 net this
+    g_v7_T = 0;
+    g_v7_w.reset(0);
     g_v7_q8.reset(0);
     g_v7_k.clear();
     long long clamped = 0;
@@ -1327,22 +1342,23 @@ static bool load_stream(std::istream& f, const std::string& name) {
             voc.last = uint32_t(last);
         }
         ++g_v7_vocab_id;
+        const int T = vh[3];
+        if (!read_count(NI * L1, "board rows")) return false;
+        ft_w.reset(size_t(NI) * size_t(L1));
+        f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(sizeof(int16_t) * size_t(NI) * size_t(L1)));
         if (vh[2] == 1) {
-            if (!read_count((NI + NV) * L1, "board and V7 rows")) return false;
-            ft_w.reset(size_t(NI + NV) * size_t(L1));
-            f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(sizeof(int16_t) * size_t(NI + NV) * size_t(L1)));
+            if (!read_count(NV * T, "V7 rows")) return false;
+            g_v7_w.reset(size_t(NV) * size_t(T));
+            f.read(reinterpret_cast<char*>(g_v7_w.data()), std::streamsize(sizeof(int16_t) * size_t(NV) * size_t(T)));
         } else {
-            if (!read_count(NI * L1, "board rows")) return false;
-            ft_w.reset(size_t(NI) * size_t(L1));
-            f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(sizeof(int16_t) * size_t(NI) * size_t(L1)));
             if (!read_count(NV, "V7 shifts")) return false;
             g_v7_k.resize(size_t(NV));
             f.read(reinterpret_cast<char*>(g_v7_k.data()), std::streamsize(NV));
             for (int r = 0; r < NV; ++r)
                 if (g_v7_k[r] > 8) { std::fprintf(stderr, "nnue: LNV8 V7 row %d shifted by %d (at most 8)\n", r, int(g_v7_k[r])); return false; }
-            if (!read_count(NV * L1, "V7 rows")) return false;
-            g_v7_q8.reset(size_t(NV) * size_t(L1));
-            f.read(reinterpret_cast<char*>(g_v7_q8.data()), std::streamsize(size_t(NV) * size_t(L1)));
+            if (!read_count(NV * T, "V7 rows")) return false;
+            g_v7_q8.reset(size_t(NV) * size_t(T));
+            f.read(reinterpret_cast<char*>(g_v7_q8.data()), std::streamsize(size_t(NV) * size_t(T)));
         }
         if (!read_count(L1, "bias")) return false;
         ft_b_i32.resize(L1);
@@ -1459,6 +1475,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         g_rel_check = chk ? std::atoi(chk) : 0;
     }
     g_v7 = lnv8;
+    g_v7_T = lnv8 ? vh[3] : 0;
     g_loaded = true;
     ++g_net_id;   // refresh-cache entries of the previous net are stale
     // The report: an info string (stdout carries UCI traffic) ending with the
@@ -1466,8 +1483,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // for take_report(), not printed here.
     if (lnv8)
         g_report = std::format("info string NNUE evaluation using {} (gen768v: int8 L1={} L2={} L3={}, {} output bucket{}, "
-                               "a scale per row; V7's {} rows in {}), SIMD level {}\n",
-                               name, L1, L2, L3, NB, NB > 1 ? "s" : "", vh[0],
+                               "a scale per row; V7's {} rows of {} lanes in {}), SIMD level {}\n",
+                               name, L1, L2, L3, NB, NB > 1 ? "s" : "", vh[0], vh[3],
                                g_v7_q8.empty() ? "int16" : "int8 with a shift each", g_k->name);
     else if (lnt8)
         g_report = std::format("info string NNUE evaluation using {} (gen768t{}: int8 L1={} L2={} L3={}, {} output buckets, "
@@ -1852,33 +1869,37 @@ static inline const int16_t* v7_board_row(int view, int s, int pc) {
 // One view's rows to add and remove, room for the most a position has (a rebuild: 64 board rows, 67 of V7's)
 struct V7Rows {
     static constexpr int MAX = 136;
-    const int16_t* add[MAX];
+    const int16_t* add[MAX];    // the board's
     const int16_t* sub[MAX];
-    const int8_t* add8[MAX];
+    const int16_t* addv[MAX];   // V7's, LAYOUT 1
+    const int16_t* subv[MAX];
+    const int8_t* add8[MAX];    // V7's, LAYOUT 2
     const int8_t* sub8[MAX];
     uint8_t add8k[MAX], sub8k[MAX];
-    int na = 0, ns = 0, na8 = 0, ns8 = 0;
+    int na = 0, ns = 0, nav = 0, nsv = 0, na8 = 0, ns8 = 0;
     void board(int view, int s, int pc, bool plus) {
         const int16_t* r = v7_board_row(view, s, pc);
         if (plus) add[na++] = r;
         else sub[ns++] = r;
     }
     void v7(uint32_t row, bool plus) {
-        if (g_v7_q8.empty()) {   // LAYOUT 1: V7's rows follow the board's in ft_w
-            const int16_t* r = &ft_w[(size_t(NUM_PLANES) + row) * size_t(g_L1)];
-            if (plus) add[na++] = r;
-            else sub[ns++] = r;
+        if (g_v7_q8.empty()) {
+            const int16_t* r = &g_v7_w[size_t(row) * size_t(g_v7_T)];
+            if (plus) addv[nav++] = r;
+            else subv[nsv++] = r;
             return;
         }
-        const int8_t* q = &g_v7_q8[size_t(row) * size_t(g_L1)];
+        const int8_t* q = &g_v7_q8[size_t(row) * size_t(g_v7_T)];
         if (plus) { add8[na8] = q; add8k[na8++] = g_v7_k[row]; }
         else { sub8[ns8] = q; sub8k[ns8++] = g_v7_k[row]; }
     }
     void change(uint32_t was, uint32_t is) {
         if (was != is) { v7(was, false); v7(is, true); }
     }
-    int count() const { return na + ns + na8 + ns8; }
-    RowSet set() const { return {add, na, sub, ns, add8, add8k, na8, sub8, sub8k, ns8}; }
+    int count() const { return na + ns + nav + nsv + na8 + ns8; }
+    // The lanes the rows cover: a board row's every lane, a V7 row's T
+    long cost() const { return long(na + ns) * g_L1 + long(nav + nsv + na8 + ns8) * g_v7_T; }
+    RowSet set() const { return {add, na, sub, ns, addv, nav, subv, nsv, add8, add8k, na8, sub8, sub8k, ns8, g_v7_T}; }
 };
 
 // One view's lanes from the bias and every row of o (its rows looked up)
@@ -1941,10 +1962,12 @@ static void v7_step(const v7::Ply& old, v7::Ply& now, const v7::Diff& d, const A
             r[v].change(old.mrow[v], nr[v]);
         }
     }
-    const int rebuild_rows = 2 * popcount(now.coded) + 5;   // the board's rows (the kings' too) and V7's
+    // A rebuild's rows: the board's, the kings' too, and V7's
+    const int rebuild_rows = 2 * popcount(now.coded) + 5;
+    const long rebuild_cost = long(popcount(now.coded) + 2) * g_L1 + long(popcount(now.coded) + 3) * g_v7_T;
     const long long t0 = pr ? rdtsc() : 0;
     for (int v = 0; v < 2; ++v) {
-        const bool rebuild = r[v].count() > rebuild_rows;
+        const bool rebuild = r[v].cost() > rebuild_cost;
         if (rebuild) v7_rebuild(now, to, v);
         else NNUE_K(rows_lanes)(from.v[v], to.v[v], r[v].set(), g_L1);
         if (pr) {
@@ -1977,7 +2000,7 @@ static void v7_make_current(const Position& pos) {
     if (j >= 0) d = v7::diff(P[j], now);
     if (P[ply].net == g_net_id) {
         const v7::Diff own = v7::diff(P[ply], now);
-        if (j < 0 || own.rows() < d.rows()) { base = ply; d = own; }
+        if (j < 0 || own.cost(g_L1, g_v7_T) < d.cost(g_L1, g_v7_T)) { base = ply; d = own; }
     }
     Accumulator* const acc = nnue_acc_stack();
     if (base >= 0) {
