@@ -26,6 +26,7 @@ public:
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
     bool improving_deep = false;  // 4-ply eval trajectory (sustained improvement)
+    bool on_path = false;         // path trace (branch path-trace): this node lies on the traced line
     Stack* previous = nullptr;
 };
 

@@ -324,6 +324,16 @@ static inline void corr_sample(int c) {
 static thread_local uint64_t local_nodes = 0;
 static thread_local uint64_t last_reported_nodes = 0;
 
+// Path trace, a measurement only (branch path-trace): with LUX_TRACE_PATH naming a line of UCI moves from the root and
+// LUX_TRACE_OUT a file, each node the search visits on that line writes one text line when it is entered, when it
+// ends before its move loop (and why), what became of the line's next move there, and what ended its move loop.
+// One thread. Unset, main's search.
+static const char* const g_trace_path = std::getenv("LUX_TRACE_PATH");
+static FILE* g_trace_out = nullptr;
+static Move g_trace_line[64];
+static int g_trace_len = 0;
+#define TRACE(ss, ...) do { if (g_trace_out && (ss)->on_path) std::fprintf(g_trace_out, __VA_ARGS__); } while (0)
+
 // Precomputed LMR reduction table. Only quiet moves take the formula
 // reduction; losing captures use a fixed one (see search_move).
 static int reductions_quiet[64];
@@ -932,6 +942,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return eval_cached(pos);
     }
 
+    // Path trace: this node lies on the line when its parent does and the parent's move is the line's
+    ss->on_path = g_trace_out && (ss - 1)->on_path && ss->ply >= 0 && ss->ply < g_trace_len
+               && (ss - 1)->current_move == g_trace_line[ss->ply];
+    TRACE(ss, "N it=%d ply=%d d=%d a=%d b=%d cut=%d\n", iter_depth, ss->ply, int(depth), int(alpha), int(beta),
+          int(cut_node));
+
     // Memory barrier to ensure we see the latest stop flag
     if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
@@ -939,6 +955,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Check for draw
     if (pos.is_draw()) {
+        TRACE(ss, "E draw\n");
         Value draw_noise = (local_nodes & 2) - 1;
         const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
         // The shortcut compares alpha with the draw's real value (contempt and
@@ -983,7 +1000,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Quiescence search at depth 0
     if (depth <= 0) {
-        return qsearch(pos, ss, alpha, beta, 0);
+        const Value qv = qsearch(pos, ss, alpha, beta, 0);
+        TRACE(ss, "E horizon v=%d\n", int(qv));
+        return qv;
     }
 
     // Transposition table lookup. do_move and do_null_move already prefetched
@@ -1070,6 +1089,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 }
             }
         }
+        TRACE(ss, "E tt v=%d\n", int(tt_value));
         return tt_value;
     }
 
@@ -1095,6 +1115,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
                     tte->save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound,
                               std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE, TT.generation());
+                    TRACE(ss, "E tb v=%d\n", int(value));
                     return value;
                 }
             }
@@ -1202,6 +1223,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // since pruning there shortcuts the measurement it exists to make
         if (!pv_node && !pos.is_check() && depth <= 8 && eval - rev_margin >= beta && !ss->excluded_move) {
             g_stats.rev_futility_prunes++;
+            TRACE(ss, "E rfp eval=%d margin=%d\n", int(eval), int(rev_margin));
             return eval;
         }
     }
@@ -1215,6 +1237,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             Value qsearch_value = qsearch(pos, ss, alpha - 1, alpha, 0);
             if (qsearch_value < alpha) {
                 g_stats.razoring_prunes++;
+                TRACE(ss, "E razor v=%d\n", int(qsearch_value));
                 return qsearch_value;  // Confirmed losing, prune
             }
         }
@@ -1268,10 +1291,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 worker->nmp_disabled_ply = saved_disable_ply;
                 if (verify >= beta) {
                     g_stats.null_move_prunes++;
+                    TRACE(ss, "E null v=%d verified\n", int(null_value));
                     return null_value;
                 }
             } else {
                 g_stats.null_move_prunes++;
+                TRACE(ss, "E null v=%d\n", int(null_value));
                 return null_value;
             }
         }
@@ -1320,6 +1345,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (value >= rbeta) {
                 // Shallow search confirms this move is very good - prune
                 g_stats.probcut_prunes++;
+                TRACE(ss, "E probcut v=%d\n", int(value));
                 return value;
             }
         }
@@ -1404,6 +1430,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (singular_value >= beta) {
             // Multi-cut: other moves are also good enough to beat beta
             // Return immediately without searching further
+            TRACE(ss, "E multicut v=%d\n", int(singular_value));
             return singular_value;
         } else if (tt_value >= beta) {
             // TT move is NOT singular but expected to beat beta
@@ -1413,6 +1440,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             singular_extension = -1;
         }
     }
+
+    // Path trace: the depth the move loop runs at, the singular verdict, the hash move, and the line's next move here
+    const Move trace_next = ss->on_path && ss->ply + 1 < g_trace_len ? g_trace_line[ss->ply + 1] : MOVE_NONE;
+    TRACE(ss, "L d=%d sing=%d tt=%s next=%s eval=%d\n", int(depth), singular_extension, to_uci_string(tt_move).c_str(),
+          to_uci_string(trace_next).c_str(), int(eval));
 
     // Precompute enemy king zone for LMR (nearly free: one king lookup per node)
     Square enemy_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
@@ -1589,6 +1621,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!pos.legal(m, true)) return false;  // Skip pseudo_legal check for generated moves
         any_legal_move = true;  // Legal move exists (even if later pruned)
         TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
+        const bool tr = trace_next != MOVE_NONE && m == trace_next;   // path trace: the line's next move
+#define TRACEM(...) do { if (tr) std::fprintf(g_trace_out, __VA_ARGS__); } while (0)
 
         // History pruning: skip a late quiet move whose combined counter and
         // continuation history says it almost never matters at this depth. The
@@ -1604,6 +1638,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             Piece pc = pos.piece_on(m.from());
             if (pc != NO_PIECE && combined_history(worker, ss, pc, m.to()) < HISTORY_PRUNE_BELOW[depth]) {
                 g_stats.history_prunes++;
+                TRACEM("M %s prune=history n=%d\n", to_uci_string(m).c_str(), moves_played);
                 return false;
             }
         }
@@ -1612,6 +1647,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (is_quiet && lmp_applies()
             && m != worker->killers[ss->ply][0] && m != worker->killers[ss->ply][1]) {
             g_stats.lmp_prunes++;
+            TRACEM("M %s prune=lmp n=%d\n", to_uci_string(m).c_str(), moves_played);
             return false;
         }
 
@@ -1706,6 +1742,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (int(alpha) - (int(eval) + child_margin) >= sp.child_fut_margin) {
                 g_stats.futility_prunes++;
                 if (eval + child_margin > best_value) best_value = Value(eval + child_margin);
+                TRACEM("M %s prune=futility n=%d new_depth=%d eval=%d margin=%d\n", to_uci_string(m).c_str(),
+                       moves_played, int(new_depth), int(eval), child_margin);
                 return false;
             }
         }
@@ -1722,6 +1760,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                           : new_depth == 3 ? sp.quiet_see3 : new_depth <= 5 ? sp.quiet_see4 : sp.quiet_see5;
             if (!pos.see_ge(m, Value(thr))) {
                 g_stats.futility_prunes++;
+                TRACEM("M %s prune=qsee n=%d new_depth=%d\n", to_uci_string(m).c_str(), moves_played, int(new_depth));
                 return false;
             }
         }
@@ -1734,6 +1773,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && moves_played > 0 && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY
             && !pos.see_ge(m, Value(depth <= 1 ? sp.capture_see1 : sp.capture_see2))) {
             g_stats.futility_prunes++;
+            TRACEM("M %s prune=capsee n=%d\n", to_uci_string(m).c_str(), moves_played);
             return false;
         }
 
@@ -1751,6 +1791,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         prefetch_eval_cache(pos.key());
 
         Value value;
+        int trace_vred = 99999;   // path trace: the reduced search's value, when there was one
         if (do_lmr && new_depth > 0) {
             // LMR: reduced zero-window search
             value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth, !cut_node);
@@ -1758,6 +1799,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 pos.undo_move(m);
                 return false;
             }
+            trace_vred = int(value);
             // A reduced move that beats alpha is searched again unreduced
             // with a zero window. Its depth follows the reduced score: far
             // above the current best earns a ply more, barely above alpha a
@@ -1814,6 +1856,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
+        TRACEM("M %s searched n=%d r=%d ext=%d vred=%d v=%d a=%d b=%d\n", to_uci_string(m).c_str(), moves_played,
+               lmr_reduction, ext_count, trace_vred, int(value), int(alpha), int(beta));
         pos.undo_move(m);
 
         int moves_played_before = moves_played;
@@ -1955,6 +1999,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     update_all_corrections(pos, depth, value - eval);
                 }
                 if (moves_played_before == 0) g_stats.first_move_cutoffs++;
+                TRACE(ss, "C %s v=%d n=%d\n", to_uci_string(m).c_str(), int(value), moves_played_before + 1);
                 return true;  // beta cutoff
                 }
             }
@@ -2219,6 +2264,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 }
                 if (nk < 2 || k[0]->value != k[1]->value) {
                     g_stats.lmp_prunes += skipped;   // counted as late move pruning skips
+                    if (trace_next != MOVE_NONE && trace_next != k0 && trace_next != k1)
+                        for (ScoredMove* jt = it; jt != quiet_end; ++jt)
+                            if (jt->move == trace_next)
+                                std::fprintf(g_trace_out, "M %s prune=lmp-skip n=%d\n",
+                                             to_uci_string(trace_next).c_str(), moves_played);
                     if (nk == 2 && k[1]->value > k[0]->value) std::swap(k[0], k[1]);
                     for (int i = 0; i < nk; ++i) {
                         if (stop.load(std::memory_order_relaxed)) break;
@@ -2522,6 +2572,9 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
             pos.undo_move(it->move);
             root_moves_searched++;
+            if (g_trace_out && g_trace_len > 0 && it->move == g_trace_line[0] && worker->stack[0].on_path)
+                std::fprintf(g_trace_out, "R it=%d %s v=%d a=%d b=%d n=%d\n", depth, to_uci_string(it->move).c_str(),
+                             int(value), int(running_alpha), int(beta), root_moves_searched);
 
             // No clock check here: it threw away the move just finished. The
             // check at the top of the loop stops before the next one.
@@ -2880,6 +2933,26 @@ Move search(Position& pos, const SearchBudget& request) {
     uint64_t prev_depth_nodes = 0;
     uint64_t prev_best_nodes = 0;
     int last_iteration_ms = 0;  // wall time of the last completed iteration
+
+    // Path trace: the line's moves from this root, and the file; the root lies on the line
+    if (g_trace_path && worker) {
+        g_trace_len = 0;
+        std::istringstream line(g_trace_path);
+        std::string tok;
+        while (g_trace_len < 63 && line >> tok) {
+            ScoredMove legal[MAX_MOVES];
+            ScoredMove* legal_end = generate<MOVES_LEGAL>(pos, legal);
+            Move found = MOVE_NONE;
+            for (ScoredMove* it = legal; it != legal_end; ++it)
+                if (to_uci_string(it->move) == tok) found = it->move;
+            if (found == MOVE_NONE || !pos.do_move(found)) break;
+            g_trace_line[g_trace_len++] = found;
+        }
+        for (int i = g_trace_len - 1; i >= 0; --i) pos.undo_move(g_trace_line[i]);
+        if (const char* out = std::getenv("LUX_TRACE_OUT"); out && !g_trace_out) g_trace_out = std::fopen(out, "a");
+        if (g_trace_out) std::fprintf(g_trace_out, "L %d\n", g_trace_len);
+        worker->stack[0].on_path = g_trace_len > 0;
+    }
 
     for (root_depth = start_depth; root_depth <= effective_depth; ++root_depth) {
         // Check stop at the very start of each depth iteration
