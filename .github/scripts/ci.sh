@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Luminex's CI tools, one subcommand each (the workflows call them as
 # bash .github/scripts/ci.sh SUBCOMMAND ARGS):
-#   clang install | clang check DIR   clang 23 for this runner; fail unless CMake found it
+#   clang install | clang check DIR   clang 23 for this runner, and fail unless CMake found it
 #   fetch-net [DIR]                   the pinned network, downloaded into DIR (net) and its sha256 checked
 #   isa BINARY LEVEL                  the binary's own code needs no more than LEVEL
 #   name BINARY NAME                  the binary reports itself as Luminex NAME (a build's id, or a version)
@@ -12,8 +12,8 @@
 #   dev-release DIST                  publish the rolling luminex-dev pre-release
 #   deps BINARY ASSET                 the binary needs no more from the system than its notes say
 #   bench-line SHA BENCH              the commit's last Bench: line is the node count the builds measured
-# Below them: the network pin, which CMake reads too; and, before deps, the
-# format of a release's notes.
+# Below them come the network pin, which CMake reads too, and, before deps,
+# the format of a release's notes.
 
 # ----- the network pin
 # The network the release binaries carry. fetch-net downloads it and checks
@@ -29,7 +29,7 @@
 # development build's notes (dev-release).
 pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen768u_01q_i8.nnue
 pin_sha256=842bc7d242fe470bdae7d47bbad938594321160ae061880210a7c12bc17825c4
-pin_about="gen768u_01q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine; LNT8 with 73,728 piece-square rows); gen768t_06's float network trained on for 1,900,000 more steps with its table in three blocks, on Leela data relabelled by BT4: eleven months of test91 games, test91's Chess960 games and six corpus files (test80 games of October 2022, November 2023 and February, March, May and June 2024), then 30K steps of QAT with int8 relation rows and one int8 scale per tail row"
+pin_about="gen768u_01q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine). The file is LNT8 with 73,728 piece-square rows. It is gen768t_06's float network trained on for 1,900,000 more steps with its table in three blocks, on Leela data relabelled by BT4: eleven months of test91 games, test91's Chess960 games and six corpus files (test80 games of October 2022, November 2023 and February, March, May and June 2024), then 30K steps of QAT with int8 relation rows and one int8 scale per tail row"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
@@ -67,15 +67,15 @@ echo "$out (OpenBench id $(printf '%s' "${pin_sha256:0:8}" | tr a-f A-F)), sha25
 # install, per runner OS, and what it writes to $GITHUB_ENV:
 #   Linux    clang 23, lld 23, libc++ 23 and LLVM 23's tools (llvm-profdata,
 #            for pgo-train) from apt.llvm.org (Ubuntu 22.04's libstdc++ has no
-#            <format>; no gcc is installed): CC, CXX
+#            <format>, and no gcc is installed): CC, CXX
 #   Windows  LLVM's own Windows tarball (LLVM 23 ships no installer) unpacked
 #            into C:\LLVM23: LLVMInstallDir and LLVMToolsVersion, which MSBuild
 #            reads, so Visual Studio's ClangCL toolset (cmake -T ClangCL)
 #            compiles with clang-cl 23. Needs GH_TOKEN.
-#   macOS    Homebrew's llvm and lld (ld64.lld links clang 23's LTO; Apple's
-#            linker reads only Apple clang's bitcode): CXX and LUMINEX_SDK, the
-#            SDK whose libc++ the build compiles against so macOS 13.3 holds;
-#            lld's folder goes to $GITHUB_PATH
+#   macOS    Homebrew's llvm and lld (ld64.lld links clang 23's LTO, while
+#            Apple's linker reads only Apple clang's bitcode): CXX and
+#            LUMINEX_SDK, the SDK whose libc++ the build compiles against so
+#            macOS 13.3 holds. lld's folder goes to $GITHUB_PATH
 # Each one also checks for llvm-profdata, which merges the release builds'
 # profile (pgo-train).
 # Each install ends by running the compiler: apt takes a name it has no
@@ -181,15 +181,15 @@ cmd_clang() {
 #   ci.sh isa BINARY universal|avx2|baseline|dotprod
 #
 # universal is the x86-64 release build (CMake LUMINEX_DISPATCH), which must
-# carry every level's kernels; avx2 and baseline are single-level x86 builds,
-# dotprod the Apple silicon one. The markers come only from the network
+# carry every level's kernels. avx2 and baseline are single-level x86 builds,
+# and dotprod is the Apple silicon one. The markers come only from the network
 # kernels, each level's own instructions:
 #   avx512vnni  vpdpbusd on zmm registers (the dense layers)
 #   avx512      vpaddw or vpsubw on zmm (the accumulator's wrapping adds)
 #   avxvnni     vpdpbusd in its VEX form, which objdump prints as {vex}
 #   avx2        vpmaddubsw on ymm (the dense layers)
 #   base        paddw or psubw without the VEX v prefix (the SSE2 accumulator)
-# The accumulator wraps instead of saturating since PR #106; in the universal
+# The accumulator wraps instead of saturating since PR #106. In the universal
 # build (gcc 16) every zmm vpaddw/vpsubw comes from the two AVX-512 kernel
 # files and every legacy paddw/psubw from nnue_k_base.
 #   dotprod     sdot (NEON)
@@ -204,7 +204,7 @@ asm=$("$dis" -d --no-show-raw-insn "$bin")
 count() { printf '%s\n' "$asm" | grep -cE "$1" || true; }
 check() {   # what, marker, expected: present or absent
   n=$(count "$2")
-  echo "$bin: $n $1 ($2); expected $3"
+  echo "$bin: $n $1 ($2), expected $3"
   if [ "$3" = present ]; then test "$n" -gt 0; else test "$n" -eq 0; fi
 }
 case $want in
@@ -245,7 +245,7 @@ fi
 # Run an engine binary by itself, copied into an empty directory, and check
 # that it evaluates with its built-in network, and names that network by its
 # real name. v6.3.0 to v6.5.0 shipped the network only as a separate file, so
-# a tester who ran the binary alone got the hand-crafted evaluation; v6.6.0's
+# a tester who ran the binary alone got the hand-crafted evaluation. v6.6.0's
 # first binaries called gen768r_06q by the default file name of v6.3.0's
 # network.
 #
@@ -371,7 +371,7 @@ case "$(uname -s)" in
   *) echo "no SDE package for $(uname -s)" >&2; exit 1 ;;
 esac
 dir=${1:-${RUNNER_TEMP:-.}/sde}
-# Windows runners give RUNNER_TEMP as a Windows path; Git Bash takes POSIX ones.
+# Windows runners give RUNNER_TEMP as a Windows path, but Git Bash takes POSIX ones.
 if command -v cygpath > /dev/null; then dir=$(cygpath -u "$dir"); fi
 pkg=sde-external-$version-$os
 mkdir -p "$dir"
@@ -401,7 +401,7 @@ echo "$dir/$pkg/$exe"
 # by side: every level's kernels are trained as deeply as on a CPU that has
 # the level, whatever CPU the runner has. Trained natively, a level the runner
 # lacks would have no counts and be compiled as cold code for the CPUs that
-# run it; trained to 30,000 nodes, four levels' kernels compiled to other
+# run it. Trained to 30,000 nodes, four levels' kernels compiled to other
 # code. A build with one level (Apple silicon) searches natively.
 #
 #   ci.sh pgo-train BINARY OUTFILE
@@ -511,7 +511,7 @@ if not levels:
     search("native", [binary], None, 300000, FENS)
 else:
     # Each level's positions in two processes (every other one), so that the runner's CPUs share the levels SDE
-    # emulates, which take longest (a runner without AVX-512 took 7.5 minutes with a process a level); the best levels,
+    # emulates, which take longest (a runner without AVX-512 took 7.5 minutes with a process a level). The best levels,
     # those a runner lacks, start first
     work = [(level, part) for level in levels for part in (0, 1)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
@@ -525,7 +525,7 @@ PY
 
 # ----- dev-release
 # Publish the rolling development build. The binaries in DIR, built and tested
-# by build.yml's jobs, become the pre-release luminex-$BUILD_ID; then every
+# by build.yml's jobs, become the pre-release luminex-$BUILD_ID. Then every
 # older luminex-dev release and tag is deleted, so one development build stands
 # next to the stable releases. Only tags of the exact form
 # luminex-dev-YYYYMMDD-<8 hex digits> are deleted: the v* releases and
@@ -580,7 +580,7 @@ stable=$(gh release view --repo "$repo" --json tagName --jq .tagName)
 mapfile -t dev_tags < <(gh release list --repo "$repo" --limit 100 --json tagName --jq '.[].tagName' \
                         | grep -E "$pattern" | grep -vx "$tag" || true)
 base=$(git rev-parse "refs/tags/$stable^{commit}")
-# The data tools' file; the other names are its parts before they shared it, for older commits.
+# The data tools' file, and for older commits its parts before they shared it.
 tool_only='^src/(tools\.cpp|eval_trace\.cpp|featurize\.cpp|frame_merge\.cpp|lc0pack\.cpp|lc0_move_table\.h|verify_frames\.c)$'
 engine_lines=()
 other_lines=()
@@ -646,13 +646,13 @@ fi
   echo "| Windows | \`luminex-windows-x86-64.exe\` | any x86-64 with POPCNT | nothing to install |"
   echo "| macOS | \`luminex-macos-arm64\` | Apple silicon | macOS 13.3 or newer |"
   echo
-  echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline) and run the best one the CPU supports; the \`info string\` that reports the network names it. Each binary is about 76 MB, the network included."
+  echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline) and run the best one the CPU supports. The \`info string\` that reports the network names it. Each binary is about 76 MB, the network included."
   echo
   echo "The binaries are profile-guided: compiled with a profile of their own search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7 and i9 X-series 7000 and 9000 models), a build of your own may be faster: [Download]($url#download) in the README has the three commands."
   echo
   echo "## Reporting a result or a bug"
   echo
-  echo "The engine names itself \`Luminex $BUILD_ID\` (UCI \`id name\`). Quote that name with any game, rating or bug report, so it can be traced to this exact commit. Search and evaluation changes are measured on [OpenBench](https://bench.luminexchess.com/) before they merge; [luminexchess.com](https://luminexchess.com/) has the project's games and ratings."
+  echo "The engine names itself \`Luminex $BUILD_ID\` (UCI \`id name\`). Quote that name with any game, rating or bug report, so it can be traced to this exact commit. Search and evaluation changes are measured on [OpenBench](https://bench.luminexchess.com/) before they merge, and [luminexchess.com](https://luminexchess.com/) has the project's games and ratings."
 } > notes.md
 
 mapfile -t stale_releases < <(printf '%s\n' "${dev_tags[@]}" | grep -E "$pattern" || true)
@@ -662,7 +662,7 @@ mapfile -t stale_tags < <(gh api "repos/$repo/git/matching-refs/tags/luminex-dev
 if [ "$dry" != 0 ]; then
   echo "DRY RUN: would publish $tag at $sha with ${#files[@]} assets:"
   printf '  %s\n' "${files[@]}"
-  echo "DRY RUN: would delete the releases: ${stale_releases[*]:-none}; the tags: ${stale_tags[*]:-none}"
+  echo "DRY RUN: would delete the releases ${stale_releases[*]:-none} and the tags ${stale_tags[*]:-none}"
   echo "----- notes -----"
   cat notes.md
   exit 0
@@ -686,7 +686,7 @@ else
 fi
 echo "published $url/releases/tag/$tag"
 
-# The new build is up; the older ones go, then any tag a cut-short deletion left
+# The new build is up, so the older ones go, then any tag a cut-short deletion left
 for old in "${stale_releases[@]}"; do
   gh release delete "$old" --repo "$repo" --cleanup-tag --yes
   echo "deleted the release $old and its tag"
@@ -700,8 +700,8 @@ done
 }
 
 # ----- release notes
-# The format of a v* release's notes (the release job in build.yml creates the
-# release; its notes are written by hand, in this shape):
+# The format of a v* release's notes. The release job in build.yml creates the
+# release, and its notes are written by hand, in this shape.
 #
 # > **Bold one line:** the Elo over the previous release and the rating-list
 # > estimate. Under it, one plain sentence on what the release brings.
@@ -717,8 +717,8 @@ done
 #
 # | Match | Games | W-D-L | Result |
 # |---|---:|---:|---|
-# | vX vs the previous release (test N) | N | W-D-L | **Elo ± 95%** |
-# | The gauntlet (gauntlet N) | N | W-D-L | **rating ±** per list |
+# | vX vs the previous release (test N) | N | W-D-L | **Elo +- 95%** |
+# | The gauntlet (gauntlet N) | N | W-D-L | **rating +-** per list |
 #
 # One line of conditions (threads, hash, time control, openings), then any
 # caveat. The results against each opponent go in a collapsed `<details>` table.
@@ -727,8 +727,8 @@ done
 # when OpenBench's error model changes (v6.6.0's first notes quoted several
 # that had).
 #
-# No table of each change's SPRT: it was the longest part of the notes and
-# few read it (v6.6.0's was removed); the PRs and their test pages keep them.
+# No table of each change's SPRT. It was the longest part of the notes and
+# few read it (v6.6.0's was removed). The PRs and their test pages keep them.
 #
 # ## Downloads
 #
@@ -783,7 +783,7 @@ done
 #
 # ## Credits
 #
-# Training data, testing, attribution; the license line.
+# Training data, testing and attribution, then the license line.
 
 # ----- bench-line
 # The commit's last "Bench: N" line must be BENCH, the node count every build
@@ -797,12 +797,12 @@ cmd_bench_line() {
     msg=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha" --jq .commit.message) || { echo "cannot read commit $sha" >&2; exit 1; }
     line=$(printf '%s\n' "$msg" | tr -d '\r' | grep -E '^Bench: [0-9]+ *$' | tail -n 1 || true)
     if [ -z "$line" ]; then
-        echo "::warning::commit ${sha:0:8} has no 'Bench: N' line; the builds count $bench"
+        echo "::warning::commit ${sha:0:8} has no 'Bench: N' line, and the builds count $bench"
         return 0
     fi
     n=${line#Bench: }
     n=${n%% *}
-    echo "commit ${sha:0:8}: Bench: $n; the builds count $bench"
+    echo "commit ${sha:0:8}: Bench: $n, and the builds count $bench"
     if [ "$n" != "$bench" ]; then
         echo "::error::commit ${sha:0:8} says Bench: $n, but the builds count $bench (the last Bench line is the one read)"
         exit 1
@@ -824,7 +824,7 @@ cmd_deps() {
 # luminex-windows-x86-64.exe or luminex-macos-arm64. A binary that needs more
 # than its row says fails the build. v6.6.0's first binaries needed macOS 26,
 # as clang builds for the runner's macOS without a deployment target, and on
-# Windows the Visual C++ Redistributable, for the DLL runtime; their notes
+# Windows the Visual C++ Redistributable, for the DLL runtime, and their notes
 # said neither. A limit here and its row in the notes change together.
 import struct
 import sys

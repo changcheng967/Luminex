@@ -31,7 +31,7 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
             if (relative_rank(us, to) == RANK_8) {
                 // A queen promotion gains material like a capture, so it is
                 // generated with the captures (main-search noisy stage and
-                // qsearch); underpromotions stay with the quiet moves.
+                // qsearch), while underpromotions stay with the quiet moves.
                 if constexpr (T != MOVES_QUIETS) {
                     (moveList++)->move = Move(from, to, MF_PROMO_QUEEN);
                 }
@@ -273,7 +273,7 @@ ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
         ScoredMove* start = moveList;
         ScoredMove* end;
 
-        // When in check, use evasion generation; otherwise use non-evasion
+        // When in check, use evasion generation, otherwise use non-evasion
         if (pos.is_check()) {
             end = generate_moves<MOVES_EVASIONS>(pos, moveList);
         } else {
@@ -282,7 +282,7 @@ ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
 
         // Keep the legal ones, in generation order. Outside check a move of a
         // piece that is not pinned is legal, unless the king makes it or it
-        // takes en passant; a pinned piece's move is legal exactly when it stays
+        // takes en passant. A pinned piece's move is legal exactly when it stays
         // on the line through its king (towards the pinner or back towards the
         // king). Kings, en passant and every move in check take the full test.
         const bool in_check = pos.is_check();

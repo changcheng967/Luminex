@@ -18,9 +18,9 @@ the network name in its section (README, "Networks are named").
 
 ### 1. General Metadata
 - **Network Name**: gen768
-- **Target Engine / Application**: Luminex v6.1.0 – v6.5.1 (shipped as gen768, then retrained as sf1 in v6.2.0 and sfq in v6.3.0 – v6.5.1; ended, replaced by gen768r)
+- **Target Engine / Application**: Luminex v6.1.0 to v6.5.1 (shipped as gen768, then retrained as sf1 in v6.2.0 and sfq in v6.3.0 to v6.5.1. The line ended, replaced by gen768r)
 - **Primary Use Case**: Chess Position Evaluation
-- **Weight Quantization Scheme**: Post-hoc (float training; FT stored float32 in file, int16 x8192 in engine RAM; tail int8 at weight scale 64)
+- **Weight Quantization Scheme**: Post-hoc (float training, FT stored float32 in file and int16 x8192 in engine RAM, tail int8 at weight scale 64)
 - **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine tail)
 
 ---
@@ -38,13 +38,13 @@ the network name in its section (README, "Networks are named").
 - **Input Dimension**: `[24576]` (Sparse boolean)
 - **Output Dimension**: `[768]` per perspective
 - **Layer Breakdown**:
-  - `Sparse Linear`: Input `[24576]` -> Output `[768]` | Weights: `FP<f32 file / i16 x8192 RAM>`, Bias: `f32`
+  - `Sparse Linear`: Input `[24576]` to Output `[768]` | Weights: `FP<f32 file / i16 x8192 RAM>`, Bias: `f32`
   - `Activation`: SCReLU `clamp(in, 0, 1)^2` applied after stm/nstm concatenation
 
 ---
 
 ### 4. Subnet Selection & Bucketing Logic
-- **Routing Factor**: None (single shared tail; bucketing is a v2 item)
+- **Routing Factor**: None (single shared tail, and bucketing is a v2 item)
 - **Bucket Selection Logic**: n/a
 - **Number of Buckets**: `1`
 - **Combined Perspective State**: Concatenated `[1536]` tensor (stm `[768]` ++ nstm `[768]`)
@@ -70,7 +70,7 @@ the network name in its section (README, "Networks are named").
   $$
   \text{Value} = \text{float}(out) \times 300 = \text{centipawns (stm-relative)}
   $$
-- **Final Return Type**: Float / Centipawns (stm-relative; negamax consumes directly)
+- **Final Return Type**: Float / Centipawns (stm-relative, which negamax consumes directly)
 
 ---
 
@@ -112,20 +112,20 @@ the network name in its section (README, "Networks are named").
 - **Network Name**: gen768q
 - **Target Engine / Application**: None: a design that was never trained or released
 - **Primary Use Case**: Chess Position Evaluation
-- **Weight Quantization Scheme**: Post-hoc (float training; FT stored float32 in file, int16 x8192 in engine RAM; tail int8 at weight scale 64)
+- **Weight Quantization Scheme**: Post-hoc (float training, FT stored float32 in file and int16 x8192 in engine RAM, tail int8 at weight scale 64)
 - **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine tail)
 
 ---
 
 ### 2. Input Features & Transformer Layer
 - **Feature Set Name**: HalfKAv2_hm + Pawn Conjunctions
-- **Input Feature Dimension**: `[24704]` minimum (T2a) — `[25185]` full max if all probe-gated blocks pass
+- **Input Feature Dimension**: `[24704]` minimum (T2a), `[25185]` full max if all probe-gated blocks pass
 - **Feature Breakdown**:
   1. **Feature Group 1**: King square x piece-square, both colors, horizontal mirror, 24576 indices (gen768 set unchanged)
-  2. **Feature Group 2**: Passed pawn, `24576 + side*64 + (pov==BLACK ? sq^56 : sq)`, side in {own, other} relative to the side to move — **128 indices, pooled across perspectives (no perspective multiplier: which half of the concat fires carries it), king-independent, vertical flip only, NO horizontal mirror** (rook-file vs centre-file is absolute signal). T2a.
-  3. **Feature Group 3**: Isolated pawn, same indexing as Group 2 — 128 indices. Conditional (probe-gated), sequenced after T2a.
-  4. **Feature Group 4**: Doubled pawn, same indexing — 128 indices. Conditional (probe-gated).
-  5. **Feature Group 5**: King shelter — conjunction-only; two candidate forms (225-row KS-lite vs 512-row persp x KingBuckets x class) decided by the ridge probe and slice arm. Weakest block, first to be cut.
+  2. **Feature Group 2**: Passed pawn, `24576 + side*64 + (pov==BLACK ? sq^56 : sq)`, side in {own, other} relative to the side to move. **128 indices, pooled across perspectives (no perspective multiplier: which half of the concat fires carries it), king-independent, vertical flip only, NO horizontal mirror** (rook-file vs centre-file is absolute signal). T2a.
+  3. **Feature Group 3**: Isolated pawn, same indexing as Group 2, 128 indices. Conditional (probe-gated), sequenced after T2a.
+  4. **Feature Group 4**: Doubled pawn, same indexing, 128 indices. Conditional (probe-gated).
+  5. **Feature Group 5**: King shelter, conjunction-only. Two candidate forms (225-row KS-lite vs 512-row persp x KingBuckets x class) decided by the ridge probe and slice arm. Weakest block, first to be cut.
 - **Perspective Symmetry**: Dual Perspective (`side-to-move` / `other-side`)
 
 ---
@@ -134,16 +134,16 @@ the network name in its section (README, "Networks are named").
 - **Input Dimension**: per Feature Group table (Sparse boolean)
 - **Output Dimension**: `[768]` per perspective
 - **Layer Breakdown**:
-  - `Sparse Linear`: Input `[N]` -> Output `[768]` | Weights: `FP<f32 file / i16 x8192 RAM>`, Bias: `f32`
+  - `Sparse Linear`: Input `[N]` to Output `[768]` | Weights: `FP<f32 file / i16 x8192 RAM>`, Bias: `f32`
   - `Activation`: SCReLU `clamp(in, 0, 1)^2` applied after stm/nstm concatenation
-- **Warm Start**: new FT columns zero-initialized — bit-identical to T0 at step 0 (verified static AND along a walked 500-move game)
+- **Warm Start**: new FT columns zero-initialized, bit-identical to T0 at step 0 (verified static AND along a walked 500-move game)
 
 ---
 
 ### 4. Subnet Selection & Bucketing Logic
 - **Routing Factor**: Total piece count (men on board, kings included)
 - **Bucket Selection Logic**: `Index = min(7, (32 - piece_count) / 4)`
-- **Number of Buckets**: `8` — **conditional on the buckets-from-T0 dose-matched fork** (pre-registered: quiet val MAE <= -0.6cp confirms, > -0.3cp kills)
+- **Number of Buckets**: `8`, **conditional on the buckets-from-T0 dose-matched fork** (pre-registered: quiet val MAE <= -0.6cp confirms, > -0.3cp kills)
 - **Combined Perspective State**: Concatenated `[1536]` tensor (stm `[768]` ++ nstm `[768]`) fed into the selected Main Subnet
 
 ---
@@ -158,8 +158,8 @@ the network name in its section (README, "Networks are named").
 | **A3** | Activation | `[32]` | `[32]` | SCReLU `clamp(in,0,1)^2` | requant `min(v>>6, 127)` |
 | **Out** | Dense Linear | `[32]` | `[1]` | None | `i8, own scale` |
 
-L2 stays 16 (widening dead on two bases); FT stays 768 (Elo ledger prices any width
-change; slim-FT-640 is the only live width experiment, conditional, from scratch).
+L2 stays 16 (widening dead on two bases). FT stays 768 (Elo ledger prices any width
+change, and slim-FT-640 is the only live width experiment, conditional, from scratch).
 
 ---
 
@@ -170,7 +170,7 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
   $$
   \text{Value} = \text{float}(out) \times 300 = \text{centipawns (stm-relative)}
   $$
-- **Final Return Type**: Float / Centipawns (stm-relative; negamax consumes directly)
+- **Final Return Type**: Float / Centipawns (stm-relative, which negamax consumes directly)
 
 ---
 
@@ -201,17 +201,18 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
 ### Program rules (round-5b reconciliation, three-agent consensus)
 
 - **Ladder policy**: every lever forks from T0 (`luminex_sfq_full.pt`) in parallel with a
-  dose-matched control; no chaining (chaining accumulates dose the Data Law rations and
+  dose-matched control. No chaining (chaining accumulates dose the Data Law rations and
   entangles attribution). Dose ledger: cumulative <= ~2 epochs on any shipped lineage.
-- **Gate order**: ridge probe (kill-only, <0.3% residual R^2) -> 10k-position featurizer-
-  engine index diff -> zero-init bit-identity (static + walked game) -> DCU slice arm vs
-  dose-matched control -> nps bench with the Elo ledger (ship iff fixed-node gain >= nps
-  loss + 10 at 1,000 games) -> 300-game fixed-node book gate -> C500 full run.
+- **Gate order**: ridge probe (kill-only, <0.3% residual R^2), then 10k-position
+  featurizer-engine index diff, then zero-init bit-identity (static + walked game), then
+  DCU slice arm vs dose-matched control, then nps bench with the Elo ledger (ship iff
+  fixed-node gain >= nps loss + 10 at 1,000 games), then 300-game fixed-node book gate,
+  then C500 full run.
 - **First C500 session is recipe, not architecture**: single-variable forks from T0 at
   matched dose (capture weight {0.1, 0, 0.6}, dose {0.65x, 2x}, loss power 2.0), anchor
   re-run as control, judged on quiet-subset val MAE against the published run-repeat bar.
-- **Rejected permanently**: ply (layer-stack) bucketing — eval must remain a function of
-  the position (TT and repetition consistency); FT-1024; L2 widening; PSQT rider.
+- **Rejected permanently**: FT-1024, L2 widening, PSQT rider, and ply (layer-stack) bucketing,
+  as eval must remain a function of the position (TT and repetition consistency).
 
 ---
 
@@ -219,9 +220,9 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
 
 ### 1. General Metadata
 - **Network Name**: gen768r
-- **Target Engine / Application**: Luminex v6.6.0, its only release (LNB8 net format; the line ended with gen768r_06q)
+- **Target Engine / Application**: Luminex v6.6.0, its only release (LNB8 net format, and the line ended with gen768r_06q)
 - **Primary Use Case**: Chess Position Evaluation
-- **Weight Quantization Scheme**: Post-hoc (float training; FT stored float32 in the file, int16 x8192 in engine RAM; dense layers int8, one scale per layer per bucket)
+- **Weight Quantization Scheme**: Post-hoc (float training, FT stored float32 in the file and int16 x8192 in engine RAM, dense layers int8 with one scale per layer per bucket)
 - **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine)
 
 ---
@@ -230,7 +231,7 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
 - **Feature Set Name**: HalfKAv2_hm
 - **Input Feature Dimension**: `[24576]` per perspective (Sparse boolean vector)
 - **Feature Breakdown**:
-  1. **Feature Group 1**: King bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included; at most 32 active rows
+  1. **Feature Group 1**: King bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included. At most 32 active rows
 - **Perspective Symmetry**: Dual Perspective (`side-to-move` / `other-side`)
 
 ---
@@ -239,7 +240,7 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
 - **Input Dimension**: `[24576]` (Sparse boolean)
 - **Output Dimension**: `[1536]` (Combined `[768]` side-to-move + `[768]` other side)
 - **Layer Breakdown**:
-  - `Sparse Linear`: Input `[24576]` -> Output `[768]` per perspective | Weights: `FP<f32 file / i16, x8192 RAM>`, Bias: `FP<f32 file / i32, x8192 RAM>`
+  - `Sparse Linear`: Input `[24576]` to Output `[768]` per perspective | Weights: `FP<f32 file / i16, x8192 RAM>`, Bias: `FP<f32 file / i32, x8192 RAM>`
   - `Activation`: SCReLU `clamp(in, 0, 1)^2` after the stm / nstm concatenation, requantized to `u8` (x127)
 
 ---
@@ -315,7 +316,7 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
 
 ### 1. General Metadata
 - **Network Name**: gen768s
-- **Target Engine / Application**: None: main's network between v6.6.0 and v6.7.0 (gen768s_01q, then gen768s_03q), in no release; replaced by gen768t (LNS1 net format: gen768r's LNB8 plus one error head per output bucket)
+- **Target Engine / Application**: None: main's network between v6.6.0 and v6.7.0 (gen768s_01q, then gen768s_03q), in no release, replaced by gen768t (LNS1 net format: gen768r's LNB8 plus one error head per output bucket)
 - **Primary Use Case**: Chess position evaluation, and the evaluation's own expected error, read by the search's pruning margins
 - **Weight Quantization Scheme**: QAT, as gen768r_03q and 04q (feature layer on the engine's int16 grid x8192, dense layers int8 with one scale per layer per bucket). The error head trains after the value net, on its frozen accumulator, through the same int8 rounding
 - **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine), for both outputs
@@ -326,7 +327,7 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
 - **Feature Set Name**: HalfKAv2_hm (unchanged from gen768r)
 - **Input Feature Dimension**: `[24576]` per perspective (Sparse boolean vector)
 - **Feature Breakdown**:
-  1. **Feature Group 1**: King bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included; at most 32 active rows
+  1. **Feature Group 1**: King bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included. At most 32 active rows
 - **Perspective Symmetry**: Dual Perspective (`side-to-move` / `other-side`)
 
 ---
@@ -335,7 +336,7 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
 - **Input Dimension**: `[24576]` (Sparse boolean)
 - **Output Dimension**: `[1536]` (Combined `[768]` side-to-move + `[768]` other side), shared by the value tail and the error head
 - **Layer Breakdown**:
-  - `Sparse Linear`: Input `[24576]` -> Output `[768]` per perspective | Weights: `FP<i16, x8192>`, Bias: `FP<i32, x8192>`
+  - `Sparse Linear`: Input `[24576]` to Output `[768]` per perspective | Weights: `FP<i16, x8192>`, Bias: `FP<i32, x8192>`
   - `Activation`: SCReLU `clamp(in, 0, 1)^2` after the stm / nstm concatenation, requantized to `u8` (x127)
 
 ---
@@ -343,14 +344,14 @@ change; slim-FT-640 is the only live width experiment, conditional, from scratch
 ### 4. Subnet Selection & Bucketing Logic
 - **Routing Factor**: Piece count (men on the board, kings included)
 - **Bucket Selection Logic**: `Index = (piece_count - 1) * 8 / 32` (2-4, 5-8, ..., 29-32 men)
-- **Number of Buckets**: `8`; each bucket holds a value tail and an error head
+- **Number of Buckets**: `8`. Each bucket holds a value tail and an error head
 - **Combined Perspective State**: Concatenated `[1536]` tensor fed into the selected bucket's value tail, and into its error head when the search asks for it
 
 ---
 
 ### 5. Main Subnet Architecture
 
-Value tail (per bucket, every evaluation; unchanged from gen768r: the capacity test keeps L2 at 16, Luminex-NNUE's DEVLOG §19 S2):
+Value tail (per bucket, every evaluation, and unchanged from gen768r: the capacity test keeps L2 at 16, Luminex-NNUE's DEVLOG §19 S2):
 
 | Layer Index | Layer Type | Input Shape | Output Shape | Activation / Operation | Fixed-Point Type |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -375,7 +376,7 @@ Error head (per bucket, computed only where the search reads it):
   \text{Value} = \text{round}(out \times 300) \qquad \text{Error} = \text{round}(e \times 300)
   $$
   Error is non-negative: the predicted size of the gap between this static evaluation and a deep search's value of the position (the label and the quantile are set by Luminex-NNUE's DEVLOG §19, gate 1)
-- **Final Return Type**: Signed Integer (`int32`) / Centipawns, side-to-move relative (value); unsigned centipawns (error)
+- **Final Return Type**: Signed Integer (`int32`) / Centipawns, side-to-move relative (value), and unsigned centipawns (error)
 
 ---
 
@@ -419,9 +420,9 @@ Error head (per bucket, computed only where the search reads it):
 
 ### 1. General Metadata
 - **Network Name**: gen768t
-- **Target Engine / Application**: None: main's network between v6.6.0 and v6.7.0 (gen768t_01q to gen768t_05q), in no release; replaced by gen768u (LNT8 net format: LNR8 plus a relation table)
+- **Target Engine / Application**: None: main's network between v6.6.0 and v6.7.0 (gen768t_01q to gen768t_05q), in no release, replaced by gen768u (LNT8 net format: LNR8 plus a relation table)
 - **Primary Use Case**: Chess Position Evaluation
-- **Weight Quantization Scheme**: QAT (piece-square table int16 on the engine's x2048 grid; relation table int8 in steps of 1/128; dense layers int8 with one scale per row, `f32` biases)
+- **Weight Quantization Scheme**: QAT (piece-square table int16 on the engine's x2048 grid, relation table int8 in steps of 1/128, dense layers int8 with one scale per row and `f32` biases)
 - **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine)
 
 ---
@@ -430,9 +431,9 @@ Error head (per bucket, computed only where the search reads it):
 - **Feature Set Name**: HalfKAv2_hm + attack relations + pawn pairs (threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines, listed in the README)
 - **Input Feature Dimension**: `[24576]` + `[55960]` per perspective (Sparse boolean vector)
 - **Feature Breakdown**:
-  1. **Feature Group 1**: King bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included; at most 32 active rows
-  2. **Feature Group 2**: Attack relations (54,472): a piece attacking a piece of either colour (a pawn on its two capture squares, a knight or king on its jumps, a bishop, rook or queen along each line up to the first occupied square), on squares oriented as group 1, without the king bucket. Not features: a king as the victim, the perspective's own king as the attacker, a pawn attacking a pawn (group 3); a mutual attack between two pieces is one feature
-  3. **Feature Group 3**: Pawn pairs (1,488): two pawns of either colour on the same or adjacent files, oriented as group 1; a pair is active only when one pawn attacks the other's square (210 rows); groups 2 and 3 together have at most 248 active rows
+  1. **Feature Group 1**: King bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included. At most 32 active rows
+  2. **Feature Group 2**: Attack relations (54,472): a piece attacking a piece of either colour (a pawn on its two capture squares, a knight or king on its jumps, a bishop, rook or queen along each line up to the first occupied square), on squares oriented as group 1, without the king bucket. Not features: a king as the victim, the perspective's own king as the attacker, a pawn attacking a pawn (group 3). A mutual attack between two pieces is one feature
+  3. **Feature Group 3**: Pawn pairs (1,488): two pawns of either colour on the same or adjacent files, oriented as group 1. A pair is active only when one pawn attacks the other's square (210 rows). Groups 2 and 3 together have at most 248 active rows
 - **Perspective Symmetry**: Dual Perspective (`side-to-move` / `other-side`)
 
 ---
@@ -441,9 +442,9 @@ Error head (per bucket, computed only where the search reads it):
 - **Input Dimension**: `[24576]` + `[55960]` (Sparse boolean)
 - **Output Dimension**: `[1536]` (Combined `[768]` side-to-move + `[768]` other side)
 - **Layer Breakdown**:
-  - `Sparse Linear (piece-squares)`: Input `[24576]` -> Output `[768]` per perspective | Weights: `FP<i16, x2048>`, Bias: `FP<i32, x2048>`
-  - `Sparse Linear (relations)`: Input `[55960]` -> Output `[256]` per perspective | Weights: `FP<i8, x128>`, no bias
-  - `Combination`: lanes `0..255`: `sat16(psq + clamp(rel, -511, 511) * 16)` on the x2048 grid; lanes `256..767`: `psq`
+  - `Sparse Linear (piece-squares)`: Input `[24576]` to Output `[768]` per perspective | Weights: `FP<i16, x2048>`, Bias: `FP<i32, x2048>`
+  - `Sparse Linear (relations)`: Input `[55960]` to Output `[256]` per perspective | Weights: `FP<i8, x128>`, no bias
+  - `Combination`: lanes `0..255`: `sat16(psq + clamp(rel, -511, 511) * 16)` on the x2048 grid, and lanes `256..767`: `psq`
   - `Activation`: SCReLU `clamp(in, 0, 1)^2` after the stm / nstm concatenation, requantized to `u8` (x127)
 
 ---
@@ -451,7 +452,7 @@ Error head (per bucket, computed only where the search reads it):
 ### 4. Subnet Selection & Bucketing Logic
 - **Routing Factor**: Piece count (men on the board, kings included)
 - **Bucket Selection Logic**: `Index = (piece_count - 1) * 8 / 32` (2-4, 5-8, ..., 29-32 men)
-- **Number of Buckets**: `8`; each bucket holds a value tail and the two heads
+- **Number of Buckets**: `8`. Each bucket holds a value tail and the two heads
 - **Combined Perspective State**: Concatenated `[1536]` tensor fed into the selected bucket's value tail
 
 ---
@@ -466,7 +467,7 @@ Value tail (per bucket, every evaluation):
 | **L3** | Dense Linear | `[16]` | `[32]` | SCReLU `clamp(in, 0, 1)^2`, requantized to `u8` (x127) | `i8` weights (one scale per row), `f32` bias |
 | **Out** | Dense Linear | `[32]` | `[1]` | None | `i8` weights (own scale), `f32` bias |
 
-Heads (per bucket, stored after the tails; not computed by the engine):
+Heads (per bucket, stored after the tails but not computed by the engine):
 
 | Layer Index | Layer Type | Input Shape | Output Shape | Activation / Operation | Fixed-Point Type |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -531,18 +532,18 @@ Heads (per bucket, stored after the tails; not computed by the engine):
 - **Network Name**: gen768u
 - **Target Engine / Application**: Luminex v6.7.0 (LNT8 net format with 73,728 piece-square rows: the table once per phase block)
 - **Primary Use Case**: Chess Position Evaluation
-- **Weight Quantization Scheme**: QAT (piece-square tables int16 on the engine's x2048 grid; relation table int8 in steps of 1/128; dense layers int8 with one scale per row, `f32` biases)
+- **Weight Quantization Scheme**: QAT (piece-square tables int16 on the engine's x2048 grid, relation table int8 in steps of 1/128, dense layers int8 with one scale per row and `f32` biases)
 - **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine)
 
 ---
 
 ### 2. Input Features & Transformer Layer
-- **Feature Set Name**: HalfKAv2_hm by phase block + attack relations + pawn pairs (phase blocks: Triumviratus's input buckets by piece count, related to Stockfish's K32H3; threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines, listed in the README)
+- **Feature Set Name**: HalfKAv2_hm by phase block + attack relations + pawn pairs (phase blocks: Triumviratus's input buckets by piece count, related to Stockfish's K32H3. Threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines, listed in the README)
 - **Input Feature Dimension**: `[73728]` + `[55960]` per perspective (Sparse boolean vector)
 - **Feature Breakdown**:
-  1. **Feature Group 1**: Phase block (3, by the men on the board, kings and pawns included: block 0 for 26 or more, 1 for 13 to 25, 2 for 12 or fewer) x king bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included: feature = block x 24,576 + the HalfKAv2_hm index, the same block for both perspectives; at most 32 active rows
-  2. **Feature Group 2**: Attack relations (54,472): a piece attacking a piece of either colour (a pawn on its two capture squares, a knight or king on its jumps, a bishop, rook or queen along each line up to the first occupied square), on squares oriented as group 1, without the king bucket or the block. Not features: a king as the victim, the perspective's own king as the attacker, a pawn attacking a pawn (group 3); a mutual attack between two pieces is one feature
-  3. **Feature Group 3**: Pawn pairs (1,488): two pawns of either colour on the same or adjacent files, oriented as group 1; a pair is active only when one pawn attacks the other's square (210 rows); groups 2 and 3 together have at most 248 active rows
+  1. **Feature Group 1**: Phase block (3, by the men on the board, kings and pawns included: block 0 for 26 or more, 1 for 13 to 25, 2 for 12 or fewer) x king bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included: feature = block x 24,576 + the HalfKAv2_hm index, the same block for both perspectives. At most 32 active rows
+  2. **Feature Group 2**: Attack relations (54,472): a piece attacking a piece of either colour (a pawn on its two capture squares, a knight or king on its jumps, a bishop, rook or queen along each line up to the first occupied square), on squares oriented as group 1, without the king bucket or the block. Not features: a king as the victim, the perspective's own king as the attacker, a pawn attacking a pawn (group 3). A mutual attack between two pieces is one feature
+  3. **Feature Group 3**: Pawn pairs (1,488): two pawns of either colour on the same or adjacent files, oriented as group 1. A pair is active only when one pawn attacks the other's square (210 rows). Groups 2 and 3 together have at most 248 active rows
 - **Perspective Symmetry**: Dual Perspective (`side-to-move` / `other-side`)
 
 ---
@@ -551,17 +552,17 @@ Heads (per bucket, stored after the tails; not computed by the engine):
 - **Input Dimension**: `[73728]` + `[55960]` (Sparse boolean)
 - **Output Dimension**: `[1536]` (Combined `[768]` side-to-move + `[768]` other side)
 - **Layer Breakdown**:
-  - `Sparse Linear (piece-squares)`: Input `[73728]` (three blocks of `[24576]`) -> Output `[768]` per perspective | Weights: `FP<i16, x2048>`, Bias: `FP<i32, x2048>` (one bias for every block)
-  - `Sparse Linear (relations)`: Input `[55960]` -> Output `[256]` per perspective | Weights: `FP<i8, x128>`, no bias
-  - `Combination`: lanes `0..255`: `sat16(psq + clamp(rel, -511, 511) * 16)` on the x2048 grid; lanes `256..767`: `psq`
+  - `Sparse Linear (piece-squares)`: Input `[73728]` (three blocks of `[24576]`) to Output `[768]` per perspective | Weights: `FP<i16, x2048>`, Bias: `FP<i32, x2048>` (one bias for every block)
+  - `Sparse Linear (relations)`: Input `[55960]` to Output `[256]` per perspective | Weights: `FP<i8, x128>`, no bias
+  - `Combination`: lanes `0..255`: `sat16(psq + clamp(rel, -511, 511) * 16)` on the x2048 grid, and lanes `256..767`: `psq`
   - `Activation`: SCReLU `clamp(in, 0, 1)^2` after the stm / nstm concatenation, requantized to `u8` (x127)
 
 ---
 
 ### 4. Subnet Selection & Bucketing Logic
 - **Routing Factor**: Piece count (men on the board, kings included), twice: the feature layer's phase block and the output bucket
-- **Bucket Selection Logic**: phase block `0` for 26 or more men, `1` for 13 to 25, `2` for 12 or fewer; output bucket `Index = (piece_count - 1) * 8 / 32` (2-4, 5-8, ..., 29-32 men)
-- **Number of Buckets**: `3` phase blocks of the piece-square table; `8` output buckets, each holding a value tail
+- **Bucket Selection Logic**: phase block `0` for 26 or more men, `1` for 13 to 25, `2` for 12 or fewer. Output bucket `Index = (piece_count - 1) * 8 / 32` (2-4, 5-8, ..., 29-32 men)
+- **Number of Buckets**: `3` phase blocks of the piece-square table and `8` output buckets, each holding a value tail
 - **Combined Perspective State**: Concatenated `[1536]` tensor fed into the selected bucket's value tail
 
 ---
@@ -658,7 +659,7 @@ A new architecture's section, after the last one (its title is the version and t
 - **Input Dimension**: `[N]` (Sparse boolean)
 - **Output Dimension**: `[1024]` (Combined `[512]` "our" + `[512]` "their")
 - **Layer Breakdown**:
-  - `Sparse Linear`: Input `[N]` -> Output `[1024]` | Weights: `FP<i16, 256>`, Bias: `FP<i16, 256>`
+  - `Sparse Linear`: Input `[N]` to Output `[1024]` | Weights: `FP<i16, 256>`, Bias: `FP<i16, 256>`
   - `Activation`: ClippedReLU `clamp(in, 0, 255/256)`
   - `Element-wise Multiply`: Output `[512]` = `a[512] * b[512]`
 

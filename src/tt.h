@@ -84,7 +84,7 @@ public:
     void prefetch(uint64_t key) const;
 
     // Store policy for probe-returned entries: always store on a miss (the
-    // replacement victim was already chosen by probe); on a same-key hit keep
+    // replacement victim was already chosen by probe). On a same-key hit keep
     // the old entry unless this search is at least as deep or the entry is
     // from an older search.
     bool should_store(const TTEntry* tte, bool found, Depth d) const {

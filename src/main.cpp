@@ -19,7 +19,7 @@ void init() {
     init_magic_bitboards();
     init_zobrist();
     init_evaluation();
-    // SPSA overrides from the working directory; UCI options set later win
+    // SPSA overrides from the working directory, but UCI options set later win
     SPSAParams::get().load("spsa_params.txt");
     init_search_params();
     // The transposition table (TranspositionTable::DEFAULT_MB) is allocated on
@@ -37,7 +37,7 @@ uint64_t perft(Position& pos, Depth depth) {
     for (ScoredMove* it = moves; it != end; ++it) {
         if (!pos.do_move(it->move)) {
             // Should never happen with legal move generation
-            // Do NOT call undo_move - do_move guarantees atomic failure
+            // Do NOT call undo_move: do_move guarantees atomic failure
             continue;
         }
         count += perft(pos, depth - 1);
@@ -47,7 +47,7 @@ uint64_t perft(Position& pos, Depth depth) {
     return count;
 }
 
-// Perft divide - shows perft result for each move
+// Perft divide: shows perft result for each move
 uint64_t perft_divide(Position& pos, Depth depth) {
     ScoredMove moves[MAX_MOVES];
     ScoredMove* end = generate<MOVES_LEGAL>(pos, moves);
@@ -56,7 +56,7 @@ uint64_t perft_divide(Position& pos, Depth depth) {
     for (ScoredMove* it = moves; it != end; ++it) {
         if (!pos.do_move(it->move)) {
             // Should never happen with legal move generation
-            // Do NOT call undo_move - do_move guarantees atomic failure
+            // Do NOT call undo_move: do_move guarantees atomic failure
             continue;
         }
         uint64_t count = (depth == 1) ? 1 : perft(pos, depth - 1);
@@ -72,7 +72,7 @@ uint64_t perft_divide(Position& pos, Depth depth) {
 // A debugging aid, never in a release (cmake -DLUMINEX_STACKTRACE=ON): a crash
 // prints the crashing thread's stack to stderr, then the default action ends
 // the process as before. Formatting a trace is not async-signal-safe, which a
-// process that is already dying can afford; a stack overflow, whose handler
+// process that is already dying can afford. A stack overflow, whose handler
 // would need the very stack that ran out, is not traced.
 static void crash_trace(int sig) {
     std::signal(sig, SIG_DFL);
@@ -141,7 +141,7 @@ int main(int argc, char* argv[]) {
     for (int sig : {SIGSEGV, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, crash_trace);
 #endif
 
-    // Unbuffered stdout, so every UCI reply goes out at once; sync_with_stdio
+    // Unbuffered stdout, so every UCI reply goes out at once, while sync_with_stdio
     // stays on for getline on Windows' stdin
     setvbuf(stdout, NULL, _IONBF, 0);
     std::ios_base::sync_with_stdio(true);
@@ -231,10 +231,10 @@ int main(int argc, char* argv[]) {
         //     the search does changes the count: it fingerprints the search.
         //   "NPS" = measured SEARCH speed from a short depth-limited probe.
         //     Bench runs net-less (HCE eval), so this is a speed probe, not a
-        //     strength measurement — the client reports it as the machine's
+        //     strength measurement. The client reports it as the machine's
         //     engine speed, which drives time-control scaling per worker.
         {
-            // `bench <depth>`: 1-30, the SearchDepth option's range; on the search
+            // `bench <depth>`: 1-30, the SearchDepth option's range. On the search
             // thread below any of them runs on the stack every `go` has
             const int bench_depth = argc > 2 ? std::clamp(std::atoi(argv[2]), 1, 30) : BENCH_DEPTH;
             long long sms = 0;
@@ -282,7 +282,7 @@ int main(int argc, char* argv[]) {
 
     // nnuecheck [NETFILE]: every SIMD kernel level must evaluate alike (CI
     // runs it on each release binary, and under Intel SDE for the levels the
-    // runner's CPU lacks); the exit status says whether they did.
+    // runner's CPU lacks). The exit status says whether they did.
     if (argc > 1 && std::string(argv[1]) == "nnuecheck")
         return run_nnuecheck(argc > 2 ? argv[2] : "") ? 0 : 1;
 

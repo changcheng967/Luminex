@@ -30,13 +30,13 @@ public:
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the
-// UCI reader takes wtime/winc or btime/binc for it; the search never needs the
+// UCI reader takes wtime/winc or btime/binc for it, and the search never needs the
 // opponent's). Every limit that is set can end the search, the first reached
-// winning; with none, the time manager spends the clock.
+// winning. With none, the time manager spends the clock.
 struct SearchBudget {
     int clock_ms = 0;        // our remaining time ("wtime" or "btime")
     int increment_ms = 0;    // our increment ("winc" or "binc")
-    int moves_to_go = 0;     // moves to the next time control; 0 = none
+    int moves_to_go = 0;     // moves to the next time control, 0 = none
     int move_time_ms = 0;    // "movetime": think this long
     int max_depth = 0;       // "depth": stop after this iteration
     uint64_t max_nodes = 0;  // "nodes": stop after this many nodes
@@ -54,34 +54,34 @@ struct SearchParams {
     bool show_wdl = false;      // UCI "UCI_ShowWDL": append wdl W D L to info
     int move_overhead_ms = 30;  // UCI "Move Overhead": latency safety margin (ms)
     // UCI "TimeSchedule", sudden death with an increment: 0 = a reserve that
-    // scales with the increment and the clock above it spread over 30 moves;
+    // scales with the increment and the clock above it spread over 30 moves.
     // 1 and 2 = schedules solved by dynamic programming over SPRT game lengths
-    // (1: every move worth the same; 2, the default: early moves worth more).
+    // (1: every move worth the same, and 2, the default: early moves worth more).
     // 1 and 2 also move at once with a single legal reply and never start an
     // iteration that cannot finish before the hard limit.
     int time_schedule = 2;
     // UCI "TimeStability": 0 = fixed soft-limit factors for best-move
-    // stability; 1, the default = factors measured on recorded searches (more
+    // stability, and 1, the default = factors measured on recorded searches (more
     // time right after the best move changes, much less once it has held or
     // the game is decided)
     int time_stability = 1;
     // UCI "TimeZeroInc", sudden death without an increment: 0 = the reserve
-    // formula of TimeSchedule 0; 1, the default = the clock above a reserve
+    // formula of TimeSchedule 0, and 1, the default = the clock above a reserve
     // (1 s, or 30 move overheads) spread over the value-weighted horizon
     // (value_horizon() in search.cpp)
     int time_zero_inc = 1;
     // UCI "TimeMovesToGo", controls with moves to go: 0 = time_left /
-    // movestogo; 1, the default = the clock above a small reserve spread over
+    // movestogo, and 1, the default = the clock above a small reserve spread over
     // the value-weighted horizon to the last move before the next control
     int time_moves_to_go = 1;
     // UCI "TimeLag", sudden death without an increment: 1 = the schedule also
     // pays for what the clock loses on each move beyond the engine's own
     // thinking (the connection's lag, measured from the clock: lag_estimate()
-    // in search.cpp), the default; 0 = it does not. Without measurable lag the
+    // in search.cpp), the default, and 0 = it does not. Without measurable lag the
     // two give the same budgets.
     int time_lag = 1;
     // UCI "SyzygyProbeDepth": the endgame tables are probed at this depth and
-    // above when a node has as many men as the largest table; with fewer men,
+    // above when a node has as many men as the largest table, and with fewer men,
     // at every depth. UCI "SyzygyProbeLimit": nodes with more men are never
     // probed.
     int tb_probe_depth = 1;
@@ -161,32 +161,32 @@ Move search(Position& pos, const SearchBudget& request);
 // Rebuild the tables derived from SPSAParams (call after changing a param)
 void init_search_params();
 
-// Correction history - clear on new game
+// Correction history: clear on new game
 void clear_correction_history();
 
-// Search history - clear on new game
+// Search history: clear on new game
 void clear_search_history();
 
-// The clock's lag measurement - clear on new game
+// The clock's lag measurement: clear on new game
 void clear_clock_lag();
 
 // Endgame tables: our reader of the Syzygy format (search.cpp)
 namespace tb {
-// Opens the tables in paths: directories separated by ';' on Windows and ':' elsewhere; "" or "<empty>" closes
-// them all. Returns the files found. Never during a search.
+// Opens the tables in paths: directories separated by `;` on Windows and `:` elsewhere, while "" or "<empty>"
+// closes them all. Returns the files found. Never during a search.
 int init(const std::string& paths);
 // The most men of any table found (0: no tables)
 int max_men();
 // The value of pos for the side to move under the 50-move rule, its 50-move counter taken as zero: 2 a win,
 // 1 a win the rule draws, 0 a draw, -1 a loss the rule saves, -2 a loss. ok: false when a table it needs is
-// missing. pos has no castling rights and at most max_men() men; it is changed and restored.
+// missing. pos has no castling rights and at most max_men() men. It is changed and restored.
 int probe_wdl(Position& pos, bool& ok);
 // The plies to the next capture or pawn move on the line that keeps pos's value, signed as its WDL: 1 to 100 a
-// win, more than 100 a win the 50-move rule draws; 0 a draw (python-chess's DTZ50'', one ply of rounding).
+// win, more than 100 a win the 50-move rule draws, and 0 a draw (python-chess's DTZ50'', one ply of rounding).
 int probe_dtz(Position& pos, bool& ok);
 }
 
-// UCI info output; lower_bound marks the score as a lower bound
+// UCI info output, and lower_bound marks the score as a lower bound
 void uci_info(const Position& pos, int depth, Value score, uint64_t nodes, int time,
               int multipv = 1, Move seed_move = MOVE_NONE, bool lower_bound = false);
 
@@ -201,7 +201,7 @@ extern std::atomic<bool> ponder_mode;
 extern std::atomic<bool> ponderhit_received;
 
 // Called by the search thread once the reply (bestmove) is ready, in this
-// order: a ponder or infinite search's reply waits for ponderhit or stop; then
+// order: a ponder or infinite search's reply waits for ponderhit or stop. Then
 // a played move's clock is recorded for the next own move's lag sample.
 void hold_reply(const SearchBudget& request);
 void finish_clock(const SearchBudget& request);

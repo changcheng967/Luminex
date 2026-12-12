@@ -1,4 +1,4 @@
-// luminex.h — the engine's name and version, and every header in one: a source file that includes it sees every
+// luminex.h holds the engine's name and version, and every header in one: a source file that includes it sees every
 // declaration, each part after the ones it needs. The network's SIMD kernels are apart, in nnue_kernels.h: they
 // are compiled once per instruction-set level, so they include none of this. CMake reads the version,
 // ENGINE_VERSION, from the end.

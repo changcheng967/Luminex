@@ -10,13 +10,13 @@ namespace luminex {
 // coefficient of every eval feature in the
 // solver index space (evaluate.h). init_fitted_eval()
 // pushes them into the runtime tables below, and every literal scalar
-// in evaluate() reads FE directly — so applying a distillation fit is
+// in evaluate() reads FE directly, so applying a distillation fit is
 // "regenerate the fitted coefficients + rebuild".
 // ============================================================
 static_assert(feat::NPHASE == 632);
 
 // ============================================================
-// Handcrafted evaluation (HCE fallback — NNUE is used when a net is
+// Handcrafted evaluation (HCE fallback: NNUE is used when a net is
 // loaded). The feature set follows Stash's evaluation (Morgan Houppin,
 // GPL-3.0): far knights, bishop pawns on its colour, long diagonals,
 // rook x-rays to the queen, distant pieces, hanging pawns and more.
@@ -235,11 +235,11 @@ using Score = Value;
 // Mobility system: non-linear lookup tables
 //
 // First principle: the marginal value of each additional mobility
-// square DECREASES (diminishing returns). Going from 0→1 mobility
-// is ~50cp (piece was trapped). Going from 12→13 is ~1cp.
+// square DECREASES (diminishing returns). Going from 0 to 1 mobility
+// is ~50cp (piece was trapped). Going from 12 to 13 is ~1cp.
 //
 // A linear formula (base + slope * mob) assumes constant marginal
-// value — mathematically wrong for chess. Lookup tables allow each
+// value, which is mathematically wrong for chess. Lookup tables allow each
 // mobility level to have an independently tuned value, capturing
 // the true concave relationship without assuming any functional form.
 //
@@ -586,7 +586,7 @@ bool known_endgame(const Position& pos, Value& value) {
                      || ((bishops & DARK_SQUARES) && (bishops & ~DARK_SQUARES))
                      || (bishops && knights) || knights >= 3;
     if (mating) {
-        // A stalemated bare king draws; the search sees that only at nodes that generate moves
+        // A stalemated bare king draws. The search sees that only at nodes that generate moves
         if (pos.side_to_move() != strong && !pos.is_check()) {
             ScoredMove moves[MAX_MOVES];
             if (generate<MOVES_LEGAL>(pos, moves) == moves) { value = VALUE_DRAW; return true; }
@@ -800,7 +800,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
 
         // -------------------------------------------------------
         // Per-piece: attack generation + mobility + bonuses
-        // (knights, bishops, rooks, queens — attack gen dominates)
+        // (knights, bishops, rooks, queens: attack gen dominates)
         // -------------------------------------------------------
         // -------------------------------------------------------
         Bitboard knights = pos.pieces(c, KNIGHT);
@@ -1061,7 +1061,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
             }
 
             // Per-file pawn shield: resolve the file dimension the coarse
-            // SHIELD_R1-3 weights collapse -- king-file, adjacent, and
+            // SHIELD_R1-3 weights collapse: king-file, adjacent, and
             // next-adjacent shelter are worth different amounts (SF's shelter
             // table is per (king_file, pawn_file, rank)). HOLE_* are the
             // own-pawn-missing flags (OPEN_KFILE/OPEN_ADJ count enemy pawns
@@ -1227,7 +1227,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
     // Early eval exit: if score is clearly decisive after
     // material+PST+pawns+threats+mobility, skip expensive
     // positional terms (space, king safety).
-    // Remaining terms typically add ±150cp max.
+    // Remaining terms typically add +-150cp max.
     // -------------------------------------------------------
     if (!tactical_only) {
         int quick_phase = popcount(pos.pieces(KNIGHT)) + popcount(pos.pieces(BISHOP))
@@ -1235,7 +1235,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
         quick_phase = std::min(24, quick_phase);
         int quick_score = (mg_score * quick_phase + eg_score * (24 - quick_phase)) / 24;
         if (quick_score > 500 || quick_score < -500) {
-            // Skip space, imbalance calc, king safety — position is decisive
+            // Skip space, imbalance calc, king safety (position is decisive)
             int sf = scale_factor(pos, eg_score);
             Score eg_scaled = eg_score * sf / 32;
             Score score = (mg_score * quick_phase + eg_scaled * (24 - quick_phase)) / 24;
@@ -1290,7 +1290,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
 
     // Imbalance polynomial: pairwise piece-count interactions the linear
     // material terms cannot express. Rooks devalue with own pawns (they want
-    // open files); NN pair lacks square-color coverage; N+B complements.
+    // open files). NN pair lacks square-color coverage. N+B complements.
     for (int c_idx = 0; c_idx < 2; ++c_idx) {
         Color c = Color(c_idx);
         Sign sign = (c_idx == 0) ? 1 : -1;
@@ -1304,9 +1304,9 @@ Value evaluate(const Position& pos, bool tactical_only) {
     }
 
     // Overloaded defenders (rung 8): a piece that is the SOLE defender of
-    // 2+ own attacked pieces carries a latent tactic -- the punch corpus's
+    // 2+ own attacked pieces carries a latent tactic, the punch corpus's
     // dominant motif (mutual back-rank defenders, pawn-fork victims).
-    // Prices the structural weakness before the tactic exists; the regime
+    // Prices the structural weakness before the tactic exists, the regime
     // where all engines' depth-limited evals agree and lose (gap analysis).
     if (!tactical_only) {
         for (int c_idx = 0; c_idx < 2; ++c_idx) {
@@ -1354,7 +1354,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
     // -------------------------------------------------------
     // Trade-down bonus (Kaufman): the side ahead in non-pawn material benefits
     // as pieces come off the board (simplifying toward a winning endgame).
-    // Aids conversion — the documented late-game weakness. EG-only, symmetric.
+    // Aids conversion, the documented late-game weakness. EG-only, symmetric.
     // -------------------------------------------------------
     {
         int w_np_mat = popcount(pos.pieces(WHITE, KNIGHT)) * PieceValueEG[KNIGHT]
@@ -1502,7 +1502,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
             // Danger-curve shape correction: cumulative attack-unit buckets
             // let the fit steepen/flatten the hand-shaped au^2/8 curve in
             // the tail (measured: our eval ~2x compressed vs Stash on sharp
-            // sac positions — the rare high-AU regime the global fit
+            // sac positions, the rare high-AU regime the global fit
             // underweights). Buckets apply BEFORE the no-queen softening.
             for (int t = 0; t < 5; ++t) {
                 if (au_pos >= 8 * (t + 1)) {
@@ -1513,9 +1513,9 @@ Value evaluate(const Position& pos, bool tactical_only) {
 
             // Razor-class interactions (E2b): products of the threat state and
             // king danger that the linear basis cannot express. Defender is c
-            // (sign); attacker is them. au_b caps the danger lever at 48 units.
+            // (sign), and attacker is them. au_b caps the danger lever at 48 units.
             // E0 oracle: unrestricted interactions buy -13% MAE in the |y|>300
-            // bands — the razor class where 75% of our losses begin.
+            // bands, the razor class where 75% of our losses begin.
             {
                 int att = c_idx ^ 1;
                 int au_b = std::min(au_pos, 48) / 16;
@@ -1542,8 +1542,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
     }
     // Context eval (rung 5a, Innovation v22 Pathway D): volatility x margin.
     // Attack tension is outcome VARIANCE (measured: 45% of losses start from
-    // WON positions entered into punch exchanges). Ahead -> drain tension;
-    // behind -> create it. The margin-sign interaction is unreachable by the
+    // WON positions entered into punch exchanges). When ahead, drain tension.
+    // When behind, create it. The margin-sign interaction is unreachable by the
     // linear basis (why pure accuracy fixes read neutral). MG only.
     for (int c_idx = 0; c_idx < 2; ++c_idx) {
         Color c = Color(c_idx);
@@ -1555,8 +1555,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 * (popcount(pos.pieces(c, PieceType(pt))) - popcount(pos.pieces(them, PieceType(pt))));
         }
         int margin_term = std::max(-600, std::min(600, mat_margin));
-        // Per-side danger: AHEAD -> weight OWN king's danger (fear for your
-        // king while winning); BEHIND -> weight the OPPONENT'S (prize your
+        // Per-side danger: when AHEAD, weight OWN king's danger (fear for your
+        // king while winning). When BEHIND, weight the OPPONENT'S (prize your
         // initiative). Shared tension conflates these and penalizes the
         // ahead side for its own winning attacks (edge-case audit 5.0).
         int au_relevant = (margin_term > 0) ? ks_au_arr[c_idx] : ks_au_arr[c_idx ^ 1];
@@ -1633,7 +1633,7 @@ int scale_factor(const Position& pos, [[maybe_unused]] Value eg) {
 // ============================================================
 
 // Push the fitted coefficients (FE_MG/FE_EG) into the runtime tables. The
-// static initializers above are the pre-fit defaults; this runs first in
+// static initializers above are the pre-fit defaults. This runs first in
 // init_evaluation(), so the tables always reflect the fitted coefficients.
 static void init_fitted_eval() {
     using namespace feat;
@@ -1659,7 +1659,7 @@ static void init_fitted_eval() {
             thr_eg[a][p] = FE_EG[THR + a * 5 + p];
         }
 
-    // Phalanx/Passed fire up to relative rank 7 (7th-rank pawns); Cand is
+    // Phalanx/Passed fire up to relative rank 7 (7th-rank pawns). Cand is
     // guarded r<=6 by construction.
     for (int r = 1; r <= 7; ++r) {
         PhalanxMG[r] = FE_MG[PAWN_PHALANX + r - 1];

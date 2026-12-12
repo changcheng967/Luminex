@@ -86,7 +86,7 @@ constexpr Bitboard square_bb(Square s) {
     return (s >= 0 && s < 64) ? BB_SQUARES[s] : BB_EMPTY;
 }
 // Bit scans and counts from <bit>: constexpr on every compiler, and one
-// instruction each with BMI1 and POPCNT (tzcnt, lzcnt, popcnt; x86-64-v3).
+// instruction each with BMI1 and POPCNT (tzcnt, lzcnt and popcnt in x86-64-v3).
 constexpr Square lsb(Bitboard b) { return static_cast<Square>(std::countr_zero(b)); }
 constexpr Square msb(Bitboard b) { return static_cast<Square>(63 - std::countl_zero(b)); }
 constexpr int popcount(Bitboard b) { return std::popcount(b); }
@@ -269,7 +269,7 @@ inline Bitboard bb_diag_attacks(Square s, Bitboard occupied) {
     return bishop_attacks_bb(s, occupied);
 }
 
-// Initialize magic bitboard tables - call once at startup
+// Initialize magic bitboard tables. Call once at startup
 void init_magic_bitboards();
 
 } // namespace luminex
