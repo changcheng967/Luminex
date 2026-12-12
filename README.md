@@ -325,7 +325,16 @@ Some of its foundations derive from
 [Stockfish](https://github.com/official-stockfish/Stockfish), and some
 search and evaluation code from [Stash](https://github.com/mhouppin/stash-bot)
 by Morgan Houppin, both also GPL-3.0.
-The training data comes from [Leela Chess Zero](https://lczero.org/).
+
+The networks (the `.nnue` files the releases attach, and the network built
+into every binary) are licensed under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). They were
+trained on data from the [Leela Chess Zero](https://lczero.org/) project
+([training data](https://storage.lczero.org/files/training_data/)), which is
+made available under the
+[Open Database License](https://opendatacommons.org/licenses/odbl/1-0/)
+(ODbL 1.0).
+
 The endgame tables are Ronald de Man's
 [Syzygy](https://github.com/syzygy1/tb) tables. We learned their format from
 the reader in [python-chess](https://github.com/niklasf/python-chess) by
