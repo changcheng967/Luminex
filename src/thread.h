@@ -6,8 +6,8 @@
 
 // A thread for the search, started with a stack of SEARCH_THREAD_STACK bytes whatever the platform's default
 // for secondary threads is (1 MiB on Windows, 512 KiB on macOS). A search thread's entry holds a Position by
-// value (about 220 KB: the state stack and the game history) and every search frame holds 4 KiB move lists;
-// with 512 KiB the first search overflows. The size is a reservation: pages are committed only as the search
+// value (about 220 KB: the state stack and the game history) and every search frame holds 4 KiB move lists.
+// With 512 KiB the first search overflows. The size is a reservation: pages are committed only as the search
 // touches them. If the stack cannot be had, the job runs on a default thread rather than not at all.
 
 #include <cstddef>

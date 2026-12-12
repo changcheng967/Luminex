@@ -22,7 +22,7 @@ namespace luminex::nnue {
 // Network shipped with each release, by its real name: CMake reads it from the
 // file name of the network .github/scripts/ci.sh pins (pin_url), so the default
 // NNUEFile follows every net swap. Release binaries carry the network inside
-// them (CMake LUMINEX_EMBED_PINNED); a build without it loads the file of this
+// them (CMake LUMINEX_EMBED_PINNED). A build without it loads the file of this
 // name from the working directory or next to the engine binary.
 #ifndef LUMINEX_DEFAULT_NET
 #error "LUMINEX_DEFAULT_NET comes from CMake: the pinned network's file name in .github/scripts/ci.sh (pin_url)"
@@ -30,7 +30,7 @@ namespace luminex::nnue {
 inline constexpr const char* DEFAULT_NET = LUMINEX_DEFAULT_NET;
 
 // Load a .nnue file. Returns true on success. A missing file or bad header
-// keeps the current net; a file that fails part-way leaves no net loaded.
+// keeps the current net, but a file that fails part-way leaves no net loaded.
 bool load(const std::string& path);
 
 // Load the network built into the binary, under the same rules as load().
@@ -55,7 +55,7 @@ bool enabled();
 void set_enabled(bool on);
 
 // The NNUE eval for the position, in engine eval units (centipawns).
-// Reads the incremental accumulator (must be current — see refresh/update).
+// Reads the incremental accumulator (must be current, see refresh/update).
 // Only valid when enabled() is true.
 Value evaluate(const Position& pos);
 
@@ -70,18 +70,18 @@ void print_stats();
 
 // gen768t (LNT8) debugging, for the relrows and lanes UCI commands. relation_rows: the position's relation and
 // pawn-pair rows for White's and Black's perspective, sorted, one "relrows <side> <n> <rows...>" line each
-// (ppm: pawn pairs in contact 0, all 1; needs no network). lane_dump: the lanes the forward pass reads, per
+// (ppm: pawn pairs in contact 0, all 1). It needs no network. lane_dump: the lanes the forward pass reads, per
 // perspective ("lanes <side> <L1 values>", the relation term included below T, then "rel <side> <T values>"),
 // brought current first.
 std::string relation_rows(const Position& pos, int ppm);
 std::string lane_dump(const Position& pos);
 
-// ---- incremental accumulator hooks (no-ops when !loaded(); cheap branch otherwise) ----
+// ---- incremental accumulator hooks (no-ops when !loaded(), cheap branch otherwise) ----
 // Full rebuild of the CURRENT state's accumulator from the board. Call from Position::set.
 void refresh(Position& pos);
 
 // Apply the move's feature deltas to the current (child) state's accumulator.
-// The parent→child copy is done in position.cpp's do_move copy block; this applies the delta.
+// The copy from parent to child is done in position.cpp's do_move copy block. This applies the delta.
 //   m        : the move
 //   moved    : the Piece that moved (read from board[from] before mutation)
 //   captured : captured PieceType (PT_NONE if none) = st->captured_piece
@@ -98,7 +98,7 @@ void copy_for_null(Position& pos);
 bool simd_dispatch();
 
 // The kernels' instruction-set level in use: avx512vnni, avx512, avxvnni,
-// avx2 or base on x86-64; dotprod or base on ARM.
+// avx2 or base on x86-64, and dotprod or base on ARM.
 const char* simd_level();
 
 // The levels this build carries, best first (the values of the SimdLevel
@@ -113,7 +113,7 @@ std::string set_simd_level(const std::string& request);
 // nnuecheck: the evaluations of a fixed set of games under every level the
 // CPU supports, which must agree exactly, and their digest for comparing
 // builds. Fills report (lines, the last "nnuecheck ok" or "nnuecheck FAILED:
-// ..."); false on a difference or without an int8 network.
+// ..."). False on a difference or without an int8 network.
 bool check_simd(std::string& report);
 
 } // namespace luminex::nnue

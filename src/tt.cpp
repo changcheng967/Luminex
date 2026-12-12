@@ -21,10 +21,10 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     eval_ = int32_t(ev);
     // Stored as d + 127 for d in [0, 128]: qsearch entries keep depth 0, so a
     // main-search node (depth >= 1) never takes a cutoff from a qsearch bound.
-    // depth_ == 0 is the empty slot left by clear(); 128 caps the uint8 range.
+    // depth_ == 0 is the empty slot left by clear(), and 128 caps the uint8 range.
     depth_ = uint8_t(std::clamp<Depth>(d, 0, 128) + 127);
     // g arrives pre-shifted (generation8 advances in steps of 4, keeping the
-    // low 2 bits free for the bound); shifting again here would desynchronize
+    // low 2 bits free for the bound), so shifting again here would desynchronize
     // save and probe encodings.
     gen_bound = uint8_t(g | b);
     pv_flag = pv ? 1 : 0;
@@ -38,7 +38,7 @@ void TranspositionTable::resize(size_t mb) {
     pow2_ = std::has_single_bit(clusters);
     rot_ = clusters > 1 ? 64 - int(std::bit_width(clusters - 1)) : 0;
     entries = clusters * 3;
-    table.reset(clusters);   // frees the old table first; zeroed
+    table.reset(clusters);   // frees the old table first, the new one zeroed
 }
 
 void TranspositionTable::clear() {
@@ -61,7 +61,7 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
     const size_t idx = cluster_of(key);
     TTEntry* entry = &table[idx].entry[0];
 
-    // depth_ == 0 marks an empty slot (clear() zeroes the table); stored
+    // depth_ == 0 marks an empty slot (clear() zeroes the table), and stored
     // entries are depth + 127 >= 127.
     for (int i = 0; i < 3; ++i, ++entry) {
         if (entry->depth_ != 0 && entry->key32 == uint32_t(key >> 32)) {
@@ -84,7 +84,7 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
     }
 
     // Find the least valuable entry to replace. Old-generation entries are
-    // discounted first (they lose authority to anything current); within the
+    // discounted first (they lose authority to anything current). Within the
     // same generation the shallowest depth goes.
     TTEntry* replace = &table[idx].entry[0];
     for (int i = 1; i < 3; ++i) {
