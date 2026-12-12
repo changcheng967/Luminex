@@ -950,12 +950,14 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // The report: an info string (stdout carries UCI traffic) ending with the
     // kernels' instruction-set level (SimdLevel), then any warning. It is kept
     // for take_report(), not printed here.
+    // An LNT8 net is gen768t with one block and gen768u with phase blocks (docs/NNUE.md).
     if (lnt8)
-        g_report = std::format("info string NNUE evaluation using {} (gen768t{}: int8 L1={} L2={} L3={}, {} output buckets, "
-                               "a scale per row; relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
-                               name, g_blocks > 1 ? ", PB3: 3 phase blocks" : "", L1, L2, L3, NB, g_rel_T, rh[1],
-                               g_rel_rs, g_rel_ppm ? "all" : "in contact", g_rel_check ? ", LUMINEX_REL_CHECK on" : "",
-                               g_k->name);
+        g_report = std::format("info string NNUE evaluation using {} ({}: int8 L1={} L2={} L3={}{}, {} output buckets, "
+                               "a scale per row, relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
+                               name, g_blocks > 1 ? "gen768u" : "gen768t", L1, L2, L3,
+                               g_blocks > 1 ? std::format(", {} phase blocks", g_blocks) : std::string(), NB,
+                               g_rel_T, rh[1], g_rel_rs, g_rel_ppm ? "all" : "in contact",
+                               g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
     else if (NB > 1)
         g_report = std::format("info string NNUE evaluation using {} (int8 L1={} L2={} L3={}, {} output buckets{}), SIMD level {}\n",
                                name, L1, L2, L3, NB, rows ? ", a scale per row" : "", g_k->name);
