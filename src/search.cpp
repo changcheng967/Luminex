@@ -338,6 +338,23 @@ static void init_reductions() {
     reductions_initialized = true;
 }
 
+// Quiet moves' order, solved from data. An ordering probe recorded, at a sample of the nodes of depth 3 and more
+// that reach their quiet moves, every quiet move with the parts of its ordering score; after a quiet cut it searched
+// the quiet moves left too, so which of them all would have cut is known. A pairwise logistic fit (each move that
+// cuts over each that does not) weighs the parts; the score is their sum, 10,000 a unit of the fit. The parts are the
+// old hand score's own (the history tables, the counter move, a piece leaving a pawn's attack, a move next to the
+// enemy king, the centre, pawn threats, pawn and knight checks, the child's raw eval change, now read from the hash
+// at every depth) and a few facts the node has at hand: any check, the killers, castling, the piece. The hand score
+// put the cut first at 48% of the probe's held-out nodes and needed 3.18 quiet moves to cut; this score, 59% and
+// 2.54. History parts per 100 units of history, the eval change per cp.
+static constexpr int OW_HIST_MAIN = 77, OW_CONT1 = 81, OW_CONT2 = 61, OW_LOWPLY = 21;
+static constexpr int OW_CENTER_TENTHS = 3;   // per 10 units of the centre table
+static constexpr int OW_EVCHG_DEEP = 63, OW_EVCHG_SHALLOW = 80;   // from depth 7, below it
+static constexpr int OW_CHILD_KNOWN = 18514, OW_COUNTER = 10396, OW_ESCAPE = 24977, OW_KZONE = -18844;
+static constexpr int OW_PAWN_THREAT = 636, OW_PAWN_CHECK = -13622, OW_KNIGHT_CHECK = -5882, OW_CHECK = 20212;
+static constexpr int OW_KILLER0 = 14172, OW_KILLER1 = 7456, OW_CASTLE = 8285;
+static constexpr int OW_PIECE[6] = {0, -1759, -1003, -766, -1974, -3310};
+
 // Combined history: main + counter-move (1-ply) + continuation (2-ply, 4-ply)
 inline int combined_history(const SearchWorker* w, const Stack* ss, Piece pc, Square to) {
     int score = w->history[int(pc)][int(to)];
@@ -2095,9 +2112,54 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const bool eo_hash_only = !eval_order && depth >= 7 && nnue::enabled() && !pos.is_check() && !known_eg
                                   && tt_store_eval != VALUE_INFINITE;
         const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
-        if (eo_peek)
+        // From depth 3 out of check the solved score orders the quiets (the weights at init_reductions): it reads
+        // every quiet child's raw eval from the hash, at any depth, and evaluates none
+        const bool solved_order = depth >= 3 && !pos.is_check() && cut_node;
+        const bool child_peek = solved_order && tt_store_eval != VALUE_INFINITE;
+        if (eo_peek || child_peek)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if (it->move != tt_move && !it->move.is_castling()) TT.prefetch(pos.key_after(it->move));
+        auto solved_quiet_score = [&](Move m) -> int {
+            const Piece pc = pos.piece_on(m.from());
+            const PieceType pt = piece_type_of(pc);
+            const Move prev = (ss - 1)->current_move;
+            const Piece prev_pc = (ss - 1)->moved_piece;
+            int s = worker->history[int(pc)][int(m.to())] * OW_HIST_MAIN / 100;
+            if (prev != MOVE_NONE && prev_pc != NO_PIECE) {
+                s += worker->counter_moves[int(prev_pc)][int(prev.to())][int(pc)][int(m.to())] * OW_CONT1 / 100;
+                if (m == worker->counter_move_table[int(prev_pc)][int(prev.to())]) s += OW_COUNTER;
+            }
+            if (ss->ply >= 1 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE)
+                s += worker->continuation_history[int((ss - 2)->moved_piece)][int((ss - 2)->current_move.to())]
+                                                 [int(pc)][int(m.to())] * OW_CONT2 / 100;
+            if (ss->ply >= 1 && ss->ply <= 3) s += worker->low_ply_history[ss->ply][int(pc)][int(m.to())] * OW_LOWPLY / 100;
+            if (pt != PAWN) {
+                static constexpr int centre[64] = {
+                    0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 200, 300, 300, 200, 0, 0,
+                    0, 200, 400, 500, 500, 400, 200, 0,   0, 200, 400, 500, 500, 400, 200, 0,
+                    0, 0, 200, 300, 300, 200, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0};
+                const int c = centre[m.to()];
+                s += (pt == KNIGHT ? c * 2 : pt == BISHOP ? c * 3 / 2 : pt == QUEEN ? c / 2 : c) * OW_CENTER_TENTHS / 10;
+                if (enemy_pawn_attacks & square_bb(m.from())) s += OW_ESCAPE;
+                if (std::max(abs(int(m.to() % 8) - int(enemy_ksq % 8)), abs(int(m.to() / 8) - int(enemy_ksq / 8))) <= 1)
+                    s += OW_KZONE;
+            } else {
+                const Bitboard pawn_att = pawn_attacks_bb(pos.side_to_move(), square_bb(m.to()));
+                if (pawn_att & pos.pieces(Color(pos.side_to_move() ^ 1))) s += OW_PAWN_THREAT;
+                if (pawn_att & square_bb(opp_ksq)) s += OW_PAWN_CHECK;
+            }
+            if (pt == KNIGHT && (knight_attacks_bb(m.to()) & square_bb(opp_ksq))) s += OW_KNIGHT_CHECK;
+            if (gives_check(m)) s += OW_CHECK;
+            if (m == worker->killers[ss->ply][0]) s += OW_KILLER0;
+            if (m == worker->killers[ss->ply][1]) s += OW_KILLER1;
+            if (m.is_castling()) s += OW_CASTLE;
+            s += OW_PIECE[int(pt)];
+            if (child_peek && !m.is_castling())
+                if (const TTEntry* ce = TT.peek(pos.key_after(m)); ce && ce->eval() != VALUE_INFINITE)
+                    s += OW_CHILD_KNOWN + std::clamp(-int(ce->eval()) - int(tt_store_eval), -300, 300)
+                                        * (eval_order || eo_hash_only ? OW_EVCHG_DEEP : OW_EVCHG_SHALLOW);
+            return s;
+        };
         int eval_ordered = 0;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             Move m = it->move;
@@ -2105,6 +2167,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
             if (m == tt_move) {
                 score = -1;  // Already searched
+            } else if (solved_order) {
+                score = solved_quiet_score(m);
             } else {
                 Piece pc = pos.piece_on(m.from());
                 if (pc != NO_PIECE) {
