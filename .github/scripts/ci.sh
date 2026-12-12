@@ -785,11 +785,11 @@ done
 #
 # ## Credits
 #
-# Training data, testing, attribution; the license line. It names both
-# licenses and carries the notice the Open Database License asks of anything
-# made from Leela's data:
+# Training data, testing and attribution, then the license line. It names
+# both licenses and carries the notice the Open Database License asks of
+# anything made from Leela's data:
 #
-# > Luminex is licensed under GPL-3.0; its networks under
+# > Luminex is licensed under GPL-3.0, and its networks under
 # > [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The
 # > networks were trained on data from the [Leela Chess Zero](https://lczero.org/)
 # > project ([training data](https://storage.lczero.org/files/training_data/)),
