@@ -3,7 +3,7 @@
 // =====================================================================================================================
 
 // AUTO-GENERATED KPK WDL bitbase (retrograde, verified vs lichess tablebase).
-// index(wk,bk,pawn,stm) = ((wk*64+bk)*64+pawn)*2+stm ; bit=1 => pawn side wins.
+// index(wk,bk,pawn,stm) = ((wk*64+bk)*64+pawn)*2+stm, and bit=1 means pawn side wins.
 // 65536 bytes, NO symmetry folding (simplest indexing = fewest bugs).
 #include <cstddef>
 #include <cstdint>

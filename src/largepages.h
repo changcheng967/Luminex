@@ -81,7 +81,7 @@ public:
     LargeArray(const LargeArray&) = delete;
     LargeArray& operator=(const LargeArray&) = delete;
 
-    // n zero elements in place of the old ones, which are freed first; none for n = 0
+    // n zero elements in place of the old ones, which are freed first, or none for n = 0
     void reset(std::size_t n) {
         large_free(p_);
         p_ = nullptr;

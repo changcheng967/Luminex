@@ -136,7 +136,7 @@ constexpr Bitboard BishopMagicNumbers[64] = {
 };
 
 // Initialize magic tables for one piece type
-// Fill one piece type's entries from slot `offset` on; returns the next free slot
+// Fill one piece type's entries from slot `offset` on. Returns the next free slot
 uint32_t init_slider_hash(SliderHash hash[], uint32_t offset, bool is_rook) {
     for (int sq = 0; sq < 64; ++sq) {
         SliderHash& h = hash[sq];

@@ -1,7 +1,7 @@
 #pragma once
 
 // The Microsoft C runtime marks fopen, fscanf and getenv deprecated in favour of its own _s variants, which no
-// other platform has. CMake defines this for every Windows target; it is here too for the builds and editors
+// other platform has. CMake defines this for every Windows target. It is here too for the builds and editors
 // that do not take CMake's definitions. Every source file includes this header first.
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
@@ -33,9 +33,9 @@ class Move;
 constexpr int MAX_PLY = 246;
 constexpr int MAX_MOVES = 512;
 
-// The move sets the generator produces: legal moves; captures and
-// promotions; quiet moves; evasions of a check; every pseudo-legal move
-// outside check; captures and quiets together
+// The move sets the generator produces: legal moves, captures and
+// promotions, quiet moves, evasions of a check, every pseudo-legal move
+// outside check, and captures and quiets together
 enum MoveSet : int {
     MOVES_LEGAL,
     MOVES_CAPTURES,
@@ -188,7 +188,7 @@ public:
             case 0x2000: return ROOK;
             case 0x3000: return QUEEN;
         }
-        std::unreachable();  // low_bits is masked to 2 bits → the four cases above are exhaustive
+        std::unreachable();  // low_bits is masked to 2 bits, so the four cases above are exhaustive
     }
 
     friend constexpr bool operator==(const Move&, const Move&) = default;

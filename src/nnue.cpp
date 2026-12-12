@@ -1,4 +1,4 @@
-// nnue.cpp — NNUE evaluation with an incremental accumulator.
+// nnue.cpp: NNUE evaluation with an incremental accumulator.
 //
 // A full feature-transformer rebuild per eval is ~15x slower than this design
 // (measured 135K nps on the first prototype). The accumulator lives in a
@@ -6,7 +6,7 @@
 // incrementally on make_move, so evaluate() just reads it. The debug self-check
 // validates it against the full-refresh reference exactly.
 //
-// The accumulator lives in a thread_local global (NOT in StateInfo) — putting it in
+// The accumulator lives in a thread_local global (NOT in StateInfo). Putting it in
 // StateInfo bloated state_stack[2048] to ~8MB and overflowed the stack (Position is
 // stack-local). thread_local also makes it safe across Luminex's helper threads.
 //
@@ -14,7 +14,7 @@
 //
 // The loops over lanes and the forward pass are the kernels of
 // nnue_kernels.h. Built as usual they are compiled into this file for the
-// instruction-set level the compiler targets and called directly; the
+// instruction-set level the compiler targets and called directly. The
 // universal x86-64 build (CMake LUMINEX_DISPATCH) carries one set per level,
 // each compiled on its own, and this file calls the best set the CPU supports
 // (see "Kernel levels" below).
@@ -39,7 +39,7 @@
 #endif
 
 // =====================================================================================================================
-// The network built into the binary (CMake LUMINEX_EMBED_NET; the code is at the end of this file)
+// The network built into the binary (CMake LUMINEX_EMBED_NET, with the code at the end of this file)
 // =====================================================================================================================
 
 #include <cstddef>
@@ -63,17 +63,17 @@ EmbeddedNet embedded_net();
 
 // Attack relations and pawn pairs (docs/NNUE.md, V5-GEN768T section 2). Which rows a position has, and which
 // rows a move adds and removes, for one perspective or both. The rules and the index layout (LAYOUT = 1) are
-// below; the network code sums the rows into the relation lanes.
+// below. The network code sums the rows into the relation lanes.
 // These are threat inputs, which other engines had first: Stockfish's Full_Threats (crediting Monty, Yukari and
 // PlentyChess), PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and Triumviratus, and Stockfish's
 // PP_3Wide (from Pawnocchio) for the pawn pairs. This relation set and its encoding into the lanes are our own.
 //
 // Frame. Squares are a1 = 0 ... h8 = 63. For perspective P with its own king on k:
-// - o(s) = s XOR (56 if P is Black) XOR (7 if k is on files a-d), group 1's orientation;
-// - a piece's side is own (colour P) or their;
+// - o(s) = s XOR (56 if P is Black) XOR (7 if k is on files a-d), group 1's orientation.
+// - a piece's side is own (colour P) or their.
 // - own pawns capture toward rank 8 of the oriented board, their pawns toward rank 1.
 //
-// Group 2: which attacks are features. A relation (a on x) -> (v on y) holds when a attacks square y and v stands
+// Group 2: which attacks are features. A relation from (a on x) to (v on y) holds when a attacks square y and v stands
 // on it: a pawn attacks its two capture squares, a knight or king its jumps, a bishop, rook or queen each of its
 // lines up to and including the first occupied square. a and v may be of one colour. A relation is not a feature
 // when another input always carries it:
@@ -81,10 +81,10 @@ EmbeddedNet embedded_net();
 // 2. a is the perspective's own king (group 1's king bucket and v's piece-square carry it exactly).
 // 3. a and v are both pawns (group 3).
 // 4. Mutual attacks are told once:
-//    - a and v of one type among N, B, R, Q: on one side, one feature per unordered pair; across sides, the feature
+//    - a and v of one type among N, B, R, Q: on one side, one feature per unordered pair. Across sides, the feature
 //      whose attacker is the own piece.
-//    - Q -> B along a diagonal (the feature is B -> Q); Q -> R along a rank or file (the feature is R -> Q).
-//    - B -> P or Q -> P when that pawn attacks the bishop's or queen's square (the feature is P -> B or P -> Q).
+//    - Q to B along a diagonal (the feature is B to Q), and Q to R along a rank or file (the feature is R to Q).
+//    - B to P or Q to P when that pawn attacks the bishop's or queen's square (the feature is P to B or P to Q).
 //
 // Group 2: index. Attacker class a = (side, type), victim class v = (side, type), oriented squares x' = o(x), y' =
 // o(y). Before indexing, a pair of one type on one side is ordered x' < y', and a pair of one type with a their
@@ -92,10 +92,10 @@ EmbeddedNet embedded_net();
 //
 // E(a)[x'] is the set of squares class a attacks from x' on an empty board (pawns stand on ranks 2-7 only).
 // G(a->v)[x'] is E(a)[x'] restricted as follows:
-// - v a pawn: ranks 2-7 only;
-// - Q -> B: rank and file lines only; Q -> R: diagonals only;
-// - B -> P and Q -> P: without the squares from which that pawn attacks x' (an own pawn: the two squares diagonally
-//   below x'; their pawn: the two diagonally above);
+// - v a pawn: ranks 2-7 only.
+// - Q to B: rank and file lines only. Q to R: diagonals only.
+// - B to P and Q to P: without the squares from which that pawn attacks x' (an own pawn: the two squares diagonally
+//   below x', their pawn: the two diagonally above).
 // - one type, one side: only y' > x'.
 //
 // index = base(a->v) + off(a->v)[x'] + popcount( G(a->v)[x'] & (bit(y') - 1) )
@@ -103,7 +103,7 @@ EmbeddedNet embedded_net();
 // base(a->v)    = sum of the sizes of all earlier blocks
 //
 // Block order: attacker side (own, their), attacker type (P, N, B, R, Q, K), victim side (own, their), victim type
-// (P, N, B, R, Q); a block with no feature is skipped. Block sizes (rows):
+// (P, N, B, R, Q). A block with no feature is skipped. Block sizes (rows):
 //
 //   attacker \ victim  own P  own N  own B  own R  own Q  their P  their N  their B  their R  their Q    rows
 //   own P                  -     84     84     84     84        -       84       84       84       84     672
@@ -118,7 +118,7 @@ EmbeddedNet embedded_net();
 //   their Q            1,036  1,456    896    560      -    1,036    1,456      896      560      728   8,624
 //   their K              348    420    420    420    420      348      420      420      420      420   4,056
 //
-// Total 54,472; every row is reached by exactly one (class pair, x', y').
+// Total 54,472. Every row is reached by exactly one (class pair, x', y').
 //
 // Group 3: pawn pairs. A pawn's id is 48 * side + o(s) - 8 (0-95). A pair is two pawns on different squares whose
 // files differ by at most one: 480 same-file and 1,008 adjacent-file rows.
@@ -129,17 +129,17 @@ EmbeddedNet embedded_net();
 //   rows), their pawn defending their pawn (70), an own and their pawn attacking each other (70).
 // - PPM = 1: every pair on the board is active.
 //
-// What a move changes. Three steps on single squares; each emits removals (-) and additions (+) of physical
+// What a move changes. Three steps on single squares. Each emits removals (-) and additions (+) of physical
 // features, and each perspective maps them to its own indices (a relation that is not a feature in that perspective
 // is skipped).
 //
 // remove(z):     - every relation the piece on z attacks in, - every relation it is the victim of,
-//                - its pawn pairs; empty z;
-//                + (s -> w) for every slider s whose line reaches z, w the first piece beyond z
-// add(z, p):     - (s -> w) for every slider s whose line reaches z, w the first piece beyond z;
-//                put p on z;
+//                - its pawn pairs. Empty z.
+//                + (s to w) for every slider s whose line reaches z, w the first piece beyond z
+// add(z, p):     - (s to w) for every slider s whose line reaches z, w the first piece beyond z.
+//                Put p on z.
 //                + every relation p attacks in, + every relation it is the victim of, + its pawn pairs
-// replace(z, p): - the old piece's relations and pawn pairs; put p on z; + the new piece's
+// replace(z, p): - the old piece's relations and pawn pairs. Put p on z. + the new piece's
 //                (the occupancy is unchanged, so no line changes)
 //
 // A slider's line reaches z when z is on one of its lines with only empty squares between. Every + and - applies
@@ -153,32 +153,32 @@ EmbeddedNet embedded_net();
 //   Castling                        remove(king from), remove(rook from), add(king to, king), add(rook to, rook)
 //   Null move                       nothing
 //   Own king crosses the d/e files  the mover's perspective: every index changes, groups 2 and 3 are
-//                                   rebuilt from the board; the other perspective: the steps above
+//                                   rebuilt from the board. The other perspective: the steps above
 //
 // A feature a move both adds and removes may be cancelled or applied twice: the sums are exact either way.
 //
 // Conformance. White's view, then Black's: active features of groups 2 and 3, and the sum of their indices.
 //
-//   active features / sum of indices: PPM = 0 White, Black; PPM = 1 White, Black
+//   active features / sum of indices: PPM = 0 White, Black and PPM = 1 White, Black
 //   start position:
-//       33 / 923,020, 33 / 923,020; 69 / 2,897,986, 69 / 2,897,986
+//       33 / 923,020, 33 / 923,020 and 69 / 2,897,986, 69 / 2,897,986
 //   r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq -:
-//       47 / 1,268,017, 47 / 1,275,960; 77 / 2,913,373, 77 / 2,925,714
+//       47 / 1,268,017, 47 / 1,275,960 and 77 / 2,913,373, 77 / 2,925,714
 //   2kr3r/ppp2ppp/2n1bn2/2b1p3/4P3/2NP1N2/PPPB1PPP/2KR1B1R b - - (both kings mirrored):
-//       34 / 762,273, 35 / 866,598; 63 / 2,353,560, 64 / 2,457,869
+//       34 / 762,273, 35 / 866,598 and 63 / 2,353,560, 64 / 2,457,869
 //   8/5pk1/6p1/8/3R4/6P1/r4PK1/8 w - -:
-//       5 / 250,781, 5 / 229,138; 9 / 469,911, 9 / 448,268
+//       5 / 250,781, 5 / 229,138 and 9 / 469,911, 9 / 448,268
 //
 // Single features, in the third position unless named:
 //
 //   Feature                                             View   Oriented    Block               base + off + rank
-//   Ne5 attacks pawn d7 (second position)               White  e5 -> d7    own N -> their P    2132 + 168 + 6 = 2306
-//   the same                                            Black  e4 -> d2    their N -> own P    27504 + 116 + 0 = 27620
-//   Bc5 attacks pawn f2                                 White  f5 -> c2    their B -> own P    30256 + 228 + 0 = 30484
-//   the same                                            Black  f4 -> c7    own B -> their P    6084 + 152 + 6 = 6242
-//   Rd1 defends Bd2                                     White  e1 -> e2    own R -> own B      10256 + 56 + 7 = 10319
-//   rooks d8 and h8 see each other                      Black  a1, e1      own R -> own R      11152 + 0 + 3 = 11155
-//   the same                                            White  a8, e8      their R -> their R  40448 + 420 + 3 = 40871
+//   Ne5 attacks pawn d7 (second position)               White  e5 to d7    own N to their P    2132 + 168 + 6 = 2306
+//   the same                                            Black  e4 to d2    their N to own P    27504 + 116 + 0 = 27620
+//   Bc5 attacks pawn f2                                 White  f5 to c2    their B to own P    30256 + 228 + 0 = 30484
+//   the same                                            Black  f4 to c7    own B to their P    6084 + 152 + 6 = 6242
+//   Rd1 defends Bd2                                     White  e1 to e2    own R to own B      10256 + 56 + 7 = 10319
+//   rooks d8 and h8 see each other                      Black  a1, e1      own R to own R      11152 + 0 + 3 = 11155
+//   the same                                            White  a8, e8      their R to their R  40448 + 420 + 3 = 40871
 //   pawns e4 and d5 attack each other (after 1. e4 d5)  White  ids 20, 75  pawn pair           54472 + 577 = 55049
 //   the same                                            Black  ids 19, 76  pawn pair           54472 + 552 = 55024
 #include <cstdint>
@@ -193,7 +193,7 @@ struct Bd {
     uint64_t occ;
 };
 
-constexpr int MAX_ROWS = 96;     // rows one move may add or remove for one perspective; more, and that side is rebuilt
+constexpr int MAX_ROWS = 96;     // rows one move may add or remove for one perspective (with more, that side is rebuilt)
 constexpr int MAX_ACTIVE = 256;  // rows a position can have (the spec's bound is 248)
 
 struct RowLists {
@@ -202,14 +202,14 @@ struct RowLists {
     uint16_t add[2][MAX_ROWS], sub[2][MAX_ROWS];
 };
 
-void init();     // builds the tables (once; later calls return at once)
+void init();     // builds the tables (once, later calls return at once)
 int n_rows();    // 55,960: the 54,472 relation rows, then the 1,488 pawn-pair rows
 
 // The rows the move m adds and removes for each perspective p with need[p], from the board before it.
 // ppm: 0 = pawn pairs in contact, 1 = every pawn pair on the same or adjacent files.
 void find(const Bd& before, Move m, int ppm, const bool need[2], RowLists& out);
 
-// Every active row of one perspective on a board, in the order they are found; returns their number.
+// Every active row of one perspective on a board, in the order they are found. Returns their number.
 int enumerate(const Bd& b, int persp, int ppm, uint16_t* out);
 
 }  // namespace luminex::v5rel
@@ -272,7 +272,7 @@ constexpr int NNUE_MAX_PLY = 2048;           // MUST match Position::MAX_STATES 
 // index, the same block for both sides: block 0 at 26 or more men (every
 // piece, kings and pawns included), 1 at 13 to 25, 2 at 12 or fewer, the
 // trainer's count. Every other net has one block. Input buckets by piece
-// count are an idea the Triumviratus engine published; Stockfish's K32H3 and
+// count are an idea the Triumviratus engine published. Stockfish's K32H3 and
 // nettest #531's K32Q2P4 are related work.
 constexpr int PHASE_BLOCKS_MAX = 3;
 static int g_blocks = 1;
@@ -305,16 +305,16 @@ static inline int halfka_idx(bool white_pov, int king_sq, int sq, Piece p) {
 }
 
 static int g_L1 = 0, g_L2 = 0, g_L3 = 0;
-// FT weights stored as int16 (half the memory traffic vs float → fewer L3 misses on
+// FT weights stored as int16 (half the memory traffic vs float, so fewer L3 misses on
 // feature delta). The accumulator stays full float32 (no SCReLU precision loss).
 static constexpr float FT_WSCALE = NNUE_FT_SCALE;
-[[maybe_unused]] static constexpr float FT_WINV = 1.0f / FT_WSCALE;   // the debug self-check's; the kernels have their own
+[[maybe_unused]] static constexpr float FT_WINV = 1.0f / FT_WSCALE;   // the debug self-check's (the kernels have their own)
 // In 2 MiB pages where the system allows (LargeArray): the updates read its
 // rows at random.
 static LargeArray<int16_t> ft_w;
 static std::vector<int32_t> ft_b_i32;   // integer-domain FT bias (b*FT_WSCALE)
 // DOSL linear head (Step-0): per-feature scalar weights over the SAME HalfKAv2_hg
-// indices; accumulator keeps one int32 per perspective (O(1) qsearch stand-pat).
+// indices. The accumulator keeps one int32 per perspective (O(1) qsearch stand-pat).
 // Weights stored in 1/32 cp units: a queen feature (~900cp) still fits int16.
 
 static std::vector<float> ft_b;   // (L1,)
@@ -329,14 +329,14 @@ static std::string g_report;
 static int g_rel_T = 0, g_rel_rs = 0, g_rel_ppm = 0;
 static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
 // LUMINEX_REL_CHECK (read at load): 1 = every evaluation rebuilds the relation lanes from the board and
-// aborts on a difference; 2 = also compares every piece-square lane with its exact int32 sum and counts the
-// differences (print_stats); 3 = also evaluates through the spec's formula for the relation term in plain
+// aborts on a difference. 2 = also compares every piece-square lane with its exact int32 sum and counts the
+// differences (print_stats). 3 = also evaluates through the spec's formula for the relation term in plain
 // integers and aborts unless the output equals the kernel's. A test, not a timing.
 static int g_rel_check = 0;
 
 // The dense tail after the feature transformer: L2/L3/out biases, and for int8
 // nets the int8 weights with their scales (the FT stays float on disk). LNN1
-// and LNI8 nets have one tail; LNB8 and LNR8 nets have one per output bucket,
+// and LNI8 nets have one tail. LNB8 and LNR8 nets have one per output bucket,
 // chosen by the number of pieces on the board (bucket_of). LNI8 and LNB8 hold
 // one weight scale per layer, LNR8 one per row (output neuron) of L2 and L3.
 // The dense weights start on cache lines (LargeArray): the kernels read them
@@ -369,15 +369,15 @@ static inline int bucket_of(const Position& pos) {
 }
 
 static bool g_enabled = true;
-static uint32_t g_net_id = 0;   // incremented by every successful load(); keys the refresh cache
+static uint32_t g_net_id = 0;   // incremented by every successful load() and keys the refresh cache
 
 // Per-thread accumulator stack, indexed by Position::st_ply(). v[perspective][neuron].
 // Cache-line aligned for clean loads during the SCReLU/quant8 pass.
 // int16 accumulator: exact integer sums as long as every lane's sum stays inside
 // int16, which on the x2048 grid (FT_WSCALE) is +-16.0 window units against the
-// 11.5 of the largest sum measured on games (gen768s_03q; 12.9 on search leaves).
+// 11.5 of the largest sum measured on games (gen768s_03q, 12.9 on search leaves).
 // The updates wrap, so a partial sum that leaves int16 within one update cannot
-// change the result; the grid, not the SCReLU clip, is what keeps the lanes exact.
+// change the result. The grid, not the SCReLU clip, is what keeps the lanes exact.
 // Halves copy/update/eval traffic vs the int32 accumulator.
 // Padded so consecutive plies' entries sit 7,168 bytes apart (3,072 past a 4 KB
 // multiple): a child built from its parent then never stores to an address whose
@@ -394,17 +394,17 @@ static_assert(sizeof(Accumulator) % 4096 == 3072, "accumulator stride: see above
 
 // Heap-allocated per thread, NOT a thread_local C-array: an 8MB thread_local array
 // reserves 8MB of *static TLS* for every thread and overflows the stack at creation.
-// The vector object is ~24 bytes of TLS; its 8MB buffer lives on the heap and is freed
+// The vector object is ~24 bytes of TLS. Its 8MB buffer lives on the heap and is freed
 // when the thread exits (RAII).
 static inline Accumulator* nnue_acc_stack() {
     thread_local std::vector<Accumulator> store(NNUE_MAX_PLY);
     return store.data();
 }
 
-// Lazy updates. do_move only records what its move changes; evaluate() brings
+// Lazy updates. do_move only records what its move changes, and evaluate() brings
 // its own ply up to date first (make_current), so plies whose subtree never
 // evaluates are never computed. One record per state ply, beside the
-// accumulator stack; every do_move rewrites its own ply's record, so walking
+// accumulator stack. Every do_move rewrites its own ply's record, so walking
 // back from the current ply only ever reads the current line's moves.
 struct PlyDelta {
     Move move;
@@ -413,7 +413,7 @@ struct PlyDelta {
     uint8_t ksq[2] = {0, 0};       // both kings' squares after the move
     uint8_t rebuild = 0;           // bit p: side p is rebuilt here, not updated (its own king moved, or a
                                    // capture changed the phase block: both sides)
-    uint8_t block = 0;             // the phase block after the move (PB3; 0 for every other net)
+    uint8_t block = 0;             // the phase block after the move (PB3, 0 for every other net)
     bool null_move = false;
     bool current[2] = {false, false};
     bool relc[2] = {false, false};      // gen768t: this ply's relation lanes are computed, per side
@@ -482,7 +482,7 @@ constexpr int NUM_LEVELS = int(sizeof(LEVELS) / sizeof(LEVELS[0]));
 #if defined(LUMINEX_NNUE_DISPATCH)
 static int g_request = -1;   // SimdLevel: an index into LEVELS, -1 for auto
 namespace {
-// cpuid(leaf, subleaf) -> eax, ebx, ecx, edx
+// cpuid(leaf, subleaf) gives eax, ebx, ecx, edx
 void cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
     __asm__ __volatile__("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
 }
@@ -611,9 +611,9 @@ std::string set_simd_level(const std::string& request) {
 // two products of an activation in [0, NNUE_ACT_MAX] and an int8 weight. Two chunks may share an int16 sum when,
 // for every output and lane, NNUE_ACT_MAX times the four weights' |w| summed fits int16: then the sum is exact
 // whatever the activations. The pairs are a matching in the graph of such chunk pairs: the free chunk with the
-// fewest free partners pairs first, with its partner of fewest; then two chunks left over take the halves of a
+// fewest free partners pairs first, with its partner of fewest. Then two chunks left over take the halves of a
 // pair that suit them, until none do. A chunk left single is still exact (the kernel adds it alone), only
-// slower. Returns the pair count; order gets the chunks slot by slot, the pairs first, single chunks after.
+// slower. Returns the pair count, and order gets the chunks slot by slot, the pairs first, single chunks after.
 static int pair_chunks(const std::vector<int8_t>& w, int L2, int total_in, std::vector<uint8_t>& order) {
     const int n = total_in / 32, lim = 32767 / NNUE_ACT_MAX;
     const size_t m = size_t(L2) * 16;
@@ -684,7 +684,7 @@ static void arrange_tails() {
             const bool batched = k.l3_batched && L2 == 16 && L3 % 4 == 0;
             if (batched) {
                 // Batched-L3 layout: dpbusd lane (o*4+j) accumulates h2-slice j against
-                // l3_w[o] slice j — one interleaved row per 4 outputs, 2 dpbusd for all 32.
+                // l3_w[o] slice j. One interleaved row per 4 outputs, 2 dpbusd for all 32.
                 t.l3_w_i8.assign(t.l3_w_file.size(), 0);
                 for (int o = 0; o < L3; ++o)
                     for (int j = 0; j < 4; ++j)
@@ -722,7 +722,7 @@ static void arrange_tails() {
                         for (int o = q; o < q + 4; ++o) put(o, order[s]);
                 }
             } else if (k.l2_layout == L2Layout::Chunk32) {
-                // AVX2 SF-style chunk access. Old: [output][chunk] → New: [chunk][output]
+                // AVX2 SF-style chunk access. Old: [output][chunk], new: [chunk][output]
                 // (each chunk's L2 weight rows contiguous)
                 t.l2_w_i8.assign(t.l2_w_file.size(), 0);
                 for (int c = 0; c < total_in / 32; ++c)
@@ -763,21 +763,21 @@ static bool read_tensor(std::istream& f, std::vector<float>& v, int expected) {
 
 // l2_w(i8), l2_b(i32), l3_w(i8), l3_b(i32), out_w(i8), s_out(f32), out_b(i32).
 
-// Read a network from f, a file or the copy built into the binary; name is
+// Read a network from f, a file or the copy built into the binary, and name is
 // what the report calls it.
 static bool load_stream(std::istream& f, const std::string& name) {
     char magic[4];
     f.read(magic, 4);
     std::string mg(magic, 4);
     // LNN1: float tail. LNI8: int8 tail. LNB8: int8 tails, one per output
-    // bucket; its header carries the bucket count after the four sizes. LNR8:
+    // bucket. Its header carries the bucket count after the four sizes. LNR8:
     // LNB8 with a scale per row of L2 and L3 instead of one per layer. LNT8
     // (gen768t, docs/NNUE.md, V5-GEN768T), little-endian, every tensor after its
-    // int32 element count as in LNR8: "LNT8"; int32 L1, L2, L3, NI, NB; int32
+    // int32 element count as in LNR8: "LNT8". int32 L1, L2, L3, NI, NB. int32
     // T (relation lanes, a multiple of 64), NR (55,960 rows), FS (the feature
     // grid is x 2^FS), RS (a relation step is 2^RS units of it), PPM (pawn
-    // pairs: 0 in contact, 1 all), LAYOUT (1: the v5rel index); int16
-    // psq[NI][L1] (feature-major, x 2^FS); int32 psq_bias[L1]; int8 rel[NR][T];
+    // pairs: 0 in contact, 1 all), LAYOUT (1: the v5rel index). int16
+    // psq[NI][L1] (feature-major, x 2^FS). int32 psq_bias[L1]. int8 rel[NR][T],
     // then the NB tails and any tagged sections exactly as in LNR8.
     const bool lnt8 = (mg == "LNT8");
     if (mg != "LNN1" && mg != "LNI8" && mg != "LNB8" && mg != "LNR8" && !lnt8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
@@ -825,7 +825,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         std::fprintf(stderr, "nnue: LNT8 relation lanes T=%d: a multiple of 64 up to L1=%d\n", rh[0], L1);
         return false;
     }
-    // From here on the globals are overwritten; a failure part-way must not
+    // From here on the globals are overwritten. A failure part-way must not
     // leave a half-loaded net marked usable.
     g_loaded = false;
     g_int8 = (mg != "LNN1");
@@ -836,7 +836,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_rel_T = 0;   // an LNT8 net sets it again once it has loaded whole
     long long clamped = 0;
     if (lnt8) {
-        // The feature layer as the engine holds it: int16 rows, feature-major, on the grid; the bias in int32.
+        // The feature layer as the engine holds it: int16 rows, feature-major, on the grid, and the bias in int32.
         auto read_count = [&](int32_t expected, const char* what) -> bool {
             int32_t n = 0;
             f.read(reinterpret_cast<char*>(&n), 4);
@@ -858,7 +858,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     std::vector<float> ft_w_raw;
     if (!read_tensor(f, ft_w_raw, L1 * NUM_INPUTS)) return false;
     ft_w.reset(static_cast<size_t>(NUM_INPUTS) * L1);
-    // int16 at x2048 holds |w| < 16.0; clamp instead of letting the cast wrap.
+    // int16 at x2048 holds |w| < 16.0. Clamp instead of letting the cast wrap.
     for (int i = 0; i < NUM_INPUTS; ++i)
         for (int l = 0; l < L1; ++l) {
             long long q = std::llround(ft_w_raw[l * NUM_INPUTS + i] * FT_WSCALE);
@@ -876,7 +876,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
             int32_t n = 0; f.read(reinterpret_cast<char*>(&n), 4);
             if (n != expected) { std::fprintf(stderr, "nnue: i8 size %d != %d\n", n, expected); return false; }
             v.resize(n); f.read(reinterpret_cast<char*>(v.data()), n); return f.good(); };
-        // L2 and L3 are kept as stored; arrange_tails lays them out for the kernels.
+        // L2 and L3 are kept as stored, and arrange_tails lays them out for the kernels.
         // The factor 1 / (s x 127) of each output, computed once here (the same
         // floats, bit for bit, as computing it at every evaluation).
         auto read_scales = [&](std::vector<float>& ics, int rows_n, bool per_row) -> bool {
@@ -933,7 +933,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
                 f.seekg(static_cast<long>(n) * 4, std::ios::cur); // skip float weights
             }
         } else {
-            f.seekg(save);   // not a LINH section — rewind (older net format)
+            f.seekg(save);   // not a LINH section, so rewind (older net format)
         }
     }
     choose_kernels();
@@ -1144,14 +1144,14 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
 
 // Bring both sides of the accumulator at pos's ply up to date. Each side walks
 // back to the latest ply that is computed or rebuilds that side (its own king
-// moved there) and rebuilds that one from its board snapshot if needed; then
+// moved there) and rebuilds that one from its board snapshot if needed. Then
 // the later plies are replayed in order, both sides together where both need
 // them, and marked computed so siblings reuse them.
 // ---- gen768t: the relation lanes ----
 // A ply's relation lanes come from its parent's and the rows its move adds and removes, which the finder reads
 // off the board before the move (the board after each move is kept per ply). A side whose own king crossed the
 // d/e files at a ply has every index changed there, so that side is rebuilt from that ply's board. Like the
-// piece-square lanes they are brought current when an evaluation needs them; the rows of the plies a catch-up
+// piece-square lanes they are brought current when an evaluation needs them. The rows of the plies a catch-up
 // replays are found before the piece-square lanes are worked. The rows are not prefetched: four lines a row, about
 // forty a ply, outrun the core's outstanding-miss slots and slow the search down.
 
@@ -1413,7 +1413,7 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
     const Color us = color_of_piece(moved);
     const PieceType moved_pt = piece_type_of(moved);
 
-    // Record the move; make_current applies it when an evaluation needs this ply.
+    // Record the move, which make_current applies when an evaluation needs this ply.
     PlyDelta& d = nnue_deltas()[ply];
     d.move = m;
     d.moved = moved;
@@ -1421,7 +1421,7 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
     d.ksq[0] = uint8_t(pos.king_sq(WHITE));
     d.ksq[1] = uint8_t(pos.king_sq(BLACK));
     d.rebuild = moved_pt == KING ? uint8_t(us == WHITE ? 1 : 2) : uint8_t(0);
-    // PB3: a capture that takes the men across 26->25 or 13->12 changes every
+    // PB3: a capture that takes the men from 26 to 25 or 13 to 12 changes every
     // feature of both sides, so both are rebuilt from this ply's board. The
     // count before the move is the count after it plus the captured piece (en
     // passant arrives with no captured type: its square was empty).
@@ -1459,7 +1459,7 @@ static inline long long round_half_away(float x) {
 }
 
 Value evaluate(const Position& pos) {
-    // Bring this ply's accumulator up to date first (lazy updates); its cost is
+    // Bring this ply's accumulator up to date first (lazy updates). Its cost is
     // timed apart from st_eval, so cyc/eval stays the forward pass alone.
     make_current(pos);
     bool pr = profile_on();
@@ -1486,7 +1486,7 @@ Value evaluate(const Position& pos) {
                 // The lane must be the exact sum whenever that fits int16: the
                 // updates wrap, so a partial sum that left int16 on the way
                 // cannot have changed it. g_sat_events counts sums that do not
-                // fit (none on the x2048 grid so far); such a lane wraps until
+                // fit (none on the x2048 grid so far). Such a lane wraps until
                 // its sum is back in range, and is not compared.
                 if (ref < -32768 || ref > 32767) { ++g_sat_events; continue; }
                 if (inc.v[p][l] != ref) {
@@ -1691,7 +1691,7 @@ RoundingCheck check_bias_rounding(const Kernels& soft, const Kernels& hard) {
     }
     // a * c = 2^47 +- m with 0 < m < 2^18 makes float(a) * c * 2^-71 = 2^-24
     // +- less than 2^-53, so 1 + it (or 1 + 2^-23 + it) rounds in double to
-    // the midpoint of two floats; scaled and mirrored.
+    // the midpoint of two floats. Scaled and mirrored.
     for (uint64_t k = 0; k < 40000; ++k) {
         const uint64_t a = (1ull << 23) + (k * 2654435761ull) % (1ull << 23);
         for (int up = 0; up < 2; ++up) {
@@ -1774,7 +1774,7 @@ bool check_simd(std::string& report) {
             failure = std::string(LEVELS[levels[k]]->name) + " made a different number of evaluations";
     }
 #if defined(LUMINEX_NNUE_DISPATCH)
-    // The base level's bias add is software; test it against hardware FMA
+    // The base level's bias add is software. Test it against hardware FMA
     // where the CPU has one (every level above base).
     if (failure.empty() && levels.size() > 1) {
         const Kernels& soft = *LEVELS[NUM_LEVELS - 1];
@@ -1830,9 +1830,9 @@ inline bool same_diag(int x, int y) { return std::abs((x & 7) - (y & 7)) == std:
 // Tables, generated from the rules (no constant is typed in).
 struct Tables {
     u64 below[64], beyond[64][64], files3[8];
-    u64 e_pup[64], e_pdn[64], e_n[64], e_k[64], e_d[64], e_o[64];   // empty-board attack sets; "up" = toward rank 8
+    u64 e_pup[64], e_pdn[64], e_n[64], e_k[64], e_d[64], e_o[64];   // empty-board attack sets ("up" = toward rank 8)
     u64 patt[2][64];                                                // squares a pawn of colour c on s attacks
-    int16_t blk[2][6][2][5];                                        // [attacker side][type][victim side][type] -> block
+    int16_t blk[2][6][2][5];                                        // block of [attacker side][type][victim side][type]
     int n_blk = 0, n_rel = 0, n_pp = 0;
     u64 mask[128][64];
     int boff[128][64];                                              // the block's base + the square's offset
@@ -1960,7 +1960,7 @@ inline void take(Bd& b, int s) {
     b.pc[s] = NOPC;
 }
 
-// Is the attack x -> y (known to hold on the board) a member of the canonical set?
+// Is the attack from x to y (known to hold on the board) a member of the canonical set?
 inline bool rel_ok(const Tables& t, int pa, int x, int pv, int y) {
     const int ta = pa % 6, tv = pv % 6;
     if (tv == 5) return false;
@@ -2057,7 +2057,7 @@ struct Finder {
         if (tz == 0)
             for (u64 c = ppm ? (pawns & t.files3[z & 7] & ~bit(z)) : ((own_att & pawns) | pawn_att); c;) pair(sign, z, pop(c));
     }
-    // With z empty: (slider -> the first piece beyond z) for every slider whose line reaches z.
+    // With z empty: (slider to the first piece beyond z) for every slider whose line reaches z.
     void through(int z, int sign, u64 dz, u64 oz) {
         const u64 queens = b.by[4] | b.by[10];
         const u64 ends = (dz | oz) & b.occ;
@@ -2168,7 +2168,7 @@ int enumerate(const Bd& b, int persp, int ppm, uint16_t* out) {
 // CMake's LUMINEX_EMBED_NET puts a network file inside the executable, so a
 // release plays with NNUE on its own instead of needing the .nnue beside it.
 // MSVC and clang-cl link the file as an RCDATA resource (luminex_net.rc,
-// written by CMake); GCC and Clang assemble it in with .incbin. Builds without
+// written by CMake). GCC and Clang assemble it in with .incbin. Builds without
 // the option carry no network and embedded_net() reports none.
 
 #if defined(LUMINEX_EMBED_NET_RC)

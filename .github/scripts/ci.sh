@@ -29,7 +29,7 @@
 # development build's notes (dev-release).
 pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen768u_01q_i8.nnue
 pin_sha256=842bc7d242fe470bdae7d47bbad938594321160ae061880210a7c12bc17825c4
-pin_about="gen768u_01q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine; LNT8 with 73,728 piece-square rows); gen768t_06's float network trained on for 1,900,000 more steps with its table in three blocks, on Leela data relabelled by BT4: eleven months of test91 games, test91's Chess960 games and six corpus files (test80 games of October 2022, November 2023 and February, March, May and June 2024), then 30K steps of QAT with int8 relation rows and one int8 scale per tail row"
+pin_about="gen768u_01q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine, in LNT8 with 73,728 piece-square rows). It is gen768t_06's float network trained on for 1,900,000 more steps with its table in three blocks, on Leela data relabelled by BT4: eleven months of test91 games, test91's Chess960 games and six corpus files (test80 games of October 2022, November 2023 and February, March, May and June 2024), then 30K steps of QAT with int8 relation rows and one int8 scale per tail row"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
@@ -646,13 +646,13 @@ fi
   echo "| Windows | \`luminex-windows-x86-64.exe\` | any x86-64 with POPCNT | nothing to install |"
   echo "| macOS | \`luminex-macos-arm64\` | Apple silicon | macOS 13.3 or newer |"
   echo
-  echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline) and run the best one the CPU supports; the \`info string\` that reports the network names it. Each binary is about 76 MB, the network included."
+  echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline) and run the best one the CPU supports. The \`info string\` that reports the network names it. Each binary is about 76 MB, the network included."
   echo
   echo "The binaries are profile-guided: compiled with a profile of their own search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7 and i9 X-series 7000 and 9000 models), a build of your own may be faster: [Download]($url#download) in the README has the three commands."
   echo
   echo "## Reporting a result or a bug"
   echo
-  echo "The engine names itself \`Luminex $BUILD_ID\` (UCI \`id name\`). Quote that name with any game, rating or bug report, so it can be traced to this exact commit. Search and evaluation changes are measured on [OpenBench](https://bench.luminexchess.com/) before they merge; [luminexchess.com](https://luminexchess.com/) has the project's games and ratings."
+  echo "The engine names itself \`Luminex $BUILD_ID\` (UCI \`id name\`). Quote that name with any game, rating or bug report, so it can be traced to this exact commit. Search and evaluation changes are measured on [OpenBench](https://bench.luminexchess.com/) before they merge, and [luminexchess.com](https://luminexchess.com/) has the project's games and ratings."
 } > notes.md
 
 mapfile -t stale_releases < <(printf '%s\n' "${dev_tags[@]}" | grep -E "$pattern" || true)
@@ -717,8 +717,8 @@ done
 #
 # | Match | Games | W-D-L | Result |
 # |---|---:|---:|---|
-# | vX vs the previous release (test N) | N | W-D-L | **Elo ± 95%** |
-# | The gauntlet (gauntlet N) | N | W-D-L | **rating ±** per list |
+# | vX vs the previous release (test N) | N | W-D-L | **Elo +- 95%** |
+# | The gauntlet (gauntlet N) | N | W-D-L | **rating +-** per list |
 #
 # One line of conditions (threads, hash, time control, openings), then any
 # caveat. The results against each opponent go in a collapsed `<details>` table.

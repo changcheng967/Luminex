@@ -160,7 +160,7 @@ void Position::set(const std::string& fen) {
     st_->captured_piece = PT_NONE;
 
     // En passant square. Canonical rule (same one make_move applies): keep it
-    // only when a pawn of the side to move can actually capture there; an
+    // only when a pawn of the side to move can actually capture there. An
     // uncapturable square would be XORed out of the key on the next move
     // without ever having been XORed in.
     ss >> token;
@@ -178,7 +178,7 @@ void Position::set(const std::string& fen) {
         st_->halfmove_clock = 0;
     }
 
-    // Fullmove number - compute game_ply_ from it
+    // Fullmove number: compute game_ply_ from it
     // If fullmove is N and it's White's turn, then (N-1)*2 plies have been played
     // If fullmove is N and it's Black's turn, then (N-1)*2 + 1 plies have been played
     int fullmove = 1;
@@ -522,7 +522,7 @@ bool Position::do_move(Move m) {
     st_ply++;
     StateInfo& next_st = state_stack[st_ply];
 
-    // Save state for undo - copy current state to next slot in state_stack
+    // Save state for undo: copy current state to next slot in state_stack
     next_st.key = st_->key;
     next_st.pawn_key = st_->pawn_key;
     next_st.nonpawn_key[0] = st_->nonpawn_key[0];
@@ -758,7 +758,7 @@ bool Position::do_move(Move m) {
     set_check_info(st_);
 
     // NNUE: apply the move's feature deltas to the child accumulator. Board is now
-    // mutated; `pc` is the pre-move piece, st_->captured_piece the victim (if any).
+    // mutated, and `pc` is the pre-move piece, st_->captured_piece the victim (if any).
     if (nnue::loaded())
         nnue::update(*this, m, pc, st_->captured_piece);
 
@@ -826,7 +826,7 @@ void Position::undo_move(Move m) {
         put_piece(them_color, PAWN, cap_sq);
     }
 
-    // Handle capture - restore the captured piece at 'to'
+    // Handle capture: restore the captured piece at 'to'
     // Note: En passant is handled separately above, so skip it here
     // At this point, square 'to' is empty (we moved the piece back to 'from'),
     // so we can safely use put_piece to restore the captured piece
@@ -893,7 +893,7 @@ void Position::do_null_move() {
     next_st.ply = st_->ply;
     next_st.move = MOVE_NONE;
     next_st.captured_piece = PT_NONE;
-    next_st.halfmove_clock = st_->halfmove_clock;  // Don't increment — null move doesn't advance 50-move rule
+    next_st.halfmove_clock = st_->halfmove_clock;  // Don't increment: null move doesn't advance 50-move rule
 
     st_ = &next_st;
 
@@ -910,7 +910,7 @@ void Position::do_null_move() {
     TT.prefetch(st_->key);  // as in do_move: the child's probe then hits the cache
 
     // checkers/pinned/block_checkers copied above describe the OLD side to
-    // move; legal()'s fast path trusts them for the new one and would accept
+    // move, but legal()'s fast path trusts them for the new one and would accept
     // moves exposing the new side's own king. Recompute for the flipped side.
     set_check_info(st_);
 
@@ -1033,7 +1033,7 @@ bool Position::see_ge(Move m, Value threshold) const {
     if (m.is_promotion())
         gain += PIECE_VALUE[m.promotion_type()] - PIECE_VALUE[PAWN];
 
-    // A promoting pawn exchanges as its promoted type; kings keep KING (the
+    // A promoting pawn exchanges as its promoted type. Kings keep KING (the
     // value table maps it to 0, and king "recaptures" are gated in exchange).
     PieceType attacker = m.is_promotion() ? m.promotion_type() : piece_type_on(from);
     if (attacker == PT_NONE)
@@ -1110,9 +1110,9 @@ bool Position::legal(Move m, bool skip_pseudo) const {
 
     // Fast path: if not in check and piece is not on a pin ray, move is always legal
     // st_->block_checkers holds pieces that are pinned (between king and enemy sniper)
-    // When in check, all moves must be validated — only block/capture/king evade
+    // When in check, all moves must be validated: only block/capture/king evade
     if (!st_->checkers && !(st_->block_checkers & square_bb(from))) {
-        // Not pinned and not in check — only EP can create a discovered check
+        // Not pinned and not in check: only EP can create a discovered check
         // by removing the captured pawn from a rank pin (horizontal pin through EP capture)
         if (!m.is_en_passant()) return true;
     }
@@ -1255,7 +1255,7 @@ bool Position::validate_move(Move m, Square from, Square to, Piece moved_pc, Pie
     Color expected_color = Color(moved_pc / 6);
     (void)captured;  // not checked
 
-    // Special case: castling - king is on 'to', rook moved too
+    // Special case: castling (king is on 'to', rook moved too)
     if (m.is_castling()) {
         Piece king_on_to = board[to];
         if (king_on_to != make_piece(expected_color, KING)) {
@@ -1308,7 +1308,7 @@ bool Position::validate_move(Move m, Square from, Square to, Piece moved_pc, Pie
 
 bool Position::is_draw() const {
     // 50-move rule: if 100 half-moves (50 full moves) without
-    // a pawn push or capture, it's a draw — but checkmate delivered on the
+    // a pawn push or capture, it's a draw, but checkmate delivered on the
     // 100th halfmove ends the game immediately (FIDE 5.1.1 beats the 5.2.2
     // claim), so a mated side at the boundary loses rather than draws.
     if (st_->halfmove_clock >= 100) {
@@ -1333,12 +1333,12 @@ bool Position::is_draw() const {
 
         // If no pawns, rooks, or queens exist, only kings and minors remain
         if (wp == 0 && bp == 0 && wr == 0 && br == 0 && wq == 0 && bq == 0) {
-            // K+B vs K or K+N vs K — no mating material
+            // K+B vs K or K+N vs K: no mating material
             return true;
         }
     }
 
-    // Repetition detection — only check actual moves, not null moves
+    // Repetition detection: only check actual moves, not null moves
     // Key insight: only search back halfmove_clock positions, because any
     // pawn move or capture resets the possibility of repetition.
     // Also, only compare against positions where the same side was to move (step by 2).
@@ -1350,7 +1350,7 @@ bool Position::is_draw() const {
             int idx = history_size - 1 - i;
             if (idx < 0) break;
             if (position_history[idx] == k) {
-                // A repetition inside the search is a draw; one with a position
+                // A repetition inside the search is a draw, but one with a position
                 // from before the root (the root included) is a draw only when
                 // that position also occurred earlier: a single earlier
                 // occurrence is a twofold, which the game does not end on

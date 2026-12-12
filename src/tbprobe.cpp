@@ -25,7 +25,7 @@ namespace luminex {
 // Ronald de Man's Syzygy tables (github.com/syzygy1/tb) hold every position of up to 7 men: its value under the
 // 50-move rule (the .rtbw files) and the plies to its next capture or pawn move on the best line (the .rtbz files).
 // This reader is ours, written for Luminex from the format, which we learned from python-chess's reader (Niklas
-// Fiekas, chess/syzygy.py); our tests compare its every probe with that reader's. The index tables are built from
+// Fiekas, chess/syzygy.py). Our tests compare its every probe with that reader's. The index tables are built from
 // their definitions here, not copied.
 
 namespace tb {
@@ -45,7 +45,7 @@ uint64_t be64(const uint8_t* p) { return uint64_t(be32(p)) << 32 | be32(p + 4); 
 // A table without pawns folds the board's 8 symmetries into the triangle a1-d1-d4: its first man stands in the
 // triangle and, when that man stands on the a1-h8 diagonal, the first man of its leading group off the diagonal
 // stands below it. The leading group (the two kings, or three men each alone of its kind) is one digit of the
-// index; every other group of like men is a combination of the squares the men before it leave free. A table with
+// index. Every other group of like men is a combination of the squares the men before it leave free. A table with
 // pawns folds the board left to right only, and keeps a sub-table per file a-d of its leading pawn: of the leading
 // side's pawns, the one nearest the a/h-file and then the 2nd rank.
 
@@ -159,7 +159,7 @@ bool weigh(Layout& L, int men, bool pawns, int lead, int other, int order, int o
 }
 
 // A group of like men as a combination of the squares the men before it leave free (off: 8 for pawns, which
-// stand on ranks 2-7); sorts the group's squares
+// stand on ranks 2-7). Sorts the group's squares
 uint64_t combination(int* sq, int from, int count, int off) {
     for (int a = from + 1; a < from + count; ++a)
         for (int b = a; b > from && sq[b - 1] > sq[b]; --b) std::swap(sq[b - 1], sq[b]);
@@ -174,7 +174,7 @@ uint64_t combination(int* sq, int from, int count, int off) {
 }
 
 // The index of a position in a table without pawns. sq: the men's squares in the layout's order (the symmetry is
-// applied to them); lead: the leading group's men, 3 or 2.
+// applied to them). lead: the leading group's men, 3 or 2.
 uint64_t index_pieces(const Layout& L, int men, int lead, int* sq) {
     if (sq[0] & 4)
         for (int i = 0; i < men; ++i) sq[i] ^= 7;
@@ -228,7 +228,7 @@ uint64_t index_pawns(const Layout& L, int men, int lead, int other, int* sq) {
 }
 
 // --- the values --------------------------------------------------------------------------------------------------------
-// A table's values are the leaves of a grammar of pairs of symbols; the symbols are Huffman-coded (canonically,
+// A table's values are the leaves of a grammar of pairs of symbols. The symbols are Huffman-coded (canonically,
 // longer codes numerically lower) in blocks of 2^block_bits bytes, and an index every 2^index_bits values says
 // where in which block the middle one starts.
 
@@ -236,7 +236,7 @@ struct Coder {
     const uint8_t* index = nullptr;   // per index entry: the block (le32) and the place in it (le16)
     const uint8_t* sizes = nullptr;   // per block: its values - 1 (le16)
     const uint8_t* blocks = nullptr;
-    const uint8_t* pairs = nullptr;   // per symbol, 3 bytes: two 12-bit halves; the second 0xfff: a value
+    const uint8_t* pairs = nullptr;   // per symbol, 3 bytes: two 12-bit halves (the second 0xfff: a value)
     const uint8_t* first = nullptr;   // per code length from min_len: its first symbol (le16)
     std::vector<uint64_t> base;       // per code length from min_len: its lowest code, left-aligned in 64 bits
     std::vector<uint16_t> span;       // per symbol: the values it stands for - 1
@@ -421,7 +421,7 @@ struct Mapped {
 // One material's tables
 struct Table {
     std::string wdl_path, dtz_path;      // empty: no such file
-    int men = 0, lead = 0, other = 0;    // lead: the leading group's men; other: the other side's pawns
+    int men = 0, lead = 0, other = 0;    // lead: the leading group's men, other: the other side's pawns
     bool pawns = false, symmetric = false;
     uint32_t key = 0;                    // the material, the file name's first side as white
     uint32_t wdl_key = 0, dtz_key = 0;   // the material with each file's first colour as white
@@ -446,7 +446,7 @@ uint32_t material(const Position& pos) {
 
 uint32_t swap_colours(uint32_t key) { return key >> 15 | (key & 0x7fff) << 15; }
 
-// A layout's material, its first colour as white; -1 unless it has one king of each colour
+// A layout's material, its first colour as white, or -1 unless it has one king of each colour
 int64_t layout_material(const Layout& L, int men) {
     uint32_t key = 0;
     int kings = 0;
@@ -478,7 +478,7 @@ bool valid(const Table& t, const Layout& L, uint32_t key) {
 
 int nibble(uint8_t b, int side) { return side ? b >> 4 : b & 15; }
 
-// Reads the men's orders for every file (one with no pawns) and side into at(file, side); returns the byte after
+// Reads the men's orders for every file (one with no pawns) and side into at(file, side) and returns the byte after
 template <class At>
 const uint8_t* read_layouts(const Table& t, const uint8_t* p, const uint8_t* end, int sides, At at) {
     const int files = t.pawns ? 4 : 1;
@@ -621,7 +621,7 @@ void insert(uint32_t key, Table* t) {
     slots_[h] = Slot{key, t};
 }
 
-// A file name's material ("KRPvKR": white first) and men; false for any other name
+// A file name's material ("KRPvKR": white first) and men, or false for any other name
 bool parse_stem(const std::string& stem, uint32_t& key, int& men) {
     static constexpr char LETTERS[] = "PNBRQK";
     const size_t v = stem.find('v');

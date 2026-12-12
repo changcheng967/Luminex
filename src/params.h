@@ -8,12 +8,12 @@
 
 // Runtime-tunable search constants for SPSA optimization.
 // The fields from lmr_scale_quiet to corr_weight_max were tuned together by
-// SPSA at 10+0.1; their defaults are its rounded final values unless a later
+// SPSA at 10+0.1. Their defaults are its rounded final values unless a later
 // tuning moved them.
 // Each field is also a UCI spin option (see uci.cpp), so OpenBench SPSA can
 // tune it directly. A spsa_params.txt in the working directory (the first 7
-// integers, one per line, in field order) is read once at startup; UCI options
-// set afterwards take precedence. Missing file -> defaults.
+// integers, one per line, in field order) is read once at startup. UCI options
+// set afterwards take precedence. A missing file gives the defaults.
 #include <cstdio>
 #include <string>
 
@@ -46,7 +46,7 @@ struct SPSAParams {
     // term min((eval - beta) / nmp_eval_div, 3)
     int nmp_depth_div    = 239;
     int nmp_eval_div     = 214;
-    // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3); the
+    // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3). The
     // cut-node and ttPv adjustments are in 1024ths of a ply
     int lmr_hist_div     = 4694;
     int lmr_cut_node     = 1021;
@@ -54,7 +54,7 @@ struct SPSAParams {
     // Double singular extension when the verification fails by more than
     // depth * dext_margin / 16
     int dext_margin      = 16;
-    // History bonus: min(quad * d^2 + lin * d - offset, 8192); the malus is
+    // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
     // its negative
     int hist_bonus_quad  = 21;
     int hist_bonus_lin   = 206;
@@ -83,11 +83,11 @@ struct SPSAParams {
     // exceed beta, and the node claims a cutoff that no searched move made.
     int child_fut_margin = 75;
     // Quiet SEE pruning at the child's depth: a late quiet move whose static exchange is below its child depth
-    // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8; a deeper child is never
-    // pruned this way).
+    // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8, while a deeper child
+    // is never pruned this way).
     int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
-    // not made when its static exchange is below this many centipawns; deeper nodes search every capture.
+    // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.

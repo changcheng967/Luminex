@@ -216,7 +216,7 @@ static const uint64_t POLYGLOT_RANDOM[781] = {
     0xF8D626AAAF278509ULL
 };
 
-// Polyglot piece mapping: Luminex piece -> Polyglot piece index
+// Polyglot piece mapping: Luminex piece to Polyglot piece index
 // Luminex: WHITE_PAWN=0..WHITE_KING=5, BLACK_PAWN=6..BLACK_KING=11
 // Polyglot: white_pawn=1, white_knight=3, white_bishop=5, white_rook=7, white_queen=9, white_king=11
 //           black_pawn=0, black_knight=2, black_bishop=4, black_rook=6, black_queen=8, black_king=10
@@ -261,7 +261,7 @@ Book::Entry Book::read_entry(int index) {
     fseek(file_, index * 16, SEEK_SET);
     Entry e{};  // zero-initialised (key=0 signals "not found" on truncated read)
     // Polyglot book entries are stored big-endian. Read raw and byte-swap on
-    // little-endian hosts (all current CI/cloud targets); pass through on big-endian.
+    // little-endian hosts (all current CI/cloud targets). Pass through on big-endian.
     uint64_t k = 0; uint16_t mv = 0, wt = 0; uint32_t ln = 0;
     std::size_t got = 0;
     got += std::fread(&k,  8, 1, file_);

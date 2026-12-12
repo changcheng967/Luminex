@@ -1,5 +1,5 @@
 #ifdef _MSC_VER
-#pragma warning(disable: 4459) // variable shadowing - intentional for pos parameter
+#pragma warning(disable: 4459) // variable shadowing, intentional for pos parameter
 #endif
 #include "luminex.h"
 #include "book.h"
@@ -36,10 +36,10 @@
 
 namespace luminex {
 
-// Global volatile stop flag - defined in search.cpp
+// Global volatile stop flag, defined in search.cpp
 extern volatile bool g_stop_requested;
 
-// Per-root-move perft counts; defined at the end of this file (used by "go perft")
+// Per-root-move perft counts, defined at the end of this file (used by "go perft")
 uint64_t perft_divide(Position& pos, Depth depth);
 
 // Position for UCI
@@ -53,7 +53,7 @@ static std::mutex io_mutex;
 
 // NNUE network selection. The net loads lazily at isready/go so that a GUI's
 // NNUEFile setoption (sent between uci and isready) wins over the default.
-static std::string g_net_option;      // NNUEFile value; empty = DEFAULT_NET
+static std::string g_net_option;      // NNUEFile value (empty = DEFAULT_NET)
 static bool g_net_attempted = false;  // load already tried for this setting
 static bool g_use_nnue = true;
 
@@ -95,7 +95,7 @@ static std::string resolve_net_path(const std::string& name) {
     return {};
 }
 
-// Check for stop command - simply check the atomic flag
+// Check for stop command: simply check the atomic flag
 bool check_for_stop_command() {
     return stop.load(std::memory_order_seq_cst);
 }
@@ -161,7 +161,7 @@ static Move find_legal_move(Position& pos, Square from, Square to, PieceType pro
 
 // Worker function that runs search in a separate thread
 static void search_worker(Position pos_copy, SearchBudget request) {
-    // The search runs in its own thread → its thread-local NNUE accumulator is empty.
+    // The search runs in its own thread, so its thread-local NNUE accumulator is empty.
     // Seed it here (the main thread's Position::set refreshed only the main thread's).
     if (nnue::loaded()) nnue::refresh(pos_copy);
 
@@ -262,8 +262,8 @@ static bool load_default_net() {
 }
 
 // Load the configured net unless that was already tried for the current
-// setting; force reloads even when a net is loaded (a new NNUEFile value).
-// NNUEFile empty or at its default name selects the default network; any
+// setting, but force reloads even when a net is loaded (a new NNUEFile value).
+// NNUEFile empty or at its default name selects the default network. Any
 // other value names a file. A file that will not load leaves the net in use
 // in place, or the default when there is none yet. Search state learned
 // under the previous eval is cleared on every successful load.
@@ -368,10 +368,10 @@ void handle_uci() {
     }
     // UCI_Chess960 is deliberately not advertised: castling is implemented
     // for standard chess only.
-    // NNUE evaluation; without a loadable net the engine uses the HCE and says so.
+    // NNUE evaluation. Without a loadable net the engine uses the HCE and says so.
     safe_output("option name UseNNUE type check default true\n");
     safe_output(std::string("option name NNUEFile type string default ") + nnue::DEFAULT_NET + "\n");
-    // The universal x86-64 build picks its network kernels for the CPU; this
+    // The universal x86-64 build picks its network kernels for the CPU. This
     // forces a lower level, for testing (one the CPU lacks gives the best below it).
     if (nnue::simd_dispatch()) {
         std::string opt = "option name SimdLevel type combo default auto var auto";
@@ -424,7 +424,7 @@ void handle_position(Position& pos, const std::string& cmd) {
     }
 
     // A FEN without both kings is illegal and would crash king-centric code
-    // (set_check_info, NNUE features); reject instead of dying.
+    // (set_check_info, NNUE features), so reject instead of dying.
     {
         std::string board = fen.substr(0, fen.find(' '));
         size_t wk = std::count(board.begin(), board.end(), 'K');
@@ -461,8 +461,8 @@ void handle_position(Position& pos, const std::string& cmd) {
 
             const Move matched = find_legal_move(pos, from, to, promo_pt);
 
-            // Stop at the first unplayable move and keep the position reached;
-            // resetting to the start position would search a different game.
+            // Stop at the first unplayable move and keep the position reached.
+            // Resetting to the start position would search a different game.
             if (matched == MOVE_NONE || !pos.do_move(matched)) {
                 safe_output("info string illegal move " + move_str +
                             " in position command; it and later moves were ignored\n");
@@ -519,7 +519,7 @@ void handle_go(Position& pos, const std::string& cmd) {
         }
     }
 
-    // A GUI may send go without isready; the net must be in place either way.
+    // A GUI may send go without isready. The net must be in place either way.
     ensure_net_loaded();
     print_net_report();
 
@@ -549,7 +549,7 @@ void handle_go(Position& pos, const std::string& cmd) {
 
     // SearchDepth / NodesPerMove (options): a fixed depth or node count in
     // place of the clock, move time and "infinite" the GUI sent. A fixed depth
-    // gives truly equal-depth matches (no speed advantage); a fixed node count
+    // gives truly equal-depth matches (no speed advantage). A fixed node count
     // tunes without clock forfeits under CPU contention.
     if (g_search_depth > 0 || g_nodes_per_move > 0) {
         if (g_search_depth > 0) request.max_depth = g_search_depth;
@@ -573,8 +573,8 @@ void handle_go(Position& pos, const std::string& cmd) {
     launch_search_thread(pos, request);
 }
 
-// A spin option's value as std::stoi reads it (leading blanks, a sign, digits;
-// anything after them ignored), or why it is not one.
+// A spin option's value as std::stoi reads it (leading blanks, a sign, digits,
+// with anything after them ignored), or why it is not one.
 static std::expected<int, std::string> parse_spin(const std::string& value) {
     errno = 0;
     char* end = nullptr;
@@ -585,7 +585,7 @@ static std::expected<int, std::string> parse_spin(const std::string& value) {
 }
 
 // "setoption name <name> [value <value>]". A spin option's value is clamped
-// into its declared range; one that is not an integer is reported and the
+// into its declared range. One that is not an integer is reported and the
 // option left as it was. A name the engine does not declare is reported and
 // ignored.
 void handle_setoption(const std::string& cmd) {
@@ -712,9 +712,9 @@ void uci_loop() {
             g_stop_requested = true;  // Set volatile flag first for immediate visibility
             stop.store(true, std::memory_order_seq_cst);
             std::atomic_thread_fence(std::memory_order_seq_cst);  // Ensure visibility
-            // Do NOT join here - search thread will see flag and terminate
+            // Do NOT join here. Search thread will see flag and terminate
         } else if (cmd == "ponderhit") {
-            // Opponent played the expected move - switch from ponder to normal mode
+            // Opponent played the expected move, so switch from ponder to normal mode
             ponderhit_received.store(true, std::memory_order_relaxed);
         } else if (cmd == "quit") {
             g_stop_requested = true;
@@ -739,7 +739,7 @@ void uci_loop() {
             safe_output(out + "\n");
         } else if (cmd == "nnuecheck") {
             // Every kernel level the CPU supports must evaluate a fixed set of
-            // games alike (nnue::check_simd); not during a search.
+            // games alike (nnue::check_simd), not during a search.
             end_search();
             ensure_net_loaded();
             print_net_report();
@@ -756,7 +756,7 @@ void uci_loop() {
             std::string out = "eval cp " + std::to_string(int(v));
             safe_output(out + "\n");
         } else if (cmd == "relrows") {
-            // relrows [0|1]: gen768t's relation rows of the current position (debugging; 1 = all pawn pairs)
+            // relrows [0|1]: gen768t's relation rows of the current position (debugging, 1 = all pawn pairs)
             int ppm = 0;
             ss >> ppm;
             safe_output(nnue::relation_rows(pos, ppm));
@@ -767,7 +767,7 @@ void uci_loop() {
             safe_output(nnue::lane_dump(pos));
         } else if (cmd.rfind("evalbench", 0) == 0) {
             // evalbench <N>: raw evaluate() throughput on the current position
-            // (roofline probe — measures the eval kernel ceiling, no search).
+            // (roofline probe: measures the eval kernel ceiling, no search).
             ensure_net_loaded();
             print_net_report();
             long n = atol(cmd.c_str() + 10);
