@@ -29,7 +29,7 @@
 # development build's notes (dev-release).
 pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen768u_01q_i8.nnue
 pin_sha256=842bc7d242fe470bdae7d47bbad938594321160ae061880210a7c12bc17825c4
-pin_about="gen768u_01q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine, in LNT8 with 73,728 piece-square rows). It is gen768t_06's float network trained on for 1,900,000 more steps with its table in three blocks, on Leela data relabelled by BT4: eleven months of test91 games, test91's Chess960 games and six corpus files (test80 games of October 2022, November 2023 and February, March, May and June 2024), then 30K steps of QAT with int8 relation rows and one int8 scale per tail row"
+pin_about="gen768u_01q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine). The file is LNT8 with 73,728 piece-square rows. It is gen768t_06's float network trained on for 1,900,000 more steps with its table in three blocks, on Leela data relabelled by BT4: eleven months of test91 games, test91's Chess960 games and six corpus files (test80 games of October 2022, November 2023 and February, March, May and June 2024), then 30K steps of QAT with int8 relation rows and one int8 scale per tail row"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
