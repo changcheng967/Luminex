@@ -324,6 +324,39 @@ static inline void corr_sample(int c) {
 static thread_local uint64_t local_nodes = 0;
 static thread_local uint64_t last_reported_nodes = 0;
 
+// Ordering probe, a measurement only (branch order-probe): with LUX_ORDER_PROBE naming a file prefix, at a sample of
+// the nodes (depth 3 and more, not in check) whose quiet moves are reached, every quiet move is recorded with the
+// parts of its ordering score and its outcome; when a quiet move cuts, the quiet moves left are searched too (main's
+// reduction, a cut confirmed unreduced), so every quiet's "would it cut" is known. Unset, main's search.
+struct OrderRec {
+    uint32_t node;                                 // the sampled node's number (per file)
+    int16_t hist_main, cont1, cont2, lowply;       // the history tables' parts
+    int16_t center, eval_change;                   // the centralization bonus; the child's raw eval change (0: none)
+    int32_t order;                                 // main's ordering score
+    uint16_t flags;                                // bits: see op_flags
+    uint8_t depth, cut_node, pick, label;          // label: 0 searched no cut, 1 cut, 2 skipped, 3 explored no cut,
+                                                   // 4 explored cut
+    uint8_t piece_type, reduction, pad0, pad1;
+};
+static_assert(sizeof(OrderRec) == 32, "OrderRec layout");
+static const char* const g_order_probe = std::getenv("LUX_ORDER_PROBE");
+struct OrderProbeFile {
+    FILE* f = nullptr;
+    uint32_t nodes = 0;
+    ~OrderProbeFile() { if (f) std::fclose(f); }
+    void put(const OrderRec* r, int n) {
+        if (!f) {
+            static std::atomic<int> seq{0};
+            const long long stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            f = std::fopen(std::format("{}.{}.{}.bin", g_order_probe, stamp, seq++).c_str(), "ab");
+            if (!f) return;
+        }
+        std::fwrite(r, sizeof(OrderRec), size_t(n), f);
+        std::fflush(f);
+    }
+};
+static thread_local OrderProbeFile g_order_file;
+
 // Precomputed LMR reduction table. Only quiet moves take the formula
 // reduction; losing captures use a fixed one (see search_move).
 static int reductions_quiet[64];
@@ -2198,6 +2231,95 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             it->value = score;
         }
 
+        // Ordering probe (OrderRec): 1 in 64 of the nodes reaching here, by key; every quiet move goes through the
+        // pick below (no late-move-pruning shortcut, which skips the same moves), recorded as it is searched or
+        // skipped, and after a quiet cut the rest are searched to see which would have cut too
+        const bool op = g_order_probe && depth >= 3 && !pos.is_check()
+                     && ((pos.key() * 0x9E3779B97F4A7C15ull) >> 58) == 0;
+        OrderRec op_buf[64];
+        int op_n = 0;
+        const uint32_t op_node = op ? ++g_order_file.nodes : 0;
+        auto op_record = [&](Move m, int order, uint8_t label, int red) -> int {
+            if (op_n >= 64) return -1;
+            static constexpr int center_order[64] = {
+                0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 200, 300, 300, 200, 0, 0,
+                0, 200, 400, 500, 500, 400, 200, 0,   0, 200, 400, 500, 500, 400, 200, 0,
+                0, 0, 200, 300, 300, 200, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0,   0, 0, 0, 0, 0, 0, 0, 0};
+            OrderRec& r = op_buf[op_n];
+            r = OrderRec{};
+            const Piece pc = pos.piece_on(m.from());
+            const PieceType pt = piece_type_of(pc);
+            const Color them = Color(pos.side_to_move() ^ 1);
+            const Move prev = (ss - 1)->current_move;
+            const Piece prev_pc = (ss - 1)->moved_piece;
+            r.node = op_node;
+            r.hist_main = int16_t(worker->history[int(pc)][int(m.to())]);
+            if (prev != MOVE_NONE && prev_pc != NO_PIECE)
+                r.cont1 = worker->counter_moves[int(prev_pc)][int(prev.to())][int(pc)][int(m.to())];
+            if (ss->ply >= 1 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE)
+                r.cont2 = worker->continuation_history[int((ss - 2)->moved_piece)][int((ss - 2)->current_move.to())]
+                                                      [int(pc)][int(m.to())];
+            if (ss->ply >= 1 && ss->ply <= 3) r.lowply = worker->low_ply_history[ss->ply][int(pc)][int(m.to())];
+            if (pt != PAWN) {
+                int cbo = center_order[m.to()];
+                r.center = int16_t(pt == KNIGHT ? cbo * 2 : pt == BISHOP ? cbo * 3 / 2 : pt == QUEEN ? cbo / 2 : cbo);
+            }
+            bool child_known = false;
+            if (!m.is_castling() && tt_store_eval != VALUE_INFINITE)
+                if (const TTEntry* ce = TT.peek(pos.key_after(m)); ce && ce->eval() != VALUE_INFINITE) {
+                    child_known = true;
+                    r.eval_change = int16_t(std::clamp(-int(ce->eval()) - int(tt_store_eval), -300, 300));
+                }
+            const Bitboard pawn_att = pt == PAWN ? pawn_attacks_bb(pos.side_to_move(), square_bb(m.to())) : 0;
+            const int kdist = std::max(abs(int(m.to() % 8) - int(enemy_ksq % 8)), abs(int(m.to() / 8) - int(enemy_ksq / 8)));
+            const bool counter = prev != MOVE_NONE && prev_pc != NO_PIECE
+                              && m == worker->counter_move_table[int(prev_pc)][int(prev.to())];
+            r.flags = uint16_t(counter) | uint16_t(pt != PAWN && (enemy_pawn_attacks & square_bb(m.from()))) << 1
+                    | uint16_t(pt != PAWN && kdist <= 1) << 2 | uint16_t((pawn_att & pos.pieces(them)) != 0) << 3
+                    | uint16_t((pawn_att & square_bb(opp_ksq)) != 0) << 4
+                    | uint16_t(pt == KNIGHT && (knight_attacks_bb(m.to()) & square_bb(opp_ksq))) << 5
+                    | uint16_t(child_known) << 6 | uint16_t(eval_order || eo_hash_only) << 7
+                    | uint16_t(gives_check(m)) << 8 | uint16_t(pos.see_ge(m, VALUE_ZERO)) << 9
+                    | uint16_t((pos.attackers_to(m.from()) & pos.pieces(them)) != 0) << 10
+                    | uint16_t((enemy_pawn_attacks & square_bb(m.to())) != 0) << 11
+                    | uint16_t((pos.attackers_to(m.to()) & pos.pieces(them)) != 0) << 12
+                    | uint16_t(m == worker->killers[ss->ply][0]) << 13 | uint16_t(m == worker->killers[ss->ply][1]) << 14
+                    | uint16_t(m.is_castling()) << 15;
+            r.order = order;
+            r.depth = uint8_t(std::min(depth, 255));
+            r.cut_node = uint8_t(cut_node);
+            r.pick = uint8_t(op_n);
+            r.label = label;
+            r.piece_type = uint8_t(pt);
+            r.reduction = uint8_t(std::max(0, red));
+            return op_n++;
+        };
+        // After a quiet cut: each quiet move left searched at main's reduction (a cut confirmed unreduced)
+        auto op_explore = [&](ScoredMove* from) {
+            for (ScoredMove* jt = from; jt != quiet_end; ++jt) {
+                const Move m = jt->move;
+                if (m == tt_move || !pos.legal(m, true)) continue;
+                const bool chk = gives_check(m);
+                int r = depth >= 3 ? compute_reduction(m, moves_played, chk) : 0;
+                if (pv_node) r = std::max(1, r - 1);
+                const Depth d_red = Depth(std::max(1, depth - 1 - r));
+                const int idx = op_record(m, jt->value, 3, depth - 1 - d_red);
+                if (idx < 0) break;
+                ss->current_move = m;
+                ss->moved_piece = pos.piece_on(m.from());
+                ss->reduction = depth - 1 - d_red;
+                if (!pos.do_move(m)) { --op_n; continue; }
+                Value v = -search_worker(pos, ss + 1, -beta, -beta + 1, d_red, !cut_node);
+                if (!stop.load(std::memory_order_relaxed) && v >= beta && d_red < depth - 1) {
+                    ss->reduction = 0;
+                    v = -search_worker(pos, ss + 1, -beta, -beta + 1, Depth(depth - 1), !cut_node);
+                }
+                pos.undo_move(m);
+                if (stop.load(std::memory_order_relaxed)) { op_n = 0; return; }
+                op_buf[idx].label = v >= beta ? 4 : 3;
+            }
+        };
+
         // Pick-best through quiets
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             if (stop.load(std::memory_order_relaxed)) break;
@@ -2208,7 +2330,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // searched then, in the order the pick gives them: by score,
             // unless the two tie, when the order depends on the swaps before
             // and the pick runs on as it did.
-            if (any_legal_move && lmp_applies()) {
+            if (any_legal_move && lmp_applies() && !op) {
                 const Move k0 = worker->killers[ss->ply][0], k1 = worker->killers[ss->ply][1];
                 ScoredMove* k[2] = {nullptr, nullptr};
                 int nk = 0, skipped = 0;
@@ -2247,11 +2369,20 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
 
+            const int op_mp = moves_played;
+            const int op_idx = op ? op_record(it->move, it->value, 2, 0) : -1;
             if (search_move(it->move, true)) {
                 if (!stop.load(std::memory_order_relaxed)) {
+                    if (op && op_idx >= 0) {
+                        op_buf[op_idx].label = 1;
+                        op_explore(it + 1);
+                        if (op_n > 0) g_order_file.put(op_buf, op_n);
+                    }
                     g_stats.pmg_quiet_cutoffs++;
                     return best_value;
                 }
+            } else if (op_idx >= 0 && moves_played > op_mp) {
+                op_buf[op_idx].label = 0;
             }
         }
     }
