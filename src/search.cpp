@@ -640,11 +640,39 @@ bool check_time() {
     return false;
 }
 
+// Qsearch's uncorrected static eval from the eval cache, which qsearch fills itself. The tactical bit gates only
+// under HCE, where qsearch evaluates tactical-only, so under NNUE every entry is shared. The cache holds the
+// uncorrected value and every read adds the current correction.
+static Value qs_cached_raw(const Position& pos) {
+    const uint64_t key = pos.key();
+    const uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
+    if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical != 0)) {
+        g_stats.eval_cache_hits_qs++;
+        return Value(eval_cache[idx].value);
+    }
+    const Value raw = evaluate(pos, true);
+    eval_cache[idx].key = key;
+    eval_cache[idx].value = int32_t(raw);
+    eval_cache[idx].tactical = 1;
+    g_stats.eval_cache_misses_qs++;
+    return raw;
+}
+
+// A qsearch position scored without a search (the depth and ply caps), as the stand-pat block scores one with no
+// hash entry to read: the cached eval plus the correction history's sum, damped by the draw clock. A known endgame
+// is taken as it is.
+static Value qs_leaf_eval(const Position& pos) {
+    Value known;
+    if (known_endgame(pos, known)) return known;
+    const Value v = Value(qs_cached_raw(pos) + std::max(-200, std::min(200, get_total_correction(pos))));
+    return pos.halfmove_clock() > 0 ? Value(v * (200 - pos.halfmove_clock()) / 200) : v;
+}
+
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
-        return evaluate(pos, true);
+        return qs_leaf_eval(pos);
     }
 
     // Search captures to depth -4 to avoid horizon effect. A side still in
@@ -661,10 +689,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 return -VALUE_MATE + ss->ply;
             }
         }
-        return evaluate(pos, true);
+        return qs_leaf_eval(pos);
     }
     if (depth < -4 && !pos.is_check()) {
-        return evaluate(pos, true);
+        return qs_leaf_eval(pos);
     }
 
     // Memory barrier for ensure we see the latest stop flag
@@ -733,21 +761,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             tt_eval_store = raw_eval;
             raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos))));
         } else {
-            // Qsearch fills the cache itself. The tactical bit gates only under
-            // HCE, preserving full sharing under NNUE. The cache holds the
-            // uncorrected value, and correction is applied per read.
-            uint64_t key = pos.key();
-            uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-            if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical != 0)) {
-                raw_eval = Value(eval_cache[idx].value);
-                g_stats.eval_cache_hits_qs++;
-            } else {
-                raw_eval = evaluate(pos, true);
-                eval_cache[idx].key = key;
-                eval_cache[idx].value = int32_t(raw_eval);
-                eval_cache[idx].tactical = 1;
-                g_stats.eval_cache_misses_qs++;
-            }
+            raw_eval = qs_cached_raw(pos);
             tt_eval_store = raw_eval;   // uncorrected
             int correction = get_total_correction(pos);
             correction = std::max(-200, std::min(200, correction));
