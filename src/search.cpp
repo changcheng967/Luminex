@@ -3055,6 +3055,16 @@ Move search(Position& pos, const SearchBudget& request) {
         prev_depth_nodes = nodes.load(std::memory_order_relaxed) - nodes_at_depth_start;
         prev_best_nodes = nodes_spent_on_best;
 
+        // Time-management probe, a measurement only (branch tm-probe): with LUX_TM_PROBE set, one line per finished
+        // iteration with what a stop rule can read there
+        static const bool tm_probe = std::getenv("LUX_TM_PROBE") != nullptr;
+        if (tm_probe && depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed))
+            uci_safe_output(std::format("info string tm depth {} move {} score {} nodes {} stab {} asp {} best_nodes {}"
+                                        " depth_nodes {} drop {}\n", root_depth, to_uci_string(depth_best_move),
+                                        int(depth_best_value), nodes.load(std::memory_order_relaxed),
+                                        best_move_stability, aspiration_attempts, prev_best_nodes, prev_depth_nodes,
+                                        int(score_dropped_sharply)));
+
         // MultiPV: lines 2..N are the same root search over the moves no
         // earlier line took, each with a full window, so each is the best of
         // the rest. The stop rule reads the first line alone, as with one line;
