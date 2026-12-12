@@ -336,7 +336,8 @@ struct OrderRec {
     uint16_t flags;                                // bits: see op_flags
     uint8_t depth, cut_node, pick, label;          // label: 0 searched no cut, 1 cut, 2 skipped, 3 explored no cut,
                                                    // 4 explored cut
-    uint8_t piece_type, reduction, pad0, pad1;
+    uint8_t piece_type, reduction;
+    uint32_t nodes;                                // the nodes its search took (0: skipped)
 };
 static_assert(sizeof(OrderRec) == 32, "OrderRec layout");
 static const char* const g_order_probe = std::getenv("LUX_ORDER_PROBE");
@@ -2309,6 +2310,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 ss->moved_piece = pos.piece_on(m.from());
                 ss->reduction = depth - 1 - d_red;
                 if (!pos.do_move(m)) { --op_n; continue; }
+                const uint64_t n0 = local_nodes;
                 Value v = -search_worker(pos, ss + 1, -beta, -beta + 1, d_red, !cut_node);
                 if (!stop.load(std::memory_order_relaxed) && v >= beta && d_red < depth - 1) {
                     ss->reduction = 0;
@@ -2317,6 +2319,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 pos.undo_move(m);
                 if (stop.load(std::memory_order_relaxed)) { op_n = 0; return; }
                 op_buf[idx].label = v >= beta ? 4 : 3;
+                op_buf[idx].nodes = uint32_t(std::min<uint64_t>(local_nodes - n0, 0xFFFFFFFFull));
             }
         };
 
@@ -2371,7 +2374,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
             const int op_mp = moves_played;
             const int op_idx = op ? op_record(it->move, it->value, 2, 0) : -1;
-            if (search_move(it->move, true)) {
+            const uint64_t op_n0 = local_nodes;
+            const bool op_cut = search_move(it->move, true);
+            if (op_idx >= 0) op_buf[op_idx].nodes = uint32_t(std::min<uint64_t>(local_nodes - op_n0, 0xFFFFFFFFull));
+            if (op_cut) {
                 if (!stop.load(std::memory_order_relaxed)) {
                     if (op && op_idx >= 0) {
                         op_buf[op_idx].label = 1;
