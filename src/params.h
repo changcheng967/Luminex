@@ -86,6 +86,11 @@ struct SPSAParams {
     // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
 
+    // Measurement only (probe branch lmr-oracle, never merged). A reduced move that fails low at a node of
+    // remaining depth ora_depth or more is searched again unreduced for free, and searched again for real only
+    // when that free search raises alpha. 0 = off, the search is main's.
+    int ora_depth = 0;
+
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
         FILE* f = std::fopen(path.c_str(), "r");
@@ -161,6 +166,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     // -1000 never prunes: a capture loses at most the queen less what it takes
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
+    {"OracleLmrDepth",  &SPSAParams::ora_depth,           0,    64},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

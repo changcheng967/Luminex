@@ -308,6 +308,47 @@ static inline void corr_sample(int c) {
 static thread_local uint64_t local_nodes = 0;
 static thread_local uint64_t last_reported_nodes = 0;
 
+// lmr-oracle (measurement only): ora_probe is set inside the oracle's free search, which counts no nodes and
+// stores no hash entry. The worker's learned tables are copied out before it and back after it.
+static thread_local bool ora_probe = false;
+static thread_local uint64_t ora_probes = 0, ora_hits = 0;
+
+struct OraSnapshot {
+    Move killers[MAX_PLY][2];
+    int16_t history[12][64];
+    int16_t capture_history[12][64][7];
+    Move counter_move_table[12][64];
+    int16_t counter_moves[12][64][12][64];
+    int16_t continuation_history[12][64][12][64];
+    int16_t low_ply_history[4][12][64];
+    CorrHistTable corr[6];
+};
+static_assert(sizeof(OraSnapshot::killers) == sizeof(SearchWorker::killers));
+static_assert(sizeof(OraSnapshot::counter_moves) == sizeof(SearchWorker::counter_moves));
+static_assert(sizeof(OraSnapshot::continuation_history) == sizeof(SearchWorker::continuation_history));
+static_assert(sizeof(OraSnapshot::low_ply_history) == sizeof(SearchWorker::low_ply_history));
+static thread_local std::unique_ptr<OraSnapshot> ora_snap;
+
+// Copies the worker's learned tables into the snapshot (save) or back from it (restore)
+static void ora_copy(SearchWorker& w, bool save) {
+    if (!ora_snap) ora_snap = std::make_unique<OraSnapshot>();
+    OraSnapshot& s = *ora_snap;
+    auto mv = [save](void* snap, void* live, size_t n) {
+        if (save) std::memcpy(snap, live, n);
+        else std::memcpy(live, snap, n);
+    };
+    mv(s.killers, w.killers, sizeof(s.killers));
+    mv(s.history, w.history, sizeof(s.history));
+    mv(s.capture_history, w.capture_history, sizeof(s.capture_history));
+    mv(s.counter_move_table, w.counter_move_table, sizeof(s.counter_move_table));
+    mv(s.counter_moves, w.counter_moves, sizeof(s.counter_moves));
+    mv(s.continuation_history, w.continuation_history, sizeof(s.continuation_history));
+    mv(s.low_ply_history, w.low_ply_history, sizeof(s.low_ply_history));
+    CorrHistTable* t[6] = {&w.corrhist_pawn, &w.corrhist_nonpawn[0], &w.corrhist_nonpawn[1],
+                           &w.corrhist_minor, &w.corrhist_major, &w.corrhist_kingpawns};
+    for (int i = 0; i < 6; ++i) mv(&s.corr[i], t[i], sizeof(CorrHistTable));
+}
+
 // Precomputed LMR reduction table. Only quiet moves take the formula
 // reduction. Losing captures use a fixed one (see search_move).
 static int reductions_quiet[64];
@@ -851,7 +892,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // A cutoff proves a lower bound and names the move that proved
             // it: keep both, so the next visit cuts on the bound or tries that
             // move first.
-            if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
+            if (!ora_probe && !stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
                 tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
                           it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
             }
@@ -875,7 +916,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // should_store keeps deeper entries. The cutoffs above stored their own
     // lower bounds, so this value is below beta: an upper bound.
-    if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
+    if (!ora_probe && !stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
         tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
                   MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
     }
@@ -914,7 +955,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // Flush the node count and check the time every 1024 nodes
-    if ((local_nodes - last_reported_nodes) >= 1024) {
+    if (!ora_probe && (local_nodes - last_reported_nodes) >= 1024) {
         nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
         last_reported_nodes = local_nodes;
         if (check_time()) {
@@ -1050,8 +1091,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                                                                   : Value(VALUE_DRAW + wdl);
                 const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
                 if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound,
-                              std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE, TT.generation());
+                    if (!ora_probe)
+                        tte->save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound,
+                                  std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE, TT.generation());
                     return value;
                 }
             }
@@ -1656,12 +1698,35 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // ply less. Only a PV node whose score lands inside (alpha, beta)
             // then pays for the full window, as a PV child.
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
-            if (value > alpha) {
+            // lmr-oracle (measurement only): a reduced fail-low at a node of remaining depth ora_depth or more is
+            // searched unreduced for free (no nodes counted, no hash stores, the learned tables restored after).
+            // Only when that search raises alpha does the move take the counted re-search below, at full depth.
+            bool ora_hit = false;
+            if (sp.ora_depth && value <= alpha && new_depth < full_depth && depth >= sp.ora_depth && !ora_probe) {
+                ora_copy(*worker, true);
+                const uint64_t saved_local = local_nodes, saved_reported = last_reported_nodes;
+                ora_probe = true;
+                const Value probe = -search_worker(pos, ss + 1, -alpha - 1, -alpha, full_depth, !cut_node);
+                ora_probe = false;
+                local_nodes = saved_local;
+                last_reported_nodes = saved_reported;
+                ora_copy(*worker, false);
+                ora_probes++;
+                if (stop.load(std::memory_order_relaxed)) {
+                    pos.undo_move(m);
+                    return false;
+                }
+                if (probe > alpha) {
+                    ora_hit = true;
+                    ora_hits++;
+                }
+            }
+            if (value > alpha || ora_hit) {
                 g_stats.lmr_researches++;
                 int r_depth = full_depth;
-                if (best_value > -VALUE_INFINITE && value > best_value + 64 + 8 * full_depth)
+                if (!ora_hit && best_value > -VALUE_INFINITE && value > best_value + 64 + 8 * full_depth)
                     r_depth++;
-                else if (value < alpha + 8 && r_depth > 1)
+                else if (!ora_hit && value < alpha + 8 && r_depth > 1)
                     r_depth--;
                 // Not at a depth the reduced search already ran, and not after a
                 // reduction of 0, which already searched at full depth
@@ -1829,7 +1894,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 } // end common malus updates
                 // An excluded (singular verification) node searched a different
                 // move set than its key describes: it must not write the entry.
-                if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move
+                if (!ora_probe && !stop.load(std::memory_order_relaxed) && !ss->excluded_move
                     && TT.should_store(tte, found, depth + sp.tt_store_slack)) {
                     tte->save(pos.key(), value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
                 }
@@ -2180,7 +2245,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // A fail-low node has no best move: every move failed, and the one that
         // failed least is noise. It stores none, so the entry keeps the move an
         // earlier search found (TTEntry::save preserves it).
-        if (TT.should_store(tte, found, depth + sp.tt_store_slack))
+        if (!ora_probe && TT.should_store(tte, found, depth + sp.tt_store_slack))
             tte->save(pos.key(), value_to_tt(best_value, ss->ply), pv_node, bound, depth,
                       bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
 
@@ -3001,6 +3066,12 @@ Move search(Position& pos, const SearchBudget& request) {
 
     // This search's own time (for the next own move's lag sample) is taken
     // when its reply is released: finish_clock(), after hold_reply()
+
+    // lmr-oracle (measurement only): how often the free search ran and found a miss in this search
+    if (SPSAParams::get().ora_depth) {
+        uci_safe_output(std::format("info string lmr-oracle probes {} hits {}\n", ora_probes, ora_hits));
+        ora_probes = ora_hits = 0;
+    }
 
     // Keep main worker alive, so history persists for next search in same game
     worker = nullptr;
