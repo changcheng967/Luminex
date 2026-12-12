@@ -622,6 +622,8 @@ fi
   echo
   echo "Every binary carries $net_line$net_since The same file is attached on its own as \`$net_name\`, for builds without a network inside: load it with the \`NNUEFile\` option."
   echo
+  echo "The network is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), the engine under GPL-3.0. It was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0)."
+  echo
   echo "## Changes since $stable"
   echo
   echo "### In the engine (${#engine_lines[@]})"
@@ -783,7 +785,17 @@ done
 #
 # ## Credits
 #
-# Training data, testing and attribution, then the license line.
+# Training data, testing and attribution, then the license line. It names
+# both licenses and carries the notice the Open Database License asks of
+# anything made from Leela's data:
+#
+# > Luminex is licensed under GPL-3.0, and its networks under
+# > [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The
+# > networks were trained on data from the [Leela Chess Zero](https://lczero.org/)
+# > project ([training data](https://storage.lczero.org/files/training_data/)),
+# > which is made available under the
+# > [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/)
+# > (ODbL 1.0).
 
 # ----- bench-line
 # The commit's last "Bench: N" line must be BENCH, the node count every build

@@ -187,6 +187,12 @@ Luminex is free software under the [GNU General Public License v3.0](LICENSE):
 you may use, change and share it, and whoever distributes it, changed or not,
 must pass on the license and the full source.
 
+Its networks (the `.nnue` files the releases attach, and the network built
+into every binary) are licensed under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/): you may use,
+change and share them if you give credit, and changed versions you share must
+carry the same license.
+
 - Some foundational code derives from
   [Stockfish](https://github.com/official-stockfish/Stockfish) (copyright the
   Stockfish developers), and some search and evaluation code from
