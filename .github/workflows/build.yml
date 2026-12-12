@@ -17,8 +17,8 @@ on:
 # evaluate with it when run by itself from an empty directory (ci.sh net), as
 # the release binaries are, and need no more from the system than the release
 # notes say (ci.sh deps). Every build also names itself after its build (meta)
-# and keeps its binary as an artifact: on main, dev-release publishes them as
-# the rolling luminex-dev pre-release; for a v* tag, or a dispatch with a
+# and keeps its binary as an artifact. On main, dev-release publishes them as
+# the rolling luminex-dev pre-release. For a v* tag, or a dispatch with a
 # version, the binaries name themselves after the version and release uploads
 # them to that release.
 #
@@ -27,7 +27,7 @@ on:
 # best one the CPU supports. ci.sh simd runs their nnuecheck, which fails
 # unless every level evaluates a fixed set of games alike, on the runner's CPU
 # and, under Intel SDE (ci.sh sde), as the CPUs that have the levels the
-# runner lacks; simd-digests then checks that both binaries and the build
+# runner lacks. simd-digests then checks that both binaries and the build
 # OpenBench runs (the makefile job) evaluate those games alike too.
 #
 # The binaries are profile-guided (CMake LUMINEX_PGO). Each job configures its
@@ -296,9 +296,9 @@ jobs:
   # The build OpenBench's workers run: the Makefile, which runs CMake with no
   # network inside, its kernels compiled for the worker's CPU, and leaves
   # NNUEFile to the client. The other jobs build through CMake directly, so
-  # this path was the untested one; this job builds it, checks the bench, that
-  # NNUEFile's default is the pinned network's real name, and its nnuecheck
-  # digest, which simd-digests compares with the release binaries'.
+  # this path was the untested one. This job builds it and checks the bench,
+  # that NNUEFile's default is the pinned network's real name, and its
+  # nnuecheck digest, which simd-digests compares with the release binaries'.
   makefile:
     runs-on: ubuntu-latest
     outputs:
@@ -375,8 +375,8 @@ jobs:
         echo "bench: linux $LINUX, windows $WINDOWS, macos-arm64 $MACOS, makefile (OpenBench's build) $MAKEFILE"
         [ -n "$LINUX" ] && [ "$LINUX" = "$WINDOWS" ] && [ "$LINUX" = "$MACOS" ] && [ "$LINUX" = "$MAKEFILE" ]
     # OpenBench takes a test's bench from the commit's "Bench: N" line, and
-    # its workers refuse a test whose builds count another number: the line
-    # must be the count above (ci.sh bench-line; a commit without one warns)
+    # its workers refuse a test whose builds count another number, so the line
+    # must be the count above (ci.sh bench-line, and a commit without one warns)
     - uses: actions/checkout@v5
       with:
         sparse-checkout: .github/scripts
@@ -393,7 +393,7 @@ jobs:
   # tested, and the previous luminex-dev release and its tag are deleted
   # (ci.sh dev-release). The v* releases and engine-archives (OpenBench's store
   # of old builds and networks) never match the pattern it deletes. Runs on
-  # main queue one at a time; elsewhere (pull requests, other branches) the
+  # main queue one at a time. Elsewhere (pull requests, other branches) the
   # script runs dry and only prints what it would do. A release build has its
   # own job, release, below.
   dev-release:
@@ -426,10 +426,10 @@ jobs:
 
   # A release: the binaries every job above built and checked, and the network
   # under its real name (ci.sh fetch-net saves it under that name, never under
-  # another one), uploaded to the release of the tag; the release is created,
+  # another one), uploaded to the release of the tag. The release is created,
   # with a heading for its notes (ci.sh has their format), if it does not exist
-  # yet. From a tag, or a dispatch on main; a dispatch from another branch runs
-  # dry and only prints what it would upload.
+  # yet. It runs from a tag or a dispatch on main, and a dispatch from another
+  # branch runs dry and only prints what it would upload.
   release:
     needs: [meta, linux, windows, macos-arm64, makefile, simd-digests]
     if: needs.meta.outputs.release != ''
