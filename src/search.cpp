@@ -332,7 +332,8 @@ static const char* const g_trace_path = std::getenv("LUX_TRACE_PATH");
 static FILE* g_trace_out = nullptr;
 static Move g_trace_line[64];
 static int g_trace_len = 0;
-#define TRACE(ss, ...) do { if (g_trace_out && (ss)->on_path) std::fprintf(g_trace_out, __VA_ARGS__); } while (0)
+#define TRACE(ss, ...) do { if (g_trace_out && (ss)->on_path) { std::fprintf(g_trace_out, "%d ", (ss)->ply); \
+                                                               std::fprintf(g_trace_out, __VA_ARGS__); } } while (0)
 
 // Precomputed LMR reduction table. Only quiet moves take the formula
 // reduction; losing captures use a fixed one (see search_move).
@@ -1622,7 +1623,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         any_legal_move = true;  // Legal move exists (even if later pruned)
         TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
         const bool tr = trace_next != MOVE_NONE && m == trace_next;   // path trace: the line's next move
-#define TRACEM(...) do { if (tr) std::fprintf(g_trace_out, __VA_ARGS__); } while (0)
+#define TRACEM(...) do { if (tr) { std::fprintf(g_trace_out, "%d ", ss->ply); std::fprintf(g_trace_out, __VA_ARGS__); } } while (0)
 
         // History pruning: skip a late quiet move whose combined counter and
         // continuation history says it almost never matters at this depth. The
@@ -2267,7 +2268,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     if (trace_next != MOVE_NONE && trace_next != k0 && trace_next != k1)
                         for (ScoredMove* jt = it; jt != quiet_end; ++jt)
                             if (jt->move == trace_next)
-                                std::fprintf(g_trace_out, "M %s prune=lmp-skip n=%d\n",
+                                std::fprintf(g_trace_out, "%d M %s prune=lmp-skip n=%d\n", ss->ply,
                                              to_uci_string(trace_next).c_str(), moves_played);
                     if (nk == 2 && k[1]->value > k[0]->value) std::swap(k[0], k[1]);
                     for (int i = 0; i < nk; ++i) {
@@ -2573,7 +2574,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             pos.undo_move(it->move);
             root_moves_searched++;
             if (g_trace_out && g_trace_len > 0 && it->move == g_trace_line[0] && worker->stack[0].on_path)
-                std::fprintf(g_trace_out, "R it=%d %s v=%d a=%d b=%d n=%d\n", depth, to_uci_string(it->move).c_str(),
+                std::fprintf(g_trace_out, "-1 R it=%d %s v=%d a=%d b=%d n=%d\n", depth, to_uci_string(it->move).c_str(),
                              int(value), int(running_alpha), int(beta), root_moves_searched);
 
             // No clock check here: it threw away the move just finished. The
