@@ -90,6 +90,9 @@ struct SPSAParams {
     // remaining depth ora_depth or more is searched again unreduced for free, and searched again for real only
     // when that free search raises alpha. 0 = off, the search is main's.
     int ora_depth = 0;
+    // With ora_sel 1 the oracle probes only the fail-lows whose re-check score (lmr-recheck's 18-term model)
+    // reaches ora_sel_bias, in 1/1024 of a logit: what the misses that selector can find are worth.
+    int ora_sel = 0, ora_sel_bias = -3912;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -167,6 +170,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
     {"OracleLmrDepth",  &SPSAParams::ora_depth,           0,    64},
+    {"OracleSel",       &SPSAParams::ora_sel,             0,     1},
+    {"OracleSelBias",   &SPSAParams::ora_sel_bias,   -16384, 16384},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {

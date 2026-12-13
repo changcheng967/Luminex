@@ -1,6 +1,7 @@
 #include "luminex.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -376,6 +377,20 @@ static void init_reductions() {
         reductions_quiet[i] = int(sp.lmr_scale_quiet * std::log(double(i)));
     reductions_quiet[0] = 0;
     reductions_initialized = true;
+}
+
+// The re-check score of lmr-recheck 96aa57e (measurement only here): with OracleSel the oracle probes only the
+// fail-lows it selects. Features and weights as there, in 1/65536 of a logit.
+static constexpr int RECHECK_FEATURES = 18;
+static constexpr int64_t RECHECK_INTERCEPT = -256506;
+static constexpr int64_t RECHECK_WEIGHTS[RECHECK_FEATURES] = {-1282, -2452, -21694, -43685, 21797, -56, 61100,
+                                                               50575, -42159, 8651, -6592, 97, -110206, 23131,
+                                                               36313, -36719, 21381, -15734};
+
+static int64_t recheck_score(const int (&x)[RECHECK_FEATURES]) {
+    int64_t z = RECHECK_INTERCEPT;
+    for (int i = 0; i < RECHECK_FEATURES; ++i) z += RECHECK_WEIGHTS[i] * x[i];
+    return z;
 }
 
 // The main history entry of a move by piece pc
@@ -1719,7 +1734,25 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // searched unreduced for free (no nodes counted, no hash stores, the learned tables restored after).
             // Only when that search raises alpha does the move take the counted re-search below, at full depth.
             bool ora_hit = false;
-            if (sp.ora_depth && value <= alpha && new_depth < full_depth && depth >= sp.ora_depth && !ora_probe) {
+            bool ora_selected = true;
+            if (sp.ora_sel && sp.ora_depth && value <= alpha && new_depth < full_depth && depth >= sp.ora_depth) {
+                const int se = int(ss->static_eval);
+                const bool known = std::abs(se) >= VALUE_KNOWN_WIN;
+                const int below = int(alpha) - int(value);
+                const int x[RECHECK_FEATURES] = {
+                    int(depth), full_depth - int(new_depth), std::bit_width(unsigned(moves_played)),
+                    int(gives_chk), int(ora_parent_chk),
+                    is_quiet && ss->moved_piece != NO_PIECE
+                        ? combined_history(worker, ss, ss->moved_piece, m.to()) >> 6 : 0,
+                    int(cut_node), int(pv_node), int(ttPv), int(ss->improving), int(opponent_worsening),
+                    known ? 0 : std::clamp(se - int(alpha), -1000, 1000), int(known), int(tt_move != MOVE_NONE),
+                    int(m == worker->killers[ss->ply][0] || m == worker->killers[ss->ply][1]),
+                    int(piece_type_of(ss->moved_piece) == KING), int(below == 0),
+                    std::bit_width(unsigned(std::min(below, 65535)))};
+                ora_selected = recheck_score(x) >= int64_t(sp.ora_sel_bias) * 64;
+            }
+            if (sp.ora_depth && value <= alpha && new_depth < full_depth && depth >= sp.ora_depth && !ora_probe
+                && ora_selected) {
                 ora_copy(*worker, true);
                 const uint64_t saved_local = local_nodes, saved_reported = last_reported_nodes;
                 ora_probe = true;
