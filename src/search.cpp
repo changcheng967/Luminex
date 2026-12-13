@@ -691,12 +691,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // authoritative than what qsearch would produce here, so depth >= 0 accepts.
     bool tt_found = false;
     TTEntry* tte = TT.probe(pos.key(), tt_found);
-    Value tt_value = tt_found ? value_from_tt(tte->value(), ss->ply) : VALUE_ZERO;
+    // The slot is read once, here. Helper threads share the table and may
+    // rewrite the slot at any moment, so fields read from it at different
+    // times could pair this position's value with another position's bound or
+    // eval. The node uses this copy, checked against the key again, and keeps
+    // tte only to store.
+    const TTEntry tt_entry = *tte;
+    tt_found = tt_found && tt_entry.key32 == uint32_t(pos.key() >> 32);
+    Value tt_value = tt_found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     Move tt_move = MOVE_NONE;
     bool in_check = pos.is_check();
 
     if (tt_found) {
-        Move m = tte->move();
+        Move m = tt_entry.move();
         // Only a capture is playable in non-check qsearch. Any legal move works
         // as an evasion
         // Full pseudo-legality check: a colliding entry's move may not fit here
@@ -706,9 +713,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         // Mate-range values need repetition context qsearch cannot verify,
         // so cutoffs are restricted to bounded non-mate scores
-        if (tte->depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
-            if (tt_value >= beta && (tte->bound() & BOUND_LOWER)) return tt_value;
-            if (tt_value <= alpha && (tte->bound() & BOUND_UPPER)) return tt_value;
+        if (tt_entry.depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
+            if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
+            if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
         }
     }
 
@@ -725,11 +732,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // A known endgame's score, without correction (see eval_cached)
             raw_eval = known_value;
             tt_eval_store = raw_eval;
-        } else if (tt_found && tte->eval() != VALUE_INFINITE) {
+        } else if (tt_found && tt_entry.eval() != VALUE_INFINITE) {
             // Stored static eval, uncorrected: the current correction is
             // added on every read (a stored corrected eval kept its first
             // visit's correction for the entry's life)
-            raw_eval = tte->eval();
+            raw_eval = tt_entry.eval();
             tt_eval_store = raw_eval;
             raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos))));
         } else {
@@ -991,28 +998,32 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     bool found;
     g_stats.tt_probes++;
     TTEntry* tte = TT.probe(pos.key(), found);
+    // One read of the slot, as in qsearch: the node uses this copy, checked
+    // against the key again, and keeps tte only to store
+    const TTEntry tt_entry = *tte;
+    found = found && tt_entry.key32 == uint32_t(pos.key() >> 32);
     if (found) g_stats.tt_hits++;
 
     // Validate TT move with FULL legal check before using it
     Move tt_move = MOVE_NONE;
     if (found) {
-        Move m = tte->move();
+        Move m = tt_entry.move();
         // Full validation: bounds check + legal
         if (m && m.from() < SQUARE_NONE && m.to() < SQUARE_NONE && pos.legal(m)) {
             tt_move = m;
         }
     }
-    Value tt_value = found ? value_from_tt(tte->value(), ss->ply) : VALUE_ZERO;
+    Value tt_value = found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     // depth() is already cross-search aged: probe() decrements the stored byte
     // (2 plies per intervening search, clamped) so stale entries lose BOTH their
     // cutoff authority and their replacement-priority simultaneously.
-    Depth tt_depth = found ? tte->depth() : DEPTH_ZERO;
-    // The bound as probed: the singular test reads this, not the slot, which
-    // the null move or ProbCut may have overwritten since
-    const int tt_bound_probed = found ? int(tte->bound()) : 0;
+    Depth tt_depth = found ? tt_entry.depth() : DEPTH_ZERO;
+    // The bound as probed: the cutoff and the singular test read this, not the
+    // slot, which the null move or ProbCut may have overwritten since
+    const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
 
     // ttPv: this position was a PV node when stored in TT
-    bool ttPv = found && tte->is_pv();
+    bool ttPv = found && tt_entry.is_pv();
 
     // TT cutoff: require exact or greater depth for safety. Never cut in an
     // excluded node: the singular-verification search probes the same key as
@@ -1021,7 +1032,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // with more clock left does not transfer.
     if (!pv_node && !ss->excluded_move && found && tt_depth >= depth &&
         pos.halfmove_clock() < 88 &&
-        (tt_value >= beta ? (tte->bound() & BOUND_LOWER) : (tte->bound() & BOUND_UPPER))) {
+        (tt_value >= beta ? (tt_bound_probed & BOUND_LOWER) : (tt_bound_probed & BOUND_UPPER))) {
         g_stats.tt_cutoffs++;
         // TT cutoff stat updates: reinforce heuristics even on TT hits
         if (tt_value >= beta && tt_move) {
@@ -1123,7 +1134,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             tt_store_eval = known_value;
             base_eval = known_value;
         } else {
-            tt_store_eval = (found && tte->eval() != VALUE_INFINITE) ? tte->eval() : eval_cached_raw(pos);
+            tt_store_eval = (found && tt_entry.eval() != VALUE_INFINITE) ? tt_entry.eval() : eval_cached_raw(pos);
             total_correction = get_total_correction(pos);
             base_eval = Value(tt_store_eval + std::max(-200, std::min(200, total_correction)));
         }
