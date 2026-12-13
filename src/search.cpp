@@ -1743,8 +1743,26 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // type, its combined history (quiets), cut node, PV node, ttPv, improving, opponent worsening, this
                 // node's static eval and best value against alpha, alpha minus the reduced value, the reduced
                 // search's nodes, the probe's nodes, ply, a hash move here, a killer, the probe raised alpha, and
-                // the probe's value minus alpha.
+                // the probe's value minus alpha. Then for 1 to 4 plies above the reduced depth, while still below the
+                // full depth, a free probe at that depth from the same tables: whether it raised alpha (-1 when not
+                // searched) and its nodes.
                 if (FILE* f = ora_log_file(); f && (ora_hit || ora_log_seen++ % ora_log_every == 0)) {
+                    int mid_raised[4] = {-1, -1, -1, -1};
+                    uint64_t mid_nodes[4] = {0, 0, 0, 0};
+                    for (int j = 1; j <= 4 && int(new_depth) + j < full_depth; ++j) {
+                        ora_probe = true;
+                        const Value mid = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth + j, !cut_node);
+                        ora_probe = false;
+                        mid_nodes[j - 1] = local_nodes - saved_local;
+                        local_nodes = saved_local;
+                        last_reported_nodes = saved_reported;
+                        ora_copy(*worker, false);
+                        if (stop.load(std::memory_order_relaxed)) {
+                            pos.undo_move(m);
+                            return false;
+                        }
+                        mid_raised[j - 1] = int(mid > alpha);
+                    }
                     const int kind = is_quiet ? 0 : is_losing_capture ? 1 : 2;
                     const int hist = is_quiet && ss->moved_piece != NO_PIECE
                                    ? combined_history(worker, ss, ss->moved_piece, m.to()) : 0;
@@ -1754,13 +1772,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     const int pt = ss->moved_piece != NO_PIECE ? int(piece_type_of(ss->moved_piece)) : 0;
                     const int killer = int(m == worker->killers[ss->ply][0] || m == worker->killers[ss->ply][1]);
                     std::fprintf(f, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t"
-                                    "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\n",
+                                    "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\n",
                                  int(depth), lmr_reduction, ext_count, int(new_depth), full_depth, moves_played,
                                  kind, int(gives_chk), int(ora_parent_chk), pt, hist, int(cut_node), int(pv_node),
                                  int(ttPv), int(ss->improving), int(opponent_worsening), ev_a, bv_a,
                                  int(alpha) - int(value), (unsigned long long)(saved_local - ora_n0),
                                  (unsigned long long)probe_nodes, int(ss->ply), int(tt_move != MOVE_NONE), killer,
-                                 int(ora_hit), int(probe) - int(alpha));
+                                 int(ora_hit), int(probe) - int(alpha),
+                                 mid_raised[0], (unsigned long long)mid_nodes[0], mid_raised[1],
+                                 (unsigned long long)mid_nodes[1], mid_raised[2], (unsigned long long)mid_nodes[2],
+                                 mid_raised[3], (unsigned long long)mid_nodes[3]);
                 }
             }
             if (value > alpha || ora_hit) {
