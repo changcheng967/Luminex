@@ -15,12 +15,12 @@
 
 namespace luminex {
 
-// Forward declaration, defined in uci.cpp
-extern bool check_for_stop_command();
-
-// Global volatile stop flag for immediate response
-// This is set by the main thread when "stop" is received
-volatile bool g_stop_requested = false;
+// The GUI's word to end the search ("stop", "quit", or a new "go",
+// "position" or "ucinewgame" while one runs). The UCI reader sets it together
+// with `stop`, and the search ends on `stop` alone, which it also sets itself
+// at a limit. Only hold_reply() reads this flag: a ponder or infinite reply
+// ready early waits for the GUI's word, not for the search's own limit.
+std::atomic<bool> g_stop_requested{false};
 
 // Search statistics are THREAD_LOCAL. Shared, these counters bounce one cache line
 // across all cores (every node touches several of them) and threads serialize on it
@@ -569,18 +569,9 @@ static bool take_ponderhit() {
 }
 
 
-// Check time: returns true if time limit exceeded
+// Whether the search must stop: `stop` already set (by a limit, or by the UCI
+// reader), or a limit reached now, which sets it
 bool check_time() {
-    // Check volatile stop flag first for fastest response
-    if (g_stop_requested) {
-        return true;
-    }
-
-    // Check for stop command from GUI (stdin polling)
-    if (check_for_stop_command()) {
-        return true;
-    }
-
     if (stop.load(std::memory_order_relaxed)) {
         return true;
     }
@@ -667,8 +658,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return evaluate(pos, true);
     }
 
-    // Memory barrier for ensure we see the latest stop flag
-    if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+    if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
 
@@ -932,8 +922,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return eval_cached(pos);
     }
 
-    // Memory barrier to ensure we see the latest stop flag
-    if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+    if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
 
@@ -977,7 +966,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (ss->ply < 64) ss->pv[ss->ply] = MOVE_NONE;
 
     // Check stop every node for instant response
-    if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+    if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
 
@@ -2477,7 +2466,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         Value running_alpha = alpha;  // PVS window only, NOT the aspiration bound
 
         for (ScoredMove* it = moves; it != end; ++it) {
-            if (g_stop_requested || stop.load(std::memory_order_relaxed)) break;
+            if (stop.load(std::memory_order_relaxed)) break;
             if (check_time()) break;
 
             // The root's stack entry holds the move it searches, as every
@@ -2488,7 +2477,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
 
             // Check stop immediately after do_move
-            if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+            if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(it->move);
                 break;
             }
@@ -2503,7 +2492,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
                                        asp_depth, true);
                 // A stopped scout's value is not used
-                if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+                if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(it->move);
                     break;
                 }
@@ -2634,7 +2623,7 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
     const int effective_depth = budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
 
     for (int d = 1; d <= effective_depth; ) {
-        if (stop.load(std::memory_order_relaxed) || g_stop_requested) break;
+        if (stop.load(std::memory_order_relaxed)) break;
 
         // The main thread's aspiration window around this helper's last score
         Value alpha = -VALUE_INFINITE;
@@ -2883,7 +2872,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
     for (root_depth = start_depth; root_depth <= effective_depth; ++root_depth) {
         // Check stop at the very start of each depth iteration
-        if (g_stop_requested || stop.load(std::memory_order_relaxed)) {
+        if (stop.load(std::memory_order_relaxed)) {
             break;
         }
 

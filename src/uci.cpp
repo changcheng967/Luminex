@@ -36,8 +36,8 @@
 
 namespace luminex {
 
-// Global volatile stop flag, defined in search.cpp
-extern volatile bool g_stop_requested;
+// The GUI's word to end the search, defined in search.cpp
+extern std::atomic<bool> g_stop_requested;
 
 // Per-root-move perft counts, defined at the end of this file (used by "go perft")
 uint64_t perft_divide(Position& pos, Depth depth);
@@ -93,11 +93,6 @@ static std::string resolve_net_path(const std::string& name) {
         if (!dir.empty() && file_readable(dir + name)) return dir + name;
     }
     return {};
-}
-
-// Check for stop command: simply check the atomic flag
-bool check_for_stop_command() {
-    return stop.load(std::memory_order_seq_cst);
 }
 
 // Thread-safe output
@@ -709,7 +704,7 @@ void uci_loop() {
         } else if (cmd == "setoption") {
             handle_setoption(line);
         } else if (cmd == "stop") {
-            g_stop_requested = true;  // Set volatile flag first for immediate visibility
+            g_stop_requested = true;
             stop.store(true, std::memory_order_seq_cst);
             std::atomic_thread_fence(std::memory_order_seq_cst);  // Ensure visibility
             // Do NOT join here. Search thread will see flag and terminate
