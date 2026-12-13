@@ -460,11 +460,12 @@ static int max_time = 0;    // Maximum time to use
 // tempered phase values, linear between the phase midpoints. Survival: the
 // game ends after own move k with probability 3.2% x clamp((k - 20) / 50, 0, 1),
 // fitted to 16,732 SPRT game lengths (reaches move 60 / 100 / 150: 0.60 / 0.17
-// / 0.03, measured 0.62 / 0.17 / 0.03).
-static double value_horizon(int m, int last) {
+// / 0.03, measured 0.62 / 0.17 / 0.03). last is 64-bit, since a movestogo near
+// the int range puts the last move of its block past that range.
+static double value_horizon(int m, int64_t last) {
     static constexpr double AT[] = {8, 23, 40, 65, 100};
     static constexpr double BV[] = {1.25, 1.55, 0.80, 0.60, 0.60};
-    auto value = [](int k) {
+    auto value = [](int64_t k) {
         if (k <= AT[0]) return BV[0];
         for (int i = 1; i < 5; ++i)
             if (k <= AT[i])
@@ -472,9 +473,9 @@ static double value_horizon(int m, int last) {
         return BV[4];
     };
     m = std::max(1, m);
-    int end = last > 0 ? last : m + 400;
+    const int64_t end = last > 0 ? last : int64_t(m) + 400;
     double h = 0.0, survive = 1.0, vm = value(m);
-    for (int j = m; j <= end && survive > 1e-4; ++j) {
+    for (int64_t j = m; j <= end && survive > 1e-4; ++j) {
         h += survive * value(j) / vm;
         survive *= 1.0 - 0.032 * std::clamp((j - 20) / 50.0, 0.0, 1.0);
     }
@@ -516,7 +517,8 @@ static struct {
 // This search's clock, committed to prev_clock by finish_clock() if its move is
 // played. A ponder search keeps its sample here until the ponderhit
 static struct {
-    int time_left = 0, inc = 0, ply = -1, sample = 0;
+    int time_left = 0, inc = 0, ply = -1;
+    int64_t sample = 0;   // 64-bit: a clock near the int range plus its increment passes that range
     bool timed = false, valid = false, has_sample = false;
 } pending_clock;
 static double lag_ms = 0.0;
@@ -531,8 +533,8 @@ static void reset_clock_lag() {
     lag_samples = 0;
 }
 
-static void add_lag_sample(int sample) {
-    lag_ms += (std::clamp(sample, 0, LAG_SAMPLE_CAP_MS) - lag_ms) / 8.0;
+static void add_lag_sample(int64_t sample) {
+    lag_ms += (std::clamp<int64_t>(sample, 0, LAG_SAMPLE_CAP_MS) - lag_ms) / 8.0;
     ++lag_samples;
 }
 
@@ -543,7 +545,8 @@ static void note_clock(const Position& pos, const SearchBudget& request) {
     const int time_left = std::max(0, request.clock_ms);
     const int inc = std::max(0, request.increment_ms);
     const bool has_sample = timed && prev_clock.timed && pos.game_ply() == prev_clock.ply + 2;
-    const int sample = has_sample ? prev_clock.time_left + prev_clock.inc - time_left - prev_clock.think_ms : 0;
+    const int64_t sample = has_sample
+        ? int64_t(prev_clock.time_left) + prev_clock.inc - time_left - prev_clock.think_ms : 0;
     pending_clock = {time_left, inc, pos.game_ply(), sample, timed, true, has_sample && request.ponder};
     if (has_sample && !request.ponder)
         add_lag_sample(sample);
@@ -2760,14 +2763,15 @@ Move search(Position& pos, const SearchBudget& request) {
     // budget, not the previous one's.
     note_clock(pos, budget);
     if (budget.on_clock()) {
-        int time_left = budget.clock_ms;
-        int time_inc = budget.increment_ms;
-
-        if (time_left < 0) time_left = 0;
-        if (time_inc < 0) time_inc = 0;
-
-        int overhead = std::max(0, params.move_overhead_ms);
-        int move_no  = pos.game_ply() / 2 + 1;
+        // In 64 bits: the clock, the increment and the moves to go each reach
+        // the int range, and the sums and products below pass it from a few
+        // hours of clock on (target * 116 from 5.1 hours). The budgets are
+        // held to the clock at the end, so they fit the int limits exactly.
+        const int64_t time_left = std::max(0, budget.clock_ms);
+        const int64_t time_inc  = std::max(0, budget.increment_ms);
+        const int64_t overhead  = std::max(0, params.move_overhead_ms);
+        const int move_no = pos.game_ply() / 2 + 1;
+        int64_t ideal = 0, maximum = 0;
 
         if (budget.moves_to_go > 0 && params.time_moves_to_go > 0) {
             // Moves to go: the clock above a small reserve (it refills after
@@ -2775,16 +2779,16 @@ Move search(Position& pos, const SearchBudget& request) {
             // value-weighted horizon to the block's last move, plus 90% of
             // any increment. Before the last move of the block, one move takes
             // at most 2/3 of the excess.
-            int mtg     = std::max(1, budget.moves_to_go);
-            int excess  = std::max(0, time_left - overhead - std::max(100, 3 * overhead));
-            int target  = int(excess / value_horizon(move_no, move_no + mtg - 1)) + time_inc * 9 / 10;
-            int hard    = (mtg > 1 ? excess * 2 / 3 : excess) + time_inc * 9 / 10;
-            ideal_time  = std::min(target * 116 / 100, hard);
-            max_time    = std::min(hard, std::max(ideal_time * 2, time_inc + 50));
+            const int64_t mtg    = std::max(1, budget.moves_to_go);
+            const int64_t excess = std::max<int64_t>(0, time_left - overhead - std::max<int64_t>(100, 3 * overhead));
+            const int64_t target = int64_t(excess / value_horizon(move_no, move_no + mtg - 1)) + time_inc * 9 / 10;
+            const int64_t hard   = (mtg > 1 ? excess * 2 / 3 : excess) + time_inc * 9 / 10;
+            ideal   = std::min(target * 116 / 100, hard);
+            maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
         } else if (budget.moves_to_go > 0) {
-            int mtg = std::max(1, budget.moves_to_go);
-            ideal_time = time_left / mtg + time_inc - overhead;
-            max_time = time_left / std::max(1, mtg / 2) + time_inc - overhead;
+            const int64_t mtg = std::max(1, budget.moves_to_go);
+            ideal   = time_left / mtg + time_inc - overhead;
+            maximum = time_left / std::max<int64_t>(1, mtg / 2) + time_inc - overhead;
         } else if (time_inc == 0 && params.time_zero_inc > 0) {
             // No increment: the clock above a reserve spread over the
             // value-weighted horizon to the end of the game. The reserve pays
@@ -2797,13 +2801,14 @@ Move search(Position& pos, const SearchBudget& request) {
             // 12 ms + lag, so the 1 s that kept the tail at 12 ms a move becomes
             // 1 s x (12 + lag) / 12 for the same number of moves. At no lag
             // both terms are the reserve above exactly.
-            int lag     = params.time_lag > 0 ? lag_estimate() : 0;
-            int tail    = std::max({1000, 30 * overhead, 1000 * (12 + lag) / 12});
-            int excess  = std::max(0, time_left - overhead - tail - int(lag * moves_horizon(move_no)));
-            int target  = int(excess / value_horizon(move_no, 0));
-            int hard    = excess / 2;
-            ideal_time  = std::min(target * 116 / 100, hard);
-            max_time    = std::min(hard, std::max(ideal_time * 2, 50));
+            const int lag        = params.time_lag > 0 ? lag_estimate() : 0;
+            const int64_t tail   = std::max<int64_t>({1000, 30 * overhead, 1000 * (12 + lag) / 12});
+            const int64_t excess = std::max<int64_t>(0, time_left - overhead - tail
+                                                        - int64_t(lag * moves_horizon(move_no)));
+            const int64_t target = int64_t(excess / value_horizon(move_no, 0));
+            const int64_t hard   = excess / 2;
+            ideal   = std::min(target * 116 / 100, hard);
+            maximum = std::min(hard, std::max<int64_t>(ideal * 2, 50));
         } else if (time_inc > 0 && params.time_schedule > 0) {
             // Solved schedule: dynamic programming over own move number x
             // clock, with the lengths of 16,732 SPRT games and a safety floor
@@ -2813,31 +2818,31 @@ Move search(Position& pos, const SearchBudget& request) {
             // floor the engine moves at the increment's pace and the clock
             // holds. The stop rule below spends about 0.86 of ideal_time on
             // average, hence ideal_time = target / 0.86.
-            int excess  = std::max(0, time_left - overhead - 10 * time_inc);
-            int horizon = params.time_schedule == 1 ? std::max(800, 5200 - 72 * move_no)
-                                                    : std::max(1000, 4200 - 120 * move_no);
-            int target  = int(int64_t(excess) * 100 / horizon) + time_inc * 9 / 10;
-            int hard    = excess / 2 + time_inc * 9 / 10;
-            ideal_time  = std::min(target * 116 / 100, hard);
-            max_time    = std::min(hard, std::max(ideal_time * 2, time_inc + 50));
+            const int64_t excess = std::max<int64_t>(0, time_left - overhead - 10 * time_inc);
+            const int horizon    = params.time_schedule == 1 ? std::max(800, 5200 - 72 * move_no)
+                                                             : std::max(1000, 4200 - 120 * move_no);
+            const int64_t target = excess * 100 / horizon + time_inc * 9 / 10;
+            const int64_t hard   = excess / 2 + time_inc * 9 / 10;
+            ideal   = std::min(target * 116 / 100, hard);
+            maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
         } else {
             // Sudden death with a reserve that scales with the increment,
             // floored at time_left/6 so zero-increment formats also hold back
             // ~17% of the clock. max_time is independently capped at usable/2.
-            int mtg     = 30;
-            int reserve = std::max(std::min(time_left / 3, 20 * time_inc + 300), time_left / 6);
-            int usable  = std::max(1, time_left - overhead - reserve);
+            const int64_t mtg     = 30;
+            const int64_t reserve = std::max(std::min(time_left / 3, 20 * time_inc + 300), time_left / 6);
+            const int64_t usable  = std::max<int64_t>(1, time_left - overhead - reserve);
 
-            int opt_time = (usable + time_inc * mtg * 3 / 4) / mtg;
-            ideal_time   = std::min(opt_time, usable / 3);
-            max_time     = std::min(usable / 2, std::max(ideal_time * 2, time_inc + 50));
+            const int64_t opt_time = (usable + time_inc * mtg * 3 / 4) / mtg;
+            ideal   = std::min(opt_time, usable / 3);
+            maximum = std::min(usable / 2, std::max(ideal * 2, time_inc + 50));
         }
 
-        ideal_time = std::max(10, ideal_time);
-        max_time = std::max(ideal_time, max_time);
-        int cap = std::max(1, time_left - overhead);
-        ideal_time = std::min(ideal_time, cap);
-        max_time   = std::min(max_time, cap);
+        ideal = std::max<int64_t>(10, ideal);
+        maximum = std::max(ideal, maximum);
+        const int64_t cap = std::max<int64_t>(1, time_left - overhead);
+        ideal_time = int(std::min(ideal, cap));
+        max_time   = int(std::min(maximum, cap));
     } else {
         ideal_time = 0;
         max_time = 0;
@@ -2909,13 +2914,16 @@ Move search(Position& pos, const SearchBudget& request) {
             // that would end past the hard limit even if it took no longer
             // than the last one is not started (it would be cut off there and
             // its result thrown away)
-            if (!pondering && params.time_schedule > 0 && (single_reply || own + last_iteration_ms > max_time)) {
+            if (!pondering && params.time_schedule > 0
+                && (single_reply || int64_t(own) + last_iteration_ms > max_time)) {
                 break;
             }
-            // Reduce ideal time when best move is very stable
-            int stability_reduction = (best_move_stability >= 4) ? ideal_time * 3 / 5
-                                    : (best_move_stability >= 3) ? ideal_time * 3 / 4
-                                    : ideal_time;
+            // Reduce ideal time when best move is very stable. In 64 bits, as
+            // the budget is: the factors below take a clock near the int range
+            // past it.
+            int64_t stability_reduction = (best_move_stability >= 4) ? int64_t(ideal_time) * 3 / 5
+                                        : (best_move_stability >= 3) ? int64_t(ideal_time) * 3 / 4
+                                        : int64_t(ideal_time);
             if (params.time_stability > 0) {
                 // Measured stop rule: on 6,000 positions from SPRT games, each
                 // searched to 2M nodes with every iteration's move scored by
@@ -2926,7 +2934,7 @@ Move search(Position& pos, const SearchBudget& request) {
                 // ratios, scaled x1.25 so the average spend matches the fixed
                 // factors above on the recorded searches (200-400K-node budgets).
                 static constexpr int STAB_PCT[] = {240, 170, 140, 105, 90, 90, 50};
-                stability_reduction = int(int64_t(ideal_time) * STAB_PCT[std::min(best_move_stability, 6)] / 100);
+                stability_reduction = int64_t(ideal_time) * STAB_PCT[std::min(best_move_stability, 6)] / 100;
                 if (std::abs(int(best_value)) > 4 * PAWN_VALUE)
                     stability_reduction /= 2;   // decided: more time changes nothing
             }
@@ -2937,12 +2945,12 @@ Move search(Position& pos, const SearchBudget& request) {
             }
             // Score-drop extension: when eval drops sharply, spend more time investigating
             if (score_dropped_sharply) {
-                stability_reduction = std::min(stability_reduction * 3 / 2, max_time);
+                stability_reduction = std::min<int64_t>(stability_reduction * 3 / 2, max_time);
             }
             // Sharp-root extension: repeated aspiration widening at the last depth
             // means the top moves are razor-close (the measured punch-loss regime)
             if (last_aspiration_attempts >= 3) {
-                stability_reduction = std::min(stability_reduction * 3 / 2, max_time);
+                stability_reduction = std::min<int64_t>(stability_reduction * 3 / 2, max_time);
             }
             past_soft_limit = (params.time_schedule > 0 && single_reply) || elapsed > stability_reduction;
             if (!pondering && elapsed > stability_reduction) {
@@ -2955,7 +2963,7 @@ Move search(Position& pos, const SearchBudget& request) {
         // the move played was the first legal one, never searched.
         if (budget.move_time_ms && depth1_done.load(std::memory_order_relaxed)
             && !ponder_mode.load(std::memory_order_relaxed)) {
-            if (ms_since(clock_start) >= (budget.move_time_ms * 7) / 10) {
+            if (ms_since(clock_start) >= int64_t(budget.move_time_ms) * 7 / 10) {
                 break;
             }
         }
