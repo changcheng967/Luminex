@@ -313,6 +313,21 @@ static thread_local uint64_t last_reported_nodes = 0;
 static thread_local bool ora_probe = false;
 static thread_local uint64_t ora_probes = 0, ora_hits = 0;
 
+// The oracle's log (measurement only): with LUX_ORA_LOG naming a file, every probe that raises alpha and one in
+// LUX_ORA_SAMPLE of the others (16 by default) is written as one line of the node's features and the probe's result.
+static thread_local FILE* ora_log = nullptr;
+static thread_local bool ora_log_opened = false;
+static thread_local uint64_t ora_log_seen = 0;
+static thread_local uint64_t ora_log_every = 16;
+static FILE* ora_log_file() {
+    if (!ora_log_opened) {
+        ora_log_opened = true;
+        if (const char* path = std::getenv("LUX_ORA_LOG")) ora_log = std::fopen(path, "a");
+        if (const char* every = std::getenv("LUX_ORA_SAMPLE")) ora_log_every = uint64_t(std::max(1, std::atoi(every)));
+    }
+    return ora_log;
+}
+
 struct OraSnapshot {
     Move killers[MAX_PLY][2];
     int16_t history[12][64];
@@ -1678,6 +1693,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // The LMR reduction without the extensions: the child's hindsight
         // rule reads it
         ss->reduction = lmr_reduction;
+        const bool ora_parent_chk = pos.is_check();   // the oracle's log: this node is in check
 
         if (!pos.do_move(m)) {
             return false;
@@ -1687,6 +1703,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         Value value;
         if (do_lmr && new_depth > 0) {
             // LMR: reduced zero-window search
+            const uint64_t ora_n0 = local_nodes;   // the oracle's log: nodes before the reduced search
             value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth, !cut_node);
             if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(m);
@@ -1708,6 +1725,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 ora_probe = true;
                 const Value probe = -search_worker(pos, ss + 1, -alpha - 1, -alpha, full_depth, !cut_node);
                 ora_probe = false;
+                const uint64_t probe_nodes = local_nodes - saved_local;
                 local_nodes = saved_local;
                 last_reported_nodes = saved_reported;
                 ora_copy(*worker, false);
@@ -1719,6 +1737,30 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (probe > alpha) {
                     ora_hit = true;
                     ora_hits++;
+                }
+                // A logged probe's line: depth, reduction, extension, reduced depth, full depth, move number, kind
+                // (0 quiet, 1 losing capture, 2 other capture), gives check, this node in check, the moved piece's
+                // type, its combined history (quiets), cut node, PV node, ttPv, improving, opponent worsening, this
+                // node's static eval and best value against alpha, alpha minus the reduced value, the reduced
+                // search's nodes, the probe's nodes, ply, a hash move here, a killer, the probe raised alpha, and
+                // the probe's value minus alpha.
+                if (FILE* f = ora_log_file(); f && (ora_hit || ora_log_seen++ % ora_log_every == 0)) {
+                    const int kind = is_quiet ? 0 : is_losing_capture ? 1 : 2;
+                    const int hist = is_quiet && ss->moved_piece != NO_PIECE
+                                   ? combined_history(worker, ss, ss->moved_piece, m.to()) : 0;
+                    const int se = int(ss->static_eval);
+                    const int ev_a = std::abs(se) < VALUE_KNOWN_WIN ? se - int(alpha) : 99999;
+                    const int bv_a = best_value > -VALUE_INFINITE ? int(best_value) - int(alpha) : -99999;
+                    const int pt = ss->moved_piece != NO_PIECE ? int(piece_type_of(ss->moved_piece)) : 0;
+                    const int killer = int(m == worker->killers[ss->ply][0] || m == worker->killers[ss->ply][1]);
+                    std::fprintf(f, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t"
+                                    "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\n",
+                                 int(depth), lmr_reduction, ext_count, int(new_depth), full_depth, moves_played,
+                                 kind, int(gives_chk), int(ora_parent_chk), pt, hist, int(cut_node), int(pv_node),
+                                 int(ttPv), int(ss->improving), int(opponent_worsening), ev_a, bv_a,
+                                 int(alpha) - int(value), (unsigned long long)(saved_local - ora_n0),
+                                 (unsigned long long)probe_nodes, int(ss->ply), int(tt_move != MOVE_NONE), killer,
+                                 int(ora_hit), int(probe) - int(alpha));
                 }
             }
             if (value > alpha || ora_hit) {
@@ -3071,6 +3113,7 @@ Move search(Position& pos, const SearchBudget& request) {
     if (SPSAParams::get().ora_depth) {
         uci_safe_output(std::format("info string lmr-oracle probes {} hits {}\n", ora_probes, ora_hits));
         ora_probes = ora_hits = 0;
+        if (ora_log) std::fflush(ora_log);
     }
 
     // Keep main worker alive, so history persists for next search in same game
