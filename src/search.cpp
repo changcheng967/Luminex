@@ -329,6 +329,21 @@ static FILE* ora_log_file() {
     return ora_log;
 }
 
+// The null move's oracle (measurement only): its counts, and with LUX_ORA_NMP_LOG naming a file every false cut and
+// one in LUX_ORA_SAMPLE of the confirmed ones as one line (the columns are listed where the line is written).
+static thread_local uint64_t ora_nmp_probes = 0, ora_nmp_hits = 0;
+static thread_local FILE* ora_nmp_log = nullptr;
+static thread_local bool ora_nmp_log_opened = false;
+static thread_local uint64_t ora_nmp_log_seen = 0;
+static FILE* ora_nmp_log_file() {
+    if (!ora_nmp_log_opened) {
+        ora_nmp_log_opened = true;
+        if (const char* path = std::getenv("LUX_ORA_NMP_LOG")) ora_nmp_log = std::fopen(path, "a");
+        if (const char* every = std::getenv("LUX_ORA_SAMPLE")) ora_log_every = uint64_t(std::max(1, std::atoi(every)));
+    }
+    return ora_nmp_log;
+}
+
 struct OraSnapshot {
     Move killers[MAX_PLY][2];
     int16_t history[12][64];
@@ -1263,26 +1278,69 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (piece_count < 4) R -= 1;
 
         R = std::max(2, std::min(R, depth - 1));
+        const uint64_t nmp_n0 = local_nodes;   // the null move's oracle: nodes before the null search
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, !cut_node);
         pos.undo_null_move();
 
         if (null_value >= beta) {
+            const Value null_raw = null_value;   // the null move's oracle: the value before the clip below
             // Distrust mate and table-win scores from null move
             if (null_value >= VALUE_TB_WIN_IN_MAX_PLY) null_value = beta;
 
             // Verification: same position, nulls banned for the first
             // 3/4 of the remaining depth. High depth always verifies, and low
             // piece counts verify early (zugzwang-prone endgames).
-            if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
+            bool null_cut = true;
+            const bool verified = depth >= 14 || (piece_count < 4 && depth >= 6);
+            if (verified) {
                 int saved_disable_ply = worker->nmp_disabled_ply;
                 worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
                 Value verify = search_worker(pos, ss, beta - 1, beta, depth - R, !cut_node);
                 worker->nmp_disabled_ply = saved_disable_ply;
-                if (verify >= beta) {
-                    g_stats.null_move_prunes++;
-                    return null_value;
+                null_cut = verify >= beta;
+            }
+            // The null move's oracle (measurement only): a cut at remaining depth ora_nmp_depth or more is checked by
+            // a full search of this node without the null move, for free (no nodes counted, no hash stores, the
+            // learned tables and this ply's stack restored). When that search does not reach beta the cut was
+            // false, and the node is searched for real below.
+            if (null_cut && sp.ora_nmp_depth && depth >= sp.ora_nmp_depth && !ora_probe) {
+                ora_copy(*worker, true);
+                const uint64_t saved_local = local_nodes, saved_reported = last_reported_nodes;
+                const Stack saved_ss = *ss;
+                const int saved_disable_ply = worker->nmp_disabled_ply;
+                worker->nmp_disabled_ply = std::max(saved_disable_ply, ss->ply + 1);
+                ora_probe = true;
+                const Value probe = search_worker(pos, ss, beta - 1, beta, depth, cut_node);
+                ora_probe = false;
+                worker->nmp_disabled_ply = saved_disable_ply;
+                const uint64_t probe_nodes = local_nodes - saved_local;
+                local_nodes = saved_local;
+                last_reported_nodes = saved_reported;
+                *ss = saved_ss;
+                ora_copy(*worker, false);
+                if (stop.load(std::memory_order_relaxed)) return VALUE_ZERO;
+                ora_nmp_probes++;
+                const bool false_cut = probe < beta;
+                if (false_cut) {
+                    ora_nmp_hits++;
+                    null_cut = false;
                 }
-            } else {
+                // A logged line: depth, R, eval minus beta, the null value minus beta (before the clip, 99999 for a
+                // mate or table win), both sides' pieces, the side to move's pieces, cut node, ply, improving,
+                // verified, the nodes of the null search and its verification, the probe's nodes, false cut, and the
+                // probe's value minus beta (+-99999 for a mate or table score).
+                if (FILE* f = ora_nmp_log_file(); f && (false_cut || ora_nmp_log_seen++ % ora_log_every == 0)) {
+                    const int nv = null_raw >= VALUE_TB_WIN_IN_MAX_PLY ? 99999 : int(null_raw) - int(beta);
+                    const int pb = std::abs(int(probe)) >= VALUE_TB_WIN_IN_MAX_PLY ? (probe > 0 ? 99999 : -99999)
+                                 : int(probe) - int(beta);
+                    std::fprintf(f, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%llu\t%llu\t%d\t%d\n",
+                                 int(depth), R, std::clamp(int(eval) - int(beta), -99999, 99999), nv, piece_count,
+                                 own_pieces, int(cut_node), int(ss->ply), int(ss->improving), int(verified),
+                                 (unsigned long long)(saved_local - nmp_n0), (unsigned long long)probe_nodes,
+                                 int(false_cut), pb);
+                }
+            }
+            if (null_cut) {
                 g_stats.null_move_prunes++;
                 return null_value;
             }
@@ -3168,6 +3226,11 @@ Move search(Position& pos, const SearchBudget& request) {
         uci_safe_output(std::format("info string lmr-oracle probes {} hits {}\n", ora_probes, ora_hits));
         ora_probes = ora_hits = 0;
         if (ora_log) std::fflush(ora_log);
+    }
+    if (SPSAParams::get().ora_nmp_depth) {
+        uci_safe_output(std::format("info string nmp-oracle probes {} false cuts {}\n", ora_nmp_probes, ora_nmp_hits));
+        ora_nmp_probes = ora_nmp_hits = 0;
+        if (ora_nmp_log) std::fflush(ora_nmp_log);
     }
 
     // Keep main worker alive, so history persists for next search in same game
