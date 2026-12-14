@@ -1475,6 +1475,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // TT move gets less reduction
         if (m == tt_move) reduction_1024 += sp.lmr_tt_move;
 
+        // Sibling margin: how far below alpha the moves searched so far failed
+        if (sp.sib_lmr && best_value > -VALUE_INFINITE && best_value < alpha)
+            reduction_1024 += sp.sib_lmr * std::min(int(alpha) - int(best_value), 512) / 64;
+
         // Reduce less for killer moves
         if (m == worker->killers[ss->ply][0]) reduction_1024 += sp.lmr_killer;
 

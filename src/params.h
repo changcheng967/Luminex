@@ -111,6 +111,9 @@ struct SPSAParams {
     int nmp_verify_depth = 14;
     int forced_line_plies = 3;
     int r8_null = 0;                 // read by nothing: the factorial's noise floor
+    // Sibling margin (new, 0 = main): a quiet move's reduction grows by this many 1024ths of a ply for every 64 cp
+    // the moves searched before it fail below alpha (at most 512 cp). Fail-soft leaves make that margin informative.
+    int sib_lmr = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -237,6 +240,12 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxNmpVerify",     &SPSAParams::nmp_verify_depth,       2},
     {"CxForcedLine",    &SPSAParams::forced_line_plies,      1},
     {"CxNull",          &SPSAParams::r8_null,                1},
+    // On fail-soft: the constants that read a returned value's margin (round 7's steps)
+    {"CxSingMargin",    &SPSAParams::_singular_margin,      30},
+    {"CxDextMargin",    &SPSAParams::dext_margin,            4},
+    {"CxCorrWeightMax", &SPSAParams::corr_weight_max,        4},
+    {"CxQsSeeCoeff",    &SPSAParams::qs_see_coeff,          15},
+    {"CxSibLmr",        &SPSAParams::sib_lmr,              128},
 };
 
 inline const ContrastOption* find_contrast_option(const std::string& name) {
