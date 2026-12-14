@@ -10,6 +10,7 @@ A UCI chess engine in C++23 with an NNUE evaluation. Every change to its search 
   <a href="https://luminexchess.com"><b>Homepage</b></a> |
   <a href="https://github.com/changcheng967/Luminex/releases"><b>Download</b></a> |
   <a href="https://bench.luminexchess.com"><b>OpenBench</b></a> |
+  <a href="https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=Luminex%206.7.0%2064-bit#Luminex_6_7_0_64-bit"><b>CCRL 40/15</b></a> |
   <a href="https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.json"><b>CCI ratings</b></a> |
   <a href="https://github.com/changcheng967/Luminex-NNUE"><b>Trainer</b></a>
 </p>
@@ -34,19 +35,23 @@ details.
 
 | Build | Measured by | Result | When |
 |---|---|---|---|
+| v6.7.0 | [CCRL 40/15](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=Luminex%206.7.0%2064-bit#Luminex_6_7_0_64-bit), 30 games so far | 3569 +- 78 | list of 11 Dec 2026 |
 | v6.7.0 | [CCI](https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.json), E-core list: STC / LTC / VLTC | 3235 / 3460 / 3563 | list of 10 Dec 2026 |
 | v6.7.0 | CCI, P-core list: STC / LTC / VLTC | 3313 / 3490 / 3582 | list of 10 Dec 2026 |
 | v6.7.0 | Our [gauntlet 8](https://bench.luminexchess.com/gauntlet/8/) of 11 CCRL-rated engines, 8,876 games | 3662 +- 8, fitted to their CCRL Blitz ratings | 27 Nov 2026 |
 | `main` at ddf4d73 | Our [gauntlet 10](https://bench.luminexchess.com/gauntlet/10/) of the same 11 and Stockfish 19, 9,694 games | 3695 +- 7, fitted to their CCRL Blitz ratings | 9 Dec 2026 |
 
-CCI plays one thread with pondering off, from 8moves_v3, at 8+0.08, 60+0.6
-and 2m24+1.12, and rates with BayesElo stretched by 1.35 and anchored at a
-random mover, so its numbers are on its own scale, not CCRL's. A gauntlet is
-our own measurement, not a rating list's. It gives the rating at which
-Luminex's score against the opponents matches their list ratings. Ours are
-played on OpenBench at 10+0.1 scaled to each worker's speed, with one thread
-and 16 MB hash, from 2moves_v1. On CCRL 40/15's ratings the same games give
-3544 +- 11 and 3567 +- 9. Each release's gain over the one before is in its
+CCRL 40/15 plays one thread with pondering off, 40 moves in 15 minutes on an
+i7-4770K or its equal, from a general book of up to 12 moves with the 3-4-5-man
+tables, and rates with BayesElo. CCI plays one thread with pondering off, from
+8moves_v3, at 8+0.08, 60+0.6 and 2m24+1.12, and rates with BayesElo stretched
+by 1.35 and anchored at a random mover, so its numbers are on its own scale,
+not CCRL's. A gauntlet is our own measurement, not a rating list's. It gives
+the rating at which Luminex's score against the opponents matches their list
+ratings. Ours are played on OpenBench at 10+0.1 scaled to each worker's speed,
+with one thread and 16 MB hash, from 2moves_v1. On CCRL 40/15's ratings the
+same games give 3544 +- 11 and 3567 +- 9, and CCRL's own first 30 games of
+v6.7.0 put it at 3569 +- 78. Each release's gain over the one before is in its
 [release notes](https://github.com/changcheng967/Luminex/releases).
 
 ## Download
