@@ -93,6 +93,9 @@ struct SPSAParams {
     // With ora_sel 1 the oracle probes only the fail-lows whose re-check score (lmr-recheck's 18-term model)
     // reaches ora_sel_bias, in 1/1024 of a logit: what the misses that selector can find are worth.
     int ora_sel = 0, ora_sel_bias = -3912;
+    // With ora_slice 1 the oracle probes only the fail-lows at an expected-cut node whose reduced value is exactly
+    // alpha, a fail-hard bound that says nothing of the margin: what that slice's misses are worth.
+    int ora_slice = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -172,6 +175,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"OracleLmrDepth",  &SPSAParams::ora_depth,           0,    64},
     {"OracleSel",       &SPSAParams::ora_sel,             0,     1},
     {"OracleSelBias",   &SPSAParams::ora_sel_bias,   -16384, 16384},
+    {"OracleSlice",     &SPSAParams::ora_slice,           0,     1},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
