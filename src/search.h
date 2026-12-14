@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace luminex {
 
@@ -42,9 +43,19 @@ struct SearchBudget {
     uint64_t max_nodes = 0;  // "nodes": stop after this many nodes
     bool infinite = false;   // "infinite": only "stop" ends the search
     bool ponder = false;     // "ponder": on the opponent's time until ponderhit
+    // "mate": stop once a finished iteration proves a mate in this many moves
+    // or fewer for the side to move. It sets no clock and no depth of its
+    // own, so without another limit only "stop" ends a search with no mate.
+    int mate = 0;
+    // "searchmoves": the only root moves searched; empty: every legal move
+    std::vector<Move> search_moves;
 
-    // No fixed limit: the time manager decides when to stop
-    bool on_clock() const { return !move_time_ms && !max_depth && !max_nodes && !infinite; }
+    // No fixed limit: the time manager decides when to stop. A "mate" search
+    // keeps the clock when the side to move has one, and without one it runs
+    // to the mate or "stop".
+    bool on_clock() const {
+        return !move_time_ms && !max_depth && !max_nodes && !infinite && (!mate || clock_ms > 0);
+    }
 };
 
 // Search parameters

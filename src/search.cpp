@@ -89,6 +89,23 @@ ScoredMove* tb_filter(ScoredMove* moves, ScoredMove* end) {
     });
 }
 
+// The root moves "go searchmoves" names, in generation order. Returns the new
+// end (every move when it names none)
+ScoredMove* searchmoves_filter(ScoredMove* moves, ScoredMove* end) {
+    const std::vector<Move>& allowed = budget.search_moves;
+    if (allowed.empty()) return end;
+    return std::remove_if(moves, end, [&](const ScoredMove& sm) {
+        return std::find(allowed.begin(), allowed.end(), sm.move) == allowed.end();
+    });
+}
+
+// The moves an iteration searches at the root: the legal moves "go
+// searchmoves" allows, and of those the ones the endgame tables keep (they rank
+// the allowed moves only). The main thread and every helper take them from here.
+ScoredMove* generate_root_moves(const Position& pos, ScoredMove* moves) {
+    return tb_filter(moves, searchmoves_filter(moves, generate<MOVES_LEGAL>(pos, moves)));
+}
+
 constexpr int TB_SURE = 1 << 18;   // the rank of a sure win
 
 // Ranks the root moves with the endgame tables and keeps the best in
@@ -98,10 +115,11 @@ constexpr int TB_SURE = 1 << 18;   // the rank of a sure win
 // zeroing move, by its distance. Losses rank alike unless the counter may save
 // them. Without a DTZ table the WDL values rank. The ranking is Stockfish's
 // root probe. Returns 2 if the DTZ tables ranked, 1 if the WDL tables did, 0
-// if neither could. Sets best to the best rank.
+// if neither could. Sets best to the best rank. Only the moves "go
+// searchmoves" allows are ranked.
 int tb_rank_root(Position& pos, int& best) {
     ScoredMove list[MAX_MOVES];
-    const int n = int(generate<MOVES_LEGAL>(pos, list) - list);
+    const int n = int(searchmoves_filter(list, generate<MOVES_LEGAL>(pos, list)) - list);
     const int clock = pos.halfmove_clock();
     const bool repeated = pos.repeated_since_zeroing();
     constexpr int SURE = TB_SURE;
@@ -2612,6 +2630,22 @@ static void begin_worker_search(SearchWorker* w) {
                 w->capture_history[p][s][c] /= 2;
 }
 
+// The last iteration the search may start: "go depth", else MAX_PLY. "go mate
+// N" sets no depth: a selective search's nominal depth does not bound the
+// mates it can prove (a limit of 2N + 4 plies missed a mate in 2 on
+// kbK5/pp6/1P6/8/8/8/8/R7 w at depth 8), so it searches until an iteration
+// proves a mate in N (mate_proven) or the GUI stops it.
+static int depth_limit() {
+    return budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
+}
+
+// "go mate N": v proves a mate in N moves or fewer for the side to move (the
+// move count its info line prints)
+static bool mate_proven(Value v) {
+    return budget.mate > 0 && v >= VALUE_MATE_IN_MAX_PLY && v < VALUE_INFINITE
+        && (VALUE_MATE - v + 2) / 2 <= budget.mate;
+}
+
 // Helper thread for lazy SMP: the main thread's iterative deepening without its
 // clock decisions or output. Each iteration is root_iteration with the main
 // thread's window and move order, so the helper's hash entries are entries the
@@ -2639,7 +2673,7 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
 
     Move prev_best = MOVE_NONE;
     Value prev_value = -VALUE_INFINITE;
-    const int effective_depth = budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
+    const int effective_depth = depth_limit();
 
     for (int d = 1; d <= effective_depth; ) {
         if (stop.load(std::memory_order_relaxed)) break;
@@ -2654,7 +2688,7 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
         }
 
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* end = tb_filter(moves, generate<MOVES_LEGAL>(pos_copy, moves));
+        ScoredMove* end = generate_root_moves(pos_copy, moves);
         order_root_moves(pos_copy, moves, end, d, prev_best, w);
         const RootIteration r = root_iteration(pos_copy, moves, end, d, alpha, beta, aspiration_delta);
         if (stop.load(std::memory_order_relaxed)) break;
@@ -2720,6 +2754,9 @@ Move search(Position& pos, const SearchBudget& request) {
 
         return MOVE_NONE;  // No move to make
     }
+    // The moves the search may play: "go searchmoves" can allow fewer (the
+    // reply is forced when it allows one, and the fallback move comes from them)
+    initial_end = searchmoves_filter(initial_moves, initial_end);
     // The endgame tables: nodes probe them, and a root in them ranks its moves
     // (tb_rank_root). Ranked by DTZ, the search needs no probes. Ranked by WDL,
     // it probes only for a win.
@@ -2880,7 +2917,7 @@ Move search(Position& pos, const SearchBudget& request) {
     // When depth=0, search until time runs out (tournament time control)
     // When depth>0, search to that specific depth
     // Always start from depth 1 for proper iterative deepening
-    int effective_depth = budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
+    int effective_depth = depth_limit();
     int start_depth = 1;
     int last_aspiration_attempts = 1;  // root sharpness signal for time mgmt
     // Node-effort signals from the PREVIOUS depth iteration: the values are
@@ -2995,7 +3032,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
         // Generate moves and order them for the root
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* end = tb_filter(moves, generate<MOVES_LEGAL>(pos, moves));
+        ScoredMove* end = generate_root_moves(pos, moves);
         order_root_moves(pos, moves, end, root_depth, best_move, worker);
 
         // Clean aspiration loop with root PVS (root_iteration, which the
@@ -3115,6 +3152,9 @@ Move search(Position& pos, const SearchBudget& request) {
                      1, depth_best_move);
         }
         last_line = {root_depth, depth_best_value, depth_best_move, false};
+
+        // "go mate N": a finished iteration proved the mate
+        if (mate_proven(depth_best_value)) break;
     }
 
     // Fallback: if best_move is still MOVE_NONE, use the first legal move we found
