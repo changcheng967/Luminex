@@ -362,6 +362,9 @@ void handle_uci() {
         for (const SPSAOption& o : SPSA_OPTIONS)
             safe_output(std::format("option name {} type spin default {} min {} max {}\n",
                                     o.name, sp.*o.field, o.min, o.max));
+        // Round 8 contrasts (params.h): -100..100, 0 = the default
+        for (const ContrastOption& o : CONTRAST_OPTIONS)
+            safe_output(std::format("option name {} type spin default 0 min -100 max 100\n", o.name));
     }
     // UCI_Chess960 is deliberately not advertised: castling is implemented
     // for standard chess only.
@@ -658,6 +661,12 @@ void handle_setoption(const std::string& cmd) {
             SPSAParams::get().*o->field = *v;
             if (o->field == &SPSAParams::lmr_scale_quiet)
                 init_search_params();  // the reduction table is derived from it
+        }
+    } else if (const ContrastOption* c = find_contrast_option(name)) {
+        // Round 8: the constant's default, a step up above 0 or down below 0
+        if (const std::optional<int> v = spin_value(-100, 100)) {
+            static const SPSAParams defaults{};
+            SPSAParams::get().*c->field = defaults.*c->field + (*v > 0 ? c->step : *v < 0 ? -c->step : 0);
         }
     } else if (name == "Ponder") {
         // The GUI's permission to ponder: it starts each ponder search (go ponder)

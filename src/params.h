@@ -90,6 +90,28 @@ struct SPSAParams {
     // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
 
+    // Round 8 (measurement branch): the search rules' constants that no tuning has moved, each at the value main
+    // hard-codes. The LMR terms are in 1024ths of a ply and join the reduction before its division, which at these
+    // whole-ply defaults gives main's reductions exactly.
+    int lmr_not_improving = 1024, lmr_deep_worsening = 1024, lmr_tt_move = -1024, lmr_killer = -1024;
+    int lmr_check = -1024, lmr_promo = -1024, lmr_pawn7 = -1024, lmr_castle = -1024;
+    int lmr_tt_capture = 1024, lmr_recapture = 1024;
+    int triple_ext_margin = 48;      // triple singular extension below sBeta - depth * this / 16
+    int research_up_base = 64;       // re-search a ply deeper above best_value + base + per_depth * depth
+    int research_up_depth = 8;
+    int research_down = 8;           // a ply shallower below alpha + this
+    int iir_depth = 3, iir_cut_depth = 5;
+    int singular_depth = 6, singular_tt_slack = 3;
+    int probcut_depth = 5, probcut_reduction = 3;
+    int check_ext_see = 0;
+    int hind_up = 3, hind_down = 2, hind_down_eval = 195;
+    int lmp_improving = 100;
+    int losing_cap_reduction = 3;
+    int rfp_depth = 8;
+    int nmp_verify_depth = 14;
+    int forced_line_plies = 3;
+    int r8_null = 0;                 // read by nothing: the factorial's noise floor
+
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
         FILE* f = std::fopen(path.c_str(), "r");
@@ -170,6 +192,55 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
     for (const SPSAOption& o : SPSA_OPTIONS)
+        if (name == o.name) return &o;
+    return nullptr;
+}
+
+// Round 8 (measurement branch): a contrast moves one constant a step from its default, up above 0 and down below 0
+// (0 leaves the default). In a mirror-design SPSA (theta0 0, c 100) the two arms play default + step against
+// default - step, so Elo(up) - Elo(down) = theta / (r x c x 0.002878 x games). uci.cpp declares each as a spin
+// option from -100 to 100. Every step keeps its rule meaningful (depths at least 2, reductions at least 1).
+struct ContrastOption {
+    const char* name;
+    int SPSAParams::* field;
+    int step;
+};
+
+inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
+    {"CxLmrNotImp",     &SPSAParams::lmr_not_improving,    256},
+    {"CxLmrDeepWorse",  &SPSAParams::lmr_deep_worsening,   256},
+    {"CxLmrTtMove",     &SPSAParams::lmr_tt_move,          256},
+    {"CxLmrKiller",     &SPSAParams::lmr_killer,           256},
+    {"CxLmrCheck",      &SPSAParams::lmr_check,            256},
+    {"CxLmrPromo",      &SPSAParams::lmr_promo,            512},
+    {"CxLmrPawn7",      &SPSAParams::lmr_pawn7,            512},
+    {"CxLmrCastle",     &SPSAParams::lmr_castle,           512},
+    {"CxLmrTtCap",      &SPSAParams::lmr_tt_capture,       256},
+    {"CxLmrRecap",      &SPSAParams::lmr_recapture,        256},
+    {"CxTripleExt",     &SPSAParams::triple_ext_margin,     16},
+    {"CxReUpBase",      &SPSAParams::research_up_base,      24},
+    {"CxReUpDepth",     &SPSAParams::research_up_depth,      3},
+    {"CxReDown",        &SPSAParams::research_down,          6},
+    {"CxIirDepth",      &SPSAParams::iir_depth,              1},
+    {"CxIirCutDepth",   &SPSAParams::iir_cut_depth,          1},
+    {"CxSingDepth",     &SPSAParams::singular_depth,         1},
+    {"CxSingTtSlack",   &SPSAParams::singular_tt_slack,      1},
+    {"CxPcDepth",       &SPSAParams::probcut_depth,          1},
+    {"CxPcRed",         &SPSAParams::probcut_reduction,      1},
+    {"CxCheckExtSee",   &SPSAParams::check_ext_see,         60},
+    {"CxHindUp",        &SPSAParams::hind_up,                1},
+    {"CxHindDown",      &SPSAParams::hind_down,              1},
+    {"CxHindDownEval",  &SPSAParams::hind_down_eval,        50},
+    {"CxLmpImp",        &SPSAParams::lmp_improving,         50},
+    {"CxLosingCapRed",  &SPSAParams::losing_cap_reduction,   1},
+    {"CxRfpDepth",      &SPSAParams::rfp_depth,              1},
+    {"CxNmpVerify",     &SPSAParams::nmp_verify_depth,       2},
+    {"CxForcedLine",    &SPSAParams::forced_line_plies,      1},
+    {"CxNull",          &SPSAParams::r8_null,                1},
+};
+
+inline const ContrastOption* find_contrast_option(const std::string& name) {
+    for (const ContrastOption& o : CONTRAST_OPTIONS)
         if (name == o.name) return &o;
     return nullptr;
 }

@@ -1199,33 +1199,34 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
         (ss - 1)->reduction = 0;
-        if (prior_reduction >= 3 && !opponent_worsening) {
+        const SPSAParams& hp = SPSAParams::get();
+        if (prior_reduction >= hp.hind_up && !opponent_worsening) {
             depth++;
-        } else if (prior_reduction >= 2 && depth >= 2 && eval + (ss - 1)->static_eval > 195) {
+        } else if (prior_reduction >= hp.hind_down && depth >= 2 && eval + (ss - 1)->static_eval > hp.hind_down_eval) {
             depth--;
         }
     }
 
+    // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
+    const SPSAParams& sp = SPSAParams::get();
+
     // Internal Iterative Reduction (IIR): reduce depth by 1 when no TT move available
     // Broader threshold from Stash (depth >= 3 instead of 4)
-    if (!pv_node && tt_move == MOVE_NONE && depth >= 3) {
+    if (!pv_node && tt_move == MOVE_NONE && depth >= sp.iir_depth) {
         depth--;
         // A ply more at an expected CUT node, deep enough to afford it: its
         // first move should refute, and without a hash move it is a guess
-        if (cut_node && depth >= 5)
+        if (cut_node && depth >= sp.iir_cut_depth)
             depth--;
         g_stats.iir_reductions++;
     }
-
-    // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
-    const SPSAParams& sp = SPSAParams::get();
 
     // Reverse futility pruning (static null move): if eval is far above beta, prune immediately
     {
         const int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving);
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
-        if (!pv_node && !pos.is_check() && depth <= 8 && eval - rev_margin >= beta && !ss->excluded_move) {
+        if (!pv_node && !pos.is_check() && depth <= sp.rfp_depth && eval - rev_margin >= beta && !ss->excluded_move) {
             g_stats.rev_futility_prunes++;
             return eval;
         }
@@ -1286,7 +1287,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Verification: same position, nulls banned for the first
             // 3/4 of the remaining depth. High depth always verifies, and low
             // piece counts verify early (zugzwang-prone endgames).
-            if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
+            if (depth >= sp.nmp_verify_depth || (piece_count < 4 && depth >= 6)) {
                 int saved_disable_ply = worker->nmp_disabled_ply;
                 worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
                 Value verify = search_worker(pos, ss, beta - 1, beta, depth - R, !cut_node);
@@ -1305,9 +1306,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ProbCut: if a capture is obviously good enough, verify with shallow search
     // Skipped in excluded nodes: pruning the singular verification would
     // shortcut the very measurement the verification exists to make.
-    if (!pv_node && depth >= 5 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
+    if (!pv_node && depth >= sp.probcut_depth && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
         Value rbeta = std::min(beta + sp.probcut_margin, VALUE_INFINITE - 200);
-        int rdepth = depth - 3;
+        int rdepth = depth - sp.probcut_reduction;
 
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
         Value see_threshold = Value(std::max(int(rbeta - eval), 0));
@@ -1397,7 +1398,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
                        (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     }
-    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 3 && depth >= 6 &&
+    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - sp.singular_tt_slack && depth >= sp.singular_depth &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN && !is_shuffling
         // A verification search runs no singular test of its own: the inner
         // test's reset of excluded_move wiped the outer exclusion, and the
@@ -1415,7 +1416,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (singular_value < sBeta - depth * sp.dext_margin / 16) {
                 singular_extension = 2;
                 // Three when they fail by more than three plies' worth (depth * 48 / 16)
-                if (singular_value < sBeta - depth * 48 / 16)
+                if (singular_value < sBeta - depth * sp.triple_ext_margin / 16)
                     singular_extension = 3;
             }
             // The node's other moves are searched a ply deeper too. The TT
@@ -1457,31 +1458,22 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         int reduction_1024 = red_table[d_idx] * red_table[m_idx] + LMR_DENOM / 2;
         if (cut_node) reduction_1024 += sp.lmr_cut_node;
         if (ttPv) reduction_1024 -= sp.lmr_ttpv;
-        int reduction = reduction_1024 >= 0 ? reduction_1024 / LMR_DENOM
-                                            : -((-reduction_1024 + LMR_DENOM - 1) / LMR_DENOM);
-        if (!ss->improving && !opponent_worsening) reduction += 1;
+        // Round 8: the adjustments below join the sum in 1024ths of a ply (whole plies at their defaults, so the
+        // floored division gives main's reductions)
+        if (!ss->improving && !opponent_worsening) reduction_1024 += sp.lmr_not_improving;
         // Deep worsening: position declining over 4 plies, search less aggressively
-        if (!ss->improving && !ss->improving_deep && !opponent_worsening) reduction += 1;
+        if (!ss->improving && !ss->improving_deep && !opponent_worsening) reduction_1024 += sp.lmr_deep_worsening;
 
         // TT move gets less reduction
-        if (m == tt_move) reduction -= 1;
-
-        // History-based adjustment: combine plain + counter + continuation
-        Piece pc = pos.piece_on(m.from());
-        if (pc != NO_PIECE) {
-            int history_score = combined_history(worker, ss, pc, m.to());
-
-            // History influence on reduction, clamped to prevent extreme adjustments
-            reduction -= std::max(-3, std::min(3, history_score / sp.lmr_hist_div));
-        }
+        if (m == tt_move) reduction_1024 += sp.lmr_tt_move;
 
         // Reduce less for killer moves
-        if (m == worker->killers[ss->ply][0]) reduction -= 1;
+        if (m == worker->killers[ss->ply][0]) reduction_1024 += sp.lmr_killer;
 
         // Checks and promotions: reduce less
-        if (gives_chk) reduction -= 1;
+        if (gives_chk) reduction_1024 += sp.lmr_check;
 
-        if (m.is_promotion()) reduction -= 1;
+        if (m.is_promotion()) reduction_1024 += sp.lmr_promo;
 
         // A pawn reaching the 7th rank threatens to promote: reduce less
         {
@@ -1490,22 +1482,34 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 Color us = pos.side_to_move();
                 Rank to_rank = rank_of(m.to());
                 if (relative_rank(us, to_rank) >= RANK_7) {
-                    reduction -= 1;
+                    reduction_1024 += sp.lmr_pawn7;
                 }
             }
         }
 
         // Castling: reduce less
-        if (m.is_castling()) reduction -= 1;
+        if (m.is_castling()) reduction_1024 += sp.lmr_castle;
 
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
-        if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction += 1;
+        if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction_1024 += sp.lmr_tt_capture;
 
         // After the opponent's capture the recapture usually decides: reduce quiet moves more
         // (at ply 0 the opponent's move is the root move)
         if (!m.is_capture() && !m.is_promotion() && depth >= 4
             && (ss - 1)->current_move.is_capture()) {
-            reduction += 1;
+            reduction_1024 += sp.lmr_recapture;
+        }
+
+        int reduction = reduction_1024 >= 0 ? reduction_1024 / LMR_DENOM
+                                            : -((-reduction_1024 + LMR_DENOM - 1) / LMR_DENOM);
+
+        // History-based adjustment: combine plain + counter + continuation
+        Piece pc = pos.piece_on(m.from());
+        if (pc != NO_PIECE) {
+            int history_score = combined_history(worker, ss, pc, m.to());
+
+            // History influence on reduction, clamped to prevent extreme adjustments
+            reduction -= std::max(-3, std::min(3, history_score / sp.lmr_hist_div));
         }
 
         return std::max(1, std::min(reduction, depth - 2));
@@ -1587,7 +1591,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Of what the rule reads, only moves_played and best_value change in
     // the move loop, and both only grow: once it applies to one quiet move,
     // it applies to every quiet move after it.
-    const int lmp_threshold = (sp.lmp_base + ((ss->improving || opponent_worsening) ? 100 : 0)
+    const int lmp_threshold = (sp.lmp_base + ((ss->improving || opponent_worsening) ? sp.lmp_improving : 0)
                                + depth * depth * sp.lmp_coeff) / 100;
     auto lmp_applies = [&]() {
         return !pv_node && depth <= 8 && moves_played >= lmp_threshold
@@ -1665,7 +1669,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             int reduction;
             // Losing captures get aggressive fixed reduction (they're almost never best)
             if (is_losing_capture) {
-                reduction = gives_chk ? 2 : 3;
+                reduction = gives_chk ? sp.losing_cap_reduction - 1 : sp.losing_cap_reduction;
             } else if (cap_lmr) {
                 // the table's reduction, the cut-node and ttPv terms, a ply less
                 // than a quiet move: a capture is more forcing (the ttPv term and
@@ -1696,7 +1700,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // piece is simply taken leaves nothing forcing to look deeper into.
         // Recaptures get no extension. They are captures the search already
         // orders first and qsearch resolves.
-        if (gives_chk && pos.see_ge(m, VALUE_ZERO)) {
+        if (gives_chk && pos.see_ge(m, Value(sp.check_ext_see))) {
             ext_count++;
             g_stats.check_extensions++;
         }
@@ -1705,7 +1709,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Individual check extensions handle single checks, but long forcing sequences
         // need extra depth because LMR aggressively reduces them as "late moves".
         // Only apply when no other extension is active to avoid compounding.
-        if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) {
+        if (ss->forced_ply_count >= sp.forced_line_plies && ext_count == 0 && depth >= 4) {
             ext_count++;
         }
         // Depth-explosion guard: a line of checks + singular doubles could
@@ -1792,9 +1796,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (value > alpha) {
                 g_stats.lmr_researches++;
                 int r_depth = full_depth;
-                if (best_value > -VALUE_INFINITE && value > best_value + 64 + 8 * full_depth)
+                if (best_value > -VALUE_INFINITE && value > best_value + sp.research_up_base + sp.research_up_depth * full_depth)
                     r_depth++;
-                else if (value < alpha + 8 && r_depth > 1)
+                else if (value < alpha + sp.research_down && r_depth > 1)
                     r_depth--;
                 // Not at a depth the reduced search already ran: it would repeat it.
                 // A capture whose reduction came out 0 (the second move always:
