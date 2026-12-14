@@ -1,6 +1,6 @@
 // nnue.cpp: NNUE evaluation with an incremental accumulator.
 //
-// The accumulator lives in a per-thread stack indexed by Position::st_ply()
+// The accumulator lives in a per-thread stack indexed by Position::state_ply()
 // (nnue_acc_stack), not in StateInfo, whose state stack would then overflow the
 // thread's stack. do_move records each move's feature changes and evaluate()
 // brings its ply up to date first (Lazy updates below). The debug self-check
@@ -363,7 +363,7 @@ static inline int bucket_of(const Position& pos) {
 static bool g_enabled = true;
 static uint32_t g_net_id = 0;   // incremented by every successful load() and keys the refresh cache
 
-// Per-thread accumulator stack, indexed by Position::st_ply(). v[perspective][neuron].
+// Per-thread accumulator stack, indexed by Position::state_ply(). v[perspective][neuron].
 // Cache-line aligned for clean loads during the SCReLU/quant8 pass.
 // int16 accumulator: exact integer sums as long as every lane's sum stays inside
 // int16, up to 16.0 window units in magnitude on the x2048 grid (FT_WSCALE).

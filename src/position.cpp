@@ -766,7 +766,8 @@ void Position::undo_move(Move m) {
         return;
     }
 
-    // A move do_move refused only advanced the state stack
+    // A guard: do_move sets move_was_executed on every move it makes and leaves
+    // the position unchanged when it refuses one, so no caller reaches this
     if (!st_->move_was_executed) {
         st_ply--;
         st_ = &state_stack[st_ply];

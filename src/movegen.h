@@ -17,9 +17,9 @@ struct ScoredMove {
 // Room for N scored moves, left uninitialised: a ScoredMove array would zero
 // 4 KB at MAX_MOVES on every node that generates moves. The generator leaves
 // each score unset, so a list must be scored over all its entries before any
-// score is read, or uninitialised memory is read and nothing reports it. An
-// unsigned char array creates implicit-lifetime objects such as ScoredMove
-// as they are written.
+// score is read, or uninitialised memory is read and nothing reports it.
+// Nothing reads past the entries written. An unsigned char array creates
+// implicit-lifetime objects such as ScoredMove as they are written.
 template <int N>
 struct MoveStorage {
     alignas(ScoredMove) unsigned char raw[N * sizeof(ScoredMove)];

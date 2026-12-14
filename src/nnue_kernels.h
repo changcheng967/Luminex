@@ -31,8 +31,8 @@ inline constexpr int NNUE_DENSE_MAX = 64;
 inline constexpr int NNUE_ACT_MAX = 127;
 // Feature weights and accumulator lanes are int16 at this scale: SCReLU's
 // window [0, 1] is lanes [0, 2048], and int16 holds sums up to 16.0 window
-// units in magnitude, which covers the sums real nets reach. The updates wrap
-// rather than saturate, so a lane is exact whenever its sum fits (DeltaRows).
+// units in magnitude. The updates wrap rather than saturate, so a lane is
+// exact whenever its sum fits (DeltaRows).
 // The trainer's QAT rounds to the same grid (FT_GRID in Luminex-NNUE's
 // trainer/resident_train.py, and that repository's CI checks the two agree).
 inline constexpr float NNUE_FT_SCALE = 2048.0f;
