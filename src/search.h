@@ -50,8 +50,12 @@ struct SearchBudget {
     // "searchmoves": the only root moves searched; empty: every legal move
     std::vector<Move> search_moves;
 
-    // No fixed limit: the time manager decides when to stop
-    bool on_clock() const { return !move_time_ms && !max_depth && !max_nodes && !mate && !infinite; }
+    // No fixed limit: the time manager decides when to stop. A "mate" search
+    // keeps the clock when the side to move has one, and without one it runs
+    // to the mate or "stop".
+    bool on_clock() const {
+        return !move_time_ms && !max_depth && !max_nodes && !infinite && (!mate || clock_ms > 0);
+    }
 };
 
 // Search parameters
