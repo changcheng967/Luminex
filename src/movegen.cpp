@@ -6,18 +6,15 @@
 
 namespace luminex {
 
-// Move generation implementation
-
 template<MoveSet T>
 ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
     Color us = pos.side_to_move();
-    Color them = Color(us ^ 1);  // Switch color by XORing with 1
+    Color them = Color(us ^ 1);
     Square ksq = pos.king_sq(us);
 
     [[maybe_unused]] const Bitboard pinned = pos.pinned();
     const Bitboard checkers = pos.checkers();
 
-    // Generate moves for each piece type
     // Pawns
     Bitboard pawns = pos.pieces(us, PAWN);
     Direction NORTH = us == WHITE ? 8 : -8;
@@ -58,10 +55,8 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
         }
 
         // Pawn captures
-        // Exclude enemy king from captures
         Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
-        // Only include EP square if it's actually set (not SQUARE_NONE)
-        // square_bb(SQUARE_NONE) where SQUARE_NONE=64 causes UB: 1ULL << 64
+        // square_bb(SQUARE_NONE) would shift by 64, which is undefined
         Bitboard ep_bb = BB_EMPTY;
         if (pos.ep_square() != SQUARE_NONE) {
             ep_bb = square_bb(pos.ep_square());
@@ -98,10 +93,8 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
     Bitboard knights = pos.pieces(us, KNIGHT);
     while (knights) {
         Square from = pop_lsb(knights);
-        // Captures: enemy pieces except king
         Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
         Bitboard attacks = knight_attacks_bb(from) & their_pieces;
-        // Quiets: empty squares only
         Bitboard quiets = knight_attacks_bb(from) & ~pos.pieces();
 
         // Captures
@@ -127,10 +120,8 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
     while (bishops) {
         Square from = pop_lsb(bishops);
         Bitboard all_attacks = bishop_attacks_bb(from, pos.pieces());
-        // Captures: enemy pieces except king
         Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
         Bitboard attacks = all_attacks & their_pieces;
-        // Quiets: empty squares only
         Bitboard quiets = all_attacks & ~pos.pieces();
 
         // Captures
@@ -156,10 +147,8 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
     while (rooks) {
         Square from = pop_lsb(rooks);
         Bitboard all_attacks = rook_attacks_bb(from, pos.pieces());
-        // Captures: enemy pieces except king (kings cannot be captured)
         Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
         Bitboard attacks = all_attacks & their_pieces;
-        // Quiets: empty squares only (king squares are NOT valid destinations)
         Bitboard quiets = all_attacks & ~pos.pieces();
 
         // Captures
@@ -185,10 +174,8 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
     while (queens) {
         Square from = pop_lsb(queens);
         Bitboard all_attacks = queen_attacks_bb(from, pos.pieces());
-        // Captures: enemy pieces except king
         Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
         Bitboard attacks = all_attacks & their_pieces;
-        // Quiets: empty squares only
         Bitboard quiets = all_attacks & ~pos.pieces();
 
         // Captures
@@ -210,7 +197,6 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
     }
 
     // King
-    // Exclude enemy king from captures (king cannot capture enemy king)
     Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
     Bitboard king_attacks = king_attacks_bb(ksq) & their_pieces;
     Bitboard king_quiets = king_attacks_bb(ksq) & ~pos.pieces();
@@ -273,7 +259,6 @@ ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
         ScoredMove* start = moveList;
         ScoredMove* end;
 
-        // When in check, use evasion generation, otherwise use non-evasion
         if (pos.is_check()) {
             end = generate_moves<MOVES_EVASIONS>(pos, moveList);
         } else {

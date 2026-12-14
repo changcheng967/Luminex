@@ -1,8 +1,7 @@
 #pragma once
 
-// The Microsoft C runtime marks fopen, fscanf and getenv deprecated in favour of its own _s variants, which no
-// other platform has. CMake defines this for every Windows target. It is here too for the builds and editors
-// that do not take CMake's definitions. Every source file includes this header first.
+// The Microsoft C runtime deprecates fopen, fscanf and getenv in favour of its own _s variants. CMake defines
+// this for Windows targets, and this covers builds and editors without CMake's definitions.
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -22,7 +21,7 @@ namespace luminex {
 
 // Basic types
 using Key = uint64_t;
-using Value = int32_t;  // Changed from int16_t to prevent overflow
+using Value = int32_t;  // int16_t can overflow
 using Depth = int;
 using Direction = int;
 
@@ -53,7 +52,7 @@ enum PieceType : uint8_t {
     ROOK,
     QUEEN,
     KING,
-    PT_NONE = 255,  // Changed from 6 to avoid conflict with piece values
+    PT_NONE = 255,  // not 6, which would conflict with piece values
     ALL_PIECES = 7
 };
 

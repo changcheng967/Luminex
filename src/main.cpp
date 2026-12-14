@@ -26,7 +26,6 @@ void init() {
     // first use, so a GUI's Hash setting replaces it before it is touched.
 }
 
-// Perft for testing
 uint64_t perft(Position& pos, Depth depth) {
     if (depth == 0) return 1;
 
@@ -36,8 +35,7 @@ uint64_t perft(Position& pos, Depth depth) {
     uint64_t count = 0;
     for (ScoredMove* it = moves; it != end; ++it) {
         if (!pos.do_move(it->move)) {
-            // Should never happen with legal move generation
-            // Do NOT call undo_move: do_move guarantees atomic failure
+            // A failed do_move changes nothing, so there is nothing to undo
             continue;
         }
         count += perft(pos, depth - 1);
@@ -55,8 +53,7 @@ uint64_t perft_divide(Position& pos, Depth depth) {
     uint64_t total = 0;
     for (ScoredMove* it = moves; it != end; ++it) {
         if (!pos.do_move(it->move)) {
-            // Should never happen with legal move generation
-            // Do NOT call undo_move: do_move guarantees atomic failure
+            // A failed do_move changes nothing, so there is nothing to undo
             continue;
         }
         uint64_t count = (depth == 1) ? 1 : perft(pos, depth - 1);
@@ -71,9 +68,8 @@ uint64_t perft_divide(Position& pos, Depth depth) {
 #if defined(LUMINEX_STACKTRACE)
 // A debugging aid, never in a release (cmake -DLUMINEX_STACKTRACE=ON): a crash
 // prints the crashing thread's stack to stderr, then the default action ends
-// the process as before. Formatting a trace is not async-signal-safe, which a
-// process that is already dying can afford. A stack overflow, whose handler
-// would need the very stack that ran out, is not traced.
+// the process. Formatting is not async-signal-safe, which a dying process can
+// afford. A stack overflow is not traced: its handler would need that stack.
 static void crash_trace(int sig) {
     std::signal(sig, SIG_DFL);
     const std::string trace = std::to_string(std::stacktrace::current());
@@ -146,10 +142,8 @@ int main(int argc, char* argv[]) {
     setvbuf(stdout, NULL, _IONBF, 0);
     std::ios_base::sync_with_stdio(true);
 
-    // Initialize engine
     init();
 
-    // Check for debug mode
     if (argc > 1 && std::string(argv[1]) == "debug") {
         Position pos;
         pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
@@ -162,11 +156,9 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // Check for eval mode
     if (argc > 1 && std::string(argv[1]) == "eval") {
         Position pos;
         if (argc > 2) {
-            // Use provided FEN
             std::string fen;
             for (int i = 2; i < argc; ++i) {
                 if (i > 2) fen += " ";
@@ -181,18 +173,15 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // Check for bench mode
     if (argc > 1 && std::string(argv[1]) == "bench") {
         Position pos;
 
         using namespace std::chrono;
         auto start = high_resolution_clock::now();
 
-        // Move generation first. The start position's tree has no castling, en
-        // passant or promotion before depth 5, so five more positions whose
-        // counts are standard (Kiwipete and positions 3 to 6 of the published
-        // perft results) put those moves, pins and checks into every build that
-        // benches: CI's four, and every OpenBench worker.
+        // Move generation first. Kiwipete and positions 3 to 6 of the published
+        // perft results add the castling, en passant, promotions, pins and
+        // checks the start position lacks before depth 5.
         struct PerftCase { const char* fen; int depth; uint64_t nodes; };
         static constexpr PerftCase PERFT_CASES[] = {
             {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 4, 197281},
@@ -221,18 +210,12 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
-        // OpenBench bench contract, two lines, printed LAST so the client's
-        // reverse-order parser picks them over any search info lines:
-        //   "Nodes searched" = the total of BENCH_FENS searched to BENCH_DEPTH
-        //     (or `bench <depth>`), each from a cleared hash, history and
-        //     correction state, one thread. The bench never loads a network:
-        //     the HCE is integer-only, so every ISA, OS and build counts the
-        //     same nodes (CI compares its four builds), and any change to what
-        //     the search does changes the count: it fingerprints the search.
-        //   "NPS" = measured SEARCH speed from a short depth-limited probe.
-        //     Bench runs net-less (HCE eval), so this is a speed probe, not a
-        //     strength measurement. The client reports it as the machine's
-        //     engine speed, which drives time-control scaling per worker.
+        // OpenBench's bench contract: two lines, printed last because its parser
+        // reads from the end. "Nodes searched" is the total of BENCH_FENS at
+        // BENCH_DEPTH (or `bench <depth>`), each from cleared tables, on one
+        // thread and without a network. The HCE is integer-only, so every build
+        // counts the same nodes and the count fingerprints the search. "NPS" is
+        // a short probe's search speed, which scales each worker's time control.
         {
             // `bench <depth>`: 1-30, the SearchDepth option's range. On the search
             // thread below any of them runs on the stack every `go` has
@@ -247,10 +230,8 @@ int main(int argc, char* argv[]) {
                 probe.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
                 SearchBudget probe_budget;
                 probe_budget.max_depth = 11;
-                // Allocate the hash table before the clock starts: the first search
-                // would otherwise allocate it inside the timed probe and report a
-                // speed that includes zeroing 256 MB, which OpenBench then scales
-                // every time control by.
+                // Allocate the hash table before the clock starts, so the timed
+                // probe does not include zeroing it.
                 TT.ensure_allocated();
                 stop = false;   // search() leaves the stop flags to its caller
                 auto t0 = high_resolution_clock::now();
@@ -286,7 +267,6 @@ int main(int argc, char* argv[]) {
     if (argc > 1 && std::string(argv[1]) == "nnuecheck")
         return run_nnuecheck(argc > 2 ? argv[2] : "") ? 0 : 1;
 
-    // Check for divide mode
     if (argc > 1 && std::string(argv[1]) == "divide") {
         int depth = (argc > 2) ? std::atoi(argv[2]) : 3;
         Position pos;
@@ -298,7 +278,6 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    // Enter UCI loop
     uci_loop();
 
     return 0;

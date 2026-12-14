@@ -250,8 +250,7 @@ uint64_t compute_polyglot_key(const Position& pos) {
         key ^= POLYGLOT_RANDOM[772 + (ep & 7)];
     }
 
-    // Side to move: Polyglot hashes white's turn as XOR of Random[780]
-    // (opposite of python-chess which XORs for BLACK)
+    // Side to move: Polyglot XORs in Random[780] when white is to move
     if (pos.side_to_move() == WHITE) key ^= POLYGLOT_RANDOM[780];
 
     return key;
@@ -260,8 +259,8 @@ uint64_t compute_polyglot_key(const Position& pos) {
 Book::Entry Book::read_entry(int index) {
     fseek(file_, index * 16, SEEK_SET);
     Entry e{};  // zero-initialised (key=0 signals "not found" on truncated read)
-    // Polyglot book entries are stored big-endian. Read raw and byte-swap on
-    // little-endian hosts (all current CI/cloud targets). Pass through on big-endian.
+    // Polyglot book entries are stored big-endian: byte-swap them on
+    // little-endian hosts.
     uint64_t k = 0; uint16_t mv = 0, wt = 0; uint32_t ln = 0;
     std::size_t got = 0;
     got += std::fread(&k,  8, 1, file_);
@@ -314,9 +313,8 @@ std::string Book::probe(const Position& pos) {
 
     // Each entry is chosen with probability weight / (sum of the position's
     // weights): the k-th entry replaces the pick with probability weight_k over
-    // the sum so far. A seeded 64-bit generator, so the choice varies between
-    // runs and holds for any sum (rand() repeats every run and tops out at
-    // 32767 on Windows).
+    // the sum so far. The seeded 64-bit generator varies the choice between
+    // runs and covers any sum.
     static std::mt19937_64 rng{std::random_device{}()};
     uint16_t best_move = 0;
     uint64_t weight_sum = 0;

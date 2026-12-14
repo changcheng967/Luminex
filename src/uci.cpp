@@ -36,13 +36,12 @@
 
 namespace luminex {
 
-// Global volatile stop flag, defined in search.cpp
+// Defined in search.cpp
 extern volatile bool g_stop_requested;
 
 // Per-root-move perft counts, defined at the end of this file (used by "go perft")
 uint64_t perft_divide(Position& pos, Depth depth);
 
-// Position for UCI
 static Position pos;
 int g_search_depth = 0;
 int g_nodes_per_move = 0;  // NodesPerMove: >0 = fixed-node search (SPSA tuning, no clock forfeits)
@@ -95,7 +94,6 @@ static std::string resolve_net_path(const std::string& name) {
     return {};
 }
 
-// Check for stop command: simply check the atomic flag
 bool check_for_stop_command() {
     return stop.load(std::memory_order_seq_cst);
 }
@@ -106,15 +104,13 @@ static void safe_output(const std::string& msg) {
     std::cout << msg << std::flush;
 }
 
-// Thread-safe output for search.cpp (exports the mutex functionality)
+// Thread-safe output for search.cpp
 void uci_safe_output(const std::string& msg) {
     safe_output(msg);
 }
 
-// Forward declaration
 static void search_worker(Position pos_copy, SearchBudget request);
 
-// Wait for search thread to finish
 static void wait_for_search_thread() {
     if (search_thread.joinable()) search_thread.join();
 }
@@ -159,18 +155,15 @@ static Move find_legal_move(Position& pos, Square from, Square to, PieceType pro
     return MOVE_NONE;
 }
 
-// Worker function that runs search in a separate thread
 static void search_worker(Position pos_copy, SearchBudget request) {
     // The search runs in its own thread, so its thread-local NNUE accumulator is empty.
     // Seed it here (the main thread's Position::set refreshed only the main thread's).
     if (nnue::loaded()) nnue::refresh(pos_copy);
 
-    // Probe opening book first
     std::string book_move_str = g_book.probe(pos_copy);
     Move best_move = MOVE_NONE;
 
     if (!book_move_str.empty()) {
-        // Convert UCI string to Move
         Square from = Square((book_move_str[1] - '1') * 8 + (book_move_str[0] - 'a'));
         Square to = Square((book_move_str[3] - '1') * 8 + (book_move_str[2] - 'a'));
         PieceType promo_pt = PT_NONE;
@@ -214,7 +207,6 @@ static void search_worker(Position pos_copy, SearchBudget request) {
         }
     }
 
-    // Output best move directly from search thread (thread-safe)
     std::string line;
     if (best_move != MOVE_NONE) {
         line = std::format("bestmove {}", best_move);  // uses std::formatter<luminex::Move>
@@ -308,11 +300,9 @@ bool run_nnuecheck(const std::string& net_file) {
     return ok;
 }
 
-// The engine's spin options: name, default, range, and what setting one does.
-// This table is the one place they are declared: "uci" prints it, and
-// "setoption" clamps a value into the declared range before applying it, so
-// the range a GUI is shown is the range that takes effect. (The search
-// constants exposed for SPSA tuning have their own table, SPSA_OPTIONS.)
+// The engine's spin options. "uci" prints this table and "setoption" clamps a
+// value into its range, so the range a GUI is shown is the one that takes
+// effect. The SPSA tuning constants have their own table, SPSA_OPTIONS.
 struct SpinOption {
     const char* name;
     int def, min, max;
@@ -564,12 +554,11 @@ void handle_go(Position& pos, const std::string& cmd) {
         wtime == 0 && btime == 0)
         request.infinite = true;
 
-    // Set ponder mode if go ponder. A ponderhit read while no search ran (one
-    // that crossed an early reply) must not count for this search.
+    // A ponderhit read while no search ran (one that crossed an early reply)
+    // must not count for this search.
     ponderhit_received.store(false, std::memory_order_relaxed);
     ponder_mode.store(request.ponder, std::memory_order_relaxed);
 
-    // The search runs on its own thread (SearchThread: a large stack)
     launch_search_thread(pos, request);
 }
 
@@ -644,10 +633,9 @@ void handle_setoption(const std::string& cmd) {
     } else if (name == "UseNNUE") {
         const bool on = (value == "true");
         if (on != g_use_nnue) {
-            // The hash table keeps every node's raw eval, and the search reads
-            // it back as that node's static eval and its children's: evals of
-            // the other evaluator would steer the search after the switch.
-            // Clear what was learned under it, as a network load does.
+            // The hash table holds the other evaluator's raw evals, which would
+            // steer the search after the switch. Clear what was learned under
+            // it, as a network load does.
             end_search();
             TT.clear();
             TT.new_search();
@@ -709,10 +697,10 @@ void uci_loop() {
         } else if (cmd == "setoption") {
             handle_setoption(line);
         } else if (cmd == "stop") {
-            g_stop_requested = true;  // Set volatile flag first for immediate visibility
+            g_stop_requested = true;
             stop.store(true, std::memory_order_seq_cst);
-            std::atomic_thread_fence(std::memory_order_seq_cst);  // Ensure visibility
-            // Do NOT join here. Search thread will see flag and terminate
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            // No join: the search thread sees the flag and ends by itself
         } else if (cmd == "ponderhit") {
             // Opponent played the expected move, so switch from ponder to normal mode
             ponderhit_received.store(true, std::memory_order_relaxed);
@@ -766,8 +754,7 @@ void uci_loop() {
             print_net_report();
             safe_output(nnue::lane_dump(pos));
         } else if (cmd.rfind("evalbench", 0) == 0) {
-            // evalbench <N>: raw evaluate() throughput on the current position
-            // (roofline probe: measures the eval kernel ceiling, no search).
+            // evalbench <N>: evaluate() throughput on the current position, no search
             ensure_net_loaded();
             print_net_report();
             long n = atol(cmd.c_str() + 10);

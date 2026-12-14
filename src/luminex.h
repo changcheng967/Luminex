@@ -28,7 +28,6 @@ constexpr const char* ENGINE_NAME = "Luminex";
 constexpr const char* ENGINE_AUTHOR = "changcheng967";
 constexpr const char* ENGINE_VERSION = "6.7.0";
 
-// Initialize engine
 void init();
 
 // Perft testing (for debugging)

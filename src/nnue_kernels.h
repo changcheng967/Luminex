@@ -30,14 +30,11 @@ inline constexpr int NNUE_DENSE_MAX = 64;
 // kernels are exact up to it, and arrange_tails pairs L2's input chunks from it (L2Layout::Pairs).
 inline constexpr int NNUE_ACT_MAX = 127;
 // Feature weights and accumulator lanes are int16 at this scale: SCReLU's
-// window [0, 1] is lanes [0, 2048], and int16 holds sums to +-16.0 window
-// units. At x8192 int16 ended at 4.0, below the sums real nets reach (11.5
-// on gen768s_03q), and the saturating updates drifted: 12.7% of a search's
-// evaluations were not the net's output. The updates now wrap instead of
-// saturating, so a lane is exact whenever its sum fits (DeltaRows). The
-// trainer's QAT rounds to the same grid (FT_GRID in Luminex-NNUE's
-// trainer/resident_train.py, and that repository's CI checks the two agree on
-// every push there and daily against this file on main).
+// window [0, 1] is lanes [0, 2048], and int16 holds sums up to 16.0 window
+// units in magnitude, which covers the sums real nets reach. The updates wrap
+// rather than saturate, so a lane is exact whenever its sum fits (DeltaRows).
+// The trainer's QAT rounds to the same grid (FT_GRID in Luminex-NNUE's
+// trainer/resident_train.py, and that repository's CI checks the two agree).
 inline constexpr float NNUE_FT_SCALE = 2048.0f;
 
 // How a kernel set wants L2's int8 weights (2*L1 inputs x L2 outputs)
@@ -133,8 +130,8 @@ struct Kernels {
     void (*rel_rows)(const int16_t* parent, int16_t* child, const int8_t* const* add, int na,
                      const int8_t* const* sub, int ns, int T);
     // forward_int8 for an LNT8 net: lanes 0..T-1 read with the relation term
-    // (RelLanes). A separate entry, so every other format runs the forward pass
-    // it always ran.
+    // (RelLanes). A separate entry keeps the relation term out of the other
+    // formats' forward pass.
     float (*forward_int8_rel)(const int16_t* stm, const int16_t* nstm, const RelLanes& rel, const TailView& t,
                               int L1, int L2, int L3, long long* act_nonzero);
 };
@@ -154,16 +151,8 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 #if !defined(LUMINEX_NNUE_DISPATCH) || defined(LK_NAMESPACE)
 
 // The kernels' code, written once for every instruction-set level (the
-// declarations above say what each computes).
-//
-// Two ways in:
-// - LUMINEX_DISPATCH off (the default, and OpenBench's build): nnue.cpp
-//   includes this file, and the kernels are those of the level the compiler
-//   targets (namespace k_native), called directly.
-// - LUMINEX_DISPATCH on (the universal x86-64 build): CMake compiles this file
-//   once per level, under that level's namespace (LK_NAMESPACE) and with its
-//   instruction-set flags, and each exports the table at the end. nnue.cpp,
-//   compiled for x86-64-v2, calls the table of the best level the CPU supports.
+// declarations above say what each computes, and the file's head how it is
+// built: namespace k_native without LUMINEX_DISPATCH, LK_NAMESPACE with it).
 //
 // A per-level compilation is for CPUs the rest of the program must not
 // assume, so nothing in it may run before main (no constructors, no dynamic
@@ -356,14 +345,12 @@ inline float bias_add(float b, int32_t d, float s) {
     return float(r);
 }
 #else
-// LUMINEX_DISPATCH off: as the code always was, rounded as the compiler
-// contracts it (one FMA wherever the target has FMA, under GCC's and Clang's
-// default contraction).
+// LUMINEX_DISPATCH off: rounded as the compiler contracts it (one FMA wherever
+// the target has FMA, under GCC's and Clang's default contraction).
 inline float bias_add(float b, int32_t d, float s) { return b + float(d) * s; }
 #endif
 
 #if defined(LK_AVX2)
-// Horizontal sum of 8 floats to a scalar.
 inline float hsum256(__m256 v) {
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -372,7 +359,6 @@ inline float hsum256(__m256 v) {
     s = _mm_hadd_ps(s, s);
     return _mm_cvtss_f32(s);
 }
-// SCReLU on 8 floats: clamp to [0,1], then square.
 inline __m256 screlu8(__m256 x, __m256 z, __m256 one) {
     __m256 c = _mm256_min_ps(_mm256_max_ps(x, z), one);
     return _mm256_mul_ps(c, c);
@@ -384,7 +370,7 @@ inline void quant8(const float* h, uint8_t* dst, __m256 scale127) {
     __m128i hi = _mm256_extracti128_si256(i32, 1);
     __m128i i16 = _mm_packs_epi32(lo, hi);        // 8 int16 (in-order)
     __m128i i8 = _mm_packus_epi16(i16, i16);      // 16 uint8 (low 8 = ours)
-    _mm_storel_epi64((__m128i*)dst, i8);          // store low 8 bytes
+    _mm_storel_epi64((__m128i*)dst, i8);
 }
 // Eight outputs' float steps after their integer dots d: h = clip01(bias_add(b, d, s)), lane by lane. The FMA
 // is bias_add's single rounding (AVX2 has FMA: explicit in the dispatch build, the compilers' contraction
@@ -420,12 +406,10 @@ inline int32_t dot_i8(const int8_t* w, const uint8_t* a, int n) {
 }
 #endif
 #if defined(LK_AVX512VNNI)
-// VPDPBUSD: 64 uint8 x int8 accumulate into 16 int32 in ONE instruction.
-// ~6x throughput vs AVX2 (2x width + 3x fewer instructions per MAC chunk).
+// VPDPBUSD: 64 uint8 x int8 products summed into 16 int32 lanes per instruction.
 inline int32_t dot_i8_vnni(const int8_t* w, const uint8_t* a, int n) {
-    // 4 independent accumulator chains: a single chain serializes on vpdpbusd
-    // latency (~4-5 cyc), so a 1024-byte L2 dot alone costs ~70+ cycles of pure
-    // stalls. Integer adds are associative, so the result is bit-identical.
+    // Four independent accumulator chains, as one chain would wait on each
+    // vpdpbusd's latency. Integer adds are associative, so the sum is exact.
     __m512i acc0 = _mm512_setzero_si512(), acc1 = _mm512_setzero_si512(),
             acc2 = _mm512_setzero_si512(), acc3 = _mm512_setzero_si512();
     int i = 0;
@@ -442,9 +426,8 @@ inline int32_t dot_i8_vnni(const int8_t* w, const uint8_t* a, int n) {
     for (; i < n; ++i) sum += (int32_t)w[i] * (int32_t)a[i];
     return sum;
 }
-// Small-n dot (n <= 64): one VPDPBUSD over zero-extended inputs, then reduce.
-// For L3 (n=L2=16) and out (n=L3=32) this replaces ~512 scalar int muls with a
-// single VNNI instruction, the dominant eval cost after L2.
+// Small-n dot for L3 and the output (n up to 64): one VPDPBUSD over
+// zero-extended inputs, then reduce.
 inline int32_t dot_i8_vnni_small(const int8_t* w, const uint8_t* a, int n) {
     __m512i av, wv;
     if (n <= 16) {
@@ -496,14 +479,13 @@ inline int32_t dot_i8_128(const int8_t* w, const uint8_t* a, int n) {
 // ---- accumulator lanes ----
 // The lanes are kept modulo 2^16: rows are added and subtracted with wrapping
 // int16 arithmetic at every level, so a lane equals the exact sum of the bias
-// and its rows whenever that sum fits int16 (+-16.0 on the x2048 grid), in
-// whatever order the rows came and however far a partial sum strayed on the
-// way. Saturating after every row, as the lanes did before, clipped a partial
-// sum that left int16 even when the final sum fit, and the clipped lane then
-// stayed wrong for the rest of the line. A sum that does not fit wraps, and the
-// lane is exact again as soon as the sum is back in range (none of the shipped
-// or gate nets has a lane past 12.9). The cached refresh's int32 entries are
-// exact and saturate only on their copy into the lanes (store_saturated).
+// and its rows whenever that sum fits int16 (up to 16.0 in magnitude on the
+// x2048 grid), in whatever order the rows came and however far a partial sum
+// strayed on the way. Saturating per row would clip such a partial sum and
+// leave the lane wrong for the rest of the line. A sum that does not fit
+// wraps, and the lane is exact again once the sum is back in range. The cached
+// refresh's int32 entries are exact and saturate only on their copy into the
+// lanes (store_saturated).
 
 // Add one feature row to a perspective's lanes (wrapping int16).
 inline void add_row(int16_t* acc, const int16_t* w, int n) {
@@ -575,8 +557,8 @@ inline void delta_rows(const int16_t* parent, int16_t* child, const int16_t* add
 // Lanes of an empty board: the FT bias, clamped to int16.
 inline void init_bias(int16_t* acc, const int32_t* bias, int n) {
 #if defined(LK_AVX512)
-    {   // vectorized clamped bias init (was 512 scalar stores per refresh),
-        // inputs pre-clamped to int16 range so signed saturation == exact
+    {   // inputs clamped to the int16 range first, so the saturating
+        // conversion is exact
         const __m512i lo32 = _mm512_set1_epi32(-32768), hi32 = _mm512_set1_epi32(32767);
         for (int l = 0; l < n; l += 32) {
             __m512i b0 = _mm512_min_epi32(hi32, _mm512_max_epi32(lo32, _mm512_loadu_si512((const __m512i*)&bias[l])));
@@ -659,9 +641,8 @@ void update_lanes(const DeltaRows* jobs, int njobs, int n) {
 }
 
 #if defined(LK_AVX512) || defined(LK_AVX2)
-// R vectors of an entry's int32 lanes from lane l, held in registers through every row of the refresh: the entry is
-// read and written once, where a pass per row read and wrote it once a row (a refresh changes ~10 rows, and those
-// passes were bound by their stores). Then the int16 lanes, saturated as store_saturated does.
+// R vectors of an entry's int32 lanes from lane l, held in registers through every row of the refresh, so the
+// entry is read and written once rather than once a row. Then the int16 lanes, saturated as store_saturated does.
 template <int R>
 inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
                          const int16_t* const* add, int nadd, int16_t* lanes, int l) {
@@ -802,7 +783,7 @@ void combine_rel(int16_t* out, const int16_t* psq, const int16_t* rel, int T, in
 
 // REL (an LNT8 net): lanes 0..T-1 with the relation term, read from rel_comb instead of the accumulator. T is
 // a multiple of 64, so every block of lanes each path below reads lies on one side of it. Without REL the
-// lanes are read where they are, so every other format runs the code it always ran.
+// lanes are read where they are.
 template <bool REL>
 float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const RelLanes* rel, const TailView& t,
                         int L1, int L2, int L3, long long* act_nonzero) {
@@ -822,7 +803,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         return (side == 0 ? acc_stm : acc_nstm) + l;
     };
 #if defined(LK_AVX2)
-    // ---- FUSED SCReLU+quant8 (no intermediate h[], saves 8KB L1 traffic/eval) ----
+    // ---- SCReLU and quantization in one pass, without a float h[] ----
     uint8_t h_i8[2 * NNUE_L1_MAX];
     const __m256 sc127 = _mm256_set1_ps(127.0f);  // shared for quant8 (L3/out)
 #if defined(LK_AVX512)
@@ -848,10 +829,9 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         __m512 c = _mm512_min_ps(_mm512_max_ps(s, z16), one16);
         __m512 sq = _mm512_mul_ps(c, c);
         __m512i i32 = _mm512_cvtps_epi32(_mm512_mul_ps(sq, sc16));
-        // Pack 16 int32 to 16 uint8: int32 to int16 to uint8
         __m256i i16 = _mm512_cvtepi32_epi16(i32);  // AVX512F: 16 int32 to 16 int16
         __m128i i8 = _mm256_cvtepi16_epi8(i16);     // AVX512BW+VL: 16 int16 to 16 int8
-        // c=clip(s,0,1) gives c² in [0,1], and x127 gives [0,127] exactly: no clamp needed.
+        // c squared is in [0, 1], so x127 lands in [0, 127] and needs no clamp.
         _mm_storeu_si128((__m128i*)(h_i8 + l), i8);
         // nstm
         s = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)src(1, l)))), winv16);
@@ -929,20 +909,19 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         tail8(_mm256_load_si256((const __m256i*)d), t.l2_b, t.ics2, h2);
         tail8(_mm256_load_si256((const __m256i*)(d + 8)), t.l2_b + 8, t.ics2 + 8, h2 + 8);
     } else
-    // VPDPBUSD: 64 MACs/instruction. Per-output dot (output-major weights, no reorder).
+    // Per-output dot (output-major weights, no reorder).
     for (int o = 0; o < L2; ++o)
         h2[o] = clip01(bias_add(t.l2_b[o], dot_i8_vnni(&t.l2_w[static_cast<size_t>(o) * 2 * L1], h_i8, 2 * L1), t.ics2[o]));
 #elif defined(LK_L2_PAIRS)
-    // L2 for AVX2 alone, the level Zen 2 runs. There vpmaddubsw and vpmaddwd issue on one pipe (FP0), so
-    // widening every chunk's int16 products with vpmaddwd doubled the work on it. Here vpmaddubsw is the only
-    // multiply in the loop. Pair k's two chunks (slots 2k, 2k + 1) add their products in int16, x: arrange_tails
+    // L2 for AVX2 alone, the level Zen 2 runs, where vpmaddubsw and vpmaddwd share one pipe (FP0), so
+    // vpmaddubsw is the loop's only multiply. Pair k's two chunks (slots 2k, 2k + 1) add their products in int16, x: arrange_tails
     // paired them so that the sum is exact for every output whatever the activations (in each lane, ACT_MAX x
     // the four weights' |w| fits int16). Each output keeps two int16 sums: lo, of the x's in wrapping
     // arithmetic, and hi, of their high bytes x >> 8 (in [-128, 127]). x - 256 (x >> 8) is x's low byte, in
     // [0, 255], so lo - 256 hi is the low bytes' sum, exact although lo wrapped: it lies in [0, 255 n] for n
     // terms, below 2^15 for n <= 128 (the static_assert at ACT_MAX), and hi stays within 128 n. The lane's
-    // total is then 256 hi + (lo - 256 hi), widened once at the end. The shift issues on FP2 and the adds on
-    // FP1 and FP3, beside the multiplies on FP0. Four outputs a pass keep the eight sums in registers. load()
+    // total is then 256 hi + (lo - 256 hi), widened once at the end. Four outputs a pass keep the eight sums
+    // in registers. load()
     // admits only L1 a multiple of 32, so the activations came from the 32-lane loop above, which writes each
     // chunk to its slot.
     {
@@ -1027,8 +1006,8 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     uint8_t h3_i8[NNUE_DENSE_MAX];
 #if defined(LK_AVX512VNNI)
     if (t.l3_batched) {
-        // All L3 dots via 8 dpbusd + lane-group reduction (bit-exact: integer
-        // adds associate). a512: every 4-lane group holds all 16 h2 bytes.
+        // L3's dots by dpbusd and a lane-group reduction, exact as integer adds
+        // associate.
         const __m128i h2_128 = _mm_loadu_si128((const __m128i*)h2_i8);
         const __m512i av = _mm512_broadcast_i32x4(h2_128);   // replicate 16B into each lane group
         const __m512i pairswap = _mm512_setr_epi32(1,0,3,2, 5,4,7,6, 9,8,11,10, 13,12,15,14);
@@ -1132,8 +1111,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     return bias_add(t.out_b, dot_i8_128(t.out_w, h3_i8, L3), t.icso);
 #elif defined(LK_DOTPROD)
     uint8_t h_i8[2 * NNUE_L1_MAX];
-    // SCReLU + quantize: acc int16 to float, clip01, square, x127, to uint8
-    // 8 elements per iteration via NEON
+    // SCReLU and quantization, 8 lanes a pass in NEON
     for (int l = 0; l < L1; l += 8) {
         // stm half
         int16x8_t v = vld1q_s16(src(0, l));
@@ -1149,8 +1127,8 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         fhi = vmulq_f32(fhi, fhi);
         flo = vmulq_n_f32(flo, 127.0f);
         fhi = vmulq_n_f32(fhi, 127.0f);
-        // vcvtnq = round-to-nearest-even, matching _mm*_cvtps_epi32 on x86,
-        // while vcvtq truncates and drifts up to one quantization step per lane.
+        // vcvtnq rounds to nearest even, as _mm*_cvtps_epi32 does on x86
+        // (vcvtq would truncate).
         int32x4_t ilo = vcvtnq_s32_f32(flo);
         int32x4_t ihi = vcvtnq_s32_f32(fhi);
         int16x8_t i16 = vcombine_s16(vqmovn_s32(ilo), vqmovn_s32(ihi));
@@ -1191,7 +1169,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         int32_t dot = vaddvq_s32(acc);
         float s = bias_add(t.l2_b[o], dot, t.ics2[o]);
         float c = s < 0 ? 0 : (s > 1 ? 1 : s);
-        h2[o] = c * c;  // SCReLU: square after clamp, matching the x86 path
+        h2[o] = c * c;
     }
     uint8_t h2_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L2; ++o) h2_i8[o] = round_u8(h2[o] * 127.0f);
@@ -1208,7 +1186,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         int32_t dot = vaddvq_s32(acc);
         float s = bias_add(t.l3_b[o], dot, t.ics3[o]);
         float c = s < 0 ? 0 : (s > 1 ? 1 : s);
-        h3[o] = c * c;  // SCReLU: square after clamp, matching the x86 path
+        h3[o] = c * c;
     }
     uint8_t h3_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L3; ++o) h3_i8[o] = round_u8(h3[o] * 127.0f);
@@ -1237,7 +1215,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         for (int i = 0; i < total_in; ++i) acc += w[i] * h_i8[i];
         float s = bias_add(t.l2_b[o], acc, t.ics2[o]);
         float c = s < 0 ? 0 : (s > 1 ? 1 : s);
-        h2[o] = c * c;  // SCReLU: square after clamp, matching the x86 path
+        h2[o] = c * c;
     }
     uint8_t h2_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L2; ++o) h2_i8[o] = round_u8(h2[o] * 127.0f);
@@ -1248,7 +1226,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         for (int i = 0; i < L2; ++i) acc += w[i] * h2_i8[i];
         float s = bias_add(t.l3_b[o], acc, t.ics3[o]);
         float c = s < 0 ? 0 : (s > 1 ? 1 : s);
-        h3[o] = c * c;  // SCReLU: square after clamp, matching the x86 path
+        h3[o] = c * c;
     }
     uint8_t h3_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L3; ++o) h3_i8[o] = round_u8(h3[o] * 127.0f);
