@@ -1792,7 +1792,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // searched unreduced for free (no nodes counted, no hash stores, the learned tables restored after).
             // Only when that search raises alpha does the move take the counted re-search below, at full depth.
             bool ora_hit = false;
-            bool ora_selected = !sp.ora_slice || (cut_node && value == alpha);
+            const bool ora_all_node = !pv_node && !cut_node;
+            bool ora_selected = sp.ora_slice == 0 || (sp.ora_slice == 1 && cut_node && value == alpha)
+                             || (sp.ora_slice == 2 && pv_node) || (sp.ora_slice == 3 && ora_all_node)
+                             || (sp.ora_slice == 4 && pv_node && value == alpha)
+                             || (sp.ora_slice == 5 && ora_all_node && value == alpha);
             if (sp.ora_sel && sp.ora_depth && value <= alpha && new_depth < full_depth && depth >= sp.ora_depth) {
                 const int se = int(ss->static_eval);
                 const bool known = std::abs(se) >= VALUE_KNOWN_WIN;

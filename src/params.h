@@ -93,8 +93,9 @@ struct SPSAParams {
     // With ora_sel 1 the oracle probes only the fail-lows whose re-check score (lmr-recheck's 18-term model)
     // reaches ora_sel_bias, in 1/1024 of a logit: what the misses that selector can find are worth.
     int ora_sel = 0, ora_sel_bias = -3912;
-    // With ora_slice 1 the oracle probes only the fail-lows at an expected-cut node whose reduced value is exactly
-    // alpha, a fail-hard bound that says nothing of the margin: what that slice's misses are worth.
+    // ora_slice limits the oracle's probes to one slice of the reduced fail-lows, to price that slice's misses: 1 an
+    // expected-cut node whose reduced value is exactly alpha (a fail-hard bound that says nothing of the margin), 2 a PV
+    // node, 3 an expected-ALL node, 4 a PV node at exactly alpha, 5 an expected-ALL node at exactly alpha. 0 = all.
     int ora_slice = 0;
     // The null move's oracle (measurement only). When the null move cuts at a node of remaining depth ora_nmp_depth
     // or more, the node is first searched in full without the null move, for free. Only when that search does not
@@ -179,7 +180,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"OracleLmrDepth",  &SPSAParams::ora_depth,           0,    64},
     {"OracleSel",       &SPSAParams::ora_sel,             0,     1},
     {"OracleSelBias",   &SPSAParams::ora_sel_bias,   -16384, 16384},
-    {"OracleSlice",     &SPSAParams::ora_slice,           0,     1},
+    {"OracleSlice",     &SPSAParams::ora_slice,           0,     5},
     {"OracleNmpDepth",  &SPSAParams::ora_nmp_depth,       0,    64},
 };
 
