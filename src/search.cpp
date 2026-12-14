@@ -205,7 +205,10 @@ struct SearchWorker {
     // search is the same, in half the cache (counter_moves and
     // continuation_history are 1.18 MB each, read at random on every quiet move
     // scored).
-    int16_t history[12][64] = {};
+    // The main history is indexed by the side to move and the move's from and
+    // to squares: the continuation tables already index the moving piece and
+    // its destination, and this table adds where the move starts.
+    int16_t history[2][64][64] = {};
     int16_t capture_history[12][64][7] = {};
     Move counter_move_table[12][64] = {};
     // Counter-move and continuation histories lived as 2.36 MB-per-table
@@ -358,9 +361,15 @@ static void init_reductions() {
     reductions_initialized = true;
 }
 
-// Combined history: main + counter-move (1-ply) + continuation (2-ply, 4-ply)
-inline int combined_history(const SearchWorker* w, const Stack* ss, Piece pc, Square to) {
-    int score = w->history[int(pc)][int(to)];
+// The main history entry of a move by piece pc
+inline int16_t& main_history(SearchWorker* w, Piece pc, Move m) {
+    return w->history[int(color_of_piece(pc))][int(m.from())][int(m.to())];
+}
+
+// Combined history: main + counter-move (1-ply) + continuation (2-ply)
+inline int combined_history(const SearchWorker* w, const Stack* ss, Piece pc, Move m) {
+    const Square to = m.to();
+    int score = w->history[int(color_of_piece(pc))][int(m.from())][int(to)];
 
     // (ss - 1) is a stack entry at every ply, the root's (stack[0], which
     // holds the root move) at ply 0, and (ss - 2) from ply 1: a reply to the
@@ -850,7 +859,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             } else if (m.is_promotion())
                 it->value = 1900000;
             else
-                it->value = combined_history(worker, ss, pos.piece_on(m.from()), m.to());
+                it->value = combined_history(worker, ss, pos.piece_on(m.from()), m);
         }
     }
 
@@ -1055,7 +1064,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // also makes it a killer and adds low-ply history
             if (moved != NO_PIECE && !tt_move.is_capture() && !tt_move.is_promotion()) {
                 int bonus = hist_bonus(depth);
-                int16_t& h = worker->history[int(moved)][int(tt_move.to())];
+                int16_t& h = main_history(worker, moved, tt_move);
                 h += bonus - h * std::abs(bonus) / 16368;
                 if (ss->ply < MAX_PLY) {
                     if (tt_move != worker->killers[ss->ply][0]) {
@@ -1469,7 +1478,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // History-based adjustment: combine plain + counter + continuation
         Piece pc = pos.piece_on(m.from());
         if (pc != NO_PIECE) {
-            int history_score = combined_history(worker, ss, pc, m.to());
+            int history_score = combined_history(worker, ss, pc, m);
 
             // History influence on reduction, clamped to prevent extreme adjustments
             reduction -= std::max(-3, std::min(3, history_score / sp.lmr_hist_div));
@@ -1627,7 +1636,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (is_quiet && !pv_node && depth <= 6 && moves_played > 0
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             Piece pc = pos.piece_on(m.from());
-            if (pc != NO_PIECE && combined_history(worker, ss, pc, m.to()) < HISTORY_PRUNE_BELOW[depth]) {
+            if (pc != NO_PIECE && combined_history(worker, ss, pc, m) < HISTORY_PRUNE_BELOW[depth]) {
                 g_stats.history_prunes++;
                 return false;
             }
@@ -1888,7 +1897,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         // Quadratic stat bonus
                         int bonus = hist_bonus(depth);
                         // Gravity formula for plain history
-                        int16_t& h = worker->history[int(pc)][int(m.to())];
+                        int16_t& h = main_history(worker, pc, m);
                         h += bonus - h * abs(bonus) / 16368;
 
                         // Counter-move history (1-ply: opponent's last move)
@@ -1942,7 +1951,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     Move qm = quiets_searched[i];
                     Piece qpc = pos.piece_on(qm.from());
                     if (qpc != NO_PIECE) {
-                        int16_t& h = worker->history[int(qpc)][int(qm.to())];
+                        int16_t& h = main_history(worker, qpc, qm);
                         h += malus - h * abs(malus) / 16368;
                         if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
                             Move prev_move = (ss - 1)->current_move;
@@ -2133,7 +2142,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             } else {
                 Piece pc = pos.piece_on(m.from());
                 if (pc != NO_PIECE) {
-                    score = combined_history(worker, ss, pc, m.to());
+                    score = combined_history(worker, ss, pc, m);
                     // Low-ply history: extra history for plies 1-3 (better opening ordering)
                     if (ss->ply >= 1 && ss->ply <= 3) {
                         score += worker->low_ply_history[ss->ply][int(pc)][int(m.to())];
@@ -2435,7 +2444,7 @@ static void order_root_moves(const Position& pos, ScoredMove* moves, ScoredMove*
         else {
             Piece pc = pos.piece_on(m.from());
             if (pc != NO_PIECE) {
-                score = w->history[int(pc)][int(m.to())];
+                score = w->history[int(color_of_piece(pc))][int(m.from())][int(m.to())];
                 if (m == w->killers[0][0]) score += 500000;
                 else if (m == w->killers[0][1]) score += 400000;
             }
@@ -2621,9 +2630,10 @@ static void begin_worker_search(SearchWorker* w) {
         w->killers[i][0] = MOVE_NONE;
         w->killers[i][1] = MOVE_NONE;
     }
-    for (int i = 0; i < 12; ++i)
-        for (int j = 0; j < 64; ++j)
-            w->history[i][j] /= 2;
+    for (int c = 0; c < 2; ++c)
+        for (int f = 0; f < 64; ++f)
+            for (int t = 0; t < 64; ++t)
+                w->history[c][f][t] /= 2;
     for (int p = 0; p < 12; ++p)
         for (int s = 0; s < 64; ++s)
             for (int c = 0; c < 7; ++c)
