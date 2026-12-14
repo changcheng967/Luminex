@@ -37,6 +37,8 @@ std::atomic<bool> stop;
 int root_depth;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
+// The deepest ply any node of this thread's current root iteration reached, printed as seldepth
+static thread_local int sel_depth = 0;
 Value root_score;
 
 // Lazy SMP thread management
@@ -640,6 +642,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (ss->ply >= MAX_PLY) {
         return evaluate(pos, true);
     }
+    if (ss->ply > sel_depth) sel_depth = ss->ply;
 
     // Search captures to depth -4 to avoid horizon effect. A side still in
     // check must not stand pat: forcing lines search evasions until the
@@ -931,6 +934,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (ss->ply >= MAX_PLY) {
         return eval_cached(pos);
     }
+    if (ss->ply > sel_depth) sel_depth = ss->ply;
 
     if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
@@ -2456,6 +2460,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     RootIteration r;
     int fail_high_streak = 0;
     iter_depth = depth;
+    sel_depth = 0;
     while (true) {
         r.aspiration_attempts++;
         // Reset on each aspiration iteration to avoid stale values
@@ -3370,6 +3375,10 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
     const std::string mpv_tag = mpv ? std::format(" multipv {}", multipv) : "";
     const char* bound = lower_bound ? " lowerbound" : "";
     const std::string tbhits = tb::max_men() ? std::format(" tbhits {}", tb_hits.load(std::memory_order_relaxed)) : "";
+    // seldepth is the deepest ply this thread's iteration reached, hashfull the hash table's use in permille (a sample
+    // of its clusters), and time the milliseconds since the search started
+    const std::string sel = std::format(" seldepth {}", std::max(sel_depth, depth));
+    const std::string tail = std::format(" hashfull {}{} time {}", TT.hashfull(), tbhits, time_ms);
     if (tb_root_shown && std::abs(score) < VALUE_MATE_IN_MAX_PLY) score = tb_root_value;
 
     // Handle mate scores
@@ -3378,12 +3387,12 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
         // Root moves are searched at ply 0, so a mate found at ply p is p + 1
         // plies from the root position.
         int mate_in = (VALUE_MATE - score + 2) / 2;                       // Mate in N moves
-        std::format_to(std::back_inserter(line), "info depth {}{} score mate {}{} nodes {} nps {}{} pv", depth,
-                       mpv_tag, mate_in, bound, node_count, nps, tbhits);
+        std::format_to(std::back_inserter(line), "info depth {}{}{} score mate {}{} nodes {} nps {}{} pv", depth, sel,
+                       mpv_tag, mate_in, bound, node_count, nps, tail);
     } else if (score <= -VALUE_MATE_IN_MAX_PLY && score > -VALUE_INFINITE) {
         int mate_in = -(VALUE_MATE + score + 1) / 2;                      // Being mated in N moves
-        std::format_to(std::back_inserter(line), "info depth {}{} score mate {}{} nodes {} nps {}{} pv", depth,
-                       mpv_tag, mate_in, bound, node_count, nps, tbhits);
+        std::format_to(std::back_inserter(line), "info depth {}{}{} score mate {}{} nodes {} nps {}{} pv", depth, sel,
+                       mpv_tag, mate_in, bound, node_count, nps, tail);
     } else {
         // Normal score in centipawns (score is side-to-move relative, like evaluate())
         int score_cp = score * 100 / PAWN_VALUE;
@@ -3400,8 +3409,8 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
             double loss = 1.0 - draw - win;
             wdl = std::format(" wdl {} {} {}", int(win * 1000), int(draw * 1000), int(loss * 1000));
         }
-        std::format_to(std::back_inserter(line), "info depth {}{} score cp {}{}{} nodes {} nps {}{} pv", depth,
-                       mpv_tag, score_cp, bound, wdl, node_count, nps, tbhits);
+        std::format_to(std::back_inserter(line), "info depth {}{}{} score cp {}{}{} nodes {} nps {}{} pv", depth, sel,
+                       mpv_tag, score_cp, bound, wdl, node_count, nps, tail);
     }
 
     // Extract PV from TT (uses std::formatter<luminex::Move> for each move).
