@@ -1,16 +1,12 @@
 // nnue.cpp: NNUE evaluation with an incremental accumulator.
 //
-// A full feature-transformer rebuild per eval is ~15x slower than this design
-// (measured 135K nps on the first prototype). The accumulator lives in a
-// per-thread stack (acc_stack[], indexed by Position::st_ply()) and is updated
-// incrementally on make_move, so evaluate() just reads it. The debug self-check
-// validates it against the full-refresh reference exactly.
+// The accumulator lives in a per-thread stack indexed by Position::state_ply()
+// (nnue_acc_stack), not in StateInfo, whose state stack would then overflow the
+// thread's stack. do_move records each move's feature changes and evaluate()
+// brings its ply up to date first (Lazy updates below). The debug self-check
+// compares it with a full refresh.
 //
-// The accumulator lives in a thread_local global (NOT in StateInfo). Putting it in
-// StateInfo bloated state_stack[2048] to ~8MB and overflowed the stack (Position is
-// stack-local). thread_local also makes it safe across Luminex's helper threads.
-//
-// HalfKAv2_hm feature indexer mirrored EXACTLY from Luminex-NNUE's trainer/luminex_nnue_train.py.
+// The HalfKAv2_hm feature index matches Luminex-NNUE's trainer exactly.
 //
 // The loops over lanes and the forward pass are the kernels of
 // nnue_kernels.h. Built as usual they are compiled into this file for the
@@ -216,7 +212,7 @@ int enumerate(const Bd& b, int persp, int ppm, uint16_t* out);
 
 namespace luminex::nnue {
 
-// ---- profiling counters (data-driven: find the NPS bottleneck from numbers) ----
+// ---- profiling counters (NNUE_PROFILE) ----
 namespace { struct Stat { long long n = 0, cyc = 0; }; }
 
 static Stat st_eval, st_update, st_refresh, st_king_refresh, st_incremental;
@@ -305,17 +301,13 @@ static inline int halfka_idx(bool white_pov, int king_sq, int sq, Piece p) {
 }
 
 static int g_L1 = 0, g_L2 = 0, g_L3 = 0;
-// FT weights stored as int16 (half the memory traffic vs float, so fewer L3 misses on
-// feature delta). The accumulator stays full float32 (no SCReLU precision loss).
+// FT weights as int16 on the feature grid, half the memory traffic of float.
 static constexpr float FT_WSCALE = NNUE_FT_SCALE;
 [[maybe_unused]] static constexpr float FT_WINV = 1.0f / FT_WSCALE;   // the debug self-check's (the kernels have their own)
 // In 2 MiB pages where the system allows (LargeArray): the updates read its
 // rows at random.
 static LargeArray<int16_t> ft_w;
 static std::vector<int32_t> ft_b_i32;   // integer-domain FT bias (b*FT_WSCALE)
-// DOSL linear head (Step-0): per-feature scalar weights over the SAME HalfKAv2_hg
-// indices. The accumulator keeps one int32 per perspective (O(1) qsearch stand-pat).
-// Weights stored in 1/32 cp units: a queen feature (~900cp) still fits int16.
 
 static std::vector<float> ft_b;   // (L1,)
 static std::vector<float> l2_w, l3_w, out_w;   // float dense weights (LNN1 nets)
@@ -371,31 +363,25 @@ static inline int bucket_of(const Position& pos) {
 static bool g_enabled = true;
 static uint32_t g_net_id = 0;   // incremented by every successful load() and keys the refresh cache
 
-// Per-thread accumulator stack, indexed by Position::st_ply(). v[perspective][neuron].
+// Per-thread accumulator stack, indexed by Position::state_ply(). v[perspective][neuron].
 // Cache-line aligned for clean loads during the SCReLU/quant8 pass.
 // int16 accumulator: exact integer sums as long as every lane's sum stays inside
-// int16, which on the x2048 grid (FT_WSCALE) is +-16.0 window units against the
-// 11.5 of the largest sum measured on games (gen768s_03q, 12.9 on search leaves).
+// int16, up to 16.0 window units in magnitude on the x2048 grid (FT_WSCALE).
 // The updates wrap, so a partial sum that leaves int16 within one update cannot
 // change the result. The grid, not the SCReLU clip, is what keeps the lanes exact.
-// Halves copy/update/eval traffic vs the int32 accumulator.
 // Padded so consecutive plies' entries sit 7,168 bytes apart (3,072 past a 4 KB
 // multiple): a child built from its parent then never stores to an address whose
-// low 12 bits match a parent load just ahead (4,160 bytes apart they matched 64
-// bytes on, which store-to-load forwarding treats as a possible dependence on
-// AMD Zen 2, Software Optimization Guide 56305 section 2.12). Exact. The cost is
-// memory: 2,048 entries (NNUE_MAX_PLY) x 7,168 bytes = 14.7 MB a thread, 6.2 MB
-// more than at 4,160 bytes (about 376 MiB more at 64 threads). The padding is
-// zeroed, so copying a whole Accumulator never reads indeterminate bytes, but
-// nothing should copy one: a copy moves its 3 KB of padding too. Every use is
-// a reference, and the null move copies the lanes only.
+// low 12 bits match a parent load just ahead, which store-to-load forwarding
+// treats as a possible dependence on AMD Zen 2 (Software Optimization Guide 56305
+// section 2.12). The padding is zeroed, so copying a whole Accumulator never
+// reads indeterminate bytes, but nothing should copy one (its 3 KB of padding
+// would move too). Every use is a reference, and the null move copies the lanes only.
 struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; int32_t lin[2]; char pad_[7168 - 2 * NNUE_L1_MAX * 2 - 8] = {}; };
 static_assert(sizeof(Accumulator) % 4096 == 3072, "accumulator stride: see above");
 
-// Heap-allocated per thread, NOT a thread_local C-array: an 8MB thread_local array
-// reserves 8MB of *static TLS* for every thread and overflows the stack at creation.
-// The vector object is ~24 bytes of TLS. Its 8MB buffer lives on the heap and is freed
-// when the thread exits (RAII).
+// Heap-allocated per thread, not a thread_local array, which would reserve its
+// whole size of static TLS for every thread and overflow the stack at creation.
+// Only the vector object is TLS, and its buffer is freed when the thread exits.
 static inline Accumulator* nnue_acc_stack() {
     thread_local std::vector<Accumulator> store(NNUE_MAX_PLY);
     return store.data();
@@ -684,7 +670,7 @@ static void arrange_tails() {
             const bool batched = k.l3_batched && L2 == 16 && L3 % 4 == 0;
             if (batched) {
                 // Batched-L3 layout: dpbusd lane (o*4+j) accumulates h2-slice j against
-                // l3_w[o] slice j. One interleaved row per 4 outputs, 2 dpbusd for all 32.
+                // l3_w[o] slice j, one interleaved 64-byte row and one dpbusd per 4 outputs.
                 t.l3_w_i8.assign(t.l3_w_file.size(), 0);
                 for (int o = 0; o < L3; ++o)
                     for (int j = 0; j < 4; ++j)
@@ -722,8 +708,8 @@ static void arrange_tails() {
                         for (int o = q; o < q + 4; ++o) put(o, order[s]);
                 }
             } else if (k.l2_layout == L2Layout::Chunk32) {
-                // AVX2 SF-style chunk access. Old: [output][chunk], new: [chunk][output]
-                // (each chunk's L2 weight rows contiguous)
+                // AVX2 SF-style chunk access: the file's [output][chunk] order becomes
+                // [chunk][output], each chunk's L2 weight rows contiguous
                 t.l2_w_i8.assign(t.l2_w_file.size(), 0);
                 for (int c = 0; c < total_in / 32; ++c)
                     for (int o = 0; o < L2; ++o)
@@ -761,8 +747,6 @@ static bool read_tensor(std::istream& f, std::vector<float>& v, int expected) {
     return f.good();
 }
 
-// l2_w(i8), l2_b(i32), l3_w(i8), l3_b(i32), out_w(i8), s_out(f32), out_b(i32).
-
 // Read a network from f, a file or the copy built into the binary, and name is
 // what the report calls it.
 static bool load_stream(std::istream& f, const std::string& name) {
@@ -791,8 +775,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         f.read(reinterpret_cast<char*>(&NB), 4);
         if (!f || NB < 1 || NB > MAX_BUCKETS) { std::fprintf(stderr, "nnue: bucket count %d out of range\n", NB); return false; }
     }
-    // LNT8: T (relation lanes), NR (rows), FS (the feature grid is x 2^FS), RS (a relation step is 2^RS units of
-    // it), PPM (pawn pairs: 0 in contact, 1 all on the same or adjacent files), LAYOUT (1: the v5rel index)
+    // LNT8's six fields, as above: T, NR, FS, RS, PPM (1: every pair on the same or adjacent files), LAYOUT
     int32_t rh[6] = {0, 0, 0, 0, 0, 0};
     if (lnt8) {
         f.read(reinterpret_cast<char*>(rh), sizeof(rh));
@@ -921,16 +904,15 @@ static bool load_stream(std::istream& f, const std::string& name) {
         if (ob_n != 1) { std::fprintf(stderr, "nnue: out.bias size %d\n", ob_n); return false; }
         f.read(reinterpret_cast<char*>(&t.out_b), sizeof(float));
     }
-    // Optional DOSL linear head (older nets simply end here).
+    // An optional DOSL linear head (a LINH section of float weights), which this engine skips.
     {
         char tag[4] = {0,0,0,0};
         std::streampos save = f.tellg();
         f.read(tag, 4);
         if (f.gcount() == 4 && tag[0]=='L' && tag[1]=='I' && tag[2]=='N' && tag[3]=='H') {
-            // Skip a LINH section (unused by this engine): read its size, skip its data
             int32_t n = 0; f.read(reinterpret_cast<char*>(&n), 4);
             if (n > 0 && n <= NUM_INPUTS) {
-                f.seekg(static_cast<long>(n) * 4, std::ios::cur); // skip float weights
+                f.seekg(static_cast<long>(n) * 4, std::ios::cur);
             }
         } else {
             f.seekg(save);   // not a LINH section, so rewind (older net format)
@@ -1090,9 +1072,8 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
 }
 
 // Sides [p_begin, p_end) of `child` from those of `parent` and the move
-// recorded in d (a ply that rebuilds none of these sides): the rows and step
-// order the eager update used, so the lanes are bit-identical to it. The move
-// is decoded once for both sides.
+// recorded in d (a ply that rebuilds none of these sides). The move is decoded
+// once for both sides.
 static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulator& child,
                         int p_begin, int p_end) {
     if (d.null_move) {
@@ -1144,11 +1125,6 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
     NNUE_K(update_lanes)(jobs, njobs, g_L1);
 }
 
-// Bring both sides of the accumulator at pos's ply up to date. Each side walks
-// back to the latest ply that is computed or rebuilds that side (its own king
-// moved there) and rebuilds that one from its board snapshot if needed. Then
-// the later plies are replayed in order, both sides together where both need
-// them, and marked computed so siblings reuse them.
 // ---- gen768t: the relation lanes ----
 // A ply's relation lanes come from its parent's and the rows its move adds and removes, which the finder reads
 // off the board before the move (the board after each move is kept per ply). A side whose own king crossed the
@@ -1267,7 +1243,7 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
 // LUMINEX_REL_CHECK: the lanes kept move by move against a rebuild from the board (relation lanes, exact: abort on
 // a difference) and, at 2, every piece-square lane against its exact int32 sum (counted, for print_stats).
 // LUMINEX_REL_CHECK=3: the kernel's combination against the spec's formula, lane by lane in plain integers, both
-// through the same tail: the outputs must be the same float. Out of line, so evaluate() stays as it was.
+// through the same tail: the outputs must be the same float. Out of line, to keep it out of evaluate()'s code.
 [[gnu::noinline]] static void rel_check_output(const Position& pos, const int16_t* acc_stm, const int16_t* acc_nstm,
                                                const RelLanes& rel, const TailView& tail, float ov) {
     alignas(64) int16_t cs[NNUE_L1_MAX], cn[NNUE_L1_MAX];
@@ -1321,6 +1297,11 @@ static void rel_check(const Position& pos) {
     }
 }
 
+// Bring both sides of the accumulator at pos's ply up to date. Each side walks
+// back to the latest ply that is computed or rebuilds that side (its own king
+// moved there) and rebuilds that one from its board snapshot if needed. Then
+// the later plies are replayed in order, both sides together where both need
+// them, and marked computed so siblings reuse them.
 static void make_current(const Position& pos) {
     const int ply = pos.state_ply();
     PlyDelta* const ds = nnue_deltas();
@@ -1355,7 +1336,7 @@ static void make_current(const Position& pos) {
         const int p_end   = start[1] < i ? 2 : 1;
         const long long inc_t0 = pr ? rdtsc() : 0;
         apply_delta(ds[i], acc_stack[i - 1], acc_stack[i], p_begin, p_end);
-        // Two stores, not a loop over [p_begin, p_end): clang made that loop a call to memset (0.56% of the time).
+        // Two stores, not a loop over [p_begin, p_end), which clang turns into a call to memset.
         if (p_begin == 0) ds[i].current[0] = true;
         if (p_end == 2) ds[i].current[1] = true;
         if (pr) { st_incremental.cyc += rdtsc() - inc_t0; st_incremental.n += p_end - p_begin; }
@@ -1446,12 +1427,11 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
                 kb.pieces[c][pt] = pos.pieces(Color(c), PieceType(pt));
     }
 
-    // The feature weight rows the delta reads are not prefetched here: the catch-up loads them when an evaluation
-    // needs them, and prefetching their first lines at every move cost more than it saved.
+    // No prefetch of the delta's feature rows here: the catch-up loads them only when an evaluation needs them.
     if (pr) { st_update.cyc += rdtsc() - t0; st_update.n++; }
 }
 
-// std::llround (half away from zero) without the libm call (0.54% of the time): the same result for every finite x
+// std::llround (half away from zero) without the libm call: the same result for every finite x
 // below 2^62 in magnitude. The truncation t is exact, and so is x - t: for |x| < 1 it is x, for 1 <= |x| < 2^23 the
 // two lie within a factor of two of each other, and from 2^23 on x is an integer and t equals it.
 static inline long long round_half_away(float x) {
@@ -1481,15 +1461,13 @@ Value evaluate(const Position& pos) {
                 for (int sq = 0; sq < NUM_SQ; ++sq) {
                     Piece pc = pos.piece_on(Square(sq));
                     if (pc == NO_PIECE) continue;
-                    // the loop once computed idx and discarded it: the "reference"
-                    // was the bias alone, so any real position aborted here
                     ref += feature_row(white_pov, ksq, sq, pc, phase_block(popcount(pos.pieces())))[l];
                 }
                 // The lane must be the exact sum whenever that fits int16: the
                 // updates wrap, so a partial sum that left int16 on the way
                 // cannot have changed it. g_sat_events counts sums that do not
-                // fit (none on the x2048 grid so far). Such a lane wraps until
-                // its sum is back in range, and is not compared.
+                // fit. Such a lane wraps until its sum is back in range, and is
+                // not compared.
                 if (ref < -32768 || ref > 32767) { ++g_sat_events; continue; }
                 if (inc.v[p][l] != ref) {
                     std::fprintf(stderr, "NNUE ACC MISMATCH ply=%d p=%d l=%d ref=%d inc=%d\n",
@@ -1804,10 +1782,8 @@ bool check_simd(std::string& report) {
 // gen768t's relation inputs
 // =====================================================================================================================
 
-// The rules are those of the reference script the V5 design work checked everything
-// against (v5-relations-ref.py, on python-chess). This is the code the V5 speed gate measured: a census checked
-// its change-finder against a brute force on 18.1M search moves, and its rows matched the trainer's on game and
-// search-tree positions.
+// The rules are those of the V5 design's reference script (v5-relations-ref.py, on python-chess), and the
+// rows match the trainer's.
 #include <algorithm>
 #include <bit>
 #include <cstdlib>
@@ -2165,8 +2141,6 @@ int enumerate(const Bd& b, int persp, int ppm, uint16_t* out) {
 // The network built into the binary (last: on Windows it includes windows.h)
 // =====================================================================================================================
 
-// The network file built into the binary.
-//
 // CMake's LUMINEX_EMBED_NET puts a network file inside the executable, so a
 // release plays with NNUE on its own instead of needing the .nnue beside it.
 // MSVC and clang-cl link the file as an RCDATA resource (luminex_net.rc,

@@ -117,10 +117,8 @@ constexpr Bitboard pawn_attacks_bb(Color c, Bitboard b) {
 }
 
 // Pawn, knight and king attacks from one square: tables built at compile time
-// from the shift formulas below, so each lookup is one load. The formulas took
-// 6 to 15 shifts and masks a call, and attackers_to (for legal and SEE) calls
-// all three for every square it asks about. Entry 64 is SQUARE_NONE's, empty
-// as square_bb makes it.
+// from the shift formulas below, so each lookup is one load. Entry 64 is
+// SQUARE_NONE's, empty as square_bb makes it.
 namespace attack_tables {
 constexpr Bitboard pawn_from(Color c, Square s) { return pawn_attacks_bb(c, square_bb(s)); }
 constexpr Bitboard knight_from(Square s) {
@@ -190,7 +188,6 @@ inline int distance(Square s1, Square s2) {
     return (f > r) ? f : r;
 }
 
-// Check if more than one bit is set
 constexpr bool more_than_one(Bitboard b) {
     return b & (b - 1);
 }

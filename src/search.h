@@ -16,11 +16,11 @@ namespace luminex {
 // Search stack
 class Stack {
 public:
-    Move pv[64];  // Reduced from MAX_PLY + 7 to save stack space
+    Move pv[64];  // not MAX_PLY + 7, to save stack space
     int ply = 0;
     Move current_move = MOVE_NONE;
     Move excluded_move = MOVE_NONE;
-    Piece moved_piece = NO_PIECE;  // Piece that moved at this ply
+    Piece moved_piece = NO_PIECE;
     Value static_eval = VALUE_ZERO;
     int move_count = 0;
     int reduction = 0;  // LMR reduction applied at this ply (for hindsight adjustment)
@@ -58,7 +58,6 @@ struct SearchBudget {
     }
 };
 
-// Search parameters
 struct SearchParams {
     int contempt = 0;
     int multi_pv = 1;
@@ -207,7 +206,7 @@ extern std::atomic<uint64_t> nodes;
 extern std::atomic<bool> stop;
 extern int root_depth;
 extern Value root_score;
-extern int num_threads; // Default 1, SMP only helps at longer TC
+extern int num_threads;
 extern std::atomic<bool> ponder_mode;
 extern std::atomic<bool> ponderhit_received;
 
