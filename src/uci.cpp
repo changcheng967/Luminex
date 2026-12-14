@@ -36,8 +36,8 @@
 
 namespace luminex {
 
-// Defined in search.cpp
-extern volatile bool g_stop_requested;
+// The GUI's word to end the search, defined in search.cpp
+extern std::atomic<bool> g_stop_requested;
 
 // Per-root-move perft counts, defined at the end of this file (used by "go perft")
 uint64_t perft_divide(Position& pos, Depth depth);
@@ -92,10 +92,6 @@ static std::string resolve_net_path(const std::string& name) {
         if (!dir.empty() && file_readable(dir + name)) return dir + name;
     }
     return {};
-}
-
-bool check_for_stop_command() {
-    return stop.load(std::memory_order_seq_cst);
 }
 
 // Thread-safe output
