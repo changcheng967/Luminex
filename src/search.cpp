@@ -844,8 +844,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 PieceType captured = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
                 PieceType attacker = pos.piece_type_on(it->move.from());
                 it->value = pv[captured] * 10 - pv[attacker];
-                if (SPSAParams::get().r9_qs_caphist > 0)
-                    it->value += worker->capture_history[int(pos.piece_on(it->move.from()))][int(it->move.to())][int(captured)];
                 if (it->move.is_promotion()) it->value += pv[it->move.promotion_type()];
             } else {
                 // Quiet queen promotion: ordered by its material gain (Q - P),
