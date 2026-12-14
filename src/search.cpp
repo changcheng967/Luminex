@@ -704,7 +704,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
         // The shortcut compares alpha with the draw's real value (contempt and
         // noise), not with 0
-        if (alpha >= draw_value) return alpha;
+        if (SPSAParams::get().r9_draw_soft <= 0 && alpha >= draw_value) return alpha;
         return draw_value;
     }
 
@@ -844,6 +844,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 PieceType captured = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
                 PieceType attacker = pos.piece_type_on(it->move.from());
                 it->value = pv[captured] * 10 - pv[attacker];
+                if (SPSAParams::get().r9_qs_caphist > 0)
+                    it->value += worker->capture_history[int(pos.piece_on(it->move.from()))][int(it->move.to())][int(captured)];
                 if (it->move.is_promotion()) it->value += pv[it->move.promotion_type()];
             } else {
                 // Quiet queen promotion: ordered by its material gain (Q - P),
@@ -959,6 +961,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     return best_value;
 }
 
+// Round 11: whether the side to move has exactly one legal move (out of line, so its move list does not sit in
+// every search_worker frame)
+[[gnu::noinline]] static bool single_reply(const Position& pos) {
+    MoveStorage<MAX_MOVES> storage;
+    return generate<MOVES_LEGAL>(pos, storage.data()) - storage.data() == 1;
+}
+
 // Main search function (internal worker)
 [[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
     // Save original alpha for proper bound determination
@@ -981,7 +990,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
         // The shortcut compares alpha with the draw's real value (contempt and
         // noise), not with 0
-        if (alpha >= draw_value) return alpha;
+        if (SPSAParams::get().r9_draw_soft <= 0 && alpha >= draw_value) return alpha;
         return draw_value;
     }
 
@@ -1142,6 +1151,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
     }
+
+    // Round 11: a node in check with a single legal reply is a ply deeper
+    if (SPSAParams::get().r9_one_reply > 0 && pos.is_check() && single_reply(pos))
+        depth++;
 
     // Static evaluation. tt_store_eval is the undamped value saved to the TT,
     // while eval is draw-clock damped and drives pruning decisions.
@@ -1317,6 +1330,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 g_stats.null_move_prunes++;
                 return null_value;
             }
+        } else if (sp.r9_mate_threat > 0 && null_value <= -VALUE_MATE_IN_MAX_PLY) {
+            // Round 11: passing loses to a mate, so the threat makes this node a ply deeper
+            depth++;
         }
     }
 
@@ -1327,8 +1343,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         Value rbeta = std::min(beta + sp.probcut_margin, VALUE_INFINITE - 200);
         int rdepth = depth - sp.probcut_reduction;
 
-        // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
+        // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval. The gap is in eval units and the
+        // exchange counts a pawn as 100: round 11's switch converts it (a pawn is about 270 in the eval)
         Value see_threshold = Value(std::max(int(rbeta - eval), 0));
+        if (sp.r10_pc_see_units > 0) see_threshold = Value(int(see_threshold) * 37 / 100);
 
         MoveStorage<MAX_MOVES> probcut_storage;
         ScoredMove* const probcut_moves = probcut_storage.data();
@@ -1415,7 +1433,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
                        (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     }
-    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - sp.singular_tt_slack && depth >= sp.singular_depth &&
+    // Round 11: at PV nodes too when r9_sing_pv is on (the extension only: no multi-cut or negative extension there)
+    if (tt_move != MOVE_NONE && (!pv_node || sp.r9_sing_pv > 0) && found && tt_depth >= depth - sp.singular_tt_slack
+        && depth >= sp.singular_depth &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN && !is_shuffling
         // A verification search runs no singular test of its own: the inner
         // test's reset of excluded_move wiped the outer exclusion, and the
@@ -1444,11 +1464,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // the TT move's depth.
             depth++;
             singular_extension--;
-        } else if (singular_value >= beta) {
+        } else if (!pv_node && singular_value >= beta) {
             // Multi-cut: other moves are also good enough to beat beta
             // Return immediately without searching further
             return singular_value;
-        } else if (tt_value >= beta) {
+        } else if (!pv_node && tt_value >= beta) {
             // TT move is NOT singular but expected to beat beta
             // Negative extension: reduce depth for non-singular expected cutoff
             singular_extension = -2;
@@ -1652,7 +1672,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (is_quiet && !pv_node && depth <= 6 && moves_played > 0
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             Piece pc = pos.piece_on(m.from());
-            if (pc != NO_PIECE && combined_history(worker, ss, pc, m) < HISTORY_PRUNE_BELOW[depth]) {
+            if (pc != NO_PIECE
+                && combined_history(worker, ss, pc, m) < HISTORY_PRUNE_BELOW[depth] * sp.hist_prune_scale / 100) {
                 g_stats.history_prunes++;
                 return false;
             }

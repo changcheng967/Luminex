@@ -114,6 +114,12 @@ struct SPSAParams {
     // Sibling margin (new, 0 = main): a quiet move's reduction grows by this many 1024ths of a ply for every 64 cp
     // the moves searched before it fail below alpha (at most 512 cp). Fail-soft leaves make that margin informative.
     int sib_lmr = 0;
+    // Round 11 switches (0 = the search as it is): draws return their value, qsearch orders captures by the capture
+    // history too, a null move refuted by a mate extends the node, a node in check with one legal reply is a ply
+    // deeper, the singular test at PV nodes (the extension only), ProbCut's exchange threshold in exchange units
+    int r9_draw_soft = 0, r9_qs_caphist = 0, r9_mate_threat = 0, r9_one_reply = 0, r9_sing_pv = 0;
+    int r10_pc_see_units = 0;
+    int hist_prune_scale = 100;      // history pruning's thresholds, in percent
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -246,6 +252,18 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxCorrWeightMax", &SPSAParams::corr_weight_max,        4},
     {"CxQsSeeCoeff",    &SPSAParams::qs_see_coeff,          15},
     {"CxSibLmr",        &SPSAParams::sib_lmr,              128},
+    // Round 11 additions: switches (step 1 from 0: on above 0) and the history constants under the butterfly table
+    {"SwDrawSoft",      &SPSAParams::r9_draw_soft,           1},
+    {"SwQsCapHist",     &SPSAParams::r9_qs_caphist,          1},
+    {"SwMateThreat",    &SPSAParams::r9_mate_threat,         1},
+    {"SwOneReply",      &SPSAParams::r9_one_reply,           1},
+    {"SwSingPv",        &SPSAParams::r9_sing_pv,             1},
+    {"SwPcSeeUnits",    &SPSAParams::r10_pc_see_units,       1},
+    {"CxLmrHistDiv",    &SPSAParams::lmr_hist_div,         800},
+    {"CxHistQuad",      &SPSAParams::hist_bonus_quad,        5},
+    {"CxHistLin",       &SPSAParams::hist_bonus_lin,        40},
+    {"CxHistOffset",    &SPSAParams::hist_bonus_offset,     30},
+    {"CxHistPrune",     &SPSAParams::hist_prune_scale,      20},
 };
 
 inline const ContrastOption* find_contrast_option(const std::string& name) {
