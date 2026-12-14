@@ -1840,7 +1840,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // search's nodes, the probe's nodes, ply, a hash move here, a killer, the probe raised alpha, and
                 // the probe's value minus alpha. Then for 1 to 4 plies above the reduced depth, while still below the
                 // full depth, a free probe at that depth from the same tables: whether it raised alpha (-1 when not
-                // searched) and its nodes.
+                // searched) and its nodes. Last, for d = 8, 24, 64 and 160, whether the move holds alpha - d at the
+                // reduced depth (-1 when not searched) and that probe's nodes.
                 if (FILE* f = ora_log_file(); f && (ora_hit || ora_log_seen++ % ora_log_every == 0)) {
                     int mid_raised[4] = {-1, -1, -1, -1};
                     uint64_t mid_nodes[4] = {0, 0, 0, 0};
@@ -1858,6 +1859,29 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         }
                         mid_raised[j - 1] = int(mid > alpha);
                     }
+                    // How far below alpha a fail-low that came back at exactly alpha sits (the fail-hard qsearch
+                    // hides it): a free search at the reduced depth against alpha - d for d = 8, 24, 64 and 160, from
+                    // the same tables. 1 when the move holds alpha - d (it is within d of alpha), 0 when it fails low
+                    // there too, -1 when not searched (the reduced value was already below alpha).
+                    static constexpr int MARGINS[4] = {8, 24, 64, 160};
+                    int near[4] = {-1, -1, -1, -1};
+                    uint64_t near_nodes[4] = {0, 0, 0, 0};
+                    if (value == alpha)
+                        for (int j = 0; j < 4; ++j) {
+                            const Value lo = Value(int(alpha) - MARGINS[j]);
+                            ora_probe = true;
+                            const Value v = -search_worker(pos, ss + 1, -lo - 1, -lo, new_depth, !cut_node);
+                            ora_probe = false;
+                            near_nodes[j] = local_nodes - saved_local;
+                            local_nodes = saved_local;
+                            last_reported_nodes = saved_reported;
+                            ora_copy(*worker, false);
+                            if (stop.load(std::memory_order_relaxed)) {
+                                pos.undo_move(m);
+                                return false;
+                            }
+                            near[j] = int(v > lo);
+                        }
                     const int kind = is_quiet ? 0 : is_losing_capture ? 1 : 2;
                     const int hist = is_quiet && ss->moved_piece != NO_PIECE
                                    ? combined_history(worker, ss, ss->moved_piece, m.to()) : 0;
@@ -1867,7 +1891,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     const int pt = ss->moved_piece != NO_PIECE ? int(piece_type_of(ss->moved_piece)) : 0;
                     const int killer = int(m == worker->killers[ss->ply][0] || m == worker->killers[ss->ply][1]);
                     std::fprintf(f, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t"
-                                    "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\n",
+                                    "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\t"
+                                    "%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\n",
                                  int(depth), lmr_reduction, ext_count, int(new_depth), full_depth, moves_played,
                                  kind, int(gives_chk), int(ora_parent_chk), pt, hist, int(cut_node), int(pv_node),
                                  int(ttPv), int(ss->improving), int(opponent_worsening), ev_a, bv_a,
@@ -1876,7 +1901,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                  int(ora_hit), int(probe) - int(alpha),
                                  mid_raised[0], (unsigned long long)mid_nodes[0], mid_raised[1],
                                  (unsigned long long)mid_nodes[1], mid_raised[2], (unsigned long long)mid_nodes[2],
-                                 mid_raised[3], (unsigned long long)mid_nodes[3]);
+                                 mid_raised[3], (unsigned long long)mid_nodes[3],
+                                 near[0], (unsigned long long)near_nodes[0], near[1], (unsigned long long)near_nodes[1],
+                                 near[2], (unsigned long long)near_nodes[2], near[3], (unsigned long long)near_nodes[3]);
                 }
             }
             if (value > alpha || ora_hit) {
