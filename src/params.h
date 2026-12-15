@@ -127,6 +127,9 @@ struct SPSAParams {
     // by from and to squares, moved down two plies a search (test 538's fix)
     int r9_draw_soft = 0, r9_mate_threat = 0, r9_one_reply = 0, r12_sing_pv1 = 0, r12_root_eval = 0;
     int r12_low_ply = 0;
+    // Round 12: the children of a cut node's later moves searched as cut nodes (chessprogramming wiki's node types:
+    // a cut node whose first move did not cut is acting as an all node, whose children are cut nodes)
+    int r12_late_cut = 0;
     int r10_pc_see_units = 0;
     int hist_prune_scale = 100;      // history pruning's thresholds, in percent
 
@@ -270,6 +273,7 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"SwSingPv1",       &SPSAParams::r12_sing_pv1,           1},
     {"SwRootEval",      &SPSAParams::r12_root_eval,          1},
     {"SwLowPly",        &SPSAParams::r12_low_ply,            1},
+    {"SwLateCut",       &SPSAParams::r12_late_cut,           1},
     {"SwPcSeeUnits",    &SPSAParams::r10_pc_see_units,       1},
     {"CxLmrHistDiv",    &SPSAParams::lmr_hist_div,         800},
     {"CxHistQuad",      &SPSAParams::hist_bonus_quad,        5},

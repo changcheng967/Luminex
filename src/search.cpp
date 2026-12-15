@@ -1870,9 +1870,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         prefetch_eval_cache(pos.key());
 
         Value value;
+        // The expected node type of a later move's child. A cut node whose first move did not cut is acting as an
+        // all node, whose children are cut nodes (Knuth and Moore's node types, chessprogramming wiki: further
+        // children of a cut node are cut nodes). Round 12's r12_late_cut labels them so. Off, every child takes the
+        // opposite of this node's label
+        const bool late_child_cut = !cut_node || sp.r12_late_cut > 0;
         if (do_lmr && new_depth > 0) {
             // LMR: reduced zero-window search
-            value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth, !cut_node);
+            value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth, late_child_cut);
             if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(m);
                 return false;
@@ -1895,7 +1900,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // reductions_quiet[1] = 0) already searched at full depth: no
                 // deeper re-search either
                 if (r_depth > new_depth && new_depth < full_depth)
-                    value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, !cut_node);
+                    value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, late_child_cut);
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(m);
                     return false;
@@ -1910,7 +1915,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         } else if (moves_played > 0) {
             // PVS: zero-window scout search for non-first moves
-            value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, full_depth, !cut_node);
+            value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, full_depth, late_child_cut);
             if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(m);
                 return false;
