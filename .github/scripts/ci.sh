@@ -104,12 +104,20 @@ install_linux() {
 }
 
 install_windows() {
-    local tag ver asset
-    tag=$(gh release list -R llvm/llvm-project --limit 100 --json tagName -q '.[].tagName' \
-          | grep -E "^llvmorg-$V\.[0-9]+\.[0-9]+$" | sort -t. -k2,2n -k3,3n | tail -n 1)
-    [ -n "$tag" ] || { echo "::error::no llvmorg-$V.x.y release"; return 1; }
-    ver=${tag#llvmorg-}
-    asset="clang+llvm-$ver-x86_64-pc-windows-msvc.tar.xz"
+    local tag ver asset found=
+    # The newest llvmorg-$V release whose x86_64 Windows build is attached. LLVM publishes a release first and
+    # uploads each platform's build over the hours after, so the newest tag can lack this one for a while
+    for tag in $(gh release list -R llvm/llvm-project --limit 100 --json tagName -q '.[].tagName' \
+                 | grep -E "^llvmorg-$V\.[0-9]+\.[0-9]+$" | sort -t. -k2,2nr -k3,3nr); do
+        ver=${tag#llvmorg-}
+        asset="clang+llvm-$ver-x86_64-pc-windows-msvc.tar.xz"
+        if gh release view "$tag" -R llvm/llvm-project --json assets -q '.assets[].name' | grep -qxF "$asset"; then
+            found=1
+            break
+        fi
+        echo "::warning::$tag has no $asset yet"
+    done
+    [ -n "$found" ] || { echo "::error::no llvmorg-$V.x.y release with its x86_64 Windows build"; return 1; }
     echo "LLVM $ver ($asset)"
     for i in 1 2 3; do
         gh release download "$tag" -R llvm/llvm-project -p "$asset" -D "$RUNNER_TEMP" --clobber && break
