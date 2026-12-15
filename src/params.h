@@ -130,6 +130,10 @@ struct SPSAParams {
     // Round 12: the children of a cut node's later moves searched as cut nodes (chessprogramming wiki's node types:
     // a cut node whose first move did not cut is acting as an all node, whose children are cut nodes)
     int r12_late_cut = 0;
+    // Round 12: a singular node keeps its depth (its other moves are not searched a ply deeper) and the TT move takes
+    // its whole extension. Deleting the node-wide ply cost 1.64 on the fail-hard qsearch (test 510), where singular
+    // verdicts were 2.3 times rarer
+    int r12_no_sing_depth = 0;
     int r10_pc_see_units = 0;
     int hist_prune_scale = 100;      // history pruning's thresholds, in percent
 
@@ -274,6 +278,7 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"SwRootEval",      &SPSAParams::r12_root_eval,          1},
     {"SwLowPly",        &SPSAParams::r12_low_ply,            1},
     {"SwLateCut",       &SPSAParams::r12_late_cut,           1},
+    {"SwNoSingDepth",   &SPSAParams::r12_no_sing_depth,      1},
     {"SwPcSeeUnits",    &SPSAParams::r10_pc_see_units,       1},
     {"CxLmrHistDiv",    &SPSAParams::lmr_hist_div,         800},
     {"CxHistQuad",      &SPSAParams::hist_bonus_quad,        5},

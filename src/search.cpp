@@ -1495,9 +1495,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // an extension cap (three plies a node, the path cap) clipped it
             // or the forcing-line extension now applies: there it gains the
             // ply. Stockfish raises the node's depth here too, after setting
-            // the TT move's depth.
-            depth++;
-            singular_extension--;
+            // the TT move's depth. Round 12's r12_no_sing_depth leaves the
+            // node's depth and gives the TT move its whole extension instead
+            if (sp.r12_no_sing_depth <= 0) {
+                depth++;
+                singular_extension--;
+            }
         } else if (!pv_node && singular_value >= beta) {
             // Multi-cut: other moves are also good enough to beat beta
             // Return immediately without searching further
