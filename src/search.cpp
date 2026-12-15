@@ -1267,6 +1267,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
+    // Round 13's queen splits read whether both sides still have a queen
+    const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
 
     // Internal Iterative Reduction (IIR): reduce depth by 1 when no TT move available
     // Broader threshold from Stash (depth >= 3 instead of 4)
@@ -1281,7 +1283,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Reverse futility pruning (static null move): if eval is far above beta, prune immediately
     {
-        const int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving);
+        const int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving)
+                             + (queens_on ? sp.q_rfp : 0);
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
         if (!pv_node && !pos.is_check() && depth <= sp.rfp_depth && eval - rev_margin >= beta && !ss->excluded_move) {
@@ -1514,7 +1517,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Negative extension: reduce depth for non-singular expected cutoff
             singular_extension = -2;
         } else if (cut_node) {
-            singular_extension = -1;
+            singular_extension = sp.sing_cut_ext;
         }
     }
 
@@ -1576,6 +1579,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // Castling: reduce less
         if (m.is_castling()) reduction_1024 += sp.lmr_castle;
+
+        // Round 13's queen splits: any quiet move with both queens on, and a quiet queen move
+        if (queens_on) reduction_1024 += sp.q_lmr;
+        if (piece_type_of(pos.piece_on(m.from())) == QUEEN) reduction_1024 += sp.qq_lmr;
 
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
         if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction_1024 += sp.lmr_tt_capture;
@@ -1824,7 +1831,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth >= 1 && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
-            const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving;
+            const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving + (queens_on ? sp.q_fut : 0);
             // Round 12: the eval moved toward what the searched moves reached, when they fell below it
             int fut_eval = int(eval);
             if (sp.sib_fut && best_searched > -VALUE_INFINITE && best_searched < eval)

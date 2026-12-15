@@ -29,8 +29,11 @@ struct SPSAParams {
     int rev_fut_coeff    = 66;
     // Aspiration window initial half-size
     int aspiration_delta = 49;
-    // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
-    int _singular_margin = 201;
+    // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320. Round 13 centres every factorial
+    // constant at round 12's bundle (test 545): this margin 30 wider, the TT depth slack a ply tighter, the check
+    // extension's exchange floor 60, the shallower re-search band 6 wider, the sibling margin's reduction -128 and the
+    // reduction depth 4 (main: 201, 3, 0, 8, 0, 3)
+    int _singular_margin = 231;
 
     static constexpr int COUNT = 7;  // fields read from and written to spsa_params.txt
 
@@ -99,11 +102,11 @@ struct SPSAParams {
     int triple_ext_margin = 48;      // triple singular extension below sBeta - depth * this / 16
     int research_up_base = 64;       // re-search a ply deeper above best_value + base + per_depth * depth
     int research_up_depth = 8;
-    int research_down = 8;           // a ply shallower below alpha + this
-    int iir_depth = 3, iir_cut_depth = 5;
-    int singular_depth = 6, singular_tt_slack = 3;
+    int research_down = 14;          // a ply shallower below alpha + this
+    int iir_depth = 4, iir_cut_depth = 5;
+    int singular_depth = 6, singular_tt_slack = 2;
     int probcut_depth = 5, probcut_reduction = 3;
-    int check_ext_see = 0;
+    int check_ext_see = 60;
     int hind_up = 3, hind_down = 2, hind_down_eval = 195;
     int lmp_improving = 100;
     int losing_cap_reduction = 3;
@@ -113,12 +116,23 @@ struct SPSAParams {
     int r8_null = 0;                 // read by nothing: the factorial's noise floor
     // Sibling margin (new, 0 = main): a quiet move's reduction grows by this many 1024ths of a ply for every 64 cp
     // the moves searched before it fail below alpha (at most 512 cp). Fail-soft leaves make that margin informative.
-    int sib_lmr = 0;
+    int sib_lmr = -128;
     // Round 12 (0 = the search as it is), the same margin for pruning: late move pruning keeps sib_lmp / 1024 fewer
     // of its moves once the searched moves fail 512 cp or more below alpha (in proportion below that), and child
     // futility judges a late quiet move by its eval moved sib_fut / 1024 of the way down to the best value the
-    // searched moves reached, when that lies below the eval (the bound a pruned move claims stays eval-based)
-    int sib_lmp = 0, sib_fut = 0;
+    // searched moves reached, when that lies below the eval (the bound a pruned move claims stays eval-based).
+    // Round 12 read sib_fut's +256 arm 14.5 below its -256 arm, so round 13 centres it at -128 (less pruning there),
+    // where its contrast compares 0 with -256
+    int sib_lmp = 0, sib_fut = -128;
+    // Round 13 (0 = the search as it is): splits by whether both sides still have a queen, where 82% of our first
+    // errors of a pawn or more fell (game forensics of 11-23) and the net separates clear edges from draws worst
+    // (AUC 0.818 with both queens, 0.922 without). In 1024ths of a ply: a quiet move's reduction at a node with both
+    // queens on, and a quiet queen move's (our worst move class, 17.3% of them erred). In centipawns: the reverse
+    // futility margin and the child futility margin with both queens on
+    int q_lmr = 0, qq_lmr = 0, q_rfp = 0, q_fut = 0;
+    // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
+    // it is). Late-move cut labels put more nodes under it
+    int sing_cut_ext = -1;
     // Round 11 switches (0 = the search as it is): draws return their value, a null move refuted by a mate extends
     // the node, a node in check with one legal reply is a ply deeper, ProbCut's exchange threshold in exchange units.
     // Round 12: the singular test at PV nodes, a singular TT move there a ply deeper and nothing else. The root's
@@ -129,7 +143,7 @@ struct SPSAParams {
     int r12_low_ply = 0;
     // Round 12: the children of a cut node's later moves searched as cut nodes (chessprogramming wiki's node types:
     // a cut node whose first move did not cut is acting as an all node, whose children are cut nodes)
-    int r12_late_cut = 0;
+    int r12_late_cut = 1;            // round 13's centre: on
     // Round 12: a singular node keeps its depth (its other moves are not searched a ply deeper) and the TT move takes
     // its whole extension. Deleting the node-wide ply cost 1.64 on the fail-hard qsearch (test 510), where singular
     // verdicts were 2.3 times rarer
@@ -272,12 +286,18 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxQsSeeCoeff",    &SPSAParams::qs_see_coeff,          15},
     {"CxSibLmr",        &SPSAParams::sib_lmr,              128},
     {"CxSibLmp",        &SPSAParams::sib_lmp,              256},
-    {"CxSibFut",        &SPSAParams::sib_fut,              256},
-    // Round 11 additions: switches (step 1 from 0: on above 0) and the history constants under the butterfly table
+    {"CxSibFut",        &SPSAParams::sib_fut,              128},
+    // Round 13: the cut-node constants under late-move cut labels, and the queen splits
+    {"CxLmrCutNode",    &SPSAParams::lmr_cut_node,         512},
+    {"CxSingCutExt",    &SPSAParams::sing_cut_ext,           1},
+    {"CxQueensLmr",     &SPSAParams::q_lmr,                256},
+    {"CxQueenQuietLmr", &SPSAParams::qq_lmr,               256},
+    {"CxQueensRfp",     &SPSAParams::q_rfp,                 24},
+    {"CxQueensFut",     &SPSAParams::q_fut,                 24},
+    // Round 11 additions: switches (step 1 from 0: on above 0) and the history constants under the butterfly table.
+    // Round 12's catastrophic switches SwOneReply (-4.55) and SwSingPv1 (-10.13) stay off and out of the list
     {"SwDrawSoft",      &SPSAParams::r9_draw_soft,           1},
     {"SwMateThreat",    &SPSAParams::r9_mate_threat,         1},
-    {"SwOneReply",      &SPSAParams::r9_one_reply,           1},
-    {"SwSingPv1",       &SPSAParams::r12_sing_pv1,           1},
     {"SwRootEval",      &SPSAParams::r12_root_eval,          1},
     {"SwLowPly",        &SPSAParams::r12_low_ply,            1},
     {"SwLateCut",       &SPSAParams::r12_late_cut,           1},
