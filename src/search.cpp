@@ -1783,7 +1783,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             const uint64_t ora_n0 = local_nodes;   // the oracle's log: nodes before the reduced search
             // The oracle's log: the child's hash entry as the reduced search is about to find it (that search's own
             // probe refreshes and ages the same entry first, so reading it here changes nothing): found, its depth,
-            // its bound in the child's terms (2, a lower bound there, is an upper bound on this move here), alpha
+            // its bound in the child's terms (BOUND_LOWER = 1 there is an upper bound on this move here), alpha
             // plus the child's value (how far below alpha an earlier search left this move) and alpha plus the
             // child's stored static eval
             int c_found = 0, c_depth = -99, c_bound = 0, c_gap = 99999, c_egap = 99999;
