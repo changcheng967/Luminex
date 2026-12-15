@@ -114,10 +114,19 @@ struct SPSAParams {
     // Sibling margin (new, 0 = main): a quiet move's reduction grows by this many 1024ths of a ply for every 64 cp
     // the moves searched before it fail below alpha (at most 512 cp). Fail-soft leaves make that margin informative.
     int sib_lmr = 0;
+    // Round 12 (0 = the search as it is), the same margin for pruning: late move pruning keeps sib_lmp / 1024 fewer
+    // of its moves once the searched moves fail 512 cp or more below alpha (in proportion below that), and child
+    // futility judges a late quiet move by its eval moved sib_fut / 1024 of the way down to the best value the
+    // searched moves reached, when that lies below the eval (the bound a pruned move claims stays eval-based)
+    int sib_lmp = 0, sib_fut = 0;
     // Round 11 switches (0 = the search as it is): draws return their value, a null move refuted by a mate extends
-    // the node, a node in check with one legal reply is a ply deeper, the singular test at PV nodes (the extension
-    // only), ProbCut's exchange threshold in exchange units
-    int r9_draw_soft = 0, r9_mate_threat = 0, r9_one_reply = 0, r9_sing_pv = 0;
+    // the node, a node in check with one legal reply is a ply deeper, ProbCut's exchange threshold in exchange units.
+    // Round 12: the singular test at PV nodes, a singular TT move there a ply deeper and nothing else. The root's
+    // static eval in its stack entry, so the improving and worsening tests of plies 0 to 3 read it and the reduction
+    // terms whose eval lies before the root are skipped (test 537's RootEval 2). The low-ply history for plies 0 to 3
+    // by from and to squares, moved down two plies a search (test 538's fix)
+    int r9_draw_soft = 0, r9_mate_threat = 0, r9_one_reply = 0, r12_sing_pv1 = 0, r12_root_eval = 0;
+    int r12_low_ply = 0;
     int r10_pc_see_units = 0;
     int hist_prune_scale = 100;      // history pruning's thresholds, in percent
 
@@ -252,11 +261,15 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxCorrWeightMax", &SPSAParams::corr_weight_max,        4},
     {"CxQsSeeCoeff",    &SPSAParams::qs_see_coeff,          15},
     {"CxSibLmr",        &SPSAParams::sib_lmr,              128},
+    {"CxSibLmp",        &SPSAParams::sib_lmp,              256},
+    {"CxSibFut",        &SPSAParams::sib_fut,              256},
     // Round 11 additions: switches (step 1 from 0: on above 0) and the history constants under the butterfly table
     {"SwDrawSoft",      &SPSAParams::r9_draw_soft,           1},
     {"SwMateThreat",    &SPSAParams::r9_mate_threat,         1},
     {"SwOneReply",      &SPSAParams::r9_one_reply,           1},
-    {"SwSingPv",        &SPSAParams::r9_sing_pv,             1},
+    {"SwSingPv1",       &SPSAParams::r12_sing_pv1,           1},
+    {"SwRootEval",      &SPSAParams::r12_root_eval,          1},
+    {"SwLowPly",        &SPSAParams::r12_low_ply,            1},
     {"SwPcSeeUnits",    &SPSAParams::r10_pc_see_units,       1},
     {"CxLmrHistDiv",    &SPSAParams::lmr_hist_div,         800},
     {"CxHistQuad",      &SPSAParams::hist_bonus_quad,        5},
