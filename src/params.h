@@ -134,6 +134,9 @@ struct SPSAParams {
     // its whole extension. Deleting the node-wide ply cost 1.64 on the fail-hard qsearch (test 510), where singular
     // verdicts were 2.3 times rarer
     int r12_no_sing_depth = 0;
+    // Round 13 (0 = the search as it is): the counter-move and continuation tables halved at each search as the main
+    // history is, and the null move's verification searched as a cut node
+    int r13_age_cont = 0, r13_null_verify_cut = 0;
     int r10_pc_see_units = 0;
     int hist_prune_scale = 100;      // history pruning's thresholds, in percent
 
@@ -279,6 +282,8 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"SwLowPly",        &SPSAParams::r12_low_ply,            1},
     {"SwLateCut",       &SPSAParams::r12_late_cut,           1},
     {"SwNoSingDepth",   &SPSAParams::r12_no_sing_depth,      1},
+    {"SwAgeCont",       &SPSAParams::r13_age_cont,           1},
+    {"SwNullVerifyCut", &SPSAParams::r13_null_verify_cut,    1},
     {"SwPcSeeUnits",    &SPSAParams::r10_pc_see_units,       1},
     {"CxLmrHistDiv",    &SPSAParams::lmr_hist_div,         800},
     {"CxHistQuad",      &SPSAParams::hist_bonus_quad,        5},

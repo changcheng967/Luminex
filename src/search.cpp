@@ -1348,7 +1348,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (depth >= sp.nmp_verify_depth || (piece_count < 4 && depth >= 6)) {
                 int saved_disable_ply = worker->nmp_disabled_ply;
                 worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
-                Value verify = search_worker(pos, ss, beta - 1, beta, depth - R, !cut_node);
+                // Round 13's r13_null_verify_cut searches the verification as a cut node, the chessprogramming
+                // wiki's node type for it (it expects the same cutoff the null move found). Off, it takes the
+                // opposite of this node's label
+                Value verify = search_worker(pos, ss, beta - 1, beta, depth - R,
+                                             sp.r13_null_verify_cut > 0 ? true : !cut_node);
                 worker->nmp_disabled_ply = saved_disable_ply;
                 if (verify >= beta) {
                     g_stats.null_move_prunes++;
@@ -2727,6 +2731,16 @@ static void begin_worker_search(SearchWorker* w) {
         for (int s = 0; s < 64; ++s)
             for (int c = 0; c < 7; ++c)
                 w->capture_history[p][s][c] /= 2;
+    // Round 13's r13_age_cont halves the counter-move and continuation tables too, as the main history: without
+    // it they keep their whole weight from search to search, so the combined score leans on them early in each
+    if (SPSAParams::get().r13_age_cont > 0)
+        for (int p = 0; p < 12; ++p)
+            for (int s = 0; s < 64; ++s)
+                for (int q = 0; q < 12; ++q)
+                    for (int t = 0; t < 64; ++t) {
+                        w->counter_moves[p][s][q][t] /= 2;
+                        w->continuation_history[p][s][q][t] /= 2;
+                    }
     // r12_low_ply: the game moved two plies since this worker's last search (our move and the reply), so that
     // search's plies 2 and 3 are this one's 0 and 1, and plies 2 and 3 start empty
     if (SPSAParams::get().r12_low_ply > 0) {
