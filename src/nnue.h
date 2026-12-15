@@ -6,11 +6,9 @@
 // NNUE
 // =====================================================================================================================
 
-// Optional NNUE evaluation for Luminex.
-// Toggleable at runtime via the UCI option "UseNNUE". When disabled (default)
-// or when no net is loaded, the engine falls back to the pure HCE eval, so NNUE
-// is fully optional and non-destructive. Net file format written by
-// Luminex-NNUE's trainer/luminex_nnue_train.py (header LNN1 + float32 weights).
+// NNUE evaluation, switched by the UCI option UseNNUE (on by default). When it
+// is off or no net is loaded, the engine uses the HCE eval. The net formats,
+// written by Luminex-NNUE's trainer, are described in nnue.cpp's loader.
 #include <string>
 #include <vector>
 
@@ -37,21 +35,18 @@ bool load(const std::string& path);
 // False when the build carries none.
 bool load_embedded();
 
-// Whether the binary carries a built-in network.
 bool has_embedded();
 
-// The last load's report ("info string NNUE evaluation using ...", then any
-// warning of that load), once: empty when it was taken or no net is loaded.
-// The UCI layer prints it at the next command that uses the net (go, eval,
-// ...). A load happens at setoption or isready, where a UCI client reads
-// any line but readyok as unexpected output (python-chess, and so
-// lichess-bot, warns on each).
+// The last load's report ("info string NNUE evaluation using ..." and its
+// warnings), returned once, empty after that or with no net loaded. The UCI
+// layer prints it at the next command that uses the net, as clients such as
+// python-chess warn on any line but readyok after setoption or isready.
 std::string take_report();
 
 // True iff a net is loaded AND the user enabled UseNNUE. evaluate() checks this.
 bool enabled();
 
-// Set the UseNNUE flag (wired from the UCI option handler).
+// Set the UseNNUE flag.
 void set_enabled(bool on);
 
 // The NNUE eval for the position, in engine eval units (centipawns).
@@ -65,7 +60,7 @@ bool loaded();
 // Runtime L1 width of the loaded net (0 if none loaded).
 int l1();
 
-// Print profiling counters (evals/updates/refreshes + time each) to stderr.
+// Print the profiling counters (evals, updates, refreshes and their times) to stderr.
 void print_stats();
 
 // gen768t (LNT8) debugging, for the relrows and lanes UCI commands. relation_rows: the position's relation and
@@ -80,12 +75,10 @@ std::string lane_dump(const Position& pos);
 // Full rebuild of the CURRENT state's accumulator from the board. Call from Position::set.
 void refresh(Position& pos);
 
-// Apply the move's feature deltas to the current (child) state's accumulator.
-// The copy from parent to child is done in position.cpp's do_move copy block. This applies the delta.
-//   m        : the move
-//   moved    : the Piece that moved (read from board[from] before mutation)
-//   captured : captured PieceType (PT_NONE if none) = st->captured_piece
-// Call from do_move AFTER board mutation + st_ advance.
+// Apply the move's feature deltas to the child state's accumulator, which
+// do_move has already copied from the parent. moved is the piece read from
+// board[from] before the move, captured the captured type (PT_NONE if none).
+// Call from do_move after the board changes and st_ advances.
 void update(Position& pos, Move m, Piece moved, PieceType captured);
 
 // Null move: board unchanged, so the child accumulator is just a copy of the parent's.

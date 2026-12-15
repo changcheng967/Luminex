@@ -37,7 +37,6 @@ private:
     int size_ = 0;
 };
 
-// Global book instance
 extern Book g_book;
 extern std::string g_book_path;
 

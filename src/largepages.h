@@ -9,15 +9,11 @@
 // Memory for the big tables the search reads at random: the
 // transposition table and the network's feature weights.
 //
-// Their pages are 2 MiB where the system allows. A random read into a table
-// of tens of megabytes otherwise lands on a 4 KiB page whose address
-// translation is rarely cached (the second-level TLB holds a few thousand
-// pages: 8 to 16 MB of 4 KiB ones), and the read waits for a page walk. On
-// Linux the memory is aligned to 2 MiB and advised MADV_HUGEPAGE before its
-// first write, so the faults of that write take transparent huge pages when
-// THP is "always" or "madvise" (Ubuntu's default, under which nothing else
-// gets them). Elsewhere, or where the system declines, the pages stay 4 KiB
-// and nothing else changes.
+// Their pages are 2 MiB where the system allows, since a random read on a
+// 4 KiB page of a big table often waits for a page walk. On Linux the memory
+// is aligned to 2 MiB and advised MADV_HUGEPAGE before its first write, so it
+// takes transparent huge pages when THP is "always" or "madvise". Elsewhere,
+// or where the system declines, the pages stay 4 KiB.
 
 #include <cstddef>
 #include <cstdio>
@@ -36,8 +32,7 @@ namespace luminex {
 
 inline constexpr std::size_t LARGE_PAGE = std::size_t(2) << 20;
 
-// The engine builds without exceptions, so a failed allocation ends it, as
-// std::vector's did.
+// The engine builds without exceptions, so a failed allocation ends it.
 [[noreturn]] inline void large_alloc_failed(std::size_t bytes) {
     std::fprintf(stderr, "luminex: cannot allocate %zu MB\n", (bytes + (1u << 20) - 1) >> 20);
     std::abort();
@@ -69,8 +64,8 @@ inline void large_free(void* p) {
 #endif
 }
 
-// n zeroed elements of T in large_alloc memory, not copyable: the part of
-// std::vector these tables used, with reset() for resize().
+// n zeroed elements of T in large_alloc memory, not copyable, with reset() in
+// place of resize().
 template <class T>
 class LargeArray {
     static_assert(std::is_trivially_copyable_v<T> && std::is_trivially_destructible_v<T>,

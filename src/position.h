@@ -36,7 +36,6 @@ public:
         for (int i = 0; i < SQUARE_NONE; ++i) {
             board[i] = NO_PIECE;
         }
-        // Initialize all other state properly
         for (int i = 0; i < ALL_PIECES; ++i) {
             pieces_by_type[i] = 0;
         }
@@ -156,10 +155,8 @@ private:
     Square castling_rook_square_[NO_COLOR][2] = {};
     Bitboard castling_path_[NO_COLOR][2] = {};
 
-    // Position history for repetition detection
-    // As deep as the state stack: a game plus its search can never outgrow it, so
-    // every do_move records its key and every undo_move removes one (at 1024, a
-    // game past ~775 plies stopped recording while undo_move kept removing).
+    // Keys for repetition detection, as deep as the state stack so every do_move
+    // records its key and every undo_move removes one
     static constexpr int MAX_HISTORY = MAX_STATES;
     Key position_history[MAX_HISTORY];
     int history_size = 0;
@@ -199,16 +196,14 @@ inline bool Position::is_check() const { return checkers() != 0; }
 
 // Zobrist hash keys
 namespace Zobrist {
-    // Match sizes in position.cpp implementation
-    extern Key psq[2][8][64];     // piece-square keys [color][pieceType][square]
-    extern Key castling[4];       // castling rights keys
-    extern Key en_passant[8];     // en passant file keys
-    extern Key side;              // side to move key
+    extern Key psq[2][8][64];     // [color][pieceType][square]
+    extern Key castling[4];
+    extern Key en_passant[8];     // by file
+    extern Key side;
 
-    void init();  // Initialize Zobrist keys with random values
+    void init();
 }
 
-// Zobrist initialization
 void init_zobrist();
 
 // Direction constants for pawn push

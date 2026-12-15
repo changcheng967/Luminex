@@ -35,8 +35,8 @@ inline uint64_t mul_hi64(uint64_t a, uint64_t b) {
 struct TTEntry {
     uint32_t key32;
     uint16_t move16;
-    int32_t value_;  // Changed from int16_t to prevent truncation (Value is int32_t)
-    int32_t eval_;   // Changed from int16_t to prevent truncation
+    int32_t value_;  // as wide as Value, so nothing truncates
+    int32_t eval_;
     uint8_t depth_;
     uint8_t gen_bound;
     uint8_t pv_flag;    // 1 if this was a PV node, 0 if not
@@ -72,9 +72,8 @@ public:
     void resize(size_t mb);
     void clear();
     void new_search();
-    // The table is allocated on first use (isready or a search) rather than
-    // at startup, so a GUI's Hash setting is the only allocation: zeroing a
-    // default 256 MB that is replaced at once cost the start most of a second.
+    // Allocated on first use (isready or a search), not at startup, so a
+    // GUI's Hash setting is the only allocation.
     void ensure_allocated() { if (table.empty()) resize(DEFAULT_MB); }
     static constexpr size_t DEFAULT_MB = 256;
 

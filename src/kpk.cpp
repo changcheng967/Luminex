@@ -2,9 +2,9 @@
 // The KPK bitbase
 // =====================================================================================================================
 
-// AUTO-GENERATED KPK WDL bitbase (retrograde, verified vs lichess tablebase).
+// Generated KPK WDL bitbase (retrograde analysis, checked against the lichess tablebase).
 // index(wk,bk,pawn,stm) = ((wk*64+bk)*64+pawn)*2+stm, and bit=1 means pawn side wins.
-// 65536 bytes, NO symmetry folding (simplest indexing = fewest bugs).
+// 65536 bytes, with no symmetry folding.
 #include <cstddef>
 #include <cstdint>
 bool kpk_white_wins(int wk, int bk, int pawn, int stm_white) {
