@@ -6,14 +6,10 @@
 // SPSA search constants
 // =====================================================================================================================
 
-// Runtime-tunable search constants for SPSA optimization.
-// The fields from lmr_scale_quiet to corr_weight_max were tuned together by
-// SPSA at 10+0.1. Their defaults are its rounded final values unless a later
-// tuning moved them.
-// Each field is also a UCI spin option (see uci.cpp), so OpenBench SPSA can
-// tune it directly. A spsa_params.txt in the working directory (the first 7
-// integers, one per line, in field order) is read once at startup. UCI options
-// set afterwards take precedence. A missing file gives the defaults.
+// Runtime-tunable search constants. Each field is also a UCI spin option (see
+// uci.cpp), so OpenBench SPSA can tune it directly. A spsa_params.txt in the
+// working directory (the first 7 integers, one per line, in field order) is
+// read once at startup. UCI options set afterwards take precedence.
 #include <cstdio>
 #include <string>
 
@@ -114,7 +110,6 @@ struct SPSAParams {
         std::fclose(f);
     }
 
-    // Global instance
     static SPSAParams& get() {
         static SPSAParams instance;
         return instance;

@@ -14,7 +14,6 @@ class Position;
 extern Score PST_MG_TABLE[2][8][64];
 extern Score PST_EG_TABLE[2][8][64];
 
-// Main evaluation function
 Value evaluate(const Position& pos, bool tactical_only = false);
 
 // Endgames the material settles. A bare king on one side: mating material against it is a known win
@@ -28,7 +27,6 @@ bool known_endgame(const Position& pos, Value& value);
 // Evaluation scaling
 int scale_factor(const Position& pos, Value eg);
 
-// Initialize evaluation tables
 void init_evaluation();
 
 // Sync mutable eval arrays from g_params (for tuner)
@@ -40,14 +38,9 @@ void sync_eval_params();
 // The evaluation's feature index space
 // =====================================================================================================================
 
-// The HCE feature-index space shared by evaluation.cpp and the fitted coefficients below
-// (gen_fitted.py generated them).
-//
-// The index space IS the solver space: MG block 0..606, EG block 607..1213.
-// The fitted coefficients (next) define FE_MG / FE_EG holding the CURRENT coefficient
-// for every feature (engine defaults until a distillation fit is applied).
-// Keeping one numbering across engine + tracer + solver means the --verify
-// invariants revalidate the engine against whatever fit is applied.
+// The HCE feature index space, one numbering for evaluation.cpp, its tracer and the solver,
+// so --verify can recheck the engine against any fit. MG features take the first NPHASE
+// indices, EG features the next NPHASE, and the two tempo terms end it.
 
 namespace luminex {
 namespace feat {
@@ -322,17 +315,8 @@ inline int FE_EG[632] = {
 
 namespace luminex {
 
-// 148 tunable parameters: material (10) + mobility tables (132) + eval bonuses (6)
-//
-// Architecture: mobility uses non-linear lookup tables instead of linear
-// base+slope formulas. Each mobility level has an independently tunable
-// value, capturing diminishing returns without assuming a functional form.
-//
-// Knight: 9 entries (mob 0-8)  x 2 phases = 18 params
-// Bishop: 14 entries (mob 0-13) x 2 phases = 28 params
-// Rook:   15 entries (mob 0-14) x 2 phases = 30 params
-// Queen:  28 entries (mob 0-27) x 2 phases = 56 params
-//                                        Total = 132 mobility params
+// 148 tunable parameters: material (10), mobility tables (132) and bonuses (6).
+// Mobility holds one value per count and phase rather than a linear formula.
 
 enum ParamIdx : size_t {
     // Material values (10)
@@ -506,10 +490,9 @@ enum ParamIdx : size_t {
     PARAM_COUNT = 148
 };
 
-// Mutable parameter array
 extern std::array<int, PARAM_COUNT> g_params;
 
-// Initialize g_params with current defaults (from linear formula to table values)
+// Fill g_params with the current defaults
 void init_tuner_params();
 
 // Clear pawn hash table (for tuner between positions)

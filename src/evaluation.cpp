@@ -6,12 +6,10 @@ bool kpk_white_wins(int wk, int bk, int pawn, int stm_white);
 namespace luminex {
 
 // ============================================================
-// FITTED PARAMETERS: FE_MG/FE_EG (evaluate.h, generated offline) hold the
-// coefficient of every eval feature in the
-// solver index space (evaluate.h). init_fitted_eval()
-// pushes them into the runtime tables below, and every literal scalar
-// in evaluate() reads FE directly, so applying a distillation fit is
-// "regenerate the fitted coefficients + rebuild".
+// FITTED PARAMETERS: FE_MG/FE_EG (evaluate.h, generated offline) hold every
+// feature's coefficient. init_fitted_eval() pushes them into the runtime
+// tables below and evaluate() reads FE directly, so a new fit needs only the
+// regenerated coefficients and a rebuild.
 // ============================================================
 static_assert(feat::NPHASE == 632);
 
@@ -21,44 +19,22 @@ static_assert(feat::NPHASE == 632);
 // GPL-3.0): far knights, bishop pawns on its colour, long diagonals,
 // rook x-rays to the queen, distant pieces, hanging pawns and more.
 // The values were fitted for Luminex by its own solver.
-//
-//   1. Piece values: classical MG/EG ratios
-//   2. PST tables: square value by piece type and phase
-//   3. Mobility: linear per-square value
-//   4. Threats: proportional to attacker/target value gap
-//   5. King safety: quadratic danger curve from attack units
-//   6. Pawn structure: doubled/isolated/backward/connected/phalanx
-//   7. Passed pawns: rank-scaled endgame growth
 // ============================================================
 
-// Piece material values (MG/EG split, classical ratios)
-//   Pawn: 90 MG (development cost), 100 EG (full value)
-//   Knight: 320 MG (3.2 pawns), 290 EG (slow piece, less valuable)
-//   Bishop: 340 MG (diagonal range > L-shapes), 310 EG (long-range)
-//   Rook: 500 MG (5 pawns), 530 EG (stronger with open files)
-//   Queen: 960 MG (~10 pawns), 940 EG (king activity reduces power)
+// Piece values (MG, EG). These and the tables below are the defaults that
+// init_fitted_eval() overwrites with the fitted coefficients.
 static int PieceValueMG[8] = { 90, 320, 340, 500, 960, 0, 0, 0 };
 static int PieceValueEG[8] = { 100, 290, 310, 530, 940, 0, 0, 0 };
 
 // ============================================================
 // PIECE-SQUARE TABLES
 // WHITE perspective, a1 = index 0, rows = ranks 1-8
-//
-// Principles for each piece type:
-//   Pawn: center > wing, advancement scales with rank
-//   Knight: center preferred, edges penalized
-//   Bishop: long diagonals (c4,d5,e4,f5), avoid corners
-//   Rook: open files, 7th rank penetration
-//   Queen: restrained early, central when attacking
-//   King MG: safety behind pawn shield
-//   King EG: centralization critical
 // ============================================================
 
 Score PST_MG_TABLE[2][8][64] = {
     // WHITE
     {
-        // PAWN MG: Central pawns control more squares. Advanced = dangerous.
-        // Wing pawns penalized (less space control, harder to push).
+        // PAWN MG
         {
               0,   0,   0,   0,   0,   0,   0,   0,
             -15,  -5,  -5,   0,   0,  -5,  -5, -15,
@@ -69,9 +45,7 @@ Score PST_MG_TABLE[2][8][64] = {
              50,  60,  65,  70,  70,  65,  60,  50,
               0,   0,   0,   0,   0,   0,   0,   0
         },
-        // KNIGHT MG: "A knight on the rim is dim."
-        // d4/d5/e4/e5 are the dream squares (outposts in center).
-        // Edges and corners heavily penalized.
+        // KNIGHT MG
         {
             -70, -35, -25, -20, -20, -25, -35, -70,
             -25, -10,   0,  10,  10,   0, -10, -25,
@@ -82,9 +56,7 @@ Score PST_MG_TABLE[2][8][64] = {
             -30, -10,   5,  10,  10,   5, -10, -30,
             -70, -30, -25, -20, -20, -25, -30, -70
         },
-        // BISHOP MG: Long diagonals are key. Developed to c4/f4/d5/e5 = strong.
-        // Fianchetto squares (b2/g2) get moderate bonus.
-        // Corners and back rank penalized (undeveloped).
+        // BISHOP MG
         {
             -25, -10, -15, -10, -10, -15, -10, -25,
             -10,   5,  10,  10,  10,  10,   5, -10,
@@ -95,9 +67,7 @@ Score PST_MG_TABLE[2][8][64] = {
             -15,   5,   5,  10,  10,   5,   5, -15,
             -25, -10, -15, -10, -10, -15, -10, -25
         },
-        // ROOK MG: Activity on open files, 7th rank is famous.
-        // Central files (d/e) slightly better (control of center).
-        // Trapped on back rank = penalty (handled by trapped term).
+        // ROOK MG
         {
             -15,  -5,  -5,   5,   5,  -5,  -5, -15,
             -20, -10,   0,  10,  10,   0, -10, -20,
@@ -108,9 +78,7 @@ Score PST_MG_TABLE[2][8][64] = {
               5,  20,  25,  35,  35,  25,  20,   5,
              10,  15,  20,  25,  25,  20,  15,  10
         },
-        // QUEEN MG: Don't develop too early (risk of being attacked).
-        // Central activity is strong WHEN SAFE (behind pieces).
-        // Back rank is acceptable (queen is flexible).
+        // QUEEN MG
         {
              -5, -10,  -5,   5,   5,  -5, -10,  -5,
             -10,  -5,   0,  10,  10,   0,  -5, -10,
@@ -121,10 +89,7 @@ Score PST_MG_TABLE[2][8][64] = {
             -10,   0,   5,  15,  15,   5,   0, -10,
             -10,  -5,   0,   5,   5,   0,  -5, -10
         },
-        // KING MG: Safety is paramount. Castled position = strong bonus.
-        // g1/c1 are castled positions (highest bonus).
-        // Center = dangerous (exposed to attack).
-        // Higher ranks = increasingly dangerous (no shelter).
+        // KING MG
         {
              15,  10,  -5, -25, -25,  -5,  20,  15,
               5,   0, -15, -30, -30, -15,   0,   5,
@@ -147,8 +112,7 @@ Score PST_MG_TABLE[2][8][64] = {
 Score PST_EG_TABLE[2][8][64] = {
     // WHITE
     {
-        // PAWN EG: Advancement is critical. Passed pawns win games.
-        // Rank 6-7 pawns are extremely valuable (promotion threat).
+        // PAWN EG
         {
               0,   0,   0,   0,   0,   0,   0,   0,
             -10,  -3,  -3,   0,   0,  -3,  -3, -10,
@@ -159,8 +123,7 @@ Score PST_EG_TABLE[2][8][64] = {
              70,  80,  90, 100, 100,  90,  80,  70,
               0,   0,   0,   0,   0,   0,   0,   0
         },
-        // KNIGHT EG: Centralization still matters but less extreme than MG.
-        // Slow piece, vulnerable to being outmaneuvered by king.
+        // KNIGHT EG
         {
             -50, -25, -20, -15, -15, -20, -25, -50,
             -20, -10,   0,   5,   5,   0, -10, -20,
@@ -171,8 +134,7 @@ Score PST_EG_TABLE[2][8][64] = {
             -20, -10,   0,   5,   5,   0, -10, -20,
             -50, -25, -20, -15, -15, -20, -25, -50
         },
-        // BISHOP EG: Active bishop is one of the strongest endgame pieces.
-        // Centralization for maximum board coverage.
+        // BISHOP EG
         {
             -20, -10, -10, -10, -10, -10, -10, -20,
             -10,   0,   5,   5,   5,   5,   0, -10,
@@ -183,8 +145,7 @@ Score PST_EG_TABLE[2][8][64] = {
             -10,   0,   5,   5,   5,   5,   0, -10,
             -20, -10, -10, -10, -10, -10, -10, -20
         },
-        // ROOK EG: Activity is everything. 7th rank wins games.
-        // Central files provide best cutting-off opportunities.
+        // ROOK EG
         {
             -10,  -5,   0,   5,   5,   0,  -5, -10,
             -10,  -5,   5,  10,  10,   5,  -5, -10,
@@ -195,8 +156,7 @@ Score PST_EG_TABLE[2][8][64] = {
              15,  25,  25,  30,  30,  25,  25,  15,
              10,  15,  20,  25,  25,  20,  15,  10
         },
-        // QUEEN EG: Powerful everywhere. Slight central preference for
-        // coordination with king and stopping passed pawns.
+        // QUEEN EG
         {
             -10,  -5,  -5,   0,   0,  -5,  -5, -10,
              -5,   0,   5,  10,  10,   5,   0,  -5,
@@ -207,9 +167,7 @@ Score PST_EG_TABLE[2][8][64] = {
              -5,   0,   5,  10,  10,   5,   0,  -5,
             -10,  -5,  -5,   0,   0,  -5,  -5, -10
         },
-        // KING EG: Active king is critical. Must centralize.
-        // d4/d5/e4/e5 = maximum (king wants to be in the center).
-        // Edge/corner = penalty (passive, can't stop passed pawns).
+        // KING EG
         {
             -40, -25, -15,  -5,  -5, -15, -25, -40,
             -20, -10,   0,  10,  10,   0, -10, -20,
@@ -232,19 +190,8 @@ Score PST_EG_TABLE[2][8][64] = {
 using Score = Value;
 
 // ============================================================
-// Mobility system: non-linear lookup tables
-//
-// First principle: the marginal value of each additional mobility
-// square DECREASES (diminishing returns). Going from 0 to 1 mobility
-// is ~50cp (piece was trapped). Going from 12 to 13 is ~1cp.
-//
-// A linear formula (base + slope * mob) assumes constant marginal
-// value, which is mathematically wrong for chess. Lookup tables allow each
-// mobility level to have an independently tuned value, capturing
-// the true concave relationship without assuming any functional form.
-//
-// Tables initialized from our previous linear formula (eval-equivalent
-// at start). The tuner discovers the true shape from data.
+// Mobility: one value per count, so the fit can give each extra square
+// less than the one before
 // ============================================================
 
 // Knight: max 8 mobility squares
@@ -274,30 +221,27 @@ static int QueenMobilityEG[28] = {
 static constexpr int QUEEN_MOB_MAX = 27;
 
 // ============================================================
-// Threat evaluation: bonus proportional to value gap
-// The cheaper the attacker, the more dangerous the threat.
-// Threatening a queen with a pawn = devastating (value gap ~860).
-// Threatening a knight with a queen = minor (queen already strong).
+// Threats, by attacker and target: the cheaper the attacker, the larger the bonus
 // ============================================================
 
 // [target piece type]: P=0, N=1, B=2, R=3, Q=4, K=5
-// Pawn threats: pawns attacking higher-value pieces is always strong
+// Pawn threats
 static int PawnThreatMG[6] = {  0, 35, 40, 60, 90, 0 };
 static int PawnThreatEG[6] = {  0, 40, 45, 70,100, 0 };
 
-// Knight threats: minor piece attacking higher-value pieces
+// Knight threats
 static int KnightThreatMG[6] = { 15,  5, 20, 45, 60, 0 };
 static int KnightThreatEG[6] = { 20,  5, 25, 50, 65, 0 };
 
-// Bishop threats: similar to knight (both are minors)
+// Bishop threats
 static int BishopThreatMG[6] = { 15, 20,  5, 45, 60, 0 };
 static int BishopThreatEG[6] = { 20, 25,  5, 50, 65, 0 };
 
-// Rook threats: rook threatening queen is strong
+// Rook threats
 static int RookThreatMG[6] = { 10, 25, 25,  5, 50, 0 };
 static int RookThreatEG[6] = { 12, 30, 30,  5, 55, 0 };
 
-// Queen threats: queen is already powerful, threats are less "extra"
+// Queen threats
 static int QueenThreatMG[6] = {  5, 15, 15, 15,  5, 0 };
 static int QueenThreatEG[6] = {  5, 18, 18, 18,  5, 0 };
 
@@ -305,10 +249,7 @@ static int QueenThreatEG[6] = {  5, 18, 18, 18,  5, 0 };
 // Pawn structure constants
 // ============================================================
 
-// Self-engineered phalanx bonus (side-by-side pawns on same rank)
-// Principle: connected pawns on higher ranks create space advantage
-// Rank 4-5: strong duo controlling center
-// Rank 6-7: extremely dangerous (both threatening promotion)
+// Phalanx bonus (side-by-side pawns on one rank), by rank
 static int PhalanxMG[8] = { 0, 5, 10, 20, 40, 80, 120, 0 };
 static int PhalanxEG[8] = { 0, 5, 15, 30, 60, 120, 180, 0 };
 
@@ -324,7 +265,6 @@ static int CandEG[2][8] = {
 };
 
 // Base passed pawn bonus (no enemy pawns ahead at all)
-// MG: cautious (can be blockaded), EG: aggressive (wins games)
 static int PassedMG[8] = { 0, -8,  0, 10, 25, 50, 100, 0 };
 static int PassedEG[8] = { 0, 10, 20, 40, 70,120, 200, 0 };
 
@@ -486,9 +426,8 @@ static void evaluate_pawns(const Position& pos, int32_t& mg_out, int32_t& eg_out
 // Known endgames: a bare king on one side
 // ============================================================
 // These are scored from the material alone, before the network or the hand-crafted terms see them. The net
-// has hardly ever met a bare king (Leela's games end before), and its near-flat score there (+12 to +15
-// pawns wherever the kings stand, on the K+R vs K of Lichess game 7KjurpKn) gives the search nothing to
-// climb toward the mate: that game was drawn by the 50-move rule.
+// has hardly ever met a bare king (Leela's games end before) and scores it nearly flat wherever the kings
+// stand, which gives the search nothing to climb toward the mate.
 namespace {
 
 constexpr Bitboard DARK_SQUARES = 0xAA55AA55AA55AA55ULL;   // a1, c1, ..., b2, ...: file + rank even
@@ -548,11 +487,10 @@ Value mating_value(const Position& pos, Color strong) {
 }
 
 // A queen against one rook, bishop or knight, from the queen's side: won, the rook slowly, and the net
-// scores each flat (about +10 pawns against a rook and +12 against a minor, for quite different positions).
-// The score keeps the net's level, so trading into or out of these endings is judged as before: 1000 against
-// a rook, plus the rook-minor difference against a minor. It gains the bare-king gradient: the defending
-// king driven to the edge, where the queen wins the piece with a fork or a skewer (and K+Q vs K is a known
-// win), the attacking king close.
+// scores each nearly flat. The score keeps the net's level, so trading into or out of these endings is
+// judged as before: 1000 against a rook, plus the rook-minor difference against a minor. It gains the
+// bare-king gradient: the defending king driven to the edge, where the queen wins the piece with a fork or a
+// skewer (and K+Q vs K is a known win), the attacking king close.
 constexpr int QUEEN_VS_ROOK_BASE = 1000;
 Value queen_vs_piece_value(const Position& pos, Color strong, PieceType defender) {
     const Square wk = pos.king_sq(strong == WHITE ? BLACK : WHITE);
@@ -622,9 +560,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
     Value known;
     if (known_endgame(pos, known)) return known;
 
-    // Optional NNUE evaluation: when a net is loaded AND the user enabled it
-    // via UCI "UseNNUE", the engine uses NNUE instead of HCE. Otherwise the
-    // pure hand-crafted eval below runs unchanged. NNUE is fully optional.
+    // NNUE when a net is loaded and UCI "UseNNUE" is on, else the hand-crafted eval below
     if (nnue::enabled()) return nnue::evaluate(pos);
 
     Score mg_score = 0;
@@ -654,9 +590,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
         eg_score += pawn_eg;
     }
 
-    // Per-side counts for the razor-interaction features (E2b): enemy pieces
-    // we attack, and enemy pieces hanging (attacked + undefended). Filled in
-    // the threat section below, consumed by the king-safety section.
+    // Per-side counts for the razor-interaction features: enemy pieces we attack
+    // and enemy pieces hanging. The threat section fills them, king safety reads them.
     int thr_cnt_arr[2]  = {0, 0};
     int hang_cnt_arr[2] = {0, 0};
 
@@ -756,10 +691,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
                                                            : FE_EG[feat::PP_UNREACH_S]);
             }
 
-            // Passed-pawn path decomposition (dominant endgame passer term in
-            // strong HCE engines). Decomposes the flat rank bonus by advancement
-            // potential. A rank-7 passer ranges from ~worthless (enemy blockaded)
-            // to winning (clear, safe path).
+            // The passer's path: splits the flat rank bonus by how freely it can advance
             {
                 Square stop_sq = relative_square(c, make_square(f, Rank(r + 1)));
                 bool stop_enemy = (pos.pieces(them) & square_bb(stop_sq)) != 0;
@@ -768,8 +700,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 bool enemy_on_path = (ahead_file & pos.pieces(them)) != 0;
 
                 if (stop_enemy) {
-                    // Enemy piece blockading the stop square. Penalty grows sharply
-                    // with rank (a blockaded rank-7 passer is nearly worthless).
+                    // Enemy piece blockading the stop square, by rank
                     mg_passer += FE_MG[feat::PP_BLOCKADE + r - 1];
                     eg_passer += FE_EG[feat::PP_BLOCKADE + r - 1];
                 } else if (stop_own) {
@@ -799,9 +730,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
         } // end !tactical_only passed pawns
 
         // -------------------------------------------------------
-        // Per-piece: attack generation + mobility + bonuses
-        // (knights, bishops, rooks, queens: attack gen dominates)
-        // -------------------------------------------------------
+        // Pieces: attacks, mobility and bonuses
         // -------------------------------------------------------
         Bitboard knights = pos.pieces(c, KNIGHT);
         while (knights) {
@@ -814,7 +743,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
             all_attacks[c] |= attacks;
 
             if (!tactical_only) {
-            // Mobility: lookup table (diminishing returns captured per level)
+            // Mobility
             int mob = popcount(attacks & mob_area & ~pos.pieces(c));
             mob = std::min(mob, KNIGHT_MOB_MAX);
             mg_score += sign * KnightMobilityMG[mob];
@@ -862,7 +791,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
             all_attacks[c] |= attacks;
 
             if (!tactical_only) {
-            // Mobility: lookup table (diminishing returns captured per level)
+            // Mobility
             int mob = popcount(attacks & mob_area & ~pos.pieces(c));
             mob = std::min(mob, BISHOP_MOB_MAX);
             mg_score += sign * BishopMobilityMG[mob];
@@ -1025,11 +954,6 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 eg_score += sign * FE_EG[feat::FAR_Q];
             }
             } // end !tactical_only queen
-
-            // Weak queen: pinned to own king (forced passivity)
-            // NOTE: pos.pinned() returns enemy sniper positions, not our pinned pieces.
-            // The weak queen concept is handled implicitly by mobility (pinned queen = low mob).
-            // Removing explicit penalty as block_checkers has Color issues in eval loop.
         }
 
 
@@ -1060,12 +984,10 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 }
             }
 
-            // Per-file pawn shield: resolve the file dimension the coarse
-            // SHIELD_R1-3 weights collapse: king-file, adjacent, and
-            // next-adjacent shelter are worth different amounts (SF's shelter
-            // table is per (king_file, pawn_file, rank)). HOLE_* are the
-            // own-pawn-missing flags (OPEN_KFILE/OPEN_ADJ count enemy pawns
-            // as cover).
+            // Per-file pawn shield: shelter on the king file, the adjacent files and
+            // the next ones out differs (Stockfish's shelter table is per king file,
+            // pawn file and rank). HOLE_* flag a missing own pawn, OPEN_KFILE and
+            // OPEN_ADJ also count enemy pawns as cover.
             {
                 int kf_cnt[3] = {0, 0, 0}, adj_cnt[3] = {0, 0, 0}, ext_cnt[3] = {0, 0, 0};
                 for (int df = -2; df <= 2; ++df) {
@@ -1135,9 +1057,9 @@ Value evaluate(const Position& pos, bool tactical_only) {
         {
             Bitboard their_pieces = pos.pieces(them);
 
-            // Razor-interaction input (E2b): every enemy piece we attack
+            // Razor-interaction input: every enemy piece we attack
             thr_cnt_arr[c_idx] = popcount(their_pieces & all_attacks[c]);
-            // Pawn threats: cheapest attacker = most valuable threats
+            // Pawn threats
             Bitboard threats = their_pieces & attacks_by[c][PAWN];
             while (threats) {
                 PieceType pt = piece_type_of(pos.piece_on(pop_lsb(threats)));
@@ -1189,7 +1111,6 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 eg_score += sign * FE_EG[feat::HANG_PAWN] * popcount(hanging_pawns);
             }
             // Hanging pieces: enemy minor/major pieces undefended and attacked by us
-            // Principle: a loose piece must move or be captured, creating tempo advantage
             Bitboard hanging_pieces = (pos.pieces(them, KNIGHT) | pos.pieces(them, BISHOP)
                                      | pos.pieces(them, ROOK) | pos.pieces(them, QUEEN))
                                      & ~all_attacks[them] & all_attacks[c];
@@ -1198,8 +1119,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 mg_score += sign * FE_MG[feat::HANG_PIECE] * hang_cnt_arr[c_idx];
                 eg_score += sign * FE_EG[feat::HANG_PIECE] * hang_cnt_arr[c_idx];
             }
-            // Pinned enemy pieces: pieces between their king and our sliders
-            // Principle: a pinned piece can't move without exposing its king (Nimzowitsch)
+            // Pinned enemy pieces: pieces between their king and our sliders (Nimzowitsch)
             {
                 Square their_ksq = ksq_arr[c_idx ^ 1];
                 Bitboard our_sliders = (pos.pieces(c, ROOK, QUEEN) | pos.pieces(c, BISHOP, QUEEN));
@@ -1224,10 +1144,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
     }
 
     // -------------------------------------------------------
-    // Early eval exit: if score is clearly decisive after
-    // material+PST+pawns+threats+mobility, skip expensive
-    // positional terms (space, king safety).
-    // Remaining terms typically add +-150cp max.
+    // Early exit: a score already decisive skips the costlier positional
+    // terms (space, king safety)
     // -------------------------------------------------------
     if (!tactical_only) {
         int quick_phase = popcount(pos.pieces(KNIGHT)) + popcount(pos.pieces(BISHOP))
@@ -1270,8 +1188,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
     } // end !tactical_only space
 
     // -------------------------------------------------------
-    // Material imbalance: bishop value increases with fewer pawns
-    // Principle: in open positions (few pawns), bishops shine
+    // Material imbalance: bishops gain as pawns come off
     // -------------------------------------------------------
     for (int c_idx = 0; c_idx < 2; ++c_idx) {
         Color c = Color(c_idx);
@@ -1303,11 +1220,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
         if (knights >= 1 && bishop_count[c_idx] >= 1) { mg_score += sign * FE_MG[feat::NB_PAIR]; eg_score += sign * FE_EG[feat::NB_PAIR]; }
     }
 
-    // Overloaded defenders (rung 8): a piece that is the SOLE defender of
-    // 2+ own attacked pieces carries a latent tactic, the punch corpus's
-    // dominant motif (mutual back-rank defenders, pawn-fork victims).
-    // Prices the structural weakness before the tactic exists, the regime
-    // where all engines' depth-limited evals agree and lose (gap analysis).
+    // Overloaded defenders: a piece that alone defends two or more attacked
+    // pieces of its side, priced before the tactic appears
     if (!tactical_only) {
         for (int c_idx = 0; c_idx < 2; ++c_idx) {
             Color c = Color(c_idx);
@@ -1332,14 +1246,11 @@ Value evaluate(const Position& pos, bool tactical_only) {
         }
     }
 
-    // Knight bonus with many pawns: knights can jump over pawn chains,
-    // making them relatively stronger in closed positions (many pawns).
-    // Bishop advantage with few pawns is already handled by imbalance term.
+    // Knights gain in closed positions, as they jump over pawn chains
     {
         int w_pawns = popcount(pos.pieces(WHITE, PAWN));
         int b_pawns = popcount(pos.pieces(BLACK, PAWN));
         int total_pawns = w_pawns + b_pawns;
-        // With 16 pawns (impossible): max bonus. With 0 pawns: no bonus.
         int knight_adj = total_pawns - 8;  // -8 to +8 range (typical: 0 to 8)
         int w_knights = popcount(pos.pieces(WHITE, KNIGHT));
         int b_knights = popcount(pos.pieces(BLACK, KNIGHT));
@@ -1352,9 +1263,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
     }
 
     // -------------------------------------------------------
-    // Trade-down bonus (Kaufman): the side ahead in non-pawn material benefits
-    // as pieces come off the board (simplifying toward a winning endgame).
-    // Aids conversion, the documented late-game weakness. EG-only, symmetric.
+    // Trade-down bonus (Kaufman): the side ahead in non-pawn material gains as
+    // pieces come off the board. EG only, symmetric.
     // -------------------------------------------------------
     {
         int w_np_mat = popcount(pos.pieces(WHITE, KNIGHT)) * PieceValueEG[KNIGHT]
@@ -1375,8 +1285,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
     }
 
     // -------------------------------------------------------
-    // King safety: sigmoid danger model (Hill equation)
-    // Selective: skip if no enemy minor/major pieces near king zone
+    // King safety: danger from attack units, skipped when no enemy minor or
+    // major piece is near the king zone
     // -------------------------------------------------------
     int ks_au_arr[2] = {0, 0};  // per-side attack units (context eval input)
     if (!tactical_only) {
@@ -1476,7 +1386,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
 
         // Only evaluate king safety if 2+ attackers
         if (attacker_count >= 2) {
-            // Quadratic danger: au^2 / 8 (no hard cap, grows naturally)
+            // Quadratic danger: au^2 / 8, uncapped
             int au_pos = std::max(0, attack_units);
             ks_au_arr[c_idx] = au_pos;
             int au_danger_mg = (au_pos * au_pos) / 8;
@@ -1499,11 +1409,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
             mg_score -= sign * (FE_MG[feat::KS_AU] * au_danger_mg + flight_mg);
             eg_score -= sign * (FE_EG[feat::KS_AU] * danger_eg + flight_eg);
 
-            // Danger-curve shape correction: cumulative attack-unit buckets
-            // let the fit steepen/flatten the hand-shaped au^2/8 curve in
-            // the tail (measured: our eval ~2x compressed vs Stash on sharp
-            // sac positions, the rare high-AU regime the global fit
-            // underweights). Buckets apply BEFORE the no-queen softening.
+            // Cumulative attack-unit buckets let the fit reshape the tail of the
+            // au^2/8 curve. They read au_pos, so the no-queen softening skips them.
             for (int t = 0; t < 5; ++t) {
                 if (au_pos >= 8 * (t + 1)) {
                     mg_score -= sign * FE_MG[feat::KS_AUB8 + t];
@@ -1511,11 +1418,9 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 }
             }
 
-            // Razor-class interactions (E2b): products of the threat state and
-            // king danger that the linear basis cannot express. Defender is c
-            // (sign), and attacker is them. au_b caps the danger lever at 48 units.
-            // E0 oracle: unrestricted interactions buy -13% MAE in the |y|>300
-            // bands, the razor class where 75% of our losses begin.
+            // Razor-class interactions: products of the threat state and king
+            // danger that the linear basis cannot express. Defender is c (sign),
+            // attacker is them. au_b caps the danger lever at 48 units.
             {
                 int att = c_idx ^ 1;
                 int au_b = std::min(au_pos, 48) / 16;
@@ -1540,11 +1445,9 @@ Value evaluate(const Position& pos, bool tactical_only) {
             }
         }
     }
-    // Context eval (rung 5a, Innovation v22 Pathway D): volatility x margin.
-    // Attack tension is outcome VARIANCE (measured: 45% of losses start from
-    // WON positions entered into punch exchanges). When ahead, drain tension.
-    // When behind, create it. The margin-sign interaction is unreachable by the
-    // linear basis (why pure accuracy fixes read neutral). MG only.
+    // Context eval: attack tension is outcome variance, so the side ahead
+    // drains it and the side behind creates it. The linear basis cannot
+    // express this sign interaction. MG only.
     for (int c_idx = 0; c_idx < 2; ++c_idx) {
         Color c = Color(c_idx);
         Sign sign = (c_idx == 0) ? 1 : -1;
@@ -1555,10 +1458,8 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 * (popcount(pos.pieces(c, PieceType(pt))) - popcount(pos.pieces(them, PieceType(pt))));
         }
         int margin_term = std::max(-600, std::min(600, mat_margin));
-        // Per-side danger: when AHEAD, weight OWN king's danger (fear for your
-        // king while winning). When BEHIND, weight the OPPONENT'S (prize your
-        // initiative). Shared tension conflates these and penalizes the
-        // ahead side for its own winning attacks (edge-case audit 5.0).
+        // The side ahead weighs the danger to its own king, the side behind the
+        // danger to the opponent's, so a winning attack is not held against it
         int au_relevant = (margin_term > 0) ? ks_au_arr[c_idx] : ks_au_arr[c_idx ^ 1];
         if (margin_term == 0 || au_relevant == 0) continue;
         int v = std::min(60, au_relevant) * margin_term / 900;  // |v| <= 40
@@ -1578,7 +1479,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
     Score eg_scaled = eg_score * sf / 32;
     Score score = (mg_score * phase + eg_scaled * (24 - phase)) / 24;
 
-    // Tempo bonus: having the move is worth ~15cp in MG, ~5cp in EG
+    // Tempo bonus
     Score tempo = (15 * phase + 5 * (24 - phase)) / 24;
     score += (pos.side_to_move() == WHITE) ? tempo : -tempo;
 
@@ -1753,25 +1654,25 @@ void init_tuner_params() {
     g_params[QUEEN_VALUE_MG]  = 960;
     g_params[QUEEN_VALUE_EG]  = 940;
 
-    // Knight mobility tables: -60 + 15*i (MG), -75 + 18*i (EG)
+    // Knight mobility tables
     for (int i = 0; i < 9; i++) {
         g_params[KNIGHT_MOB_MG_0 + i] = -60 + 15 * i;
         g_params[KNIGHT_MOB_EG_0 + i] = -75 + 18 * i;
     }
 
-    // Bishop mobility tables: -48 + 7*i (MG), -56 + 9*i (EG)
+    // Bishop mobility tables
     for (int i = 0; i < 14; i++) {
         g_params[BISHOP_MOB_MG_0 + i] = -48 + 7 * i;
         g_params[BISHOP_MOB_EG_0 + i] = -56 + 9 * i;
     }
 
-    // Rook mobility tables: -38 + 5*i (MG), -48 + 7*i (EG)
+    // Rook mobility tables
     for (int i = 0; i < 15; i++) {
         g_params[ROOK_MOB_MG_0 + i] = -38 + 5 * i;
         g_params[ROOK_MOB_EG_0 + i] = -48 + 7 * i;
     }
 
-    // Queen mobility tables: -28 + 2*i (MG), -38 + 3*i (EG)
+    // Queen mobility tables
     for (int i = 0; i < 28; i++) {
         g_params[QUEEN_MOB_MG_0 + i] = -28 + 2 * i;
         g_params[QUEEN_MOB_EG_0 + i] = -38 + 3 * i;
