@@ -346,7 +346,7 @@ static FILE* ora_nmp_log_file() {
 
 struct OraSnapshot {
     Move killers[MAX_PLY][2];
-    int16_t history[12][64];
+    int16_t history[2][64][64];
     int16_t capture_history[12][64][7];
     Move counter_move_table[12][64];
     int16_t counter_moves[12][64][12][64];
@@ -354,6 +354,10 @@ struct OraSnapshot {
     int16_t low_ply_history[4][12][64];
     CorrHistTable corr[6];
 };
+// Every table's size is checked: the main history's moved from [piece][to] to [color][from][to] (#208) under this copy
+static_assert(sizeof(OraSnapshot::history) == sizeof(SearchWorker::history));
+static_assert(sizeof(OraSnapshot::capture_history) == sizeof(SearchWorker::capture_history));
+static_assert(sizeof(OraSnapshot::counter_move_table) == sizeof(SearchWorker::counter_move_table));
 static_assert(sizeof(OraSnapshot::killers) == sizeof(SearchWorker::killers));
 static_assert(sizeof(OraSnapshot::counter_moves) == sizeof(SearchWorker::counter_moves));
 static_assert(sizeof(OraSnapshot::continuation_history) == sizeof(SearchWorker::continuation_history));
@@ -1777,6 +1781,25 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (do_lmr && new_depth > 0) {
             // LMR: reduced zero-window search
             const uint64_t ora_n0 = local_nodes;   // the oracle's log: nodes before the reduced search
+            // The oracle's log: the child's hash entry as the reduced search is about to find it (that search's own
+            // probe refreshes and ages the same entry first, so reading it here changes nothing): found, its depth,
+            // its bound in the child's terms (2, a lower bound there, is an upper bound on this move here), alpha
+            // plus the child's value (how far below alpha an earlier search left this move) and alpha plus the
+            // child's stored static eval
+            int c_found = 0, c_depth = -99, c_bound = 0, c_gap = 99999, c_egap = 99999;
+            if (sp.ora_depth && depth >= sp.ora_depth && !ora_probe && ora_log_file()) {
+                bool cf;
+                const TTEntry ce = *TT.probe(pos.key(), cf);
+                if (cf && ce.key32 == uint32_t(pos.key() >> 32)) {
+                    c_found = 1;
+                    c_depth = int(ce.depth());
+                    c_bound = int(ce.bound());
+                    const Value cv = value_from_tt(ce.value(), ss->ply + 1);
+                    if (std::abs(int(cv)) < VALUE_KNOWN_WIN) c_gap = int(alpha) + int(cv);
+                    if (ce.eval() != VALUE_INFINITE && std::abs(int(ce.eval())) < VALUE_KNOWN_WIN)
+                        c_egap = int(alpha) + int(ce.eval());
+                }
+            }
             value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth, !cut_node);
             if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(m);
@@ -1805,7 +1828,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     int(depth), full_depth - int(new_depth), std::bit_width(unsigned(moves_played)),
                     int(gives_chk), int(ora_parent_chk),
                     is_quiet && ss->moved_piece != NO_PIECE
-                        ? combined_history(worker, ss, ss->moved_piece, m.to()) >> 6 : 0,
+                        ? combined_history(worker, ss, ss->moved_piece, m) >> 6 : 0,
                     int(cut_node), int(pv_node), int(ttPv), int(ss->improving), int(opponent_worsening),
                     known ? 0 : std::clamp(se - int(alpha), -1000, 1000), int(known), int(tt_move != MOVE_NONE),
                     int(m == worker->killers[ss->ply][0] || m == worker->killers[ss->ply][1]),
@@ -1840,8 +1863,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // search's nodes, the probe's nodes, ply, a hash move here, a killer, the probe raised alpha, and
                 // the probe's value minus alpha. Then for 1 to 4 plies above the reduced depth, while still below the
                 // full depth, a free probe at that depth from the same tables: whether it raised alpha (-1 when not
-                // searched) and its nodes. Last, for d = 8, 24, 64 and 160, whether the move holds alpha - d at the
-                // reduced depth (-1 when not searched) and that probe's nodes.
+                // searched) and its nodes. Then, for d = 8, 24, 64 and 160, whether the move holds alpha - d at the
+                // reduced depth (-1 when not searched) and that probe's nodes. Last, the child's hash entry as the
+                // reduced search found it (c_found, c_depth, c_bound, c_gap, c_egap, read before that search).
                 if (FILE* f = ora_log_file(); f && (ora_hit || ora_log_seen++ % ora_log_every == 0)) {
                     int mid_raised[4] = {-1, -1, -1, -1};
                     uint64_t mid_nodes[4] = {0, 0, 0, 0};
@@ -1884,7 +1908,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         }
                     const int kind = is_quiet ? 0 : is_losing_capture ? 1 : 2;
                     const int hist = is_quiet && ss->moved_piece != NO_PIECE
-                                   ? combined_history(worker, ss, ss->moved_piece, m.to()) : 0;
+                                   ? combined_history(worker, ss, ss->moved_piece, m) : 0;
                     const int se = int(ss->static_eval);
                     const int ev_a = std::abs(se) < VALUE_KNOWN_WIN ? se - int(alpha) : 99999;
                     const int bv_a = best_value > -VALUE_INFINITE ? int(best_value) - int(alpha) : -99999;
@@ -1892,7 +1916,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     const int killer = int(m == worker->killers[ss->ply][0] || m == worker->killers[ss->ply][1]);
                     std::fprintf(f, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t"
                                     "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\t"
-                                    "%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\n",
+                                    "%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%d\t%d\t%d\t%d\n",
                                  int(depth), lmr_reduction, ext_count, int(new_depth), full_depth, moves_played,
                                  kind, int(gives_chk), int(ora_parent_chk), pt, hist, int(cut_node), int(pv_node),
                                  int(ttPv), int(ss->improving), int(opponent_worsening), ev_a, bv_a,
@@ -1903,7 +1927,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                  (unsigned long long)mid_nodes[1], mid_raised[2], (unsigned long long)mid_nodes[2],
                                  mid_raised[3], (unsigned long long)mid_nodes[3],
                                  near[0], (unsigned long long)near_nodes[0], near[1], (unsigned long long)near_nodes[1],
-                                 near[2], (unsigned long long)near_nodes[2], near[3], (unsigned long long)near_nodes[3]);
+                                 near[2], (unsigned long long)near_nodes[2], near[3], (unsigned long long)near_nodes[3],
+                                 c_found, c_depth, c_bound, c_gap, c_egap);
                 }
             }
             if (value > alpha || ora_hit) {
