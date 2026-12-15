@@ -676,6 +676,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // raw_eval is corrected, tt_eval_store is what the cache and TT hold, and
     // the damped eval is what stand pat sees.
+    // The node fails soft: it returns the best value it found (the stand pat
+    // or a searched move), not alpha, so a node that fails low reports how far
+    // below the window it lies. In check there is no stand pat.
+    Value best_value = -VALUE_INFINITE;
     Value eval = VALUE_ZERO;
     Value raw_eval = VALUE_ZERO;
     Value tt_eval_store = VALUE_ZERO;   // what the TT keeps: the uncorrected eval
@@ -730,18 +734,21 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 return Value((int(eval) + int(beta)) / 2);
             return beta;
         }
+        best_value = eval;
         if (eval > alpha) {
             alpha = eval;
         }
     }
 
-    // Delta pruning: if best possible capture can't raise alpha, skip captures
+    // Delta pruning: if best possible capture can't raise alpha, skip captures.
+    // No capture can lift the node above eval + delta, which is the bound it
+    // returns
     if (!in_check) {
         Value delta = 200 + QUEEN_VALUE;  // Assume best case: can capture a queen
         if (eval + delta < alpha) {
             g_stats.delta_prunes_qs++;
             g_stats.qs_delta_prunes++;
-            return alpha;
+            return Value(eval + delta);
         }
     }
 
@@ -850,8 +857,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
             return value;  // fail-soft
         }
-        if (value > alpha) {
-            alpha = value;
+        if (value > best_value) {
+            best_value = value;
+            if (value > alpha) alpha = value;
         }
     }
 
@@ -868,11 +876,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // should_store keeps deeper entries. The cutoffs above stored their own
     // lower bounds, so this value is below beta: an upper bound.
     if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-        tte->save(pos.key(), value_to_tt(alpha, ss->ply), false, BOUND_UPPER, 0,
+        tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
                   MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
     }
 
-    return alpha;
+    return best_value;
 }
 
 // Main search function (internal worker)
