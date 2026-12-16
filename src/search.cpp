@@ -759,6 +759,70 @@ static bool move_gives_check(const Position& pos, Move m) {
     return bishop_snipers != 0 || rook_snipers != 0;
 }
 
+// The quiet moves that give check, no promotions and no castling, built from the enemy king's square instead of
+// testing every quiet move (round 15, measurement). A piece that moves to an empty square from which it attacks the
+// king gives a direct check: those squares are the king's own attacks for each piece type. A piece of ours that alone
+// stands between one of our sliders and the king may uncover a check: each of its quiet moves is kept when
+// move_gives_check says so. With LUX_QSC_VERIFY set, qsearch compares this list with the filtered quiet moves.
+static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
+    const Color us = pos.side_to_move();
+    const Color them = Color(us ^ 1);
+    const Square ksq = pos.king_sq(them);
+    const Bitboard occ = pos.pieces();
+    const Bitboard empty = ~occ;
+    Bitboard blockers = 0;
+    Bitboard snipers = (rook_attacks_bb(ksq) & pos.pieces(us, ROOK, QUEEN))
+                     | (bishop_attacks_bb(ksq) & pos.pieces(us, BISHOP, QUEEN));
+    while (snipers) {
+        const Bitboard b = between_bb(ksq, pop_lsb(snipers)) & occ;
+        if (b && !more_than_one(b) && (b & pos.pieces(us))) blockers |= b;
+    }
+    const Bitboard to_knight = knight_attacks_bb(ksq) & empty;
+    const Bitboard to_bishop = bishop_attacks_bb(ksq, occ) & empty;
+    const Bitboard to_rook = rook_attacks_bb(ksq, occ) & empty;
+    const Bitboard to_pawn = pawn_attacks_bb(them, ksq) & empty;
+    auto emit = [&](Square from, Bitboard targets, Bitboard checks) {
+        const bool blocker = blockers & square_bb(from);
+        Bitboard b = blocker ? targets : targets & checks;
+        while (b) {
+            const Move m(from, pop_lsb(b), MF_QUIET);
+            if (!blocker || move_gives_check(pos, m)) (list++)->move = m;
+        }
+    };
+    const int up = us == WHITE ? 8 : -8;
+    Bitboard pawns = pos.pieces(us, PAWN);
+    while (pawns) {
+        const Square from = pop_lsb(pawns);
+        const Square to = Square(from + up);
+        if ((occ & square_bb(to)) || relative_rank(us, to) == RANK_8) continue;
+        const bool blocker = blockers & square_bb(from);
+        const Move one(from, to, MF_QUIET);
+        if ((to_pawn & square_bb(to)) || (blocker && move_gives_check(pos, one))) (list++)->move = one;
+        if (relative_rank(us, from) == RANK_2) {
+            const Square to2 = Square(from + 2 * up);
+            const Move two(from, to2, MF_DOUBLE_PAWN);
+            if (!(occ & square_bb(to2))
+                && ((to_pawn & square_bb(to2)) || (blocker && move_gives_check(pos, two))))
+                (list++)->move = two;
+        }
+    }
+    Bitboard pieces = pos.pieces(us, KNIGHT);
+    while (pieces) { const Square s = pop_lsb(pieces); emit(s, knight_attacks_bb(s) & empty, to_knight); }
+    pieces = pos.pieces(us, BISHOP);
+    while (pieces) { const Square s = pop_lsb(pieces); emit(s, bishop_attacks_bb(s, occ) & empty, to_bishop); }
+    pieces = pos.pieces(us, ROOK);
+    while (pieces) { const Square s = pop_lsb(pieces); emit(s, rook_attacks_bb(s, occ) & empty, to_rook); }
+    pieces = pos.pieces(us, QUEEN);
+    while (pieces) {
+        const Square s = pop_lsb(pieces);
+        emit(s, queen_attacks_bb(s, occ) & empty, to_bishop | to_rook);
+    }
+    // The king gives no direct check, but may uncover one
+    const Square own_king = pos.king_sq(us);
+    if (blockers & square_bb(own_king)) emit(own_king, king_attacks_bb(own_king) & empty, 0);
+    return list;
+}
+
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
@@ -1038,10 +1102,28 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // (checks in quiescence, as the chessprogramming wiki describes them). Its child is in check and searches its
     // evasions. The capture list's storage is reused.
     if (!in_check && depth == 0 && SPSAParams::get().r15_qs_checks > 0 && !stop.load(std::memory_order_relaxed)) {
-        end = generate<MOVES_QUIETS>(pos, moves);
+        end = gen_quiet_checks(pos, moves);
+        static const bool verify = std::getenv("LUX_QSC_VERIFY") != nullptr;
+        if (verify) {
+            // Measurement only: the generated checks must be exactly the filtered quiet moves (castling aside)
+            MoveStorage<MAX_MOVES> ref_storage;
+            ScoredMove* const ref = ref_storage.data();
+            ScoredMove* ref_end = generate<MOVES_QUIETS>(pos, ref);
+            int n_ref = 0, n_gen = int(end - moves), found = 0;
+            for (ScoredMove* r = ref; r != ref_end; ++r) {
+                const Move m = r->move;
+                if (m.is_promotion() || m.is_castling() || !move_gives_check(pos, m)) continue;
+                ++n_ref;
+                for (ScoredMove* g = moves; g != end; ++g) found += g->move == m;
+            }
+            if (n_ref != n_gen || found != n_ref) {
+                std::fprintf(stderr, "QSC_MISMATCH %s ref %d gen %d found %d\n", pos.fen().c_str(), n_ref, n_gen, found);
+                std::abort();
+            }
+        }
         for (ScoredMove* it = moves; it != end; ++it) {
             const Move m = it->move;
-            if (m.is_promotion() || !move_gives_check(pos, m) || !pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
+            if (!pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
                 continue;
             ss->current_move = m;
             ss->moved_piece = pos.piece_on(m.from());
