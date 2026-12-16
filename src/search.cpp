@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <iterator>
@@ -23,6 +25,44 @@ std::atomic<bool> g_stop_requested{false};
 // Thread-local: shared, these counters would bounce one cache line across every
 // core on every node. Node counting uses the `nodes` atomic instead.
 thread_local SearchStats g_stats;
+
+// Measurement probe (branch pred-probe, never merged): node labels, where the
+// cutoff came and how many moves were searched, by depth band, summed over the
+// process and written at exit to the file LUX_PRED_OUT names. One search thread.
+// Index [label 0 PV, 1 cut, 2 all][depth 1-2, 3-5, 6-9, 10+][hash move 0, 1].
+struct PredStats {
+    uint64_t enter[3][4][2] = {};        // nodes after the hash probe (not excluded)
+    uint64_t loop[3][4][2] = {};         // nodes that reached the move stage
+    uint64_t multicut[3][4][2] = {};     // of those, multi-cut returns
+    uint64_t cut[3][4][2][5] = {};       // cutoff at searched move 1, 2, 3, 4, 5+
+    uint64_t cut_moves[3][4][2] = {};    // sum of the cutting move's number
+    uint64_t cut_kind[3][4][2][3] = {};  // cutting move: hash move, capture or promotion, quiet
+    uint64_t nocut[3][4][2] = {};        // searched moves without a cutoff
+    uint64_t nocut_moves[3][4][2] = {};  // moves searched there
+    uint64_t raised[3][4][2] = {};       // of those, nodes that raised alpha
+    uint64_t nomove[3][4][2] = {};       // reached the move stage, searched none
+    ~PredStats() {
+        const char* path = std::getenv("LUX_PRED_OUT");
+        if (!path) return;
+        FILE* f = std::fopen(path, "w");
+        if (!f) return;
+        for (int l = 0; l < 3; ++l)
+            for (int b = 0; b < 4; ++b)
+                for (int t = 0; t < 2; ++t) {
+                    std::fprintf(f, "%d %d %d %llu %llu %llu", l, b, t, (unsigned long long)enter[l][b][t],
+                                 (unsigned long long)loop[l][b][t], (unsigned long long)multicut[l][b][t]);
+                    for (int k = 0; k < 5; ++k) std::fprintf(f, " %llu", (unsigned long long)cut[l][b][t][k]);
+                    std::fprintf(f, " %llu", (unsigned long long)cut_moves[l][b][t]);
+                    for (int k = 0; k < 3; ++k) std::fprintf(f, " %llu", (unsigned long long)cut_kind[l][b][t][k]);
+                    std::fprintf(f, " %llu %llu %llu %llu\n", (unsigned long long)nocut[l][b][t],
+                                 (unsigned long long)nocut_moves[l][b][t], (unsigned long long)raised[l][b][t],
+                                 (unsigned long long)nomove[l][b][t]);
+                }
+        std::fclose(f);
+    }
+};
+static PredStats g_pred;
+static inline int pred_band(int d) { return d <= 2 ? 0 : d <= 5 ? 1 : d <= 9 ? 2 : 3; }
 
 // Search globals
 static SearchBudget budget;   // this search's "go" (search() takes a copy)
@@ -988,6 +1028,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
 
+    // Probe: the node's label, depth band and hash move, fixed at entry
+    const int pred_l = pv_node ? 0 : cut_node ? 1 : 2;
+    const int pred_b = pred_band(depth);
+    const int pred_t = tt_move != MOVE_NONE;
+    if (!ss->excluded_move) g_pred.enter[pred_l][pred_b][pred_t]++;
+
     // TT cutoff. Never in an excluded node: the singular search probes the
     // entry under test and would prove the bound with itself. Nor near the
     // 50-move draw: a bound proven with more clock left does not transfer.
@@ -1305,6 +1351,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     PieceType capturesSearched_cap[64];
     int capturesSearched_count = 0;
 
+    if (!ss->excluded_move) g_pred.loop[pred_l][pred_b][pred_t]++;
+
     // Internal iterative deepening: a PV node without a TT move finds one
     if (pv_node && tt_move == MOVE_NONE && depth >= 4) {
         search_worker(pos, ss, alpha, beta, depth - 2, false);
@@ -1353,6 +1401,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             singular_extension--;
         } else if (singular_value >= beta) {
             // Multi-cut: other moves beat beta too
+            if (!stop.load(std::memory_order_relaxed)) g_pred.multicut[pred_l][pred_b][pred_t]++;
             return singular_value;
         } else if (tt_value >= beta) {
             // Not singular but expected to beat beta: a negative extension
@@ -1889,6 +1938,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     update_all_corrections(pos, depth, value - eval);
                 }
                 if (moves_played_before == 0) g_stats.first_move_cutoffs++;
+                if (!ss->excluded_move && !stop.load(std::memory_order_relaxed)) {
+                    g_pred.cut[pred_l][pred_b][pred_t][std::min(moves_played, 5) - 1]++;
+                    g_pred.cut_moves[pred_l][pred_b][pred_t] += moves_played;
+                    g_pred.cut_kind[pred_l][pred_b][pred_t][m == tt_move ? 0 : (m.is_capture() || m.is_promotion()) ? 1 : 2]++;
+                }
                 return true;  // beta cutoff
                 }
             }
@@ -2194,6 +2248,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (!stop.load(std::memory_order_relaxed)) {
                 return best_value;
             }
+        }
+    }
+
+    if (!ss->excluded_move && !stop.load(std::memory_order_relaxed)) {
+        if (moves_played == 0) g_pred.nomove[pred_l][pred_b][pred_t]++;
+        else {
+            g_pred.nocut[pred_l][pred_b][pred_t]++;
+            g_pred.nocut_moves[pred_l][pred_b][pred_t] += moves_played;
+            if (best_value > original_alpha) g_pred.raised[pred_l][pred_b][pred_t]++;
         }
     }
 
