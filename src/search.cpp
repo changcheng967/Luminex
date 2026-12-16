@@ -692,6 +692,73 @@ bool check_time() {
     return false;
 }
 
+// Whether a pseudo-legal move gives check: directly by the moved piece (a promotion as its new type, castling by the
+// rook from its destination) or by a slider the move uncovers. The search's move loop and qsearch's quiet checks
+// both ask.
+static bool move_gives_check(const Position& pos, Move m) {
+    Color us = pos.side_to_move();
+    Color them = Color(us ^ 1);
+    Square opp_ksq = pos.king_sq(them);
+    Bitboard occ = pos.pieces();
+    Square from = m.from();
+    Square to = m.to();
+
+    // Occupancy after the move: remove from-square, add to-square,
+    // remove EP-captured pawn if applicable
+    Bitboard occ_after = (occ ^ square_bb(from)) | square_bb(to);
+    if (m.is_en_passant()) {
+        occ_after ^= square_bb(Square(to - (us == WHITE ? 8 : -8)));
+    }
+    if (m.is_castling()) {
+        // The rook moves too, so approximate by removing both and adding
+        // the king and rook destinations
+        Square rfrom, rto;
+        if (to > from) { rfrom = Square(from + 3); rto = Square(from + 1); }
+        else            { rfrom = Square(from - 4); rto = Square(from - 1); }
+        occ_after ^= square_bb(rfrom) | square_bb(rto);
+    }
+
+    Bitboard our_bishops = pos.pieces(us, BISHOP, QUEEN) & ~square_bb(from);
+    Bitboard our_rooks   = pos.pieces(us, ROOK, QUEEN) & ~square_bb(from);
+    // The castling rook has left its start square, so it gives no
+    // discovered check from there
+    if (m.is_castling())
+        our_rooks &= ~square_bb(to > from ? Square(from + 3) : Square(from - 4));
+
+    // Direct check by the moved piece (promotions check as the new
+    // type, and castling is handled separately below via the rook square)
+    PieceType pt = m.is_promotion() ? m.promotion_type()
+                  : piece_type_of(pos.piece_on(from));
+
+    bool direct = false;
+    if (pt == PAWN) {
+        direct = (pawn_attacks_bb(us, to) & square_bb(opp_ksq)) != 0;
+    } else if (pt == KNIGHT) {
+        direct = (knight_attacks_bb(to) & square_bb(opp_ksq)) != 0;
+    } else if (pt == BISHOP) {
+        direct = (bishop_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
+    } else if (pt == ROOK) {
+        direct = (rook_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
+    } else if (pt == QUEEN) {
+        direct = (bishop_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0
+               || (rook_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
+    }
+    // Castling: the rook (not the king) may give check from its
+    // destination square
+    if (m.is_castling() && !direct) {
+        Square rto = Square(to + (to > from ? -1 : 1));
+        direct = (rook_attacks_bb(rto, occ_after) & square_bb(opp_ksq)) != 0;
+    }
+    if (direct) return true;
+
+    // Discovered check: another slider now attacks the king through
+    // the vacated from-square (or the EP-captured pawn's square)
+    Bitboard bishop_snipers = bishop_attacks_bb(opp_ksq, occ_after) & our_bishops;
+    Bitboard rook_snipers   = rook_attacks_bb(opp_ksq, occ_after) & our_rooks;
+
+    return bishop_snipers != 0 || rook_snipers != 0;
+}
+
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
@@ -966,7 +1033,41 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // No quiet checks: finding the two or three among all quiet moves costs
-    // more than they gain.
+    // more than they gain. Round 15's r15_qs_checks (0 = the search as it is) measures that again: at qsearch's first
+    // ply, outside check, a quiet move that gives check and loses nothing by exchange is searched after the captures
+    // (checks in quiescence, as the chessprogramming wiki describes them). Its child is in check and searches its
+    // evasions. The capture list's storage is reused.
+    if (!in_check && depth == 0 && SPSAParams::get().r15_qs_checks > 0 && !stop.load(std::memory_order_relaxed)) {
+        end = generate<MOVES_QUIETS>(pos, moves);
+        for (ScoredMove* it = moves; it != end; ++it) {
+            const Move m = it->move;
+            if (m.is_promotion() || !move_gives_check(pos, m) || !pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
+                continue;
+            ss->current_move = m;
+            ss->moved_piece = pos.piece_on(m.from());
+            if (!pos.do_move(m)) {
+                continue;   // refused, and the position is unchanged: nothing to undo
+            }
+            prefetch_eval_cache(pos.key());
+            moves_searched++;
+            Value value = -qsearch(pos, ss + 1, -beta, -alpha, depth - 1);
+            if (stop.load(std::memory_order_relaxed)) {
+                pos.undo_move(m);
+                return VALUE_ZERO;
+            }
+            pos.undo_move(m);
+            if (value >= beta) {
+                if (TT.should_store(tte, tt_found, 0))
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
+                              TT.generation());
+                return value;  // fail-soft
+            }
+            if (value > best_value) {
+                best_value = value;
+                if (value > alpha) alpha = value;
+            }
+        }
+    }
 
     if (moves_searched > 0) g_stats.qs_cap_searched++;
     else if (!in_check) g_stats.qs_no_moves++;
@@ -1614,69 +1715,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // checks by the moved piece, discovered checks (the moved piece vacates
     // a line to the enemy king), castling rook checks, promotion checks
     // (checks as the promoted piece type), and en passant discovered checks.
-    auto gives_check = [&](Move m) -> bool {
-        Color us = pos.side_to_move();
-        Color them = Color(us ^ 1);
-        Square opp_ksq = pos.king_sq(them);
-        Bitboard occ = pos.pieces();
-        Square from = m.from();
-        Square to = m.to();
-
-        // Occupancy after the move: remove from-square, add to-square,
-        // remove EP-captured pawn if applicable
-        Bitboard occ_after = (occ ^ square_bb(from)) | square_bb(to);
-        if (m.is_en_passant()) {
-            occ_after ^= square_bb(Square(to - (us == WHITE ? 8 : -8)));
-        }
-        if (m.is_castling()) {
-            // The rook moves too, so approximate by removing both and adding
-            // the king and rook destinations
-            Square rfrom, rto;
-            if (to > from) { rfrom = Square(from + 3); rto = Square(from + 1); }
-            else            { rfrom = Square(from - 4); rto = Square(from - 1); }
-            occ_after ^= square_bb(rfrom) | square_bb(rto);
-        }
-
-        Bitboard our_bishops = pos.pieces(us, BISHOP, QUEEN) & ~square_bb(from);
-        Bitboard our_rooks   = pos.pieces(us, ROOK, QUEEN) & ~square_bb(from);
-        // The castling rook has left its start square, so it gives no
-        // discovered check from there
-        if (m.is_castling())
-            our_rooks &= ~square_bb(to > from ? Square(from + 3) : Square(from - 4));
-
-        // Direct check by the moved piece (promotions check as the new
-        // type, and castling is handled separately below via the rook square)
-        PieceType pt = m.is_promotion() ? m.promotion_type()
-                      : piece_type_of(pos.piece_on(from));
-
-        bool direct = false;
-        if (pt == PAWN) {
-            direct = (pawn_attacks_bb(us, to) & square_bb(opp_ksq)) != 0;
-        } else if (pt == KNIGHT) {
-            direct = (knight_attacks_bb(to) & square_bb(opp_ksq)) != 0;
-        } else if (pt == BISHOP) {
-            direct = (bishop_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
-        } else if (pt == ROOK) {
-            direct = (rook_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
-        } else if (pt == QUEEN) {
-            direct = (bishop_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0
-                   || (rook_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
-        }
-        // Castling: the rook (not the king) may give check from its
-        // destination square
-        if (m.is_castling() && !direct) {
-            Square rto = Square(to + (to > from ? -1 : 1));
-            direct = (rook_attacks_bb(rto, occ_after) & square_bb(opp_ksq)) != 0;
-        }
-        if (direct) return true;
-
-        // Discovered check: another slider now attacks the king through
-        // the vacated from-square (or the EP-captured pawn's square)
-        Bitboard bishop_snipers = bishop_attacks_bb(opp_ksq, occ_after) & our_bishops;
-        Bitboard rook_snipers   = rook_attacks_bb(opp_ksq, occ_after) & our_rooks;
-
-        return bishop_snipers != 0 || rook_snipers != 0;
-    };
+    auto gives_check = [&](Move m) -> bool { return move_gives_check(pos, m); };
 
     // Late move pruning: past a depth-dependent move count, quiet moves
     // other than the killers are not searched. Positions that are
@@ -1809,6 +1848,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             ext_count++;
             g_stats.check_extensions++;
         }
+        // Round 15 (0 = the search as it is): at a PV node, a recapture on the square the opponent just captured on
+        // that loses nothing by exchange is a ply deeper, and a pawn's quiet push to the seventh rank is a ply
+        // deeper (recapture and passed pawn extensions, as the chessprogramming wiki describes them)
+        if (sp.r15_recap_ext > 0 && pv_node && m.is_capture() && (ss - 1)->current_move.is_capture()
+            && m.to() == (ss - 1)->current_move.to() && pos.see_ge(m, VALUE_ZERO))
+            ext_count++;
+        if (sp.r15_pawn7_ext > 0 && !m.is_capture() && piece_type_of(pos.piece_on(m.from())) == PAWN
+            && relative_rank(pos.side_to_move(), m.to()) == RANK_7)
+            ext_count++;
         // Forcing line extension. If we're 3+ plies deep in a sequence
         // of checks, this is a forcing tactical line, so extend to see the conclusion.
         // Individual check extensions handle single checks, but long forcing sequences

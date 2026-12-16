@@ -136,6 +136,9 @@ struct SPSAParams {
     // alpha the searched moves failed, min(alpha - best searched, 512) / 64) moving the quiet SEE threshold by
     // sib_see centipawns a unit and the history pruning threshold by sib_hist percent a unit
     int q_razor = 0, q_nmp = 0, q_lmp = 0, sib_see = 0, sib_hist = 0;
+    // Round 15 switches (0 = the search as it is), textbook techniques the search lacks: quiet checks at qsearch's
+    // first ply, a recapture extension at PV nodes and a pawn push to the seventh rank extension
+    int r15_qs_checks = 0, r15_recap_ext = 0, r15_pawn7_ext = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
     int sing_cut_ext = -2;
@@ -305,6 +308,9 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxQueensLmp",     &SPSAParams::q_lmp,                100},
     {"CxSibSee",        &SPSAParams::sib_see,               16},
     {"CxSibHist",       &SPSAParams::sib_hist,               5},
+    {"SwQsChecks",      &SPSAParams::r15_qs_checks,          1},
+    {"SwRecapExt",      &SPSAParams::r15_recap_ext,          1},
+    {"SwPawn7Ext",      &SPSAParams::r15_pawn7_ext,          1},
     // Round 11 additions: switches (step 1 from 0: on above 0) and the history constants under the butterfly table.
     // Round 12's catastrophic switches SwOneReply (-4.55) and SwSingPv1 (-10.13) stay off and out of the list
     {"SwDrawSoft",      &SPSAParams::r9_draw_soft,           1},
