@@ -32,8 +32,9 @@ struct SPSAParams {
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320. Round 13 centres every factorial
     // constant at round 12's bundle (test 545): this margin 30 wider, the TT depth slack a ply tighter, the check
     // extension's exchange floor 60, the shallower re-search band 6 wider, the sibling margin's reduction -128 and the
-    // reduction depth 4 (main: 201, 3, 0, 8, 0, 3)
-    int _singular_margin = 231;
+    // reduction depth 4 (main: 201, 3, 0, 8, 0, 3). Branch located13 moves fifteen defaults to the optima the two
+    // rounds' slopes locate (rounds 12 and 13, tests 543 and 546): this margin 255
+    int _singular_margin = 255;
 
     static constexpr int COUNT = 7;  // fields read from and written to spsa_params.txt
 
@@ -51,7 +52,7 @@ struct SPSAParams {
     int nmp_eval_div     = 214;
     // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3). The
     // cut-node and ttPv adjustments are in 1024ths of a ply
-    int lmr_hist_div     = 4694;
+    int lmr_hist_div     = 5494;
     int lmr_cut_node     = 1021;
     int lmr_ttpv         = 2101;
     // Double singular extension when the verification fails by more than
@@ -59,9 +60,9 @@ struct SPSAParams {
     int dext_margin      = 16;
     // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
     // its negative
-    int hist_bonus_quad  = 21;
+    int hist_bonus_quad  = 16;
     int hist_bonus_lin   = 206;
-    int hist_bonus_offset = 125;
+    int hist_bonus_offset = 95;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
     int qs_see_coeff     = 50;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
@@ -98,16 +99,16 @@ struct SPSAParams {
     // whole-ply defaults gives main's reductions exactly.
     int lmr_not_improving = 1024, lmr_deep_worsening = 1024, lmr_tt_move = -1024, lmr_killer = -1024;
     int lmr_check = -1024, lmr_promo = -1024, lmr_pawn7 = -1024, lmr_castle = -1024;
-    int lmr_tt_capture = 1024, lmr_recapture = 1024;
+    int lmr_tt_capture = 1024, lmr_recapture = 768;
     int triple_ext_margin = 48;      // triple singular extension below sBeta - depth * this / 16
     int research_up_base = 64;       // re-search a ply deeper above best_value + base + per_depth * depth
     int research_up_depth = 8;
-    int research_down = 14;          // a ply shallower below alpha + this
+    int research_down = 20;          // a ply shallower below alpha + this
     int iir_depth = 4, iir_cut_depth = 5;
-    int singular_depth = 6, singular_tt_slack = 2;
-    int probcut_depth = 5, probcut_reduction = 3;
+    int singular_depth = 6, singular_tt_slack = 3;
+    int probcut_depth = 5, probcut_reduction = 4;
     int check_ext_see = 60;
-    int hind_up = 3, hind_down = 2, hind_down_eval = 195;
+    int hind_up = 3, hind_down = 1, hind_down_eval = 195;
     int lmp_improving = 100;
     int losing_cap_reduction = 3;
     int rfp_depth = 8;
@@ -116,30 +117,30 @@ struct SPSAParams {
     int r8_null = 0;                 // read by nothing: the factorial's noise floor
     // Sibling margin (new, 0 = main): a quiet move's reduction grows by this many 1024ths of a ply for every 64 cp
     // the moves searched before it fail below alpha (at most 512 cp). Fail-soft leaves make that margin informative.
-    int sib_lmr = -128;
+    int sib_lmr = -200;
     // Round 12 (0 = the search as it is), the same margin for pruning: late move pruning keeps sib_lmp / 1024 fewer
     // of its moves once the searched moves fail 512 cp or more below alpha (in proportion below that), and child
     // futility judges a late quiet move by its eval moved sib_fut / 1024 of the way down to the best value the
     // searched moves reached, when that lies below the eval (the bound a pruned move claims stays eval-based).
     // Round 12 read sib_fut's +256 arm 14.5 below its -256 arm, so round 13 centres it at -128 (less pruning there),
     // where its contrast compares 0 with -256
-    int sib_lmp = 0, sib_fut = -128;
+    int sib_lmp = 0, sib_fut = -176;
     // Round 13 (0 = the search as it is): splits by whether both sides still have a queen, where 82% of our first
     // errors of a pawn or more fell (game forensics of 11-23) and the net separates clear edges from draws worst
     // (AUC 0.818 with both queens, 0.922 without). In 1024ths of a ply: a quiet move's reduction at a node with both
     // queens on, and a quiet queen move's (our worst move class, 17.3% of them erred). In centipawns: the reverse
     // futility margin and the child futility margin with both queens on
-    int q_lmr = 0, qq_lmr = 0, q_rfp = 0, q_fut = 0;
+    int q_lmr = 0, qq_lmr = 0, q_rfp = -24, q_fut = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
-    int sing_cut_ext = -1;
+    int sing_cut_ext = -2;
     // Round 11 switches (0 = the search as it is): draws return their value, a null move refuted by a mate extends
     // the node, a node in check with one legal reply is a ply deeper, ProbCut's exchange threshold in exchange units.
     // Round 12: the singular test at PV nodes, a singular TT move there a ply deeper and nothing else. The root's
     // static eval in its stack entry, so the improving and worsening tests of plies 0 to 3 read it and the reduction
     // terms whose eval lies before the root are skipped (test 537's RootEval 2). The low-ply history for plies 0 to 3
     // by from and to squares, moved down two plies a search (test 538's fix)
-    int r9_draw_soft = 0, r9_mate_threat = 0, r9_one_reply = 0, r12_sing_pv1 = 0, r12_root_eval = 0;
+    int r9_draw_soft = 1, r9_mate_threat = 0, r9_one_reply = 0, r12_sing_pv1 = 0, r12_root_eval = 1;
     int r12_low_ply = 0;
     // Round 12: the children of a cut node's later moves searched as cut nodes (chessprogramming wiki's node types:
     // a cut node whose first move did not cut is acting as an all node, whose children are cut nodes)
