@@ -320,6 +320,7 @@ static thread_local FILE* ora_log = nullptr;
 static thread_local bool ora_log_opened = false;
 static thread_local uint64_t ora_log_seen = 0;
 static thread_local uint64_t ora_log_every = 16;
+static thread_local uint64_t ora_node_seq = 0;   // the oracle's log: ids of the nodes outside its probes
 static FILE* ora_log_file() {
     if (!ora_log_opened) {
         ora_log_opened = true;
@@ -977,6 +978,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 [[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
     Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
+    const uint64_t ora_node_id = ora_probe ? 0 : ++ora_node_seq;   // the oracle's log (measurement only)
+    int ora_lines = 0;                                             // lines this node wrote to it
 
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
@@ -1869,7 +1872,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (FILE* f = ora_log_file(); f && (ora_hit || ora_log_seen++ % ora_log_every == 0)) {
                     int mid_raised[4] = {-1, -1, -1, -1};
                     uint64_t mid_nodes[4] = {0, 0, 0, 0};
-                    for (int j = 1; j <= 4 && int(new_depth) + j < full_depth; ++j) {
+                    for (int j = 1; sp.ora_extras && j <= 4 && int(new_depth) + j < full_depth; ++j) {
                         ora_probe = true;
                         const Value mid = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth + j, !cut_node);
                         ora_probe = false;
@@ -1890,7 +1893,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     static constexpr int MARGINS[4] = {8, 24, 64, 160};
                     int near[4] = {-1, -1, -1, -1};
                     uint64_t near_nodes[4] = {0, 0, 0, 0};
-                    if (value == alpha)
+                    if (sp.ora_extras && value == alpha)
                         for (int j = 0; j < 4; ++j) {
                             const Value lo = Value(int(alpha) - MARGINS[j]);
                             ora_probe = true;
@@ -1916,7 +1919,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     const int killer = int(m == worker->killers[ss->ply][0] || m == worker->killers[ss->ply][1]);
                     std::fprintf(f, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t"
                                     "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\t"
-                                    "%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%d\t%d\t%d\t%d\n",
+                                    "%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%llu\t%d\t%d\t%d\t%d\t%d\t%llu\n",
                                  int(depth), lmr_reduction, ext_count, int(new_depth), full_depth, moves_played,
                                  kind, int(gives_chk), int(ora_parent_chk), pt, hist, int(cut_node), int(pv_node),
                                  int(ttPv), int(ss->improving), int(opponent_worsening), ev_a, bv_a,
@@ -1928,10 +1931,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                  mid_raised[3], (unsigned long long)mid_nodes[3],
                                  near[0], (unsigned long long)near_nodes[0], near[1], (unsigned long long)near_nodes[1],
                                  near[2], (unsigned long long)near_nodes[2], near[3], (unsigned long long)near_nodes[3],
-                                 c_found, c_depth, c_bound, c_gap, c_egap);
+                                 c_found, c_depth, c_bound, c_gap, c_egap, (unsigned long long)ora_node_id);
+                    ++ora_lines;
                 }
             }
-            if (value > alpha || ora_hit) {
+            if (value > alpha || (ora_hit && sp.ora_apply)) {
                 g_stats.lmr_researches++;
                 int r_depth = full_depth;
                 if (!ora_hit && best_value > -VALUE_INFINITE && value > best_value + 64 + 8 * full_depth)
@@ -2452,6 +2456,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (best_value >= beta) bound = BOUND_LOWER;
         else if (best_value > original_alpha) bound = BOUND_EXACT;  // PV node improved alpha
         else bound = BOUND_UPPER;
+        // lmr-oracle's log (measurement only): a node that wrote lines and was not cut ends with "E", its id, ply,
+        // depth, cut node, PV node, moves played, 1 when it failed low, and its best value minus its first alpha.
+        if (ora_lines)
+            if (FILE* f = ora_log_file())
+                std::fprintf(f, "E\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", (unsigned long long)ora_node_id,
+                             int(ss->ply), int(depth), int(cut_node), int(pv_node), moves_played,
+                             int(bound == BOUND_UPPER), int(best_value) - int(original_alpha));
         // A fail-low node has no best move: every move failed, and the one that
         // failed least is noise. It stores none, so the entry keeps the move an
         // earlier search found (TTEntry::save preserves it).

@@ -97,6 +97,11 @@ struct SPSAParams {
     // expected-cut node whose reduced value is exactly alpha (a fail-hard bound that says nothing of the margin), 2 a PV
     // node, 3 an expected-ALL node, 4 a PV node at exactly alpha, 5 an expected-ALL node at exactly alpha. 0 = all.
     int ora_slice = 0;
+    // ora_apply 0 logs the oracle's misses without searching them again, so the tree stays main's exactly (the probes
+    // count no nodes, store nothing and restore the learned tables). ora_extras 0 skips the logged line's ladder and
+    // margin probes (their columns then read -1 and 0). Each node that logged a line also writes an end line when it
+    // fails low, and every line carries the node's id, so a log splits into whole nodes.
+    int ora_apply = 1, ora_extras = 1;
     // The null move's oracle (measurement only). When the null move cuts at a node of remaining depth ora_nmp_depth
     // or more, the node is first searched in full without the null move, for free. Only when that search does not
     // reach beta, a false cut, is the node searched for real. 0 = off.
@@ -181,6 +186,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"OracleSel",       &SPSAParams::ora_sel,             0,     1},
     {"OracleSelBias",   &SPSAParams::ora_sel_bias,   -16384, 16384},
     {"OracleSlice",     &SPSAParams::ora_slice,           0,     5},
+    {"OracleApply",     &SPSAParams::ora_apply,           0,     1},
+    {"OracleExtras",    &SPSAParams::ora_extras,          0,     1},
     {"OracleNmpDepth",  &SPSAParams::ora_nmp_depth,       0,    64},
 };
 
