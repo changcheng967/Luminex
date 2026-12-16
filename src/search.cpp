@@ -1295,7 +1295,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
     if (!pv_node && !pos.is_check() && depth <= 4) {
-        Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
+        Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff + (queens_on ? sp.q_razor : 0);
         if (eval + razor_margin < alpha) {
             // qsearch fail-high against the (alpha-1, alpha) window returns
             // exactly alpha, which is an upper bound, not a confirmed fail-low
@@ -1336,6 +1336,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, 3);
 
         if (piece_count < 4) R -= 1;
+        if (queens_on) R += sp.q_nmp;   // round 15 (0 = the search as it is)
 
         R = std::max(2, std::min(R, depth - 1));
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, !cut_node);
@@ -1687,7 +1688,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // quiets left are skipped at once (the pick loop below), so a later rise
     // of best_value (a killer's search) undoes nothing.
     const int lmp_threshold = (sp.lmp_base + ((ss->improving || opponent_worsening) ? sp.lmp_improving : 0)
-                               + depth * depth * sp.lmp_coeff) / 100;
+                               + depth * depth * sp.lmp_coeff + (queens_on ? sp.q_lmp : 0)) / 100;
     auto lmp_applies = [&]() {
         int threshold = lmp_threshold;
         // Round 12: fewer moves once the searched ones failed far below alpha
@@ -1730,8 +1731,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (is_quiet && !pv_node && depth <= 6 && moves_played > 0
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             Piece pc = pos.piece_on(m.from());
+            // Round 15: the sibling margin moves the threshold by sib_hist percent a unit (0 = the search as it is)
+            const int sib_units = sp.sib_hist && best_searched > -VALUE_INFINITE && best_searched < alpha
+                                ? std::min(int(alpha) - int(best_searched), 512) / 64 : 0;
             if (pc != NO_PIECE
-                && combined_history(worker, ss, pc, m) < HISTORY_PRUNE_BELOW[depth] * sp.hist_prune_scale / 100) {
+                && combined_history(worker, ss, pc, m)
+                   < HISTORY_PRUNE_BELOW[depth] * (sp.hist_prune_scale + sp.sib_hist * sib_units) / 100) {
                 g_stats.history_prunes++;
                 return false;
             }
@@ -1851,8 +1856,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
-            const int thr = new_depth <= 1 ? sp.quiet_see1 : new_depth == 2 ? sp.quiet_see2
-                          : new_depth == 3 ? sp.quiet_see3 : new_depth <= 5 ? sp.quiet_see4 : sp.quiet_see5;
+            int thr = new_depth <= 1 ? sp.quiet_see1 : new_depth == 2 ? sp.quiet_see2
+                    : new_depth == 3 ? sp.quiet_see3 : new_depth <= 5 ? sp.quiet_see4 : sp.quiet_see5;
+            // Round 15: the sibling margin moves the threshold by sib_see centipawns a unit (0 = the search as it is)
+            if (sp.sib_see && best_searched > -VALUE_INFINITE && best_searched < alpha)
+                thr += sp.sib_see * (std::min(int(alpha) - int(best_searched), 512) / 64);
             if (!pos.see_ge(m, Value(thr))) {
                 g_stats.futility_prunes++;
                 return false;

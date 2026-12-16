@@ -131,6 +131,11 @@ struct SPSAParams {
     // queens on, and a quiet queen move's (our worst move class, 17.3% of them erred). In centipawns: the reverse
     // futility margin and the child futility margin with both queens on
     int q_lmr = 0, qq_lmr = 0, q_rfp = -24, q_fut = 0;
+    // Round 15 (0 = the search as it is): with both queens on, the razoring margin in centipawns, the null move's
+    // reduction in plies and the late move pruning count in hundredths of a move. The sibling margin (how far below
+    // alpha the searched moves failed, min(alpha - best searched, 512) / 64) moving the quiet SEE threshold by
+    // sib_see centipawns a unit and the history pruning threshold by sib_hist percent a unit
+    int q_razor = 0, q_nmp = 0, q_lmp = 0, sib_see = 0, sib_hist = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
     int sing_cut_ext = -2;
@@ -295,6 +300,11 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxQueenQuietLmr", &SPSAParams::qq_lmr,               256},
     {"CxQueensRfp",     &SPSAParams::q_rfp,                 24},
     {"CxQueensFut",     &SPSAParams::q_fut,                 24},
+    {"CxQueensRazor",   &SPSAParams::q_razor,               60},
+    {"CxQueensNmp",     &SPSAParams::q_nmp,                  1},
+    {"CxQueensLmp",     &SPSAParams::q_lmp,                100},
+    {"CxSibSee",        &SPSAParams::sib_see,               16},
+    {"CxSibHist",       &SPSAParams::sib_hist,               5},
     // Round 11 additions: switches (step 1 from 0: on above 0) and the history constants under the butterfly table.
     // Round 12's catastrophic switches SwOneReply (-4.55) and SwSingPv1 (-10.13) stay off and out of the list
     {"SwDrawSoft",      &SPSAParams::r9_draw_soft,           1},
