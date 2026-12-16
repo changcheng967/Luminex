@@ -667,6 +667,8 @@ void handle_setoption(const std::string& cmd) {
         if (const std::optional<int> v = spin_value(-100, 100)) {
             static const SPSAParams defaults{};
             SPSAParams::get().*c->field = defaults.*c->field + (*v > 0 ? c->step : *v < 0 ? -c->step : 0);
+            if (c->field == &SPSAParams::lmr_scale_quiet)
+                init_search_params();  // the reduction table is derived from it, as for the plain option
         }
     } else if (name == "Ponder") {
         // The GUI's permission to ponder: it starts each ponder search (go ponder)

@@ -139,6 +139,11 @@ struct SPSAParams {
     // Round 15 switches (0 = the search as it is), textbook techniques the search lacks: quiet checks at qsearch's
     // first ply, a recapture extension at PV nodes and a pawn push to the seventh rank extension
     int r15_qs_checks = 0, r15_recap_ext = 0, r15_pawn7_ext = 0;
+    // Round 15 (0 = the search as it is): a non-PV node's expected type from its own hash entry's bound (lower = cut,
+    // upper = all), with both queens on the ProbCut margin and the singular margin in their units and the root's
+    // aspiration window in centipawns, and the late move pruning count at expected-ALL nodes in hundredths of a move
+    // (fewer moves above 0)
+    int r15_tt_label = 0, q_pc = 0, q_sing = 0, q_asp = 0, all_lmp = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
     int sing_cut_ext = -2;
@@ -311,6 +316,38 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"SwQsChecks",      &SPSAParams::r15_qs_checks,          1},
     {"SwRecapExt",      &SPSAParams::r15_recap_ext,          1},
     {"SwPawn7Ext",      &SPSAParams::r15_pawn7_ext,          1},
+    {"SwTtLabel",       &SPSAParams::r15_tt_label,           1},
+    {"CxQueensPc",      &SPSAParams::q_pc,                  30},
+    {"CxQueensSing",    &SPSAParams::q_sing,                40},
+    {"CxQueensAsp",     &SPSAParams::q_asp,                 10},
+    {"CxAllLmp",        &SPSAParams::all_lmp,              100},
+    // Round 15: the tuned constants rounds 12 to 14 left out, re-measured on today's search (fail-soft qsearch, the
+    // butterfly history and PR #210 moved the tree since rounds 5 to 7 put them on their plateau)
+    {"CxLmrScale",      &SPSAParams::lmr_scale_quiet,        2},
+    {"CxNmpBase",       &SPSAParams::nmp_base,               1},
+    {"CxRazorBase",     &SPSAParams::razor_base,            40},
+    {"CxRazorCoeff",    &SPSAParams::razor_coeff,           10},
+    {"CxRfpCoeff",      &SPSAParams::rev_fut_coeff,          8},
+    {"CxAspDelta",      &SPSAParams::aspiration_delta,       8},
+    {"CxRfpNotImp",     &SPSAParams::rfp_not_improving,     10},
+    {"CxLmpBase",       &SPSAParams::lmp_base,              40},
+    {"CxLmpCoeff",      &SPSAParams::lmp_coeff,             12},
+    {"CxPcMargin",      &SPSAParams::probcut_margin,        20},
+    {"CxNmpDepthDiv",   &SPSAParams::nmp_depth_div,         30},
+    {"CxNmpEvalDiv",    &SPSAParams::nmp_eval_div,          30},
+    {"CxLmrTtPv",       &SPSAParams::lmr_ttpv,             512},
+    {"CxNmpShallowM",   &SPSAParams::nmp_shallow_margin,    15},
+    {"CxNmpShallowD",   &SPSAParams::nmp_shallow_depth,      1},
+    {"CxTtSlack",       &SPSAParams::tt_store_slack,         1},
+    {"CxExtPathCap",    &SPSAParams::ext_path_cap,           2},
+    {"CxChildFut",      &SPSAParams::child_fut_margin,      20},
+    {"CxQuietSee1",     &SPSAParams::quiet_see1,            25},
+    {"CxQuietSee2",     &SPSAParams::quiet_see2,            25},
+    {"CxQuietSee3",     &SPSAParams::quiet_see3,            40},
+    {"CxQuietSee4",     &SPSAParams::quiet_see4,            50},
+    {"CxQuietSee5",     &SPSAParams::quiet_see5,           100},
+    {"CxCapSee1",       &SPSAParams::capture_see1,          50},
+    {"CxCapSee2",       &SPSAParams::capture_see2,          50},
     // Round 11 additions: switches (step 1 from 0: on above 0) and the history constants under the butterfly table.
     // Round 12's catastrophic switches SwOneReply (-4.55) and SwSingPv1 (-10.13) stay off and out of the list
     {"SwDrawSoft",      &SPSAParams::r9_draw_soft,           1},

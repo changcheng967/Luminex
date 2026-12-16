@@ -1193,6 +1193,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
 
+    // Round 15 (r15_tt_label, 0 = the search as it is): a non-PV node takes its expected type from its own hash entry
+    // when the entry is nearly as deep as this search: a lower bound (it cut before) makes it a cut node, an upper
+    // bound (every move failed low before) an all node. Not inside a singular verification, which reuses the node
+    if (SPSAParams::get().r15_tt_label > 0 && !pv_node && found && tt_depth >= depth - 2 && !ss->excluded_move) {
+        if (tt_bound_probed == int(BOUND_LOWER)) cut_node = true;
+        else if (tt_bound_probed == int(BOUND_UPPER)) cut_node = false;
+    }
+
     // TT cutoff: require exact or greater depth for safety. Never cut in an
     // excluded node: the singular-verification search probes the same key as
     // the entry under test and would prove the bound with itself. Positions
@@ -1477,7 +1485,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Skipped in excluded nodes: pruning the singular verification would
     // shortcut the very measurement the verification exists to make.
     if (!pv_node && depth >= sp.probcut_depth && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
-        Value rbeta = std::min(beta + sp.probcut_margin, VALUE_INFINITE - 200);
+        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.q_pc : 0), VALUE_INFINITE - 200);
         int rdepth = depth - sp.probcut_reduction;
 
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval. The gap is in eval units and the
@@ -1584,7 +1592,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         && !ss->excluded_move) {
         // Singular margin scales with depth, and _singular_margin default 200
         // reproduces the prior depth*10/16 (= depth*200/320) exactly.
-        Value sBeta = Value(tt_value - depth * sp._singular_margin / 320);
+        Value sBeta = Value(tt_value - depth * (sp._singular_margin + (queens_on ? sp.q_sing : 0)) / 320);
         ss->excluded_move = tt_move;
         Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, !cut_node);
         ss->excluded_move = MOVE_NONE;
@@ -1727,7 +1735,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // quiets left are skipped at once (the pick loop below), so a later rise
     // of best_value (a killer's search) undoes nothing.
     const int lmp_threshold = (sp.lmp_base + ((ss->improving || opponent_worsening) ? sp.lmp_improving : 0)
-                               + depth * depth * sp.lmp_coeff + (queens_on ? sp.q_lmp : 0)) / 100;
+                               + depth * depth * sp.lmp_coeff + (queens_on ? sp.q_lmp : 0)
+                               - (!cut_node ? sp.all_lmp : 0)) / 100;   // round 15: fewer at expected-ALL nodes
     auto lmp_applies = [&]() {
         int threshold = lmp_threshold;
         // Round 12: fewer moves once the searched ones failed far below alpha
@@ -2864,7 +2873,9 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
         // The main thread's aspiration window around this helper's last score
         Value alpha = -VALUE_INFINITE;
         Value beta = VALUE_INFINITE;
-        const int aspiration_delta = SPSAParams::get().aspiration_delta;
+        // Round 15: q_asp wider with both queens on (0 = the search as it is)
+        const int aspiration_delta = SPSAParams::get().aspiration_delta
+            + (pos_copy.pieces(WHITE, QUEEN) && pos_copy.pieces(BLACK, QUEEN) ? SPSAParams::get().q_asp : 0);
         if (d >= 4 && prev_value > -VALUE_KNOWN_WIN && prev_value < VALUE_KNOWN_WIN) {
             alpha = std::max(Value(-VALUE_INFINITE), Value(prev_value - aspiration_delta));
             beta = std::min(Value(VALUE_INFINITE), Value(prev_value + aspiration_delta));
@@ -3204,7 +3215,9 @@ Move search(Position& pos, const SearchBudget& request) {
         // Start with very wide window for stability
         Value alpha = -VALUE_INFINITE;
         Value beta = VALUE_INFINITE;
-        int aspiration_delta = SPSAParams::get().aspiration_delta;
+        // Round 15: q_asp wider with both queens on (0 = the search as it is)
+        int aspiration_delta = SPSAParams::get().aspiration_delta
+            + (pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN) ? SPSAParams::get().q_asp : 0);
 
         if (root_depth >= 4 && best_value > -VALUE_KNOWN_WIN && best_value < VALUE_KNOWN_WIN) {
             alpha = std::max(Value(-VALUE_INFINITE), Value(best_value - aspiration_delta));
