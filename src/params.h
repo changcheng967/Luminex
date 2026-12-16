@@ -26,7 +26,7 @@ struct SPSAParams {
     // Aspiration window initial half-size
     int aspiration_delta = 49;
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
-    int _singular_margin = 201;
+    int _singular_margin = 255;
 
     static constexpr int COUNT = 7;  // fields read from and written to spsa_params.txt
 
@@ -44,7 +44,7 @@ struct SPSAParams {
     int nmp_eval_div     = 214;
     // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3). The
     // cut-node and ttPv adjustments are in 1024ths of a ply
-    int lmr_hist_div     = 4694;
+    int lmr_hist_div     = 5494;
     int lmr_cut_node     = 1021;
     int lmr_ttpv         = 2101;
     // Double singular extension when the verification fails by more than
@@ -52,9 +52,9 @@ struct SPSAParams {
     int dext_margin      = 16;
     // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
     // its negative
-    int hist_bonus_quad  = 21;
+    int hist_bonus_quad  = 16;
     int hist_bonus_lin   = 206;
-    int hist_bonus_offset = 125;
+    int hist_bonus_offset = 95;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
     int qs_see_coeff     = 50;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
@@ -85,6 +85,13 @@ struct SPSAParams {
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
     int capture_see1 = -150, capture_see2 = -200;
+    // The sibling margin: how far below alpha the moves searched so far failed, min(alpha - best, 512) / 64. A late
+    // quiet move's reduction moves by sib_lmr 1024ths of a ply per unit, and child futility judges a late quiet move
+    // by an eval moved sib_fut 1024ths of the way toward the best searched value when that lies below the eval. Both
+    // negative: once the searched moves fail far below alpha, the later ones are reduced and pruned less.
+    int sib_lmr = -200, sib_fut = -176;
+    // Reverse futility's margin with both queens on the board, in centipawns (negative: tighter)
+    int queens_rfp = -24;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -161,6 +168,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     // -1000 never prunes: a capture loses at most the queen less what it takes
     {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
+    {"SibLmr",          &SPSAParams::sib_lmr,         -1024,  1024},
+    {"SibFut",          &SPSAParams::sib_fut,         -1024,  1024},
+    {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
 };
 
 inline const SPSAOption* find_spsa_option(const std::string& name) {
