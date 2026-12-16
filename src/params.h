@@ -341,12 +341,14 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxTtSlack",       &SPSAParams::tt_store_slack,         1},
     {"CxExtPathCap",    &SPSAParams::ext_path_cap,           2},
     {"CxChildFut",      &SPSAParams::child_fut_margin,      20},
-    {"CxQuietSee1",     &SPSAParams::quiet_see1,            25},
-    {"CxQuietSee2",     &SPSAParams::quiet_see2,            25},
-    {"CxQuietSee3",     &SPSAParams::quiet_see3,            40},
-    {"CxQuietSee4",     &SPSAParams::quiet_see4,            50},
+    // The exchange counts whole pieces (a pawn 100, a minor about 220 to 330 net of a pawn), so each step must cross
+    // one of those levels or its two arms search alike (a 25 step on -50 changed none of 54 searches)
+    {"CxQuietSee1",     &SPSAParams::quiet_see1,            50},
+    {"CxQuietSee2",     &SPSAParams::quiet_see2,            50},
+    {"CxQuietSee3",     &SPSAParams::quiet_see3,           100},
+    {"CxQuietSee4",     &SPSAParams::quiet_see4,           100},
     {"CxQuietSee5",     &SPSAParams::quiet_see5,           100},
-    {"CxCapSee1",       &SPSAParams::capture_see1,          50},
+    {"CxCapSee1",       &SPSAParams::capture_see1,         100},
     {"CxCapSee2",       &SPSAParams::capture_see2,          50},
     // Round 11 additions: switches (step 1 from 0: on above 0) and the history constants under the butterfly table.
     // Round 12's catastrophic switches SwOneReply (-4.55) and SwSingPv1 (-10.13) stay off and out of the list
