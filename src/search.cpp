@@ -1729,7 +1729,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // product before the rounding division. The sum can go negative, so
         // the division floors.
         int reduction_1024 = red_table[d_idx] * red_table[m_idx] + LMR_DENOM / 2;
-        if (cut_node) reduction_1024 += sp.lmr_cut_node;
+        if (cut_node) reduction_1024 += sp.lmr_cut_node + (sp.r15_cut_deep > 0 && depth >= 6 ? 2048 : 0);
         if (ttPv) reduction_1024 -= sp.lmr_ttpv;
         // Round 8: the adjustments below join the sum in 1024ths of a ply (whole plies at their defaults, so the
         // floored division gives main's reductions)
@@ -1911,7 +1911,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // the floor division are the quiet formula's, which this copy lacked)
                 const int r1024 = reductions_quiet[std::min(std::max(depth - 1, 1), 63)]
                                 * reductions_quiet[std::min(std::max(moves_played, 1), 63)]
-                                + LMR_DENOM / 2 + (cut_node ? sp.lmr_cut_node : 0)
+                                + LMR_DENOM / 2
+                                + (cut_node ? sp.lmr_cut_node + (sp.r15_cut_deep > 0 && depth >= 6 ? 2048 : 0) : 0)
                                 - (ttPv ? sp.lmr_ttpv : 0);
                 const int r_plies = r1024 >= 0 ? r1024 / LMR_DENOM : -((-r1024 + LMR_DENOM - 1) / LMR_DENOM);
                 reduction = std::max(0, r_plies - 1);
