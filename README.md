@@ -19,13 +19,9 @@ A UCI chess engine in C++23 with an NNUE evaluation.
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
 </p>
 
-Luminex is a command-line engine. To play against it or analyse with it, add
-it to a UCI chess GUI such as Cute Chess, En Croissant, Nibbler, Arena or
-Banksia.
-
-Some of its foundational code derives from Stockfish, and some search and
-evaluation code from Stash. Its networks are trained with our own trainer on
-Leela Chess Zero data. [Credits and license](#credits-and-license) has the
+Luminex runs in any UCI chess GUI, such as Cute Chess, En Croissant, Nibbler
+or Arena. Parts of its code come from Stockfish and Stash, and its networks are
+trained on Leela Chess Zero data, as [Credits and license](#credits-and-license)
 details.
 
 ## Strength
@@ -40,10 +36,8 @@ A gauntlet is our own measurement on OpenBench at 10+0.1, not a rating list's.
 
 ## Download
 
-Both kinds of build are on
-[Releases](https://github.com/changcheng967/Luminex/releases): **v6.7.0**, the
-latest release, and the **development build**, the pre-release
-`luminex-dev-<date>-<commit>`, rebuilt from every push to `main`.
+[Releases](https://github.com/changcheng967/Luminex/releases) has the latest
+release, v6.7.0, and a development build of every change to `main`.
 
 | Platform | Binary | CPU | Needs |
 |---|---|---|---|
@@ -51,26 +45,19 @@ latest release, and the **development build**, the pre-release
 | Windows | `luminex-windows-x86-64.exe` | x86-64 with POPCNT | nothing to install |
 | macOS | `luminex-macos-arm64` | Apple silicon | macOS 13.3 or newer |
 
-The x86-64 binaries use the fastest network kernels the CPU supports (AVX-512
-VNNI, AVX-512, AVX-VNNI, AVX2 or a baseline). The network is built in, and it
-is also attached as a file.
+The network is built in, and the x86-64 binaries use the fastest kernels the
+CPU supports. Development builds are profile-guided, which makes them slower on
+Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI), and there a
+[build of your own](docs/ENGINE.md#build) may be faster.
 
-The development build is profile-guided, and so will be the releases after
-v6.7.0. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI), a build of
-your own may be faster: [docs/ENGINE.md](docs/ENGINE.md#build) has the
-commands.
-
-To check a download, run it with the argument `bench`. v6.7.0 searches
-2,857,784 nodes, the number in its commit.
-
-## Usage
+## UCI options
 
 | Option | Default | Range | What it does |
 |---|---|---|---|
 | `Hash` | 256 | 1 to 1,048,576 | Hash table in MB |
 | `Threads` | 1 | 1 to 64 | Search threads |
 | `MultiPV` | 1 | 1 to 256 | Lines reported |
-| `Ponder` | false | | Lets GUIs offer pondering, and `go ponder` works whatever its value |
+| `Ponder` | false | | Lets the GUI offer pondering on the opponent's time |
 | `UCI_ShowWDL` | false | | Adds win, draw and loss per mille to the info lines |
 | `Move Overhead` | 30 | 0 to 5000 | Milliseconds kept back on each move for the GUI and the connection |
 | `Contempt` | 0 | -1000 to 1000 | Draw avoidance, in centipawns |
@@ -78,26 +65,8 @@ To check a download, run it with the argument `bench`. v6.7.0 searches
 | `BookFile` | empty | | A Polyglot book. Without one the engine plays every move itself |
 | `Clear Hash` | button | | Empties the hash table |
 
-Every option, the testing ones included, is in
+The full list, testing options included, is in
 [docs/ENGINE.md](docs/ENGINE.md#uci-options).
-
-Common problems:
-
-- If it stops at once with an illegal instruction, the CPU is older than the
-  download table allows.
-- If no network is loaded, leave `NNUEFile` at its default, which selects the
-  built-in network. A GUI that resets every option to its default keeps it.
-- If it loses on time, raise `Move Overhead`.
-
-## For rating-list testers
-
-- The release tag and `id name` agree (`Luminex 6.7.0`). A development build
-  names itself `Luminex dev-<date>-<commit>`.
-- By default it uses one thread and 256 MB of hash, no book unless `BookFile`
-  is set, and pondering only on `go ponder`. The network is built in and
-  selected by `NNUEFile`'s default.
-- Please report problems in an
-  [issue](https://github.com/changcheng967/Luminex/issues).
 
 ## Build
 
@@ -111,12 +80,12 @@ cmake --build build --config Release -j
 
 That builds for your own CPU with the network inside. Windows, the releases'
 universal binary and profile-guided builds are in
-[docs/ENGINE.md](docs/ENGINE.md#build), and how the engine works, with the
-credits for each part, in [docs/ENGINE.md](docs/ENGINE.md).
+[docs/ENGINE.md](docs/ENGINE.md#build).
 
 ## Development
 
-Changes are tested on [OpenBench](https://bench.luminexchess.com), on our fork
+How the engine works is described in [docs/ENGINE.md](docs/ENGINE.md). Changes
+are tested on [OpenBench](https://bench.luminexchess.com), on our fork
 ([changcheng967/OpenBench](https://github.com/changcheng967/OpenBench), branch
 `luminex`). The networks are trained with
 [Luminex-NNUE](https://github.com/changcheng967/Luminex-NNUE): the trainer,
@@ -126,15 +95,9 @@ of every run.
 
 ## Credits and license
 
-Luminex is free software under the [GNU General Public License v3.0](LICENSE):
-you may use, change and share it, and whoever distributes it, changed or not,
-must pass on the license and the full source.
-
-Its networks (the `.nnue` files the releases attach, and the network built
-into every binary) are licensed under
-[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/): you may use,
-change and share them if you give credit, and changed versions you share must
-carry the same license.
+Luminex is licensed under the [GNU General Public License v3.0](LICENSE), and
+its networks (the `.nnue` files attached to releases and the one built into
+every binary) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
 - Some foundational code derives from
   [Stockfish](https://github.com/official-stockfish/Stockfish) (copyright the
