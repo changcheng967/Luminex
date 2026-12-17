@@ -149,6 +149,12 @@ struct SPSAParams {
     // the hybrid's Stockfish on 1,000 positions) found our PV nodes of depth 1 to 9 search about 26 moves without a
     // cutoff where the hybrid's search 2 to 11
     int r15_pv_lmp = 0, r15_pv_hist = 0, r15_pv_fut = 0, r15_pv_see = 0, r15_pv_capsee = 0;
+    // Round 15 switches (0 = the search as it is), futility at the frontier as the chessprogramming wiki describes it,
+    // in the form of our child futility: the quiet rule also when the child is qsearch (child depth 0, where the
+    // child's stand pat plays the part of its reverse futility), and captures too when even the captured piece (in
+    // the net's units, 2.5 times the exchange values) cannot lift the eval past alpha by the child's margin. The
+    // comparison found our nodes of depth 1 to 2 that end without a cutoff searching twice the hybrid's moves
+    int r15_fut_d0 = 0, r15_cap_fut = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
     int sing_cut_ext = -2;
@@ -331,6 +337,8 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"SwPvFut",         &SPSAParams::r15_pv_fut,             1},
     {"SwPvSee",         &SPSAParams::r15_pv_see,             1},
     {"SwPvCapSee",      &SPSAParams::r15_pv_capsee,          1},
+    {"SwFutD0",         &SPSAParams::r15_fut_d0,             1},
+    {"SwCapFut",        &SPSAParams::r15_cap_fut,            1},
     // Round 15: the tuned constants rounds 12 to 14 left out, re-measured on today's search (fail-soft qsearch, the
     // butterfly history and PR #210 moved the tree since rounds 5 to 7 put them on their plateau)
     {"CxLmrScale",      &SPSAParams::lmr_scale_quiet,        2},

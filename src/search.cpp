@@ -1973,7 +1973,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // skipped move is worth at most eval plus the child's margin.
         if (is_quiet && (!pv_node || sp.r15_pv_fut > 0) && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
-            && m != worker->killers[ss->ply][1] && new_depth >= 1 && new_depth <= 8
+            && m != worker->killers[ss->ply][1] && new_depth >= (sp.r15_fut_d0 > 0 ? 0 : 1) && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving + (queens_on ? sp.q_fut : 0);
             // Round 12: the eval moved toward what the searched moves reached, when they fell below it
@@ -2015,6 +2015,25 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && !pos.see_ge(m, Value(depth <= 1 ? sp.capture_see1 : sp.capture_see2))) {
             g_stats.futility_prunes++;
             return false;
+        }
+
+        // Round 15 switch: frontier futility for captures. A capture that is not the TT move, gives no check and is no
+        // promotion, after the first move at a non-PV node, whose child is at depth 1 or less, is not made when the
+        // eval plus the captured piece (2.5 times its exchange value, the net's scale) still falls short of alpha by
+        // the child futility margin. Fail-soft: the skipped capture is worth at most that sum.
+        if (sp.r15_cap_fut > 0 && !is_quiet && !m.is_promotion() && captured_pt != PT_NONE && !pv_node
+            && !pos.is_check() && !gives_chk && m != tt_move && ext_count == 0 && moves_played > 0 && new_depth <= 1
+            && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
+            const int gain = (captured_pt == PAWN ? int(PAWN_VALUE) : captured_pt == KNIGHT ? int(KNIGHT_VALUE)
+                            : captured_pt == BISHOP ? int(BISHOP_VALUE) : captured_pt == ROOK ? int(ROOK_VALUE)
+                            : int(QUEEN_VALUE)) * 5 / 2;
+            const int cap_margin = gain + sp.rev_fut_coeff * std::max(int(new_depth), 0) + sp.rfp_not_improving
+                                 + (queens_on ? sp.q_fut : 0);
+            if (int(alpha) - (int(eval) + cap_margin) >= sp.child_fut_margin) {
+                g_stats.futility_prunes++;
+                if (eval + cap_margin > best_value) best_value = Value(eval + cap_margin);
+                return false;
+            }
         }
 
         // Store current move and moved piece for counter-move history
