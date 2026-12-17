@@ -41,9 +41,24 @@ struct PredStats {
     uint64_t nocut_moves[3][4][2] = {};  // moves searched there
     uint64_t raised[3][4][2] = {};       // of those, nodes that raised alpha
     uint64_t nomove[3][4][2] = {};       // reached the move stage, searched none
+    // Per searched move [label][depth band][move number 1, 2, 3, 4-6, 7-12, 13+][plies its first search went below
+    // the node's entry depth less 1: extended, 0, 1, 2, 3, 4, 5+]: moves, those searched again deeper after a
+    // reduced search beat alpha, those that beat alpha in the end. Written to LUX_PRED_OUT plus ".mv"
+    uint64_t mv[3][4][6][7] = {};
+    uint64_t mv_re[3][4][6][7] = {};
+    uint64_t mv_raise[3][4][6][7] = {};
     ~PredStats() {
         const char* path = std::getenv("LUX_PRED_OUT");
         if (!path) return;
+        if (FILE* g = std::fopen((std::string(path) + ".mv").c_str(), "w")) {
+            for (int l = 0; l < 3; ++l)
+                for (int b = 0; b < 4; ++b)
+                    for (int i = 0; i < 6; ++i)
+                        for (int d = 0; d < 7; ++d)
+                            std::fprintf(g, "%d %d %d %d %llu %llu %llu\n", l, b, i, d, (unsigned long long)mv[l][b][i][d],
+                                         (unsigned long long)mv_re[l][b][i][d], (unsigned long long)mv_raise[l][b][i][d]);
+            std::fclose(g);
+        }
         FILE* f = std::fopen(path, "w");
         if (!f) return;
         for (int l = 0; l < 3; ++l)
@@ -1032,6 +1047,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const int pred_l = pv_node ? 0 : cut_node ? 1 : 2;
     const int pred_b = pred_band(depth);
     const int pred_t = tt_move != MOVE_NONE;
+    const int pred_d0 = depth;
     if (!ss->excluded_move) g_pred.enter[pred_l][pred_b][pred_t]++;
 
     // TT cutoff. Never in an excluded node: the singular search probes the
@@ -1675,6 +1691,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         new_depth += ext_count;
         // Every full-depth search keeps the extension
         const int full_depth = depth - 1 + ext_count;
+        int pred_first_d = full_depth;   // probe: the depth of this move's first search
+        bool pred_re = false;            // probe: searched again deeper after its reduced search beat alpha
 
         // Futility at the child's depth: a late quiet move whose child would leave on entry by reverse futility
         // is not made. The shape is Stockfish's futility on the LMR depth, the margin is our reverse-futility
@@ -1739,6 +1757,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // as the chessprogramming wiki gives them)
         if (do_lmr && new_depth > 0) {
             // LMR: reduced zero-window search
+            pred_first_d = new_depth;
             value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth, true);
             if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(m);
@@ -1759,8 +1778,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     r_depth--;
                 // Not at a depth the reduced search already ran, and not after a
                 // reduction of 0, which already searched at full depth
-                if (r_depth > new_depth && new_depth < full_depth)
+                if (r_depth > new_depth && new_depth < full_depth) {
+                    pred_re = true;
                     value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, true);
+                }
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(m);
                     return false;
@@ -1799,6 +1820,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
 
         pos.undo_move(m);
+
+        if (!ss->excluded_move && !stop.load(std::memory_order_relaxed)) {
+            const int n = moves_played + 1;
+            const int mi = n <= 3 ? n - 1 : n <= 6 ? 3 : n <= 12 ? 4 : 5;
+            const int dd = (pred_d0 - 1) - pred_first_d;
+            const int di = dd < 0 ? 0 : std::min(dd, 5) + 1;
+            g_pred.mv[pred_l][pred_b][mi][di]++;
+            if (pred_re) g_pred.mv_re[pred_l][pred_b][mi][di]++;
+            if (value > alpha) g_pred.mv_raise[pred_l][pred_b][mi][di]++;
+        }
 
         int moves_played_before = moves_played;
         moves_played++;
