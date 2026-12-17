@@ -19,7 +19,7 @@
 
 struct SPSAParams {
     // LMR reduction scale (reduction = scale^2 * ln(depth) * ln(moves) / 1024)
-    int lmr_scale_quiet  = 30;
+    int lmr_scale_quiet  = 32;
     // Null-move pruning reduction base: R = nmp_base + the depth and eval terms below
     int nmp_base         = 7;
     // Razoring: prune if eval + razor_base + depth^2 * razor_coeff < alpha
@@ -42,17 +42,17 @@ struct SPSAParams {
     int rfp_not_improving = 26;
     // Late move pruning, in hundredths of a move: the count is
     // (lmp_base + 100 if improving + depth^2 * lmp_coeff) / 100
-    int lmp_base         = 233;
+    int lmp_base         = 193;
     int lmp_coeff        = 94;
     // ProbCut: rbeta = beta + probcut_margin
-    int probcut_margin   = 132;
+    int probcut_margin   = 152;
     // Null-move R: the depth term is depth * 100 / nmp_depth_div, the eval
     // term min((eval - beta) / nmp_eval_div, 3)
     int nmp_depth_div    = 239;
     int nmp_eval_div     = 214;
     // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3). The
     // cut-node and ttPv adjustments are in 1024ths of a ply
-    int lmr_hist_div     = 6294;
+    int lmr_hist_div     = 7094;
     int lmr_cut_node     = 1021;
     int lmr_ttpv         = 2101;
     // Double singular extension when the verification fails by more than
@@ -60,9 +60,9 @@ struct SPSAParams {
     int dext_margin      = 16;
     // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
     // its negative
-    int hist_bonus_quad  = 11;
-    int hist_bonus_lin   = 206;
-    int hist_bonus_offset = 103;
+    int hist_bonus_quad  = 15;
+    int hist_bonus_lin   = 246;
+    int hist_bonus_offset = 88;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
     int qs_see_coeff     = 50;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
@@ -76,7 +76,7 @@ struct SPSAParams {
     // A main-search result replaces a same-key entry when its depth plus
     // this reaches the entry's (0 keeps only results as deep or deeper, and a
     // shallower search of the same position then loses its best move)
-    int tt_store_slack = 5;
+    int tt_store_slack = 6;
     // No extension once a path is this many quarters of the iteration's
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
@@ -89,25 +89,25 @@ struct SPSAParams {
     // Quiet SEE pruning at the child's depth: a late quiet move whose static exchange is below its child depth
     // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8, while a deeper child
     // is never pruned this way).
-    int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
+    int quiet_see1 = -100, quiet_see2 = -100, quiet_see3 = -250, quiet_see4 = -250, quiet_see5 = -600;
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
-    int capture_see1 = -150, capture_see2 = -200;
+    int capture_see1 = -50, capture_see2 = -200;
 
     // Round 8 (measurement branch): the search rules' constants that no tuning has moved, each at the value main
     // hard-codes. The LMR terms are in 1024ths of a ply and join the reduction before its division, which at these
     // whole-ply defaults gives main's reductions exactly.
-    int lmr_not_improving = 768, lmr_deep_worsening = 1024, lmr_tt_move = -1024, lmr_killer = -1024;
+    int lmr_not_improving = 602, lmr_deep_worsening = 1024, lmr_tt_move = -1024, lmr_killer = -1024;
     int lmr_check = -1024, lmr_promo = -1024, lmr_pawn7 = -1024, lmr_castle = -1024;
-    int lmr_tt_capture = 1024, lmr_recapture = 768;
+    int lmr_tt_capture = 1024, lmr_recapture = 855;
     int triple_ext_margin = 48;      // triple singular extension below sBeta - depth * this / 16
     int research_up_base = 64;       // re-search a ply deeper above best_value + base + per_depth * depth
     int research_up_depth = 8;
-    int research_down = 20;          // a ply shallower below alpha + this
+    int research_down = 25;          // a ply shallower below alpha + this
     int iir_depth = 4, iir_cut_depth = 5;
-    int singular_depth = 7, singular_tt_slack = 3;
-    int probcut_depth = 5, probcut_reduction = 5;
-    int check_ext_see = 60;
+    int singular_depth = 8, singular_tt_slack = 3;
+    int probcut_depth = 5, probcut_reduction = 4;
+    int check_ext_see = 105;
     int hind_up = 3, hind_down = 0, hind_down_eval = 195;
     int lmp_improving = 100;
     int losing_cap_reduction = 3;
@@ -117,7 +117,7 @@ struct SPSAParams {
     int r8_null = 0;                 // read by nothing: the factorial's noise floor
     // Sibling margin (new, 0 = main): a quiet move's reduction grows by this many 1024ths of a ply for every 64 cp
     // the moves searched before it fail below alpha (at most 512 cp). Fail-soft leaves make that margin informative.
-    int sib_lmr = -328;
+    int sib_lmr = -424;
     // Round 12 (0 = the search as it is), the same margin for pruning: late move pruning keeps sib_lmp / 1024 fewer
     // of its moves once the searched moves fail 512 cp or more below alpha (in proportion below that), and child
     // futility judges a late quiet move by its eval moved sib_fut / 1024 of the way down to the best value the
@@ -135,15 +135,15 @@ struct SPSAParams {
     // reduction in plies and the late move pruning count in hundredths of a move. The sibling margin (how far below
     // alpha the searched moves failed, min(alpha - best searched, 512) / 64) moving the quiet SEE threshold by
     // sib_see centipawns a unit and the history pruning threshold by sib_hist percent a unit
-    int q_razor = 0, q_nmp = 0, q_lmp = 0, sib_see = 0, sib_hist = 0;
+    int q_razor = 0, q_nmp = 0, q_lmp = 100, sib_see = -16, sib_hist = 0;
     // Round 15 switches (0 = the search as it is), textbook techniques the search lacks: quiet checks at qsearch's
     // first ply, a recapture extension at PV nodes and a pawn push to the seventh rank extension
-    int r15_qs_checks = 0, r15_recap_ext = 0, r15_pawn7_ext = 0;
+    int r15_qs_checks = 1, r15_recap_ext = 0, r15_pawn7_ext = 0;
     // Round 15 (0 = the search as it is): a non-PV node's expected type from its own hash entry's bound (lower = cut,
     // upper = all), with both queens on the ProbCut margin and the singular margin in their units and the root's
     // aspiration window in centipawns, and the late move pruning count at expected-ALL nodes in hundredths of a move
     // (fewer moves above 0)
-    int r15_tt_label = 0, q_pc = 0, q_sing = 0, q_asp = 0, all_lmp = 0;
+    int r15_tt_label = 0, q_pc = 30, q_sing = 0, q_asp = 0, all_lmp = 0;
     // Round 15 switches (0 = the search as it is): each move-level pruning rule (late move pruning, history pruning,
     // child futility, quiet SEE, losing-capture SEE) also at PV nodes. The predictor comparison of 12-16 (our probe v
     // the hybrid's Stockfish on 1,000 positions) found our PV nodes of depth 1 to 9 search about 26 moves without a
@@ -165,7 +165,7 @@ struct SPSAParams {
     int r15_iir_no_all = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
-    int sing_cut_ext = -2;
+    int sing_cut_ext = -3;
     // Round 11 switches (0 = the search as it is): draws return their value, a null move refuted by a mate extends
     // the node, a node in check with one legal reply is a ply deeper, ProbCut's exchange threshold in exchange units.
     // Round 12: the singular test at PV nodes, a singular TT move there a ply deeper and nothing else. The root's
