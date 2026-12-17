@@ -215,6 +215,17 @@ cmake --build build --config Release -j
 - `luminex nnuecheck [NETFILE]` evaluates a fixed set of games at every level
   the CPU supports and fails on any difference.
 
+## Testing
+
+Changes are tested on [OpenBench](https://bench.luminexchess.com), on our
+fork ([changcheng967/OpenBench](https://github.com/changcheng967/OpenBench),
+branch `luminex`). A gain must pass an SPRT on bounds [0, 5] in normalized
+Elo, and a change kept for its cost or its design one on [-5, 0], at 10+0.1,
+one thread and 16 MB hash, from UHO_Lichess_4852_v1. Values that change pruning
+or reductions are confirmed at 40+0.4 or 60+0.6. Every pull request and merge
+commit ends with `Bench: <nodes>`, the count `bench` prints, which identifies
+the search.
+
 ## Source layout
 
 ```
