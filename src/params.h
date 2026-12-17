@@ -159,6 +159,10 @@ struct SPSAParams {
     // of depth 6 and more. The reduction profile of 12-17 found the hybrid's Stockfish reducing those moves 4.3 to 5
     // plies where we reduce 1.4 to 3.4, with the same share of them beating alpha in the end
     int r15_cut_deep = 0;
+    // Round 15 switch (0 = the search as it is): no internal iterative reduction at expected ALL nodes. The same
+    // profile found our first move at those nodes searched 0.7 to 0.8 plies shallower than the hybrid's, which keeps
+    // them at full depth
+    int r15_iir_no_all = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
     int sing_cut_ext = -2;
@@ -344,6 +348,7 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"SwFutD0",         &SPSAParams::r15_fut_d0,             1},
     {"SwCapFut",        &SPSAParams::r15_cap_fut,            1},
     {"SwCutDeep",       &SPSAParams::r15_cut_deep,           1},
+    {"SwIirNoAll",      &SPSAParams::r15_iir_no_all,         1},
     // Round 15: the tuned constants rounds 12 to 14 left out, re-measured on today's search (fail-soft qsearch, the
     // butterfly history and PR #210 moved the tree since rounds 5 to 7 put them on their plateau)
     {"CxLmrScale",      &SPSAParams::lmr_scale_quiet,        2},
