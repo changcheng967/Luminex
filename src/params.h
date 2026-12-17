@@ -52,7 +52,7 @@ struct SPSAParams {
     int nmp_eval_div     = 214;
     // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3). The
     // cut-node and ttPv adjustments are in 1024ths of a ply
-    int lmr_hist_div     = 5494;
+    int lmr_hist_div     = 6294;
     int lmr_cut_node     = 1021;
     int lmr_ttpv         = 2101;
     // Double singular extension when the verification fails by more than
@@ -60,9 +60,9 @@ struct SPSAParams {
     int dext_margin      = 16;
     // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
     // its negative
-    int hist_bonus_quad  = 16;
+    int hist_bonus_quad  = 11;
     int hist_bonus_lin   = 206;
-    int hist_bonus_offset = 95;
+    int hist_bonus_offset = 103;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
     int qs_see_coeff     = 50;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
@@ -97,7 +97,7 @@ struct SPSAParams {
     // Round 8 (measurement branch): the search rules' constants that no tuning has moved, each at the value main
     // hard-codes. The LMR terms are in 1024ths of a ply and join the reduction before its division, which at these
     // whole-ply defaults gives main's reductions exactly.
-    int lmr_not_improving = 1024, lmr_deep_worsening = 1024, lmr_tt_move = -1024, lmr_killer = -1024;
+    int lmr_not_improving = 768, lmr_deep_worsening = 1024, lmr_tt_move = -1024, lmr_killer = -1024;
     int lmr_check = -1024, lmr_promo = -1024, lmr_pawn7 = -1024, lmr_castle = -1024;
     int lmr_tt_capture = 1024, lmr_recapture = 768;
     int triple_ext_margin = 48;      // triple singular extension below sBeta - depth * this / 16
@@ -105,10 +105,10 @@ struct SPSAParams {
     int research_up_depth = 8;
     int research_down = 20;          // a ply shallower below alpha + this
     int iir_depth = 4, iir_cut_depth = 5;
-    int singular_depth = 6, singular_tt_slack = 3;
-    int probcut_depth = 5, probcut_reduction = 4;
+    int singular_depth = 7, singular_tt_slack = 3;
+    int probcut_depth = 5, probcut_reduction = 5;
     int check_ext_see = 60;
-    int hind_up = 3, hind_down = 1, hind_down_eval = 195;
+    int hind_up = 3, hind_down = 0, hind_down_eval = 195;
     int lmp_improving = 100;
     int losing_cap_reduction = 3;
     int rfp_depth = 8;
@@ -117,7 +117,7 @@ struct SPSAParams {
     int r8_null = 0;                 // read by nothing: the factorial's noise floor
     // Sibling margin (new, 0 = main): a quiet move's reduction grows by this many 1024ths of a ply for every 64 cp
     // the moves searched before it fail below alpha (at most 512 cp). Fail-soft leaves make that margin informative.
-    int sib_lmr = -200;
+    int sib_lmr = -328;
     // Round 12 (0 = the search as it is), the same margin for pruning: late move pruning keeps sib_lmp / 1024 fewer
     // of its moves once the searched moves fail 512 cp or more below alpha (in proportion below that), and child
     // futility judges a late quiet move by its eval moved sib_fut / 1024 of the way down to the best value the
