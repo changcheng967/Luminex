@@ -1750,16 +1750,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // Quiet SEE pruning at the child's depth (8 at most): the same late quiet moves are not made when their
         // exchange is below the band's threshold. The shape is Stockfish's SEE pruning on the LMR depth, the bands
-        // and thresholds are ours. The sibling margin moves the threshold by sib_see a whole unit (negative: once
-        // the searched moves fail far below alpha, fewer are pruned).
+        // and thresholds are ours.
         if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
-            int thr = new_depth <= 1 ? sp.quiet_see1 : new_depth == 2 ? sp.quiet_see2
-                    : new_depth == 3 ? sp.quiet_see3 : new_depth <= 5 ? sp.quiet_see4 : sp.quiet_see5;
-            if (best_searched > -VALUE_INFINITE && best_searched < alpha)
-                thr += sp.sib_see * (std::min(int(alpha) - int(best_searched), 512) / 64);
+            const int thr = new_depth <= 1 ? sp.quiet_see1 : new_depth == 2 ? sp.quiet_see2
+                          : new_depth == 3 ? sp.quiet_see3 : new_depth <= 5 ? sp.quiet_see4 : sp.quiet_see5;
             if (!pos.see_ge(m, Value(thr))) {
                 g_stats.futility_prunes++;
                 return false;

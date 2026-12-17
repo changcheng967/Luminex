@@ -81,16 +81,16 @@ struct SPSAParams {
     // Quiet SEE pruning at the child's depth: a late quiet move whose static exchange is below its child depth
     // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8, while a deeper child
     // is never pruned this way).
-    int quiet_see1 = -100, quiet_see2 = -100, quiet_see3 = -250, quiet_see4 = -250, quiet_see5 = -600;
+    int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
     int capture_see1 = -50, capture_see2 = -200;
     // The sibling margin: how far below alpha the moves searched so far failed, min(alpha - best, 512) / 64. A late
-    // quiet move's reduction moves by sib_lmr 1024ths of a ply per unit, its quiet SEE threshold by sib_see
-    // centipawns per whole unit, and child futility judges it by an eval moved sib_fut 1024ths of the way toward the
-    // best searched value when that lies below the eval (a negative sib_fut moves it away). All three negative: once
-    // the searched moves fail far below alpha, the later ones are reduced and pruned less.
-    int sib_lmr = -424, sib_fut = -176, sib_see = -16;
+    // quiet move's reduction moves by sib_lmr 1024ths of a ply per unit, and child futility judges a late quiet move
+    // by an eval moved sib_fut 1024ths of the way toward the best searched value when that lies below the eval (a
+    // negative sib_fut moves it away). Both negative: once the searched moves fail far below alpha, the later ones
+    // are reduced and pruned less.
+    int sib_lmr = -424, sib_fut = -176;
     // With both queens on the board: reverse futility's margin in centipawns (negative: tighter), late move
     // pruning's count in hundredths of a move and ProbCut's margin in centipawns (positive: more moves, a higher bar)
     int queens_rfp = -24, queens_lmp = 100, queens_pc = 30;
@@ -172,7 +172,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
     {"SibLmr",          &SPSAParams::sib_lmr,         -1024,  1024},
     {"SibFut",          &SPSAParams::sib_fut,         -1024,  1024},
-    {"SibSee",          &SPSAParams::sib_see,           -64,    64},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensLmp",       &SPSAParams::queens_lmp,       -300,   300},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
