@@ -3245,6 +3245,21 @@ Move search(Position& pos, const SearchBudget& request) {
     return best_move;
 }
 
+// The printed score and the win, draw and loss estimate come from an ordered logit fitted to 747,998 scored moves of
+// our own 40+0.4 games (OpenBench test 554, network gen768u_01q). With u = ln(men / 32), the side to move wins at
+// score x with chance 1/(1+exp((a-x)/b)) and loses with 1/(1+exp((a+x)/b)), where a and b are cubics in u. a is
+// the score at which the side to move wins half its games, so a score is printed as 100 x / a, and +1.00 means a
+// 50% chance to win at any material. Refit when the network changes.
+struct WinModel {
+    double a, b;
+};
+
+static WinModel win_model(const Position& pos) {
+    const double u = std::log(std::clamp(popcount(pos.pieces()), 2, 32) / 32.0);
+    return {232.2563 + u * (-227.3647 + u * (-229.0449 + u * -141.586)),
+            100.9483 + u * (91.0901 + u * (70.7332 + u * 12.0163))};
+}
+
 void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, int time_ms,
               int multipv, Move seed_move, bool lower_bound) {
     line_since_hit = true;
@@ -3275,20 +3290,18 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
         std::format_to(std::back_inserter(line), "info depth {}{}{} score mate {}{} nodes {} nps {}{} pv", depth, sel,
                        mpv_tag, mate_in, bound, node_count, nps, tail);
     } else {
-        // Normal score in centipawns (score is side-to-move relative, like evaluate())
-        int score_cp = score * 100 / PAWN_VALUE;
+        // The side to move's score on the fitted scale (win_model above). Known wins and table results are printed
+        // as they are, far above any fitted score
+        const WinModel wm = win_model(pos);
+        const int score_cp = std::abs(score) < VALUE_KNOWN_WIN ? int(std::lround(100.0 * score / wm.a))
+                                                               : score * 100 / PAWN_VALUE;
         std::string wdl;
         if (params.show_wdl) {
-            // Approximate per-mille model: logistic win curve over the eval.
-            // Draw share falls as the eval leaves zero and as the board
-            // empties (simpler positions convert more decisively).
-            double decisive = 1.0 / (1.0 + std::exp(-std::abs(score_cp) / 172.0));
-            double draw = 0.50 * std::exp(-(std::abs(score_cp) / 280.0)
-                                          * (std::abs(score_cp) / 280.0));
-            if (popcount(pos.pieces()) <= 20) draw *= 0.7;
-            double win  = score_cp >= 0 ? decisive * (1.0 - draw) : (1.0 - decisive) * (1.0 - draw);
-            double loss = 1.0 - draw - win;
-            wdl = std::format(" wdl {} {} {}", int(win * 1000), int(draw * 1000), int(loss * 1000));
+            const double win = 1.0 / (1.0 + std::exp((wm.a - score) / wm.b));
+            const double loss = 1.0 / (1.0 + std::exp((wm.a + score) / wm.b));
+            const int w = int(std::lround(win * 1000));
+            const int l = std::min(int(std::lround(loss * 1000)), 1000 - w);
+            wdl = std::format(" wdl {} {} {}", w, 1000 - w - l, l);
         }
         std::format_to(std::back_inserter(line), "info depth {}{}{} score cp {}{}{} nodes {} nps {}{} pv", depth, sel,
                        mpv_tag, score_cp, bound, wdl, node_count, nps, tail);
