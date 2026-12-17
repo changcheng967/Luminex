@@ -61,12 +61,16 @@ if(WIN32)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 endif()
 
+# The C and C++ runtime linked into the .exe (/MT), so it runs on a Windows
+# without the Visual C++ Redistributable. v6.6.0's first Windows binaries
+# needed it (MSVCP140, VCRUNTIME140 and VCRUNTIME140_1 DLLs). For clang-cl and
+# for clang++ building for the MSVC ABI alike: CMake's default is the DLL.
+if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # Compiler flags for maximum performance
 if(MSVC)
-    # The C and C++ runtime linked into the .exe (/MT), so it runs on a Windows
-    # without the Visual C++ Redistributable; v6.6.0's first Windows binaries
-    # needed it (MSVCP140, VCRUNTIME140 and VCRUNTIME140_1 DLLs).
-    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     add_compile_options(/W4 /Zi)
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         add_compile_options(/Od /RTC1)
@@ -137,6 +141,14 @@ else()
         endif()
         if(_lux_march STREQUAL "native")
             try_add_flag(-mtune=native)
+        endif()
+
+        # clang++ building for the MSVC ABI (Windows, Ninja) links with lld-link,
+        # which runs clang's link-time optimization: Microsoft's linker reads no
+        # LLVM bitcode. The flag check below links too, so it needs lld as well.
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+            add_link_options(-fuse-ld=lld)
+            set(CMAKE_REQUIRED_LINK_OPTIONS -fuse-ld=lld)
         endif()
 
         # Link-time optimization (safe on GCC/Clang)

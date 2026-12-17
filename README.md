@@ -43,7 +43,7 @@ release, v6.7.0, and a development build of every change to `main`.
 | Platform | Binary | CPU | Needs |
 |---|---|---|---|
 | Linux | `luminex-linux-x86-64` | x86-64-v2 (SSE4.2, POPCNT) | glibc 2.35 or newer (Ubuntu 22.04) |
-| Windows | `luminex-windows-x86-64.exe` | x86-64 with POPCNT | nothing to install |
+| Windows | `luminex-windows-x86-64.exe` | x86-64-v2 (SSE4.2, POPCNT) | nothing to install |
 | macOS | `luminex-macos-arm64` | Apple silicon | macOS 13.3 or newer |
 
 The network is built in, and the x86-64 binaries use the fastest kernels the

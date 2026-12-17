@@ -69,9 +69,11 @@ echo "$out (OpenBench id $(printf '%s' "${pin_sha256:0:8}" | tr a-f A-F)), sha25
 #            for pgo-train) from apt.llvm.org (Ubuntu 22.04's libstdc++ has no
 #            <format>, and no gcc is installed): CC, CXX
 #   Windows  LLVM's own Windows tarball (LLVM 23 ships no installer) unpacked
-#            into C:\LLVM23: LLVMInstallDir and LLVMToolsVersion, which MSBuild
-#            reads, so Visual Studio's ClangCL toolset (cmake -T ClangCL)
-#            compiles with clang-cl 23. Needs GH_TOKEN.
+#            into C:\LLVM23: CXX (its clang++, which builds for the MSVC ABI
+#            through Ninja and links with lld-link, so the build gets link-time
+#            optimization, which clang-cl under MSBuild ignores) and the
+#            environment of Visual Studio's x64 developer prompt (the MSVC
+#            headers and libraries, the Windows SDK, Ninja). Needs GH_TOKEN.
 #   macOS    Homebrew's llvm and lld (ld64.lld links clang 23's LTO, while
 #            Apple's linker reads only Apple clang's bitcode): CXX and
 #            LUMINEX_SDK, the SDK whose libc++ the build compiles against so
@@ -126,11 +128,28 @@ install_windows() {
     mkdir -p /c/LLVM23
     # a POSIX path: GNU tar reads "D:\a\..." as a remote host D
     tar -xJf "$(cygpath -u "$RUNNER_TEMP")/$asset" -C /c/LLVM23 --strip-components=1 || return 1
-    /c/LLVM23/bin/clang-cl.exe --version | sed -n 1p | grep -E "clang version $V\." || return 1
+    /c/LLVM23/bin/clang++.exe --version | sed -n 1p | grep -E "clang version $V\." || return 1
     /c/LLVM23/bin/llvm-profdata.exe --version | grep -E "LLVM version $V\." || return 1
     ls /c/LLVM23/bin/lld-link.exe "/c/LLVM23/lib/clang/$V" > /dev/null || return 1
-    echo 'LLVMInstallDir=C:\LLVM23' >> "$GITHUB_ENV"
-    echo "LLVMToolsVersion=$V" >> "$GITHUB_ENV"
+    echo "CXX=C:/LLVM23/bin/clang++.exe" >> "$GITHUB_ENV"
+    # vcvars64.bat's environment, run through cmd (Python's shell)
+    python - << 'EOF' || return 1
+import os
+import subprocess
+vswhere = os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe")
+vs = subprocess.run([vswhere, "-latest", "-property", "installationPath"], stdout=subprocess.PIPE, text=True,
+                    check=True).stdout.strip()
+bat = os.path.join(vs, r"VC\Auxiliary\Build\vcvars64.bat")
+out = subprocess.run('call "%s" > nul && set' % bat, shell=True, stdout=subprocess.PIPE, text=True, check=True).stdout
+keep = {"INCLUDE", "LIB", "LIBPATH", "PATH", "VSINSTALLDIR", "VCINSTALLDIR", "VCTOOLSINSTALLDIR", "VCTOOLSVERSION",
+        "WINDOWSSDKDIR", "WINDOWSSDKVERSION", "UCRTVERSION", "UNIVERSALCRTSDKDIR"}
+env = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+with open(os.environ["GITHUB_ENV"], "a") as f:
+    for k, v in env.items():
+        if k.upper() in keep:
+            f.write("%s=%s\n" % (k, v))
+print("Visual Studio's x64 environment from %s" % bat)
+EOF
 }
 
 install_macos() {
@@ -653,7 +672,7 @@ fi
   echo "| Platform | Binary | CPU | Needs |"
   echo "|---|---|---|---|"
   echo "| Linux | \`luminex-linux-x86-64\` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | Ubuntu 22.04 or newer (glibc 2.35) |"
-  echo "| Windows | \`luminex-windows-x86-64.exe\` | any x86-64 with POPCNT | nothing to install |"
+  echo "| Windows | \`luminex-windows-x86-64.exe\` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | nothing to install |"
   echo "| macOS | \`luminex-macos-arm64\` | Apple silicon | macOS 13.3 or newer |"
   echo
   echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline) and run the best one the CPU supports. The \`info string\` that reports the network names it. Each binary is about 76 MB, the network included."
@@ -745,7 +764,7 @@ done
 # | Platform | Binary | CPU | Needs |
 # |---|---|---|---|
 # | Linux | `luminex-linux-x86-64` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | Ubuntu 22.04 or newer (glibc 2.35) |
-# | Windows | `luminex-windows-x86-64.exe` | any x86-64 with POPCNT | nothing to install |
+# | Windows | `luminex-windows-x86-64.exe` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | nothing to install |
 # | macOS | `luminex-macos-arm64` | Apple silicon | macOS 13.3 or newer |
 #
 # One binary per platform: the x86-64 ones carry the network kernels of every
