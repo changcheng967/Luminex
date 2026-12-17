@@ -1824,7 +1824,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Round 12: fewer moves once the searched ones failed far below alpha
         if (sp.sib_lmp && best_value > -VALUE_INFINITE && best_value < alpha)
             threshold -= threshold * sp.sib_lmp * std::min(int(alpha) - int(best_value), 512) / (1024 * 512);
-        return !pv_node && depth <= 8 && moves_played >= threshold
+        return (!pv_node || sp.r15_pv_lmp > 0) && depth <= 8 && moves_played >= threshold
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY;   // not while every searched move is mated or lost
     };
 
@@ -1858,7 +1858,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Not while every searched move is mated: the node's bound would not
         // cover the moves this skips, and it would claim a mate it has not proven
         static constexpr int HISTORY_PRUNE_BELOW[7] = {0, -68736, -45081, -27657, -11687, -7921, -1924};
-        if (is_quiet && !pv_node && depth <= 6 && moves_played > 0
+        if (is_quiet && (!pv_node || sp.r15_pv_hist > 0) && depth <= 6 && moves_played > 0
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             Piece pc = pos.piece_on(m.from());
             // Round 15: the sibling margin moves the threshold by sib_hist percent a unit (0 = the search as it is)
@@ -1971,7 +1971,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // here. The shape is Stockfish's futility on the LMR depth, but the margin is our reverse-futility margin.
         // g = alpha - (eval + the child's margin when not improving) must reach child_fut_margin. Fail-soft: the
         // skipped move is worth at most eval plus the child's margin.
-        if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
+        if (is_quiet && (!pv_node || sp.r15_pv_fut > 0) && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth >= 1 && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
@@ -1991,7 +1991,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // exchange is below its child depth band's threshold is not made. A child deeper than 8 plies is not pruned
         // this way. The shape is Stockfish's SEE pruning on the LMR depth, but the bands and thresholds are ours, from
         // the quiet SEE probe (per band, the share of the tree a threshold saves against the cuts it misses).
-        if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
+        if (is_quiet && (!pv_node || sp.r15_pv_see > 0) && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
@@ -2010,7 +2010,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // capture that gives no check and is not the TT move is not made when its static exchange is below the
         // depth's threshold. At depth 3 and deeper every capture is searched. Stockfish prunes captures by SEE with
         // a threshold that grows with depth, but the depths and thresholds are ours, from the capture probe.
-        if (depth <= 2 && is_losing_capture && !gives_chk && !pv_node && !pos.is_check() && m != tt_move
+        if (depth <= 2 && is_losing_capture && !gives_chk && (!pv_node || sp.r15_pv_capsee > 0) && !pos.is_check() && m != tt_move
             && moves_played > 0 && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY
             && !pos.see_ge(m, Value(depth <= 1 ? sp.capture_see1 : sp.capture_see2))) {
             g_stats.futility_prunes++;

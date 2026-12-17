@@ -144,6 +144,11 @@ struct SPSAParams {
     // aspiration window in centipawns, and the late move pruning count at expected-ALL nodes in hundredths of a move
     // (fewer moves above 0)
     int r15_tt_label = 0, q_pc = 0, q_sing = 0, q_asp = 0, all_lmp = 0;
+    // Round 15 switches (0 = the search as it is): each move-level pruning rule (late move pruning, history pruning,
+    // child futility, quiet SEE, losing-capture SEE) also at PV nodes. The predictor comparison of 12-16 (our probe v
+    // the hybrid's Stockfish on 1,000 positions) found our PV nodes of depth 1 to 9 search about 26 moves without a
+    // cutoff where the hybrid's search 2 to 11
+    int r15_pv_lmp = 0, r15_pv_hist = 0, r15_pv_fut = 0, r15_pv_see = 0, r15_pv_capsee = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
     int sing_cut_ext = -2;
@@ -321,6 +326,11 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxQueensSing",    &SPSAParams::q_sing,                40},
     {"CxQueensAsp",     &SPSAParams::q_asp,                 10},
     {"CxAllLmp",        &SPSAParams::all_lmp,              100},
+    {"SwPvLmp",         &SPSAParams::r15_pv_lmp,             1},
+    {"SwPvHist",        &SPSAParams::r15_pv_hist,            1},
+    {"SwPvFut",         &SPSAParams::r15_pv_fut,             1},
+    {"SwPvSee",         &SPSAParams::r15_pv_see,             1},
+    {"SwPvCapSee",      &SPSAParams::r15_pv_capsee,          1},
     // Round 15: the tuned constants rounds 12 to 14 left out, re-measured on today's search (fail-soft qsearch, the
     // butterfly history and PR #210 moved the tree since rounds 5 to 7 put them on their plateau)
     {"CxLmrScale",      &SPSAParams::lmr_scale_quiet,        2},
