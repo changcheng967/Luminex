@@ -32,7 +32,8 @@ details.
 | v6.7.0 | [CCI](https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.json): STC / LTC / VLTC | 3235 / 3460 / 3563 | list of 10 Dec 2026 |
 | `main` at ddf4d73 | Our [gauntlet 10](https://bench.luminexchess.com/gauntlet/10/) of 11 CCRL-rated engines and Stockfish 19, 9,694 games | 3695 +- 7, fitted to their CCRL Blitz ratings | 9 Dec 2026 |
 
-A gauntlet is our own measurement on OpenBench at 10+0.1, not a rating list's.
+A gauntlet is our own measurement on OpenBench at 10+0.1, not a rating list's,
+and CCI's ratings are on its own scale, not CCRL's.
 
 ## Download
 
@@ -46,8 +47,8 @@ release, v6.7.0, and a development build of every change to `main`.
 | macOS | `luminex-macos-arm64` | Apple silicon | macOS 13.3 or newer |
 
 The network is built in, and the x86-64 binaries use the fastest kernels the
-CPU supports. Development builds are profile-guided, which makes them slower on
-Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI), and there a
+CPU supports. Development builds are profile-guided, which may make them slower
+on Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI), where a
 [build of your own](docs/ENGINE.md#build) may be faster.
 
 ## UCI options
