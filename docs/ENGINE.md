@@ -136,7 +136,7 @@ the speed. It is the bench OpenBench runs.
 | `Threads` | 1 | Search threads, 1 to 64 |
 | `MultiPV` | 1 | Principal variations reported |
 | `Ponder` | false | Declared so GUIs offer pondering. `go ponder` and `ponderhit` work whatever its value |
-| `UCI_ShowWDL` | false | Add `wdl` (win, draw and loss per mille) to the info lines |
+| `UCI_ShowWDL` | false | Add `wdl` (win, draw and loss per mille, from the model below) to the info lines |
 | `UseNNUE` | true | Evaluate with the network. False uses the hand-crafted evaluation |
 | `NNUEFile` | `luminex_gen768u_01q_i8.nnue` | The network. The default name selects the built-in network, and any other file is looked for as given, then next to the binary |
 | `SimdLevel` | auto | x86-64 release binaries: the kernels' level (`avx512vnni`, `avx512`, `avxvnni`, `avx2`, `base`), for testing |
@@ -161,6 +161,18 @@ clamped into its declared range. There is no strength limit, so the engine
 declares no `UCI_LimitStrength`, `UCI_Elo` or `Skill Level`. An option it
 does not declare gets an `info string` reply and is ignored. With tables
 open, `tbprobe` prints the current position's WDL and DTZ.
+
+Printed scores are on a fitted scale where +1.00 means the side to move wins
+half its games. The model is an ordered logit fitted to 747,998 scored moves of
+our own 40+0.4 games (OpenBench test 554, network gen768u_01q). With
+`u = ln(men / 32)`, the side to move wins at an internal score `x` with chance
+`1 / (1 + exp((a - x) / b))` and loses with `1 / (1 + exp((a + x) / b))`, where
+`a = 232.26 - 227.36 u - 229.04 u^2 - 141.59 u^3` and
+`b = 100.95 + 91.09 u + 70.73 u^2 + 12.02 u^3`. A score `x` prints as
+`100 x / a`, about `x / 2.3` with every man on the board and `x / 4.1` with ten. Known wins
+and table results print in internal units, and `eval` always does. The model
+is refitted when the network changes. Stockfish prints its scores on the same
+convention from a model of its own.
 
 ## Build
 
