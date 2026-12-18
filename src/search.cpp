@@ -847,7 +847,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         return evaluate(pos, true);
     }
-    if (depth < -4 && !pos.is_check()) {
+    if (depth < -SPSAParams::get().qs_depth_cap && !pos.is_check()) {   // round 18's contrast, 4 as it was
         return evaluate(pos, true);
     }
 
@@ -975,7 +975,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // No capture can lift the node above eval + delta, which is the bound it
     // returns
     if (!in_check) {
-        Value delta = 200 + QUEEN_VALUE;  // Assume best case: can capture a queen
+        // Assume best case: can capture a queen (round 18's contrast on the margin, 200 as it was)
+        Value delta = SPSAParams::get().delta_margin + QUEEN_VALUE;
         if (eval + delta < alpha) {
             g_stats.delta_prunes_qs++;
             g_stats.qs_delta_prunes++;
@@ -1498,7 +1499,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
-    if (!pv_node && !pos.is_check() && depth <= 4) {
+    if (!pv_node && !pos.is_check() && depth <= sp.razor_depth) {   // round 18's contrast, 4 as it was
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff + (queens_on ? sp.q_razor : 0)
                            + (ending ? sp.eg_razor : 0);
         if (eval + razor_margin < alpha) {
@@ -1525,7 +1526,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (sp.r16_bm_ext > 0 && !ss->excluded_move) ss->threat_move = MOVE_NONE;
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
-    bool null_move_ok = !pv_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
+    bool null_move_ok = !pv_node && !pos.is_check() && depth >= sp.nmp_min_depth && own_pieces >= 1 &&
                           eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) &&
                           !ss->excluded_move &&
                           (ss - 1)->current_move != MOVE_NULL &&
@@ -1561,7 +1562,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Verification: same position, nulls banned for the first
             // 3/4 of the remaining depth. High depth always verifies, and low
             // piece counts verify early (zugzwang-prone endgames).
-            if (depth >= sp.nmp_verify_depth || (piece_count < 4 && depth >= 6)) {
+            if (depth >= sp.nmp_verify_depth || (piece_count < 4 && depth >= sp.nmp_piece_verify)) {
                 int saved_disable_ply = worker->nmp_disabled_ply;
                 worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
                 // Round 13's r13_null_verify_cut searches the verification as a cut node, the chessprogramming
@@ -1668,8 +1669,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Round 16's SwIidCut: an expected cut node of depth 8 or more too, at half its depth (internal iterative reduction
     // left it alone above)
     const bool iid_cut = sp.r16_iid_cut > 0 && cut_node && !pv_node && depth >= 8;
-    if ((pv_node || iid_cut) && tt_move == MOVE_NONE && depth >= 4) {
-        search_worker(pos, ss, alpha, beta, pv_node ? depth - 2 : depth / 2, iid_cut);
+    if ((pv_node || iid_cut) && tt_move == MOVE_NONE && depth >= sp.iid_depth) {   // round 18: 4 and 2 as they were
+        search_worker(pos, ss, alpha, beta, pv_node ? depth - sp.iid_red : depth / 2, iid_cut);
         TTEntry* iid_tte = TT.probe(pos.key(), found);
         if (found) {
             Move iid_move = iid_tte->move();
@@ -1703,7 +1704,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // reproduces the prior depth*10/16 (= depth*200/320) exactly.
         Value sBeta = Value(tt_value - depth * (sp._singular_margin + (queens_on ? sp.q_sing : 0)) / 320);
         ss->excluded_move = tt_move;
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, !cut_node);
+        // Round 18: the verification's depth in sixteenths of the depth less one (8 = half, as it was)
+        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) * sp.sing_ver / 16, !cut_node);
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta && pv_node) {
             singular_extension = 1;
@@ -1734,7 +1736,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (!pv_node && tt_value >= beta) {
             // TT move is NOT singular but expected to beat beta
             // Negative extension: reduce depth for non-singular expected cutoff
-            singular_extension = -2;
+            singular_extension = sp.sing_neg_ext;   // round 18's contrast, -2 as it was
         } else if (cut_node) {
             singular_extension = sp.sing_cut_ext;
         }
@@ -1863,7 +1865,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Round 12: fewer moves once the searched ones failed far below alpha
         if (sp.sib_lmp && best_value > -VALUE_INFINITE && best_value < alpha)
             threshold -= threshold * sp.sib_lmp * std::min(int(alpha) - int(best_value), 512) / (1024 * 512);
-        return (!pv_node || sp.r15_pv_lmp > 0) && depth <= 8 && moves_played >= threshold
+        return (!pv_node || sp.r15_pv_lmp > 0) && depth <= sp.lmp_depth && moves_played >= threshold
             && best_value > -VALUE_TB_WIN_IN_MAX_PLY;   // not while every searched move is mated or lost
     };
 
@@ -1933,7 +1935,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // not PV: searched in full it cost most of an expected CUT node's work
         // on moves that rarely cut
         const bool cap_lmr = !pv_node && m.is_capture() && !m.is_promotion() && !is_losing_capture;
-        bool do_lmr = depth >= 3 && moves_played >= (pv_node ? 3 : 1) &&
+        bool do_lmr = depth >= sp.lmr_min_depth && moves_played >= (pv_node ? sp.lmr_pv_moves : 1) &&
                       (is_quiet || is_losing_capture || cap_lmr)
                       // a quiet check is reduced too at a node that is not PV
                       // (compute_reduction takes a ply less for a check)
@@ -2002,7 +2004,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Depth-explosion guard: a line of checks + singular doubles could
         // otherwise extend faster than depth shrinks
         // At most three plies a node, so the triple extension reaches the tree
-        if (ext_count > 3) ext_count = 3;
+        if (ext_count > sp.ext_cap) ext_count = sp.ext_cap;   // round 18's contrast, 3 as it was
         // No extension once the path is ext_path_cap/4 of the iteration's depth
         if (sp.ext_path_cap && ext_count > 0 && 4 * ss->ply >= sp.ext_path_cap * iter_depth) ext_count = 0;
         new_depth += ext_count;
@@ -2016,7 +2018,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // skipped move is worth at most eval plus the child's margin.
         if (is_quiet && (!pv_node || sp.r15_pv_fut > 0) && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
-            && m != worker->killers[ss->ply][1] && new_depth >= (sp.r15_fut_d0 > 0 ? 0 : 1) && new_depth <= 8
+            && m != worker->killers[ss->ply][1] && new_depth >= (sp.r15_fut_d0 > 0 ? 0 : 1) && new_depth <= sp.fut_depth
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving + (queens_on ? sp.q_fut : 0)
                                    + (ending ? sp.eg_fut : 0)   // round 17's splits
@@ -2038,7 +2040,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // the quiet SEE probe (per band, the share of the tree a threshold saves against the cuts it misses).
         if (is_quiet && (!pv_node || sp.r15_pv_see > 0) && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
-            && m != worker->killers[ss->ply][1] && new_depth <= 8
+            && m != worker->killers[ss->ply][1] && new_depth <= sp.qsee_depth
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
             int thr = new_depth <= 1 ? sp.quiet_see1 : new_depth == 2 ? sp.quiet_see2
                     : new_depth == 3 ? sp.quiet_see3 : new_depth <= 5 ? sp.quiet_see4 : sp.quiet_see5;
@@ -2057,7 +2059,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // capture that gives no check and is not the TT move is not made when its static exchange is below the
         // depth's threshold. At depth 3 and deeper every capture is searched. Stockfish prunes captures by SEE with
         // a threshold that grows with depth, but the depths and thresholds are ours, from the capture probe.
-        if (depth <= 2 && is_losing_capture && !gives_chk && (!pv_node || sp.r15_pv_capsee > 0) && !pos.is_check() && m != tt_move
+        if (depth <= sp.capsee_depth && is_losing_capture && !gives_chk && (!pv_node || sp.r15_pv_capsee > 0) && !pos.is_check() && m != tt_move
             && moves_played > 0 && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY
             && !pos.see_ge(m, Value((depth <= 1 ? sp.capture_see1 : sp.capture_see2) + (queens_on ? sp.q_capsee : 0)))) {
             g_stats.futility_prunes++;
@@ -2440,8 +2442,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // rights, so those children are not found. A node in check keeps no
         // eval (VALUE_INFINITE), so a checking move's child gives none, and
         // castling, whose key key_after does not give, is not read.
-        const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
-        const bool eo_hash_only = !eval_order && depth >= 7 && nnue::enabled() && !pos.is_check() && !known_eg
+        // Round 18: the two depths as contrasts, 11 and 7 as they were
+        const bool eval_order = depth >= sp.eo_depth && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
+        const bool eo_hash_only = !eval_order && depth >= sp.eo_hash_depth && nnue::enabled() && !pos.is_check() && !known_eg
                                   && tt_store_eval != VALUE_INFINITE;
         const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
         if (eo_peek)
@@ -2544,6 +2547,40 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 }
             }
             it->value = score;
+        }
+
+        // Round 18's SwEtc, enhanced transposition cutoffs (the chessprogramming wiki's): before any quiet move is
+        // searched, a quiet move whose child's hash entry, at least as deep as a full-depth search of the move, shows
+        // the child failing low far enough to lift this node to beta cuts the node, as the child's own hash cutoff
+        // would once the move was made. The entry is read without the probe's refresh, and its depth is aged as the
+        // probe ages it. Moves whose key key_after cannot give (castling, promotions, a double pawn push, a king or
+        // rook move while castling rights remain) are skipped, and so are values near mate or a table result.
+        if (sp.r18_etc > 0 && !pv_node && depth >= 6 && !ss->excluded_move && !pos.is_check()
+            && pos.halfmove_clock() < 88) {
+            for (ScoredMove* it = quiets; it != quiet_end; ++it) {
+                const Move m = it->move;
+                const PieceType mpt = piece_type_of(pos.piece_on(m.from()));
+                if (m == tt_move || m.is_castling() || m.is_promotion()
+                    || (mpt == PAWN && std::abs(int(m.to()) - int(m.from())) == 16)
+                    || ((mpt == KING || mpt == ROOK) && pos.castling_rights())
+                    || !pos.legal(m, true))
+                    continue;
+                const uint64_t ck = pos.key_after(m);
+                const TTEntry* ce = TT.peek(ck);
+                if (!ce) continue;
+                const TTEntry e = *ce;   // one read: a helper thread may rewrite the slot
+                if (e.key32 != uint32_t(ck >> 32) || !(e.bound() & BOUND_UPPER)) continue;
+                int ed = e.depth();
+                if (e.search_id_ != TT.search_id())
+                    ed = std::max(0, ed - 2 * int(uint8_t(TT.search_id() - e.search_id_)));
+                if (ed < depth - 1) continue;
+                const Value v = value_from_tt(e.value(), ss->ply + 1);
+                if (std::abs(int(v)) >= VALUE_KNOWN_WIN || -v < beta) continue;
+                if (TT.should_store(tte, found, depth + sp.tt_store_slack))
+                    tte->save(pos.key(), value_to_tt(-v, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval,
+                              TT.generation());
+                return -v;
+            }
         }
 
         // Pick-best through quiets
@@ -2909,7 +2946,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             alpha = std::max(Value(-VALUE_INFINITE),
                              Value(r.best_value - aspiration_delta));
             beta = Value((int(alpha) + int(beta)) / 2);
-            aspiration_delta += aspiration_delta / 2;
+            aspiration_delta += aspiration_delta * SPSAParams::get().asp_growth / 1024;   // round 18, half as it was
         } else if (r.best_value >= beta) {
             // Fail high: widen upward (raise beta only, keep alpha)
             r.proven_move = r.best_move;
@@ -2921,7 +2958,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 if (it->move == r.best_move) { std::rotate(moves, it, it + 1); break; }
             beta = std::min(Value(VALUE_INFINITE),
                             Value(r.best_value + aspiration_delta));
-            aspiration_delta += aspiration_delta / 2;
+            aspiration_delta += aspiration_delta * SPSAParams::get().asp_growth / 1024;   // round 18, half as it was
         } else {
             // Score inside window: accept result
             break;
