@@ -64,8 +64,11 @@ passed-pawn paths, king safety and known endgames.
   minor-piece, major-piece and king-pawn tables, keyed by side to move. They
   learn by least squares on their sum, so each table moves by its share of
   the error the sum still leaves.
-- The quiescence search filters captures by SEE. A stand pat at or above beta
-  returns halfway from beta to the eval, as Stockfish 18's does.
+- The quiescence search filters captures by SEE. At its first ply it then
+  searches the quiet checks that lose nothing by exchange, generated from the
+  enemy king's square. These are the chessprogramming wiki's checks in
+  quiescence, which Stockfish searched until 2024. A stand pat at or above
+  beta returns halfway from beta to the eval, as Stockfish 18's does.
 - Endgame tables are read by our own Syzygy reader. A node right after a
   capture or pawn move probes the WDL tables, and a root in the tables ranks
   its moves with the DTZ tables and plays only those that keep its best result
