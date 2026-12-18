@@ -177,6 +177,27 @@ struct SPSAParams {
     // refuted by the same move that refuted the null move two plies up is a ply deeper. A second ply of internal
     // iterative reduction at expected ALL nodes of depth 8 or more, where round 15 read the first ply worth 4.6
     int r16_qs_check_sac = 0, r16_qs_checks2 = 0, r16_iid_cut = 0, r16_bm_ext = 0, r16_iir_all2 = 0;
+    // Round 17 (0 = the search as it is), splits by the moving piece: a quiet move's reduction in 1024ths of a ply
+    // for a king move outside check (castling apart), a rook move, a knight or bishop move and a pawn move short of
+    // the seventh rank (round 16's early reading put the quiet queen move's split far from zero, and the forensics of
+    // 11-23 rated our rook and king moves next worst after the queen's). For a quiet queen move: the history pruning
+    // threshold in percent, the child futility margin and the quiet SEE threshold in centipawns
+    int lmr_king = 0, lmr_rook = 0, lmr_minor = 0, lmr_pawn = 0, qq_hist = 0, qq_fut = 0, qq_see = 0;
+    // Round 17 (0 = the search as it is), splits for endings of 12 men or fewer, where a centipawn means less (the
+    // phase data of 12-07: a score's odds stretch from about 530 cp at 17 to 32 men to 686 at 12 and 1,112 at 8):
+    // the reverse futility, child futility and razoring margins in centipawns, the null move's reduction in plies, a
+    // quiet move's reduction in 1024ths of a ply and the late move pruning count in hundredths of a move
+    int eg_rfp = 0, eg_fut = 0, eg_razor = 0, eg_nmp = 0, eg_lmr = 0, eg_lmp = 0;
+    // Round 17, the hand-set move ordering constants no factorial has priced (the ordering fit of 12-12 found several
+    // too large or of the wrong sign). For quiet moves: the counter move's bonus, a piece leaving a pawn's attack, a
+    // move next to the enemy king, the centre table in percent, a pawn push attacking a piece, a pawn or knight
+    // check, the low-ply history's weight in percent and the eval change's weight a centipawn. For captures: a
+    // check's bonus and the exchange bar of a good capture (searched before the quiet moves)
+    int ord_counter = 40000, ord_escape = 15000, ord_kzone = 3000, ord_center = 100, ord_pawn_threat = 8000;
+    int ord_check = 5000, ord_low_ply = 100, ord_eval_chg = 150, ord_cap_check = 200000, good_cap_see = 0;
+    // Round 17 switch (0 = the search as it is): reverse futility returns the eval less its margin, as the
+    // chessprogramming wiki's form does, instead of the eval
+    int r17_rfp_cpw = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
     int sing_cut_ext = -3;
@@ -376,6 +397,31 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"SwIidCut",        &SPSAParams::r16_iid_cut,            1},
     {"SwBmExt",         &SPSAParams::r16_bm_ext,             1},
     {"SwIirAll2",       &SPSAParams::r16_iir_all2,           1},
+    // Round 17: splits by the moving piece, splits for endings, the ordering constants and one switch
+    {"CxLmrKing",       &SPSAParams::lmr_king,             512},
+    {"CxLmrRook",       &SPSAParams::lmr_rook,             512},
+    {"CxLmrMinor",      &SPSAParams::lmr_minor,            512},
+    {"CxLmrPawn",       &SPSAParams::lmr_pawn,             512},
+    {"CxQqHist",        &SPSAParams::qq_hist,               30},
+    {"CxQqFut",         &SPSAParams::qq_fut,                48},
+    {"CxQqSee",         &SPSAParams::qq_see,               100},
+    {"CxEgRfp",         &SPSAParams::eg_rfp,                50},
+    {"CxEgFut",         &SPSAParams::eg_fut,                50},
+    {"CxEgRazor",       &SPSAParams::eg_razor,              80},
+    {"CxEgNmp",         &SPSAParams::eg_nmp,                 1},
+    {"CxEgLmr",         &SPSAParams::eg_lmr,               512},
+    {"CxEgLmp",         &SPSAParams::eg_lmp,               100},
+    {"CxOrdCounter",    &SPSAParams::ord_counter,        20000},
+    {"CxOrdEscape",     &SPSAParams::ord_escape,         10000},
+    {"CxOrdKzone",      &SPSAParams::ord_kzone,           3000},
+    {"CxOrdCenter",     &SPSAParams::ord_center,           100},
+    {"CxOrdPawnThr",    &SPSAParams::ord_pawn_threat,     6000},
+    {"CxOrdCheck",      &SPSAParams::ord_check,           5000},
+    {"CxOrdLowPly",     &SPSAParams::ord_low_ply,           50},
+    {"CxOrdEvalChg",    &SPSAParams::ord_eval_chg,          75},
+    {"CxOrdCapCheck",   &SPSAParams::ord_cap_check,     200000},
+    {"CxGoodCapSee",    &SPSAParams::good_cap_see,         100},
+    {"SwRfpCpw",        &SPSAParams::r17_rfp_cpw,            1},
     // Round 15: the tuned constants rounds 12 to 14 left out, re-measured on today's search (fail-soft qsearch, the
     // butterfly history and PR #210 moved the tree since rounds 5 to 7 put them on their plateau)
     {"CxLmrScale",      &SPSAParams::lmr_scale_quiet,        2},

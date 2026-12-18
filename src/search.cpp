@@ -1464,6 +1464,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const SPSAParams& sp = SPSAParams::get();
     // Round 13's queen splits read whether both sides still have a queen
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
+    // Round 17's ending splits read whether 12 men or fewer are left, kings and pawns counted
+    const bool ending = popcount(pos.pieces()) <= 12;
 
     // Internal Iterative Reduction (IIR): reduce depth by 1 when no TT move available
     // Broader threshold from Stash (depth >= 3 instead of 4)
@@ -1485,18 +1487,20 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Reverse futility pruning (static null move): if eval is far above beta, prune immediately
     {
         const int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving)
-                             + (queens_on ? sp.q_rfp : 0);
+                             + (queens_on ? sp.q_rfp : 0) + (ending ? sp.eg_rfp : 0);
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
         if (!pv_node && !pos.is_check() && depth <= sp.rfp_depth && eval - rev_margin >= beta && !ss->excluded_move) {
             g_stats.rev_futility_prunes++;
-            return eval;
+            // Round 17's SwRfpCpw returns the eval less the margin, still at or above beta
+            return sp.r17_rfp_cpw > 0 ? Value(eval - rev_margin) : eval;
         }
     }
 
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
     if (!pv_node && !pos.is_check() && depth <= 4) {
-        Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff + (queens_on ? sp.q_razor : 0);
+        Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff + (queens_on ? sp.q_razor : 0)
+                           + (ending ? sp.eg_razor : 0);
         if (eval + razor_margin < alpha) {
             // qsearch fail-high against the (alpha-1, alpha) window returns
             // exactly alpha, which is an upper bound, not a confirmed fail-low
@@ -1541,6 +1545,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         if (piece_count < 4) R -= 1;
         if (queens_on) R += sp.q_nmp;   // round 15 (0 = the search as it is)
+        if (ending) R += sp.eg_nmp;     // round 17 (0 = the search as it is)
 
         R = std::max(2, std::min(R, depth - 1));
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, !cut_node);
@@ -1798,6 +1803,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Round 13's queen splits: any quiet move with both queens on, and a quiet queen move
         if (queens_on) reduction_1024 += sp.q_lmr;
         if (piece_type_of(pos.piece_on(m.from())) == QUEEN) reduction_1024 += sp.qq_lmr;
+        // Round 17's splits: a king move outside check (castling has its own term above), a rook move, a knight or
+        // bishop move and a pawn move short of the seventh rank, and any quiet move in an ending
+        {
+            const PieceType mpt = piece_type_of(pos.piece_on(m.from()));
+            if (mpt == KING && !m.is_castling() && !pos.is_check()) reduction_1024 += sp.lmr_king;
+            else if (mpt == ROOK) reduction_1024 += sp.lmr_rook;
+            else if (mpt == KNIGHT || mpt == BISHOP) reduction_1024 += sp.lmr_minor;
+            else if (mpt == PAWN && relative_rank(pos.side_to_move(), m.to()) < RANK_7) reduction_1024 += sp.lmr_pawn;
+        }
+        if (ending) reduction_1024 += sp.eg_lmr;
 
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
         if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction_1024 += sp.lmr_tt_capture;
@@ -1841,6 +1856,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // of best_value (a killer's search) undoes nothing.
     const int lmp_threshold = (sp.lmp_base + ((ss->improving || opponent_worsening) ? sp.lmp_improving : 0)
                                + depth * depth * sp.lmp_coeff + (queens_on ? sp.q_lmp : 0)
+                               + (ending ? sp.eg_lmp : 0)               // round 17
                                - (!cut_node ? sp.all_lmp : 0)) / 100;   // round 15: fewer at expected-ALL nodes
     auto lmp_applies = [&]() {
         int threshold = lmp_threshold;
@@ -1890,7 +1906,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (pc != NO_PIECE
                 && combined_history(worker, ss, pc, m)
                    < HISTORY_PRUNE_BELOW[depth] * (sp.hist_prune_scale + sp.sib_hist * sib_units
-                                                    + (queens_on ? sp.q_hist : 0)) / 100) {
+                                                    + (queens_on ? sp.q_hist : 0)
+                                                    + (piece_type_of(pc) == QUEEN ? sp.qq_hist : 0)) / 100) {
                 g_stats.history_prunes++;
                 return false;
             }
@@ -2001,7 +2018,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth >= (sp.r15_fut_d0 > 0 ? 0 : 1) && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
-            const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving + (queens_on ? sp.q_fut : 0);
+            const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving + (queens_on ? sp.q_fut : 0)
+                                   + (ending ? sp.eg_fut : 0)   // round 17's splits
+                                   + (piece_type_of(pos.piece_on(m.from())) == QUEEN ? sp.qq_fut : 0);
             // Round 12: the eval moved toward what the searched moves reached, when they fell below it
             int fut_eval = int(eval);
             if (sp.sib_fut && best_searched > -VALUE_INFINITE && best_searched < eval)
@@ -2026,6 +2045,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Round 15: the sibling margin moves the threshold by sib_see centipawns a unit (0 = the search as it is)
             if (sp.sib_see && best_searched > -VALUE_INFINITE && best_searched < alpha)
                 thr += sp.sib_see * (std::min(int(alpha) - int(best_searched), 512) / 64);
+            // Round 17: a quiet queen move's threshold moves by qq_see centipawns (0 = the search as it is)
+            if (piece_type_of(pos.piece_on(m.from())) == QUEEN) thr += sp.qq_see;
             if (!pos.see_ge(m, Value(thr))) {
                 g_stats.futility_prunes++;
                 return false;
@@ -2337,7 +2358,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, VALUE_ZERO)) {
+                // Round 17: the exchange bar of a good capture is good_cap_see (0 = the search as it is)
+                if (pos.see_ge(m, Value(sp.good_cap_see))) {
                     score = 1500000 + mvv_lva + cap_hist;
                 } else {
                     // Bad capture: defer to Phase 4 (after quiets)
@@ -2356,7 +2378,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     } else if (attacker == KNIGHT) {
                         gives_chk = (knight_attacks_bb(m.to()) & square_bb(cap_opp_ksq)) != 0;
                     }
-                    if (gives_chk) score += 200000;
+                    if (gives_chk) score += sp.ord_cap_check;   // round 17's contrast, 200000 as it was
                 }
             }
             it->value = score;
@@ -2436,9 +2458,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 Piece pc = pos.piece_on(m.from());
                 if (pc != NO_PIECE) {
                     score = combined_history(worker, ss, pc, m);
-                    // Low-ply history: extra history near the root
+                    // Low-ply history: extra history near the root (round 17: weighted ord_low_ply percent)
                     if (const int16_t* lh = low_ply_entry(worker, ss->ply, pc, m))
-                        score += *lh;
+                        score += *lh * sp.ord_low_ply / 100;
                 }
 
                 // The counter move gets a bonus on top of history. Killers get none: history and the eval
@@ -2447,7 +2469,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     Move prev_move = (ss - 1)->current_move;
                     Piece prev_pc = (ss - 1)->moved_piece;
                     if (m == worker->counter_move_table[int(prev_pc)][int(prev_move.to())]) {
-                        score += 40000;
+                        score += sp.ord_counter;   // round 17's contrast, 40000 as it was
                     }
                 }
 
@@ -2459,7 +2481,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     if (pt != PAWN) {
                         // Escape-aware: pieces under pawn attack should move first
                         if (enemy_pawn_attacks & square_bb(m.from())) {
-                            score += 15000;
+                            score += sp.ord_escape;   // round 17's contrast, 15000 as it was
                         }
 
                         // King-zone pressure ordering: pieces moving adjacent to
@@ -2467,7 +2489,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         // as king-zone LMR, applied to move ordering
                         int kdist = std::max(abs(int(m.to() % 8) - int(enemy_ksq % 8)),
                                              abs(int(m.to() / 8) - int(enemy_ksq / 8)));
-                        if (kdist <= 1) score += 3000;
+                        if (kdist <= 1) score += sp.ord_kzone;   // round 17's contrast, 3000 as it was
 
                         // Centralization bonus: pieces moving to central squares searched earlier
                         // Principle: centralized pieces are disproportionately strong (Nimzowitsch)
@@ -2490,20 +2512,20 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         if (pt == KNIGHT) cbo = cbo * 2;
                         else if (pt == BISHOP) cbo = cbo * 3 / 2;
                         else if (pt == QUEEN) cbo = cbo / 2;
-                        score += cbo;
+                        score += cbo * sp.ord_center / 100;   // round 17: the table in percent, 100 as it was
                     } else {
                         // Pawn threat ordering: pawn advances that threaten enemy pieces
                         // are forcing and should be searched earlier (Philidor)
                         Bitboard enemy_pieces = pos.pieces(Color(pos.side_to_move() ^ 1));
                         Bitboard pawn_att = pawn_attacks_bb(pos.side_to_move(), square_bb(m.to()));
-                        if (pawn_att & enemy_pieces) score += 8000;
+                        if (pawn_att & enemy_pieces) score += sp.ord_pawn_threat;   // round 17, 8000 as it was
                         // Check-giving pawn: reuse pawn_att, nearly free
-                        if (pawn_att & square_bb(opp_ksq)) score += 5000;
+                        if (pawn_att & square_bb(opp_ksq)) score += sp.ord_check;   // round 17, 5000 as it was
                     }
 
                     // Check-giving knight: cheap lookup, forcing move
                     if (pt == KNIGHT && (knight_attacks_bb(m.to()) & square_bb(opp_ksq)))
-                        score += 5000;
+                        score += sp.ord_check;   // round 17, 5000 as it was
                 }
 
                 if ((eval_order || eo_hash_only) && eval_ordered < 64 && pos.legal(m, true)) {
@@ -2517,7 +2539,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     }
                     if (child != VALUE_INFINITE) {
                         ++eval_ordered;
-                        score += 150 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                        score += sp.ord_eval_chg * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
                     }
                 }
             }
