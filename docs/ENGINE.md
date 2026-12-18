@@ -140,7 +140,7 @@ the speed. It is the bench OpenBench runs.
 | `UseNNUE` | true | Evaluate with the network. False uses the hand-crafted evaluation |
 | `NNUEFile` | `luminex_gen768u_01q_i8.nnue` | The network. The default name selects the built-in network, and any other file is looked for as given, then next to the binary |
 | `SimdLevel` | auto | x86-64 release binaries: the kernels' level (`avx512vnni`, `avx512`, `avxvnni`, `avx2`, `base`), for testing |
-| `Contempt` | 0 | Draw avoidance, in centipawns |
+| `Contempt` | 0 | Draw avoidance in internal units, not the printed scale: a draw scores minus half of it for the engine |
 | `Move Overhead` | 30 | Milliseconds kept back on each move for the GUI and the connection |
 | `TimeSchedule` | 2 | Schedule with an increment: 0 is the old formula, 1 and 2 are solved by dynamic programming (2 values early moves more) |
 | `TimeStability` | 1 | When to stop: 0 uses the old stability factors, 1 the measured ones |
@@ -169,10 +169,12 @@ our own 40+0.4 games (OpenBench test 554, network gen768u_01q). With
 `1 / (1 + exp((a - x) / b))` and loses with `1 / (1 + exp((a + x) / b))`, where
 `a = 232.26 - 227.36 u - 229.04 u^2 - 141.59 u^3` and
 `b = 100.95 + 91.09 u + 70.73 u^2 + 12.02 u^3`. A score `x` prints as
-`100 x / a`, about `x / 2.3` with every man on the board and `x / 4.1` with ten. Known wins
-and table results print in internal units, and `eval` always does. The model
-is refitted when the network changes. Stockfish prints its scores on the same
-convention from a model of its own.
+`100 x / a`, about `x / 2.3` with every man on the board and `x / 4.1` with
+ten. Known wins and sure table wins and losses print in internal units, and
+`eval` always does. At the root, a table win or loss the 50-move rule may
+still turn counts as half a pawn inside the engine, so it prints on the
+fitted scale. The model is refitted when the network changes. Stockfish
+prints its scores on the same convention from a model of its own.
 
 ## Build
 
@@ -209,8 +211,9 @@ cmake --build build --config Release -j
   the first Xeon Scalable generation and the Core i7 and i9 X-series 7000 and
   9000 models), the build above, made for your own CPU, may be faster than the
   release binary.
-- On Windows the releases build with Visual Studio's ClangCL toolset on
-  LLVM 23 (`-G "Visual Studio 17 2022" -A x64 -T ClangCL`).
+- On Windows the releases build with clang++ 23 and Ninja in the environment
+  of Visual Studio's `vcvars64.bat` (`-G Ninja -DCMAKE_CXX_COMPILER=clang++`).
+  lld-link links them with link-time optimization and the static C runtime.
 - The `Makefile` is OpenBench's build, `make -j EXE=luminex`.
 - `luminex nnuecheck [NETFILE]` evaluates a fixed set of games at every level
   the CPU supports and fails on any difference.

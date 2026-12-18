@@ -85,10 +85,9 @@ universal binary and profile-guided builds are in
 
 ## Development
 
-How the engine works is described in [docs/ENGINE.md](docs/ENGINE.md). Changes
-are tested on [OpenBench](https://bench.luminexchess.com), on our fork
-([changcheng967/OpenBench](https://github.com/changcheng967/OpenBench), branch
-`luminex`). The networks are trained with
+How the engine works is described in [docs/ENGINE.md](docs/ENGINE.md), and how
+changes are tested in its [Testing](docs/ENGINE.md#testing) section. The
+networks are trained with
 [Luminex-NNUE](https://github.com/changcheng967/Luminex-NNUE): the trainer,
 the data tools and a
 [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs/DEVLOG.md)

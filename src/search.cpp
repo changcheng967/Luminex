@@ -3290,8 +3290,8 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
         std::format_to(std::back_inserter(line), "info depth {}{}{} score mate {}{} nodes {} nps {}{} pv", depth, sel,
                        mpv_tag, mate_in, bound, node_count, nps, tail);
     } else {
-        // The side to move's score on the fitted scale (win_model above). Known wins and table results are printed
-        // as they are, far above any fitted score
+        // The side to move's score on the fitted scale (win_model above). Known wins and sure table results are
+        // printed as they are, far above any fitted score
         const WinModel wm = win_model(pos);
         const int score_cp = std::abs(score) < VALUE_KNOWN_WIN ? int(std::lround(100.0 * score / wm.a))
                                                                : score * 100 / PAWN_VALUE;
