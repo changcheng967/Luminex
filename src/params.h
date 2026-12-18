@@ -205,7 +205,9 @@ struct SPSAParams {
     // SEE pruning up to capsee_depth, LMR from depth lmr_min_depth and from move lmr_pv_moves at PV nodes, eval-change
     // ordering with fresh evals from eo_depth and from hash entries from eo_hash_depth, the singular verification at
     // sing_ver / 16 of the depth less one, the negative extension, the extensions a node may add, the aspiration
-    // window's growth in 1024ths of itself, qsearch's depth cap outside check and its delta margin in centipawns
+    // window's growth in 1024ths of itself, qsearch's depth cap outside check and its delta margin in centipawns, and
+    // the depths the recapture reduction term and the forcing-line extension start at
+    int recap_depth = 4, forced_depth = 4;
     int razor_depth = 4, nmp_min_depth = 2, nmp_piece_verify = 6, iid_depth = 4, iid_red = 2, lmp_depth = 8;
     int fut_depth = 8, qsee_depth = 8, capsee_depth = 2, lmr_min_depth = 3, lmr_pv_moves = 3, eo_depth = 11;
     int eo_hash_depth = 7, sing_ver = 8, sing_neg_ext = -2, ext_cap = 3, asp_growth = 512, qs_depth_cap = 4;
@@ -458,6 +460,8 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxAspGrowth",     &SPSAParams::asp_growth,           256},
     {"CxQsDepthCap",    &SPSAParams::qs_depth_cap,           1},
     {"CxDeltaMargin",   &SPSAParams::delta_margin,         200},
+    {"CxRecapDepth",    &SPSAParams::recap_depth,            1},
+    {"CxForcedDepth",   &SPSAParams::forced_depth,           1},
     {"SwEtc",           &SPSAParams::r18_etc,                1},
     // Round 15: the tuned constants rounds 12 to 14 left out, re-measured on today's search (fail-soft qsearch, the
     // butterfly history and PR #210 moved the tree since rounds 5 to 7 put them on their plateau)

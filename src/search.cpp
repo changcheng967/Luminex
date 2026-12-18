@@ -1821,7 +1821,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // After the opponent's capture the recapture usually decides: reduce quiet moves more
         // (at ply 0 the opponent's move is the root move)
-        if (!m.is_capture() && !m.is_promotion() && depth >= 4
+        if (!m.is_capture() && !m.is_promotion() && depth >= sp.recap_depth   // round 18's contrast, 4 as it was
             && (ss - 1)->current_move.is_capture()) {
             reduction_1024 += sp.lmr_recapture;
         }
@@ -1998,7 +1998,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Individual check extensions handle single checks, but long forcing sequences
         // need extra depth because LMR aggressively reduces them as "late moves".
         // Only apply when no other extension is active to avoid compounding.
-        if (ss->forced_ply_count >= sp.forced_line_plies && ext_count == 0 && depth >= 4) {
+        if (ss->forced_ply_count >= sp.forced_line_plies && ext_count == 0 && depth >= sp.forced_depth) {   // round 18
             ext_count++;
         }
         // Depth-explosion guard: a line of checks + singular doubles could
