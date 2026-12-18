@@ -1101,7 +1101,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ply, outside check, a quiet move that gives check and loses nothing by exchange is searched after the captures
     // (checks in quiescence, as the chessprogramming wiki describes them). Its child is in check and searches its
     // evasions. The capture list's storage is reused.
-    if (!in_check && depth == 0 && SPSAParams::get().r15_qs_checks > 0 && !stop.load(std::memory_order_relaxed)) {
+    // Round 16's SwQsChecks2: at the second ply too
+    if (!in_check && (depth == 0 || (depth == -1 && SPSAParams::get().r16_qs_checks2 > 0))
+        && SPSAParams::get().r15_qs_checks > 0 && !stop.load(std::memory_order_relaxed)) {
         end = gen_quiet_checks(pos, moves);
         static const bool verify = std::getenv("LUX_QSC_VERIFY") != nullptr;
         if (verify) {
@@ -1123,7 +1125,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         for (ScoredMove* it = moves; it != end; ++it) {
             const Move m = it->move;
-            if (!pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
+            // Round 16's SwQsCheckSac: a check that loses up to a pawn by exchange is searched too
+            if (!pos.legal(m, true)
+                || !pos.see_ge(m, SPSAParams::get().r16_qs_check_sac > 0 ? Value(-100) : VALUE_ZERO))
                 continue;
             ss->current_move = m;
             ss->moved_piece = pos.piece_on(m.from());
@@ -1463,11 +1467,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Internal Iterative Reduction (IIR): reduce depth by 1 when no TT move available
     // Broader threshold from Stash (depth >= 3 instead of 4)
-    if (!pv_node && tt_move == MOVE_NONE && depth >= sp.iir_depth && (cut_node || sp.r15_iir_no_all <= 0)) {
+    // Round 16: with both queens on the reduction starts q_iir plies deeper, and SwIidCut searches an expected cut
+    // node of depth 8 or more without a hash move for one (below) instead of reducing it
+    if (!pv_node && tt_move == MOVE_NONE && depth >= sp.iir_depth + (queens_on ? sp.q_iir : 0)
+        && (cut_node || sp.r15_iir_no_all <= 0) && !(sp.r16_iid_cut > 0 && cut_node && depth >= 8)) {
         depth--;
         // A ply more at an expected CUT node, deep enough to afford it: its
         // first move should refute, and without a hash move it is a guess
         if (cut_node && depth >= sp.iir_cut_depth)
+            depth--;
+        // Round 16's SwIirAll2: a second ply at an expected ALL node that was at depth 8 or more
+        else if (!cut_node && sp.r16_iir_all2 > 0 && depth >= 7)
             depth--;
         g_stats.iir_reductions++;
     }
@@ -1506,6 +1516,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // forbids, whatever the opponent holds. piece_count (both sides'
     // pieces) still sizes R and the verification.
     int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
+    // Round 16's SwBmExt: the move that refutes this node's null move, set below. A singular verification of this
+    // node (same ply, an excluded move) keeps the node's own
+    if (sp.r16_bm_ext > 0 && !ss->excluded_move) ss->threat_move = MOVE_NONE;
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     bool null_move_ok = !pv_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
@@ -1531,6 +1544,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         R = std::max(2, std::min(R, depth - 1));
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, !cut_node);
+        // Round 16's SwBmExt: a refuted pass leaves the refutation as the null child's hash move
+        if (sp.r16_bm_ext > 0 && null_value < beta)
+            if (const TTEntry* te = TT.peek(pos.key()); te) ss->threat_move = te->move();
         pos.undo_null_move();
 
         if (null_value >= beta) {
@@ -1562,6 +1578,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             depth++;
         }
     }
+    // Round 16's SwBmExt: the same refutation of a pass as two plies up, so the threat outlived the moves between
+    if (sp.r16_bm_ext > 0 && ss->ply >= 2 && ss->threat_move != MOVE_NONE && ss->threat_move == (ss - 2)->threat_move)
+        depth++;
 
     // ProbCut: if a capture is obviously good enough, verify with shallow search
     // Skipped in excluded nodes: pruning the singular verification would
@@ -1641,8 +1660,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Internal Iterative Deepening: if no TT move at PV nodes, search at reduced depth
     // to populate TT with a good move for ordering
-    if (pv_node && tt_move == MOVE_NONE && depth >= 4) {
-        search_worker(pos, ss, alpha, beta, depth - 2, false);
+    // Round 16's SwIidCut: an expected cut node of depth 8 or more too, at half its depth (internal iterative reduction
+    // left it alone above)
+    const bool iid_cut = sp.r16_iid_cut > 0 && cut_node && !pv_node && depth >= 8;
+    if ((pv_node || iid_cut) && tt_move == MOVE_NONE && depth >= 4) {
+        search_worker(pos, ss, alpha, beta, pv_node ? depth - 2 : depth / 2, iid_cut);
         TTEntry* iid_tte = TT.probe(pos.key(), found);
         if (found) {
             Move iid_move = iid_tte->move();
@@ -1683,7 +1705,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (singular_value < sBeta) {
             singular_extension = 1;
             // Two plies when the rivals fail well below the singular bound
-            if (singular_value < sBeta - depth * sp.dext_margin / 16) {
+            if (singular_value < sBeta - depth * (sp.dext_margin + (queens_on ? sp.q_dext : 0)) / 16) {
                 singular_extension = 2;
                 // Three when they fail by more than three plies' worth (depth * 48 / 16)
                 if (singular_value < sBeta - depth * sp.triple_ext_margin / 16)
@@ -1729,7 +1751,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // product before the rounding division. The sum can go negative, so
         // the division floors.
         int reduction_1024 = red_table[d_idx] * red_table[m_idx] + LMR_DENOM / 2;
-        if (cut_node) reduction_1024 += sp.lmr_cut_node + (sp.r15_cut_deep > 0 && depth >= 6 ? 2048 : 0);
+        if (cut_node) reduction_1024 += sp.lmr_cut_node + (sp.r15_cut_deep > 0 && depth >= 6 ? 2048 : 0)
+                                      + (queens_on ? sp.q_cut : 0);
         if (ttPv) reduction_1024 -= sp.lmr_ttpv;
         // Round 8: the adjustments below join the sum in 1024ths of a ply (whole plies at their defaults, so the
         // floored division gives main's reductions)
@@ -1866,7 +1889,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                 ? std::min(int(alpha) - int(best_searched), 512) / 64 : 0;
             if (pc != NO_PIECE
                 && combined_history(worker, ss, pc, m)
-                   < HISTORY_PRUNE_BELOW[depth] * (sp.hist_prune_scale + sp.sib_hist * sib_units) / 100) {
+                   < HISTORY_PRUNE_BELOW[depth] * (sp.hist_prune_scale + sp.sib_hist * sib_units
+                                                    + (queens_on ? sp.q_hist : 0)) / 100) {
                 g_stats.history_prunes++;
                 return false;
             }
@@ -1912,7 +1936,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 const int r1024 = reductions_quiet[std::min(std::max(depth - 1, 1), 63)]
                                 * reductions_quiet[std::min(std::max(moves_played, 1), 63)]
                                 + LMR_DENOM / 2
-                                + (cut_node ? sp.lmr_cut_node + (sp.r15_cut_deep > 0 && depth >= 6 ? 2048 : 0) : 0)
+                                + (cut_node ? sp.lmr_cut_node + (sp.r15_cut_deep > 0 && depth >= 6 ? 2048 : 0)
+                                                + (queens_on ? sp.q_cut : 0) : 0)
                                 - (ttPv ? sp.lmr_ttpv : 0);
                 const int r_plies = r1024 >= 0 ? r1024 / LMR_DENOM : -((-r1024 + LMR_DENOM - 1) / LMR_DENOM);
                 reduction = std::max(0, r_plies - 1);
@@ -1936,7 +1961,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // piece is simply taken leaves nothing forcing to look deeper into.
         // Recaptures get no extension. They are captures the search already
         // orders first and qsearch resolves.
-        if (gives_chk && pos.see_ge(m, Value(sp.check_ext_see))) {
+        if (gives_chk && pos.see_ge(m, Value(sp.check_ext_see + (queens_on ? sp.q_chkext : 0)))) {
             ext_count++;
             g_stats.check_extensions++;
         }
@@ -2013,7 +2038,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // a threshold that grows with depth, but the depths and thresholds are ours, from the capture probe.
         if (depth <= 2 && is_losing_capture && !gives_chk && (!pv_node || sp.r15_pv_capsee > 0) && !pos.is_check() && m != tt_move
             && moves_played > 0 && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY
-            && !pos.see_ge(m, Value(depth <= 1 ? sp.capture_see1 : sp.capture_see2))) {
+            && !pos.see_ge(m, Value((depth <= 1 ? sp.capture_see1 : sp.capture_see2) + (queens_on ? sp.q_capsee : 0)))) {
             g_stats.futility_prunes++;
             return false;
         }
@@ -2074,7 +2099,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 int r_depth = full_depth;
                 if (best_value > -VALUE_INFINITE && value > best_value + sp.research_up_base + sp.research_up_depth * full_depth)
                     r_depth++;
-                else if (value < alpha + sp.research_down && r_depth > 1)
+                else if (value < alpha + sp.research_down + (queens_on ? sp.q_redown : 0) && r_depth > 1)
                     r_depth--;
                 // Not at a depth the reduced search already ran: it would repeat it.
                 // A capture whose reduction came out 0 (the second move always:

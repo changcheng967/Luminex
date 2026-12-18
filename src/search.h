@@ -27,6 +27,7 @@ public:
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
     bool improving_deep = false;  // 4-ply eval trajectory (sustained improvement)
+    Move threat_move = MOVE_NONE;  // round 16: the move that refuted this node's null move (SwBmExt only)
     Stack* previous = nullptr;
 };
 

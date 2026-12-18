@@ -89,7 +89,7 @@ struct SPSAParams {
     // Quiet SEE pruning at the child's depth: a late quiet move whose static exchange is below its child depth
     // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8, while a deeper child
     // is never pruned this way).
-    int quiet_see1 = -100, quiet_see2 = -100, quiet_see3 = -250, quiet_see4 = -250, quiet_see5 = -600;
+    int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
     int capture_see1 = -50, capture_see2 = -200;
@@ -135,7 +135,7 @@ struct SPSAParams {
     // reduction in plies and the late move pruning count in hundredths of a move. The sibling margin (how far below
     // alpha the searched moves failed, min(alpha - best searched, 512) / 64) moving the quiet SEE threshold by
     // sib_see centipawns a unit and the history pruning threshold by sib_hist percent a unit
-    int q_razor = 0, q_nmp = 0, q_lmp = 100, sib_see = -16, sib_hist = 0;
+    int q_razor = 0, q_nmp = 0, q_lmp = 100, sib_see = 0, sib_hist = 0;
     // Round 15 switches (0 = the search as it is), textbook techniques the search lacks: quiet checks at qsearch's
     // first ply, a recapture extension at PV nodes and a pawn push to the seventh rank extension
     int r15_qs_checks = 1, r15_recap_ext = 0, r15_pawn7_ext = 0;
@@ -163,6 +163,20 @@ struct SPSAParams {
     // profile found our first move at those nodes searched 0.7 to 0.8 plies shallower than the hybrid's, which keeps
     // them at full depth
     int r15_iir_no_all = 0;
+    // Round 16 (0 = the search as it is), with both queens on: the losing-capture SEE thresholds in centipawns, the
+    // history pruning threshold in percent, the check extension's exchange bar in centipawns, the depth internal
+    // iterative reduction starts at in plies, the cut-node reduction in 1024ths of a ply, and the double extension's
+    // margin and the re-search band's lower edge in their units. Round 15's queen splits of ProbCut and late move
+    // pruning read +3.3 and +2.5
+    int q_capsee = 0, q_hist = 0, q_chkext = 0, q_iir = 0, q_cut = 0, q_dext = 0, q_redown = 0;
+    // Round 16 switches (0 = the search as it is). At qsearch's first ply, quiet checks that lose up to a pawn by
+    // exchange too. Quiet checks at qsearch's second ply as well (the chessprogramming wiki's checks in the first
+    // plies of quiescence). Internal iterative deepening (the wiki's) at expected cut nodes of depth 8 or more without
+    // a hash move, in place of the reduction there: the comparison of 12-16 found a hash move at 18.4% of our nodes
+    // and 22.6% of the hybrid's. The Botvinnik-Markoff extension as the wiki describes it: a node whose null move is
+    // refuted by the same move that refuted the null move two plies up is a ply deeper. A second ply of internal
+    // iterative reduction at expected ALL nodes of depth 8 or more, where round 15 read the first ply worth 4.6
+    int r16_qs_check_sac = 0, r16_qs_checks2 = 0, r16_iid_cut = 0, r16_bm_ext = 0, r16_iir_all2 = 0;
     // Round 13: the extension of a cut node's TT move whose singular test failed short of beta (-1 = the search as
     // it is). Late-move cut labels put more nodes under it
     int sing_cut_ext = -3;
@@ -349,6 +363,19 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"SwCapFut",        &SPSAParams::r15_cap_fut,            1},
     {"SwCutDeep",       &SPSAParams::r15_cut_deep,           1},
     {"SwIirNoAll",      &SPSAParams::r15_iir_no_all,         1},
+    // Round 16: queen splits of seven more rules, and five switches
+    {"CxQueensCapSee",  &SPSAParams::q_capsee,             100},
+    {"CxQueensHist",    &SPSAParams::q_hist,                20},
+    {"CxQueensChkExt",  &SPSAParams::q_chkext,              60},
+    {"CxQueensIir",     &SPSAParams::q_iir,                  1},
+    {"CxQueensCut",     &SPSAParams::q_cut,                512},
+    {"CxQueensDext",    &SPSAParams::q_dext,                 4},
+    {"CxQueensReDown",  &SPSAParams::q_redown,               6},
+    {"SwQsCheckSac",    &SPSAParams::r16_qs_check_sac,       1},
+    {"SwQsChecks2",     &SPSAParams::r16_qs_checks2,         1},
+    {"SwIidCut",        &SPSAParams::r16_iid_cut,            1},
+    {"SwBmExt",         &SPSAParams::r16_bm_ext,             1},
+    {"SwIirAll2",       &SPSAParams::r16_iir_all2,           1},
     // Round 15: the tuned constants rounds 12 to 14 left out, re-measured on today's search (fail-soft qsearch, the
     // butterfly history and PR #210 moved the tree since rounds 5 to 7 put them on their plateau)
     {"CxLmrScale",      &SPSAParams::lmr_scale_quiet,        2},
