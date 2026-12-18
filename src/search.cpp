@@ -805,7 +805,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (tt_found) {
         Move m = tt_entry.move();
         // A colliding entry's move may not fit here. Out of check only a
-        // capture or a promotion is playable
+        // capture or a promotion is taken: a quiet check in the entry is
+        // searched in its own stage at qsearch's first ply, and not deeper
         if (m && pos.legal(m)
             && (in_check || m.is_capture() || m.is_promotion())) {
             tt_move = m;
