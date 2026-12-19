@@ -19,14 +19,14 @@
 
 struct SPSAParams {
     // LMR reduction scale (reduction = scale^2 * ln(depth) * ln(moves) / 1024)
-    int lmr_scale_quiet  = 34;
+    int lmr_scale_quiet  = 31;
     // Null-move pruning reduction base: R = nmp_base + the depth and eval terms below
     int nmp_base         = 7;
     // Razoring: prune if eval + razor_base + depth^2 * razor_coeff < alpha
     int razor_base       = 285;
     int razor_coeff      = 57;
     // Reverse futility (static null move): prune if eval - rev_fut_coeff * depth >= beta
-    int rev_fut_coeff    = 66;
+    int rev_fut_coeff    = 74;
     // Aspiration window initial half-size
     int aspiration_delta = 49;
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320. Round 13 centres every factorial
@@ -42,17 +42,17 @@ struct SPSAParams {
     int rfp_not_improving = 26;
     // Late move pruning, in hundredths of a move: the count is
     // (lmp_base + 100 if improving + depth^2 * lmp_coeff) / 100
-    int lmp_base         = 180;
+    int lmp_base         = 193;
     int lmp_coeff        = 94;
     // ProbCut: rbeta = beta + probcut_margin
-    int probcut_margin   = 172;
+    int probcut_margin   = 179;
     // Null-move R: the depth term is depth * 100 / nmp_depth_div, the eval
     // term min((eval - beta) / nmp_eval_div, 3)
     int nmp_depth_div    = 239;
     int nmp_eval_div     = 214;
     // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3). The
     // cut-node and ttPv adjustments are in 1024ths of a ply
-    int lmr_hist_div     = 6804;
+    int lmr_hist_div     = 7894;
     int lmr_cut_node     = 1021;
     int lmr_ttpv         = 2101;
     // Double singular extension when the verification fails by more than
@@ -61,10 +61,10 @@ struct SPSAParams {
     // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
     // its negative
     int hist_bonus_quad  = 15;
-    int hist_bonus_lin   = 286;
-    int hist_bonus_offset = 88;
+    int hist_bonus_lin   = 326;
+    int hist_bonus_offset = 58;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
-    int qs_see_coeff     = 50;
+    int qs_see_coeff     = 35;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
     int corr_weight_max  = 15;
 
@@ -92,32 +92,32 @@ struct SPSAParams {
     int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
-    int capture_see1 = -19, capture_see2 = -200;
+    int capture_see1 = 0, capture_see2 = -200;
 
     // Round 8 (measurement branch): the search rules' constants that no tuning has moved, each at the value main
     // hard-codes. The LMR terms are in 1024ths of a ply and join the reduction before its division, which at these
     // whole-ply defaults gives main's reductions exactly.
-    int lmr_not_improving = 670, lmr_deep_worsening = 1024, lmr_tt_move = -1024, lmr_killer = -1024;
+    int lmr_not_improving = 346, lmr_deep_worsening = 1024, lmr_tt_move = -1024, lmr_killer = -1024;
     int lmr_check = -1024, lmr_promo = -1024, lmr_pawn7 = -1024, lmr_castle = -1024;
     int lmr_tt_capture = 1024, lmr_recapture = 855;
     int triple_ext_margin = 48;      // triple singular extension below sBeta - depth * this / 16
     int research_up_base = 64;       // re-search a ply deeper above best_value + base + per_depth * depth
     int research_up_depth = 8;
-    int research_down = 23;          // a ply shallower below alpha + this
+    int research_down = 29;          // a ply shallower below alpha + this
     int iir_depth = 4, iir_cut_depth = 5;
     int singular_depth = 7, singular_tt_slack = 4;
-    int probcut_depth = 4, probcut_reduction = 4;
-    int check_ext_see = 105;
-    int hind_up = 3, hind_down = 0, hind_down_eval = 195;
+    int probcut_depth = 4, probcut_reduction = 5;
+    int check_ext_see = 123;
+    int hind_up = 3, hind_down = -1, hind_down_eval = 195;
     int lmp_improving = 100;
     int losing_cap_reduction = 3;
-    int rfp_depth = 8;
+    int rfp_depth = 9;
     int nmp_verify_depth = 14;
     int forced_line_plies = 3;
     int r8_null = 0;                 // read by nothing: the factorial's noise floor
     // Sibling margin (new, 0 = main): a quiet move's reduction grows by this many 1024ths of a ply for every 64 cp
     // the moves searched before it fail below alpha (at most 512 cp). Fail-soft leaves make that margin informative.
-    int sib_lmr = -466;
+    int sib_lmr = -521;
     // Round 12 (0 = the search as it is), the same margin for pruning: late move pruning keeps sib_lmp / 1024 fewer
     // of its moves once the searched moves fail 512 cp or more below alpha (in proportion below that), and child
     // futility judges a late quiet move by its eval moved sib_fut / 1024 of the way down to the best value the
@@ -130,12 +130,12 @@ struct SPSAParams {
     // (AUC 0.818 with both queens, 0.922 without). In 1024ths of a ply: a quiet move's reduction at a node with both
     // queens on, and a quiet queen move's (our worst move class, 17.3% of them erred). In centipawns: the reverse
     // futility margin and the child futility margin with both queens on
-    int q_lmr = 0, qq_lmr = 0, q_rfp = -24, q_fut = 0;
+    int q_lmr = -256, qq_lmr = 0, q_rfp = -24, q_fut = 0;
     // Round 15 (0 = the search as it is): with both queens on, the razoring margin in centipawns, the null move's
     // reduction in plies and the late move pruning count in hundredths of a move. The sibling margin (how far below
     // alpha the searched moves failed, min(alpha - best searched, 512) / 64) moving the quiet SEE threshold by
     // sib_see centipawns a unit and the history pruning threshold by sib_hist percent a unit
-    int q_razor = 0, q_nmp = 0, q_lmp = 100, sib_see = 0, sib_hist = 0;
+    int q_razor = 0, q_nmp = 0, q_lmp = 159, sib_see = 0, sib_hist = 0;
     // Round 15 switches (0 = the search as it is), textbook techniques the search lacks: quiet checks at qsearch's
     // first ply, a recapture extension at PV nodes and a pawn push to the seventh rank extension
     int r15_qs_checks = 1, r15_recap_ext = 0, r15_pawn7_ext = 0;
@@ -143,7 +143,7 @@ struct SPSAParams {
     // upper = all), with both queens on the ProbCut margin and the singular margin in their units and the root's
     // aspiration window in centipawns, and the late move pruning count at expected-ALL nodes in hundredths of a move
     // (fewer moves above 0)
-    int r15_tt_label = 0, q_pc = 60, q_sing = 0, q_asp = 0, all_lmp = 0;
+    int r15_tt_label = 0, q_pc = 73, q_sing = 0, q_asp = 0, all_lmp = 0;
     // Round 15 switches (0 = the search as it is): each move-level pruning rule (late move pruning, history pruning,
     // child futility, quiet SEE, losing-capture SEE) also at PV nodes. The predictor comparison of 12-16 (our probe v
     // the hybrid's Stockfish on 1,000 positions) found our PV nodes of depth 1 to 9 search about 26 moves without a
@@ -187,14 +187,17 @@ struct SPSAParams {
     // phase data of 12-07: a score's odds stretch from about 530 cp at 17 to 32 men to 686 at 12 and 1,112 at 8):
     // the reverse futility, child futility and razoring margins in centipawns, the null move's reduction in plies, a
     // quiet move's reduction in 1024ths of a ply and the late move pruning count in hundredths of a move
-    int eg_rfp = 0, eg_fut = 0, eg_razor = 0, eg_nmp = 0, eg_lmr = 0, eg_lmp = 0;
+    int eg_rfp = -50, eg_fut = -50, eg_razor = 0, eg_nmp = 0, eg_lmr = 0, eg_lmp = 0;
     // Round 17, the hand-set move ordering constants no factorial has priced (the ordering fit of 12-12 found several
     // too large or of the wrong sign). For quiet moves: the counter move's bonus, a piece leaving a pawn's attack, a
     // move next to the enemy king, the centre table in percent, a pawn push attacking a piece, a pawn or knight
     // check, the low-ply history's weight in percent and the eval change's weight a centipawn. For captures: a
-    // check's bonus and the exchange bar of a good capture (searched before the quiet moves)
-    int ord_counter = 40000, ord_escape = 15000, ord_kzone = 3000, ord_center = 100, ord_pawn_threat = 8000;
-    int ord_check = 5000, ord_low_ply = 100, ord_eval_chg = 150, ord_cap_check = 200000, good_cap_see = 0;
+    // check's bonus and the exchange bar of a good capture (searched before the quiet moves). Round 18 centres that
+    // bar at -50 with a step of 50, so its arms are 0 and -100: round 17's arm of +100 filed every even trade after
+    // the quiet moves and read 20 below. At the gate the centre searched exactly as a bar of 0 on all 114 positions,
+    // and the arm of -100 changed 91 of them
+    int ord_counter = 20000, ord_escape = 15000, ord_kzone = 3000, ord_center = 100, ord_pawn_threat = 2000;
+    int ord_check = 5000, ord_low_ply = 100, ord_eval_chg = 225, ord_cap_check = 200000, good_cap_see = -50;
     // Round 17 switch (0 = the search as it is): reverse futility returns the eval less its margin, as the
     // chessprogramming wiki's form does, instead of the eval
     int r17_rfp_cpw = 0;
@@ -438,7 +441,7 @@ inline constexpr ContrastOption CONTRAST_OPTIONS[] = {
     {"CxOrdLowPly",     &SPSAParams::ord_low_ply,           50},
     {"CxOrdEvalChg",    &SPSAParams::ord_eval_chg,          75},
     {"CxOrdCapCheck",   &SPSAParams::ord_cap_check,     200000},
-    {"CxGoodCapSee",    &SPSAParams::good_cap_see,         100},
+    {"CxGoodCapSee",    &SPSAParams::good_cap_see,          50},
     {"SwRfpCpw",        &SPSAParams::r17_rfp_cpw,            1},
     // Round 18: the hand-set depth gates and sizes, and enhanced transposition cutoffs
     {"CxRazorDepth",    &SPSAParams::razor_depth,            1},
