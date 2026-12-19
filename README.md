@@ -61,7 +61,7 @@ on Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI), where a
 | `Ponder` | false | | Lets the GUI offer pondering on the opponent's time |
 | `UCI_ShowWDL` | false | | Adds win, draw and loss per mille to the info lines |
 | `Move Overhead` | 30 | 0 to 5000 | Milliseconds kept back on each move for the GUI and the connection |
-| `Contempt` | 0 | -1000 to 1000 | Draw avoidance, in centipawns |
+| `Contempt` | 0 | -1000 to 1000 | Draw avoidance in internal units, not the printed scale |
 | `SyzygyPath` | empty | | Syzygy tables: directories separated by `;` on Windows, `:` elsewhere |
 | `BookFile` | empty | | A Polyglot book. Without one the engine plays every move itself |
 | `Clear Hash` | button | | Empties the hash table |
