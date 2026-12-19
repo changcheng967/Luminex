@@ -1143,6 +1143,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // probe() ages depth() by 2 plies per search since the store, so stale
     // entries lose cutoff authority and replacement priority together.
     Depth tt_depth = found ? tt_entry.depth() : DEPTH_ZERO;
+    // The singular test reads the depth as written instead: aging is about trusting an old bound for a cutoff,
+    // while the test only takes the entry's move and value as a starting point and verifies them with a search
+    const Depth tt_depth_written = found ? tt_entry.written_depth() : DEPTH_ZERO;
     // The bound as probed: the cutoff and the singular test read this, not the
     // slot, which the null move or ProbCut may have overwritten since
     const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
@@ -1490,7 +1493,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
                        (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     }
-    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 3 && depth >= 8 &&
+    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth_written >= depth - 3 && depth >= 8 &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN && !is_shuffling
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion

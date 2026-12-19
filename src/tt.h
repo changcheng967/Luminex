@@ -35,6 +35,9 @@ inline uint64_t mul_hi64(uint64_t a, uint64_t b) {
 struct TTEntry {
     uint32_t key32;
     uint16_t move16;
+    // The depth as written, which cross-search aging leaves alone (it fills what was padding before value_). The
+    // singular test reads it: an entry an earlier search wrote still says how deep that search proved the move
+    uint8_t depth_written_;
     int32_t value_;  // as wide as Value, so nothing truncates
     int32_t eval_;
     uint8_t depth_;
@@ -44,6 +47,7 @@ struct TTEntry {
 
     Move move() const { return Move(move16); }
     Depth depth() const { return Depth(depth_ - 127); }
+    Depth written_depth() const { return Depth(depth_written_ - 127); }
     Bound bound() const { return Bound(gen_bound & 0x3); }
     bool is_pv() const { return pv_flag != 0; }
     Value value() const { return Value(value_); }

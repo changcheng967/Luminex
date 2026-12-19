@@ -23,6 +23,7 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     // main-search node (depth >= 1) never takes a cutoff from a qsearch bound.
     // depth_ == 0 is the empty slot left by clear(), and 128 caps the uint8 range.
     depth_ = uint8_t(std::clamp<Depth>(d, 0, 128) + 127);
+    depth_written_ = depth_;
     // g arrives pre-shifted (generation8 advances in steps of 4, keeping the
     // low 2 bits free for the bound), so shifting again here would desynchronize
     // save and probe encodings.
