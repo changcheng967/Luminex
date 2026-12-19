@@ -28,9 +28,9 @@ details.
 
 | Build | Measured by | Result | When |
 |---|---|---|---|
-| v6.7.0 | [CCRL 40/15](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=Luminex%206.7.0%2064-bit#Luminex_6_7_0_64-bit), 30 games so far | 3569 +- 78 | list of 11 Dec 2026 |
+| v6.7.0 | [CCRL 40/15](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=Luminex%206.7.0%2064-bit#Luminex_6_7_0_64-bit), 78 games so far | 3575 +- 47 | list of 18 Dec 2026 |
 | v6.7.0 | [CCI](https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.json): STC / LTC / VLTC | 3235 / 3460 / 3563 | list of 10 Dec 2026 |
-| `main` at ddf4d73 | Our [gauntlet 10](https://bench.luminexchess.com/gauntlet/10/) of 11 CCRL-rated engines and Stockfish 19, 9,694 games | 3695 +- 7, fitted to their CCRL Blitz ratings | 9 Dec 2026 |
+| `main` at 304be3c | Our [gauntlet 12](https://bench.luminexchess.com/gauntlet/12/) of 11 CCRL-rated engines and Stockfish 19, 9,692 games | 3719 +- 5, fitted to their CCRL Blitz ratings | 19 Dec 2026 |
 
 A gauntlet is our own measurement on OpenBench at 10+0.1, not a rating list's,
 and CCI's ratings are on its own scale, not CCRL's.
@@ -85,10 +85,9 @@ universal binary and profile-guided builds are in
 
 ## Development
 
-How the engine works is described in [docs/ENGINE.md](docs/ENGINE.md). Changes
-are tested on [OpenBench](https://bench.luminexchess.com), on our fork
-([changcheng967/OpenBench](https://github.com/changcheng967/OpenBench), branch
-`luminex`). The networks are trained with
+How the engine works is described in [docs/ENGINE.md](docs/ENGINE.md), and how
+changes are tested in its [Testing](docs/ENGINE.md#testing) section. The
+networks are trained with
 [Luminex-NNUE](https://github.com/changcheng967/Luminex-NNUE): the trainer,
 the data tools and a
 [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs/DEVLOG.md)

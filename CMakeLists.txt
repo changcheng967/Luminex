@@ -380,11 +380,13 @@ find_package(Threads REQUIRED)
 target_link_libraries(luminex PRIVATE Threads::Threads)
 
 # A crash prints the crashing thread's stack (std::stacktrace). Off in every
-# release; libstdc++ keeps <stacktrace> in libstdc++exp (GCC 14 and later).
+# release. libstdc++ keeps <stacktrace> in libstdc++exp (GCC 14 and later),
+# while the MSVC runtime carries its own, for clang-cl and for clang++
+# building for the MSVC ABI alike.
 option(LUMINEX_STACKTRACE "Print a stack trace when the engine crashes (debugging aid)" OFF)
 if(LUMINEX_STACKTRACE)
     target_compile_definitions(luminex PRIVATE LUMINEX_STACKTRACE)
-    if(NOT MSVC)
+    if(NOT MSVC AND NOT CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
         target_link_libraries(luminex PRIVATE stdc++exp)
     endif()
 endif()
