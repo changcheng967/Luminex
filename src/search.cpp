@@ -1498,9 +1498,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         && !ss->excluded_move) {
         Value sBeta = Value(tt_value - depth * sp._singular_margin / 320);
         ss->excluded_move = tt_move;
-        // The verification searches this same node without its hash move, so it keeps the node's own label. A
-        // flipped label ran most verifications, which happen at expected cut nodes, as all nodes with less reduction.
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
+        // The verification searches this same node without its hash move, so it keeps the node's own label. It
+        // searches 3/8 of the remaining depth, since verifications cost about a sixth of all nodes and a shallower
+        // one measured better than half the depth.
+        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) * 3 / 8, cut_node);
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta) {
             singular_extension = 1;
