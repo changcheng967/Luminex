@@ -52,9 +52,9 @@ passed-pawn paths, king safety and known endgames.
   extensions run from one to three plies, with negative extensions and
   multi-cut, and a node whose hash move is singular searches its other moves a
   ply deeper too, as Stockfish's does. Where the hash value is above beta the
-  singular bound is measured from beta, the chessprogramming wiki's fail-high
-  singular test. There are check extensions, recapture extensions at PV nodes
-  and internal iterative reductions.
+  singular bound is measured from beta, as for the fail-high singular moves of
+  Anantharaman, Campbell and Hsu (1988). There are check extensions, recapture
+  extensions at PV nodes and internal iterative reductions.
 - Moves are ordered by the hash move, captures by capture history, counter
   moves and continuation history. The killers get no ordering bonus of their
   own, a deletion Stockfish also made in 2024. From depth 7 a quiet move's

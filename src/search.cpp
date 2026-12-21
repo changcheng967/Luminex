@@ -1503,7 +1503,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         && !ss->excluded_move) {
         // Where the hash value is above beta the bound comes from beta, so the
         // test asks whether another move nearly reaches what the node needs (the
-        // fail-high singular test of the chessprogramming wiki)
+        // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
         Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin / 320);
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label. A
