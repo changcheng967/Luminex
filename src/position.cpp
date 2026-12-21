@@ -396,67 +396,31 @@ Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
          | (bishop_attacks_bb(s, occupied) & (pieces(BISHOP) | pieces(QUEEN)));
 }
 
-// The pieces of either colour that stand alone between our king and an enemy
-// slider aimed at it, by x-ray: lift the first piece on each of the king's
-// lines, and an enemy slider of the line's kind seen behind it makes that
-// piece a blocker. pinners gets the sliders whose blocker is ours.
-Bitboard Position::xray_blockers(Bitboard& pinners) const {
+// The checks on the side to move's king and the pieces that keep others off, from the king's own lines. The first
+// piece on each line: an enemy slider of the line's kind there gives check. Behind it, by x-ray (the first pieces
+// lifted), such a slider makes the first piece, of either colour, a blocker (block_checkers). pinned gets the
+// sliders whose blocker is ours. The enemy king never gives check.
+void Position::set_check_info(StateInfo* si) {
     const Color us = side_to_move_, them = Color(us ^ 1);
     const Square ksq = king_square[us];
     const Bitboard occupied = pieces();
+    const Bitboard straight = pieces(them, ROOK, QUEEN), diagonal = pieces(them, BISHOP, QUEEN);
     const Bitboard first_straight = rook_attacks_bb(ksq, occupied) & occupied;
     const Bitboard first_diagonal = bishop_attacks_bb(ksq, occupied) & occupied;
-    Bitboard behind = (rook_attacks_bb(ksq, occupied ^ first_straight) & ~first_straight & pieces(them, ROOK, QUEEN))
-                    | (bishop_attacks_bb(ksq, occupied ^ first_diagonal) & ~first_diagonal & pieces(them, BISHOP, QUEEN));
-    Bitboard blockers = BB_EMPTY;
-    pinners = BB_EMPTY;
+    si->checkers = (first_straight & straight) | (first_diagonal & diagonal)
+                 | (pawn_attacks_bb(us, ksq) & pieces(them, PAWN)) | (knight_attacks_bb(ksq) & pieces(them, KNIGHT));
+
+    Bitboard behind = (rook_attacks_bb(ksq, occupied ^ first_straight) & ~first_straight & straight)
+                    | (bishop_attacks_bb(ksq, occupied ^ first_diagonal) & ~first_diagonal & diagonal);
+    Bitboard blockers = BB_EMPTY, pinners = BB_EMPTY;
     while (behind) {
         const Square slider = pop_lsb(behind);
         const Bitboard blocker = between_bb(ksq, slider) & occupied;   // the lifted piece
         blockers |= blocker;
         if (blocker & pieces(us)) pinners |= square_bb(slider);
     }
-    return blockers;
-}
-
-void Position::set_check_info(StateInfo* si) {
-    si->checkers = 0;
-    si->pinned = 0;
-    si->block_checkers = 0;
-
-    Square ksq = king_square[side_to_move_];
-    si->block_checkers = xray_blockers(si->pinned);
-
-    // Pawn checks
-    Bitboard pawns = pieces(Color(side_to_move_ ^ 1), PAWN);
-    if (pawns) {
-        Bitboard pawn_checks = pawn_attacks_bb(side_to_move_, ksq) & pawns;
-        si->checkers |= pawn_checks;
-    }
-
-    // Knight checks
-    Bitboard knights = pieces(Color(side_to_move_ ^ 1), KNIGHT);
-    if (knights) {
-        Bitboard knight_checks = knight_attacks_bb(ksq) & knights;
-        si->checkers |= knight_checks;
-    }
-
-    // Bishop/Queen diagonal checks
-    Color them = Color(side_to_move_ ^ 1);
-    Bitboard bishop_queens = pieces(them, BISHOP, QUEEN);
-    if (bishop_queens) {
-        Bitboard diag_attacks = bishop_attacks_bb(ksq, pieces());
-        si->checkers |= diag_attacks & bishop_queens;
-    }
-
-    // Rook/Queen straight checks
-    Bitboard rook_queens = pieces(Color(side_to_move_ ^ 1), ROOK, QUEEN);
-    if (rook_queens) {
-        Bitboard straight_attacks = rook_attacks_bb(ksq, pieces());
-        si->checkers |= straight_attacks & rook_queens;
-    }
-
-    // King checks (adjacent kings not possible in legal chess)
+    si->block_checkers = blockers;
+    si->pinned = pinners;
 }
 
 // The key m leads to, for prefetching the child's hash entry when the move is picked rather than when it is made:
