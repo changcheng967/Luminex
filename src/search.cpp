@@ -1308,8 +1308,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
-    // Internal iterative reduction without a TT move, from depth 4
-    if (!pv_node && tt_move == MOVE_NONE && depth >= 4) {
+    // Internal iterative reduction without a TT move, from depth 4. Not in the
+    // zero-window re-search after a reduced fail-high: that child lacks a hash
+    // move only because its reduced search failed low and stored none
+    if (!pv_node && tt_move == MOVE_NONE && depth >= 4 && !ss->re_search) {
         depth--;
         // A ply more at an expected CUT node, deep enough to afford it: its
         // first move should refute, and without a hash move it is a guess
@@ -1321,15 +1323,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
+    // An ending: 12 men or fewer, kings and pawns counted
+    const bool ending = popcount(pos.pieces()) <= 12;
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
-    // tighter.
+    // tighter, and in an ending 30 tighter.
     {
         const int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving)
-                             + (queens_on ? sp.queens_rfp : 0);
+                             + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0);
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
-        if (!pv_node && !pos.is_check() && depth <= 8 && eval - rev_margin >= beta && !ss->excluded_move) {
+        if (!pv_node && !pos.is_check() && depth <= 10 && eval - rev_margin >= beta && !ss->excluded_move) {
             g_stats.rev_futility_prunes++;
             return eval;
         }
@@ -1406,9 +1410,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
     // higher.
-    if (!pv_node && depth >= 5 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
+    if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
         Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0), VALUE_INFINITE - 200);
-        int rdepth = depth - 4;
+        int rdepth = depth - 5;
 
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
         Value see_threshold = Value(std::max(int(rbeta - eval), 0));
@@ -1491,7 +1495,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
                        (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     }
-    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 3 && depth >= 8 &&
+    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 4 && depth >= 7 &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN && !is_shuffling
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -1550,7 +1554,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // plies 0 to 2) is skipped instead of counting as not improving.
         const bool skip_imp = root_eval_known && ss->ply < 1;
         const bool skip_deep = root_eval_known && ss->ply < 3;
-        if (!skip_imp && !ss->improving && !opponent_worsening) reduction_1024 += 602;
+        if (!skip_imp && !ss->improving && !opponent_worsening) reduction_1024 += 90;
         // Not improving over four plies either: a whole ply more
         if (!skip_imp && !skip_deep && !ss->improving && !ss->improving_deep && !opponent_worsening)
             reduction_1024 += 1024;
@@ -1580,6 +1584,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
 
         if (m.is_castling()) reduction_1024 -= 1024;
+
+        // With both queens on, 166 1024ths of a ply less
+        if (queens_on) reduction_1024 -= 166;
 
         // When the TT move is a capture, a quiet move rarely beats it: reduce more
         if (!m.is_capture() && !m.is_promotion() && tt_move.is_capture()) reduction_1024 += 1024;
@@ -1709,11 +1716,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             ext_count += singular_extension;
             if (singular_extension > 0) g_stats.singular_extensions++;
         }
-        // Only a check whose exchange gains at least 105 is extended: a check
+        // Only a check whose exchange gains at least 123 is extended: a check
         // whose piece is simply taken, or barely holds, leaves little forcing to
         // look deeper into. Recaptures get no extension. They are captures the
         // search already orders first and qsearch resolves.
-        if (gives_chk && pos.see_ge(m, Value(105))) {
+        if (gives_chk && pos.see_ge(m, Value(123))) {
             ext_count++;
             g_stats.check_extensions++;
         }
@@ -1733,12 +1740,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // Futility at the child's depth: a late quiet move whose child would leave on entry by reverse futility
         // is not made. The shape is Stockfish's futility on the LMR depth, the margin is our reverse-futility
-        // margin. Fail-soft: the skipped move is worth at most eval plus the child's margin.
+        // margin. Fail-soft: the skipped move is worth at most eval plus the child's margin. In an ending the margin
+        // is 50 smaller.
         if (is_quiet && !pv_node && !pos.is_check() && !gives_chk && m != tt_move
             && ext_count == 0 && moves_played > 0 && ss->ply < MAX_PLY && m != worker->killers[ss->ply][0]
             && m != worker->killers[ss->ply][1] && new_depth >= 1 && new_depth <= 8
             && std::abs(int(eval)) < VALUE_KNOWN_WIN && best_value > -VALUE_TB_WIN_IN_MAX_PLY) {
-            const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving;
+            const int child_margin = sp.rev_fut_coeff * new_depth + sp.rfp_not_improving + (ending ? -50 : 0);
             // The sibling margin: when the searched moves fell below the eval, the move is judged by an eval moved
             // sib_fut 1024ths of the way toward the best of them (negative: away from it, so less is pruned)
             int fut_eval = int(eval);
@@ -1810,12 +1818,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 int r_depth = full_depth;
                 if (best_value > -VALUE_INFINITE && value > best_value + 64 + 8 * full_depth)
                     r_depth++;
-                else if (value < alpha + 25 && r_depth > 1)
+                else if (value < alpha + 32 && r_depth > 1)
                     r_depth--;
                 // Not at a depth the reduced search already ran, and not after a
-                // reduction of 0, which already searched at full depth
-                if (r_depth > new_depth && new_depth < full_depth)
+                // reduction of 0, which already searched at full depth. The flag
+                // keeps the child from its internal iterative reduction
+                if (r_depth > new_depth && new_depth < full_depth) {
+                    (ss + 1)->re_search = true;
                     value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, true);
+                    (ss + 1)->re_search = false;
+                }
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(m);
                     return false;
@@ -2014,8 +2026,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // ========================================
-    // PHASE 2: Good captures + promotions (SEE >= 0)
-    // Bad captures (SEE < 0) deferred to Phase 4 (after quiets)
+    // PHASE 2: Good captures + promotions (SEE >= -50)
+    // Bad captures (SEE < -50) deferred to Phase 4 (after quiets)
     // ========================================
     MoveStorage<64> bad_storage;
     ScoredMove* const bad_captures = bad_storage.data();
@@ -2030,7 +2042,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         Square cap_opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
 
         // Score captures: MVV-LVA + SEE classification + check bonus
-        // Separate good (SEE >= 0) from bad (SEE < 0)
+        // Separate good (SEE >= -50) from bad (SEE < -50)
         static constexpr int piece_value[] = {100, 320, 330, 500, 900, 20000, 0};
         for (ScoredMove* it = captures; it != cap_end; ++it) {
             Move m = it->move;
@@ -2047,7 +2059,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, VALUE_ZERO)) {
+                if (pos.see_ge(m, Value(-50))) {
                     score = 1500000 + mvv_lva + cap_hist;
                 } else {
                     // Bad capture: defer to Phase 4 (after quiets)
@@ -2114,7 +2126,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         Bitboard enemy_pawn_attacks = pawn_attacks_bb(Color(pos.side_to_move() ^ 1), pos.pieces(Color(pos.side_to_move() ^ 1), PAWN));
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
         // Eval-change ordering: a quiet move's change of the raw static eval
-        // (the child's, from our side, less the node's) joins its score, 150 a
+        // (the child's, from our side, less the node's) joins its score, 225 a
         // cp, clamped to 300 cp, up to 64 moves a node. From depth 11 every
         // child takes part (its hash entry, or a fresh eval). At depths 7 to
         // 10, with the network, only children found in the table: a fresh eval
@@ -2151,7 +2163,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     Move prev_move = (ss - 1)->current_move;
                     Piece prev_pc = (ss - 1)->moved_piece;
                     if (m == worker->counter_move_table[int(prev_pc)][int(prev_move.to())]) {
-                        score += 40000;
+                        score += 28433;
                     }
                 }
 
@@ -2191,7 +2203,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         // A pawn move that attacks enemy pieces is forcing (Philidor)
                         Bitboard enemy_pieces = pos.pieces(Color(pos.side_to_move() ^ 1));
                         Bitboard pawn_att = pawn_attacks_bb(pos.side_to_move(), square_bb(m.to()));
-                        if (pawn_att & enemy_pieces) score += 8000;
+                        if (pawn_att & enemy_pieces) score += 2000;
                         // A pawn check
                         if (pawn_att & square_bb(opp_ksq)) score += 5000;
                     }
@@ -2212,7 +2224,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     }
                     if (child != VALUE_INFINITE) {
                         ++eval_ordered;
-                        score += 150 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                        score += 225 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
                     }
                 }
             }
@@ -2275,7 +2287,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // ========================================
-    // PHASE 4: Bad captures (SEE < 0), deferred from Phase 2
+    // PHASE 4: Bad captures (SEE < -50), deferred from Phase 2
     // Search after quiets: many will be pruned by cutoffs from earlier phases
     // ========================================
     for (int i = 0; i < bad_cap_count; ++i) {
@@ -2561,11 +2573,14 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         // A score equal to alpha is an upper bound (fail-hard returns land
         // exactly on the bound), so it fails low as well.
         if (r.best_value <= alpha && alpha > -VALUE_INFINITE) {
-            // Fail low: widen downward and pull beta halfway down
+            // Fail low: widen downward and pull beta halfway down, but not below
+            // the old alpha, since the fail-low refuted nothing above it
             fail_high_streak = 0;
+            const Value old_alpha = alpha;
             alpha = std::max(Value(-VALUE_INFINITE),
                              Value(r.best_value - aspiration_delta));
             beta = Value((int(alpha) + int(beta)) / 2);
+            if (beta < old_alpha) beta = old_alpha;
             aspiration_delta += aspiration_delta / 2;
         } else if (r.best_value >= beta) {
             // Fail high: widen upward (raise beta only, keep alpha)

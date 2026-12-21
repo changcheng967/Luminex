@@ -22,7 +22,7 @@ struct SPSAParams {
     int razor_base       = 285;
     int razor_coeff      = 57;
     // Reverse futility (static null move): prune if eval - rev_fut_coeff * depth >= beta
-    int rev_fut_coeff    = 66;
+    int rev_fut_coeff    = 69;
     // Aspiration window initial half-size
     int aspiration_delta = 49;
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
@@ -37,15 +37,15 @@ struct SPSAParams {
     int lmp_base         = 193;
     int lmp_coeff        = 94;
     // ProbCut: rbeta = beta + probcut_margin
-    int probcut_margin   = 152;
+    int probcut_margin   = 173;
     // Null-move R: the depth term is depth * 100 / nmp_depth_div, the eval
     // term min((eval - beta) / nmp_eval_div, 3)
     int nmp_depth_div    = 239;
     int nmp_eval_div     = 214;
     // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3). The
     // cut-node and ttPv adjustments are in 1024ths of a ply
-    int lmr_hist_div     = 7094;
-    int lmr_cut_node     = 1021;
+    int lmr_hist_div     = 7894;
+    int lmr_cut_node     = 1533;
     int lmr_ttpv         = 2101;
     // Double singular extension when the verification fails by more than
     // depth * dext_margin / 16
@@ -53,10 +53,10 @@ struct SPSAParams {
     // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
     // its negative
     int hist_bonus_quad  = 15;
-    int hist_bonus_lin   = 246;
-    int hist_bonus_offset = 88;
+    int hist_bonus_lin   = 366;
+    int hist_bonus_offset = 58;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
-    int qs_see_coeff     = 50;
+    int qs_see_coeff     = 23;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
     int corr_weight_max  = 15;
 
@@ -68,7 +68,7 @@ struct SPSAParams {
     // A main-search result replaces a same-key entry when its depth plus
     // this reaches the entry's (0 keeps only results as deep or deeper, and a
     // shallower search of the same position then loses its best move)
-    int tt_store_slack = 6;
+    int tt_store_slack = 7;
     // No extension once a path is this many quarters of the iteration's
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
@@ -84,16 +84,16 @@ struct SPSAParams {
     int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
     // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
     // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
-    int capture_see1 = -50, capture_see2 = -200;
+    int capture_see1 = 0, capture_see2 = -200;
     // The sibling margin: how far below alpha the moves searched so far failed, min(alpha - best, 512) / 64. A late
     // quiet move's reduction moves by sib_lmr 1024ths of a ply per unit, and child futility judges a late quiet move
     // by an eval moved sib_fut 1024ths of the way toward the best searched value when that lies below the eval (a
     // negative sib_fut moves it away). Both negative: once the searched moves fail far below alpha, the later ones
     // are reduced and pruned less.
-    int sib_lmr = -424, sib_fut = -176;
+    int sib_lmr = -487, sib_fut = -176;
     // With both queens on the board: reverse futility's margin in centipawns (negative: tighter), late move
     // pruning's count in hundredths of a move and ProbCut's margin in centipawns (positive: more moves, a higher bar)
-    int queens_rfp = -24, queens_lmp = 100, queens_pc = 30;
+    int queens_rfp = -24, queens_lmp = 133, queens_pc = 73;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
