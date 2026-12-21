@@ -8,6 +8,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -623,7 +624,7 @@ bool check_time() {
 }
 
 // Whether a pseudo-legal move gives check: direct, discovered (en passant too), by the castling rook, or as the
-// promoted piece. The search's move loop and qsearch's quiet checks both ask.
+// promoted piece, worked out on the board after the move. CheckSquares below answers for most moves at once.
 static bool move_gives_check(const Position& pos, Move m) {
     Color us = pos.side_to_move();
     Color them = Color(us ^ 1);
@@ -687,27 +688,55 @@ static bool move_gives_check(const Position& pos, Move m) {
     return bishop_snipers != 0 || rook_snipers != 0;
 }
 
+// Check seen from the enemy king's square, one look at the board for every move of a node: the squares from which
+// each kind of piece attacks the king, and our pieces that alone stand between one of our sliders and the king, which
+// may uncover a check by moving. Stockfish keeps the same sets in its position's state.
+struct CheckSquares {
+    Bitboard from[KING + 1];
+    Bitboard blockers = 0;
+
+    explicit CheckSquares(const Position& pos) {
+        const Color us = pos.side_to_move(), them = Color(us ^ 1);
+        const Square ksq = pos.king_sq(them);
+        const Bitboard occ = pos.pieces();
+        from[PAWN] = pawn_attacks_bb(them, ksq);
+        from[KNIGHT] = knight_attacks_bb(ksq);
+        from[BISHOP] = bishop_attacks_bb(ksq, occ);
+        from[ROOK] = rook_attacks_bb(ksq, occ);
+        from[QUEEN] = from[BISHOP] | from[ROOK];
+        from[KING] = 0;
+        Bitboard snipers = (rook_attacks_bb(ksq) & pos.pieces(us, ROOK, QUEEN))
+                         | (bishop_attacks_bb(ksq) & pos.pieces(us, BISHOP, QUEEN));
+        while (snipers) {
+            const Bitboard b = between_bb(ksq, pop_lsb(snipers)) & occ;
+            if (b && !more_than_one(b) && (b & pos.pieces(us))) blockers |= b;
+        }
+    }
+
+    // move_gives_check, for a move of the node. A piece that already stood on the line it moves along would have the
+    // king in check before the move, so its own square never hides a direct check. Promotions, castling and en
+    // passant change more of the board, and a blocker may stay on its line: the full test takes those
+    bool gives_check(const Position& pos, Move m) const {
+        const uint16_t f = m.flags();
+        if ((f != MF_QUIET && f != MF_CAPTURE && f != MF_DOUBLE_PAWN) || (blockers & square_bb(m.from())))
+            return move_gives_check(pos, m);
+        return (from[pos.piece_type_on(m.from())] & square_bb(m.to())) != 0;
+    }
+};
+
 // The quiet moves that give check, without promotions or castling, built from the enemy king's square instead of
-// testing every quiet move. A piece that moves to an empty square from which it attacks the king gives a direct
-// check: those squares are the king's own attacks for each piece type. A piece of ours that alone stands between one
-// of our sliders and the king may uncover a check, and each of its quiet moves is kept when move_gives_check says so.
+// testing every quiet move: the moves to an empty check square (CheckSquares), and those moves of a blocker for which
+// move_gives_check says so.
 static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
     const Color us = pos.side_to_move();
-    const Color them = Color(us ^ 1);
-    const Square ksq = pos.king_sq(them);
     const Bitboard occ = pos.pieces();
     const Bitboard empty = ~occ;
-    Bitboard blockers = 0;
-    Bitboard snipers = (rook_attacks_bb(ksq) & pos.pieces(us, ROOK, QUEEN))
-                     | (bishop_attacks_bb(ksq) & pos.pieces(us, BISHOP, QUEEN));
-    while (snipers) {
-        const Bitboard b = between_bb(ksq, pop_lsb(snipers)) & occ;
-        if (b && !more_than_one(b) && (b & pos.pieces(us))) blockers |= b;
-    }
-    const Bitboard to_knight = knight_attacks_bb(ksq) & empty;
-    const Bitboard to_bishop = bishop_attacks_bb(ksq, occ) & empty;
-    const Bitboard to_rook = rook_attacks_bb(ksq, occ) & empty;
-    const Bitboard to_pawn = pawn_attacks_bb(them, ksq) & empty;
+    const CheckSquares cs(pos);
+    const Bitboard blockers = cs.blockers;
+    const Bitboard to_knight = cs.from[KNIGHT] & empty;
+    const Bitboard to_bishop = cs.from[BISHOP] & empty;
+    const Bitboard to_rook = cs.from[ROOK] & empty;
+    const Bitboard to_pawn = cs.from[PAWN] & empty;
     auto emit = [&](Square from, Bitboard targets, Bitboard checks) {
         const bool blocker = blockers & square_bb(from);
         Bitboard b = blocker ? targets : targets & checks;
@@ -1612,8 +1641,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return std::max(1, std::min(reduction, depth - 2));
     };
 
-    // Whether a move gives check (move_gives_check above, which qsearch asks too)
-    auto gives_check = [&](Move m) -> bool { return move_gives_check(pos, m); };
+    // Whether a move gives check, the node's check squares worked out at the first question
+    std::optional<CheckSquares> check_squares;
+    auto gives_check = [&](Move m) -> bool {
+        if (!check_squares) check_squares.emplace(pos);
+        return check_squares->gives_check(pos, m);
+    };
 
     // Late move pruning: past a depth-dependent count (in hundredths of a
     // move, one more when improving or the opponent is worsening, queens_lmp
