@@ -234,10 +234,11 @@ static std::atomic<int> main_depth{0};
 
 
 
+// The key's low bits choose the slot and its high half tells the position, as in
+// the TT, so an entry is 8 bytes and the cache half a megabyte.
 struct EvalCacheEntry {
-    uint64_t key;
+    uint32_t check;
     int32_t value;
-    uint8_t tactical;  // 1 = HCE tactical_only eval (qsearch), 0 = full eval
 };
 constexpr int EVAL_CACHE_SIZE = 65536;
 // Thread-local: shared, every miss write would bounce cache lines across
@@ -245,10 +246,27 @@ constexpr int EVAL_CACHE_SIZE = 65536;
 static thread_local std::vector<EvalCacheEntry> eval_cache(EVAL_CACHE_SIZE);
 
 // Prefetches the child's eval-cache entry, called right after do_move: a node
-// whose hash entry holds no eval probes this 1 MB cache next. (do_move cannot
+// whose hash entry holds no eval probes this cache next. (do_move cannot
 // call it: the tools link the position without the search.)
 inline void prefetch_eval_cache(uint64_t key) {
     __builtin_prefetch(&eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)], 0, 3);
+}
+
+// The uncorrected eval from the thread's cache, or computed and kept there.
+// tactical is the HCE's qsearch mode. A loaded net gives both modes one value,
+// and without one their entries take different checks.
+inline Value cached_evaluate(const Position& pos, bool tactical, int64_t& hits, int64_t& misses) {
+    const uint64_t key = pos.key();
+    EvalCacheEntry& e = eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
+    const uint32_t check = uint32_t(key >> 32) ^ (tactical && !nnue::loaded() ? 0x9E3779B9u : 0u);
+    if (e.check == check) {
+        hits++;
+    } else {
+        misses++;
+        e.value = int32_t(evaluate(pos, tactical));
+        e.check = check;
+    }
+    return Value(e.value);
 }
 
 inline int16_t corrhist_score(const CorrHistTable& table, Color stm, uint64_t key) {
@@ -356,43 +374,14 @@ inline Value eval_cached(const Position& pos) {
     Value known;
     if (known_endgame(pos, known)) return known;
 
-    uint64_t key = pos.key();
-    uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-
-    // The tactical bit only gates under HCE, where the two eval modes differ.
-    // A loaded net makes both writers store the same value, so any entry hits.
-    if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical == 0)) {
-        g_stats.eval_cache_hits_main++;
-        int correction = get_total_correction(pos);
-        correction = std::max(-200, std::min(200, correction));
-        return Value(eval_cache[idx].value + correction);
-    }
-
-    g_stats.eval_cache_misses_main++;
-    Value eval = evaluate(pos);
-    eval_cache[idx].key = key;
-    eval_cache[idx].value = int32_t(eval);
-    eval_cache[idx].tactical = 0;
-    int correction = get_total_correction(pos);
-    correction = std::max(-200, std::min(200, correction));
-    return Value(eval + correction);
+    const Value eval = cached_evaluate(pos, false, g_stats.eval_cache_hits_main, g_stats.eval_cache_misses_main);
+    return Value(eval + std::clamp(get_total_correction(pos), -200, 200));
 }
 
 // The eval cache's value without the correction: the TT keeps the
 // uncorrected eval, and every read adds the current correction
 inline Value eval_cached_raw(const Position& pos) {
-    uint64_t key = pos.key();
-    uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-    if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical == 0)) {
-        g_stats.eval_cache_hits_main++;
-        return Value(eval_cache[idx].value);
-    }
-    g_stats.eval_cache_misses_main++;
-    Value eval = evaluate(pos);
-    eval_cache[idx].key = key;
-    eval_cache[idx].value = int32_t(eval);
-    eval_cache[idx].tactical = 0;
-    return eval;
+    return cached_evaluate(pos, false, g_stats.eval_cache_hits_main, g_stats.eval_cache_misses_main);
 }
 
 // The root's static eval, built as search_worker's prologue builds any node's (the cached evaluation plus the
@@ -914,20 +903,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             tt_eval_store = raw_eval;
             raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos))));
         } else {
-            // Qsearch fills the cache itself, uncorrected. The tactical bit
-            // gates only under HCE.
-            uint64_t key = pos.key();
-            uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-            if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical != 0)) {
-                raw_eval = Value(eval_cache[idx].value);
-                g_stats.eval_cache_hits_qs++;
-            } else {
-                raw_eval = evaluate(pos, true);
-                eval_cache[idx].key = key;
-                eval_cache[idx].value = int32_t(raw_eval);
-                eval_cache[idx].tactical = 1;
-                g_stats.eval_cache_misses_qs++;
-            }
+            // Qsearch reads and fills the cache in the HCE's tactical mode
+            raw_eval = cached_evaluate(pos, true, g_stats.eval_cache_hits_qs, g_stats.eval_cache_misses_qs);
             tt_eval_store = raw_eval;   // uncorrected
             int correction = get_total_correction(pos);
             correction = std::max(-200, std::min(200, correction));
