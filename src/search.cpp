@@ -724,6 +724,48 @@ struct CheckSquares {
     }
 };
 
+// The first of the highest-scored moves in [it, end), it < end, as a scan finds it that keeps a move only when it
+// beats the best so far. From eight moves up it takes eight scores a step: each lane keeps its best score and that
+// move's place, the last step overlaps the one before, and the lanes then meet as 64-bit keys, the score above the
+// inverted place, so that of equal scores the earliest wins.
+static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
+#if defined(__GNUC__) || defined(__clang__)
+    static_assert(sizeof(ScoredMove) == 8 && offsetof(ScoredMove, value) == 4, "a score is its move's second half");
+    if (const int n = int(end - it); n >= 8) {
+        typedef int32_t I32x8 __attribute__((vector_size(32)));
+        typedef int64_t I64x4 __attribute__((vector_size(32)));
+        typedef int64_t I64x2 __attribute__((vector_size(16)));
+        auto scores = [&](int i) {
+            I32x8 a, b;
+            std::memcpy(&a, it + i, sizeof a);
+            std::memcpy(&b, it + i + 4, sizeof b);
+            return __builtin_shufflevector(a, b, 1, 3, 9, 11, 5, 7, 13, 15);   // in an order AVX2 has in one shuffle
+        };
+        const I32x8 place = {0, 1, 4, 5, 2, 3, 6, 7};
+        I32x8 best = scores(0), at = place;
+        auto step = [&](int i) {
+            const I32x8 v = scores(i), better = v > best;
+            best = better ? v : best;
+            at = better ? place + i : at;
+        };
+        for (int i = 8; i + 8 <= n; i += 8) step(i);
+        if (n % 8) step(n - 8);
+        const I32x8 inverted = ~at;
+        const I64x4 lo = (I64x4)__builtin_shufflevector(inverted, best, 0, 8, 1, 9, 4, 12, 5, 13);
+        const I64x4 hi = (I64x4)__builtin_shufflevector(inverted, best, 2, 10, 3, 11, 6, 14, 7, 15);
+        const I64x4 four = lo > hi ? lo : hi;
+        const I64x2 a = __builtin_shufflevector(four, four, 0, 1), b = __builtin_shufflevector(four, four, 2, 3);
+        const I64x2 two = a > b ? a : b;
+        const int64_t key = two[0] > two[1] ? two[0] : two[1];
+        return it + int(~uint32_t(key));
+    }
+#endif
+    ScoredMove* best = it;
+    for (ScoredMove* jt = it + 1; jt != end; ++jt)
+        if (jt->value > best->value) best = jt;
+    return best;
+}
+
 // The quiet moves that give check, without promotions or castling, built from the enemy king's square instead of
 // testing every quiet move: the moves to an empty check square (CheckSquares), and those moves of a blocker for which
 // move_gives_check says so.
@@ -2295,17 +2337,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
 
             // Pick best remaining
-            {
-                ScoredMove* best = it;
-                for (ScoredMove* jt = it + 1; jt != quiet_end; ++jt) {
-                    if (jt->value > best->value) best = jt;
-                }
-                if (best != it) {
-                    ScoredMove tmp = *it;
-                    *it = *best;
-                    *best = tmp;
-                }
-            }
+            std::swap(*it, *best_scored(it, quiet_end));
 
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
