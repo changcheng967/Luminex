@@ -697,10 +697,15 @@ static void arrange_tails() {
                 t.l2_slot.assign(nslot, 0);
                 for (int s = 0; s < nslot; ++s) t.l2_slot[order[s]] = uint8_t(s);
                 t.l2_w_i8.assign(t.l2_w_file.size(), 0);
+                // Within a chunk the bytes go in vpackuswb's order, the middle two quarters swapped: the kernel
+                // stores its activations as packed (the lanes pair_chunks bounds stay whole)
                 size_t at = 0;
                 auto put = [&](int o, int c) {
-                    std::memcpy(&t.l2_w_i8[at], &t.l2_w_file[static_cast<size_t>(o) * total_in + 32 * c], 32);
-                    at += 32;
+                    const int8_t* row = &t.l2_w_file[static_cast<size_t>(o) * total_in + 32 * c];
+                    for (const int quarter : {0, 2, 1, 3}) {
+                        std::memcpy(&t.l2_w_i8[at], row + 8 * quarter, 8);
+                        at += 8;
+                    }
                 };
                 for (int q = 0; q < L2; q += 4) {
                     for (int p = 0; p < t.l2_pairs; ++p)

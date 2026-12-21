@@ -42,7 +42,7 @@ inline constexpr float NNUE_FT_SCALE = 2048.0f;
 enum class L2Layout : uint8_t {
     OutputMajor,   // as stored: row o holds output o's 2*L1 weights
     Chunk32,       // AVX2 with AVX-512 or AVX-VNNI: per 32-input chunk, the L2 outputs' 32 weights each
-    Pairs,         // AVX2 alone: 32-input chunks in pairs (TailView::l2_slot), four outputs a pass
+    Pairs,         // AVX2 alone: 32-input chunks in pairs (TailView::l2_slot), in vpackuswb's order, four outputs a pass
     ByInput4,      // AVX-512 VNNI with L2 = 16: per 4 inputs, the 16 outputs' 4 weights each
 };
 
@@ -904,20 +904,19 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
 #else
     if (L1 % 32 == 0) {
         // 32 lanes per pass in 16-bit integer steps (screlu_i16): the float
-        // steps' bytes. packus works inside 128-bit lanes, so a qword permute
-        // restores input order.
+        // steps' bytes. packus works inside 128-bit lanes. Pairs' weights are
+        // laid out in its order, elsewhere a qword permute restores input order.
         for (int side = 0; side < 2; ++side) {
-            [[maybe_unused]] uint8_t* out = h_i8 + side * L1;
             for (int l = 0; l < L1; l += 32) {
                 const int16_t* in = src(side, l);
                 const __m256i y0 = screlu_i16_256(_mm256_loadu_si256((const __m256i*)in));
                 const __m256i y1 = screlu_i16_256(_mm256_loadu_si256((const __m256i*)(in + 16)));
+                const __m256i y = _mm256_packus_epi16(y0, y1);
 #if defined(LK_L2_PAIRS)
-                uint8_t* dst = h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32];   // the chunk's slot (L2Layout::Pairs)
+                _mm256_storeu_si256((__m256i*)(h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32]), y);   // the chunk's slot
 #else
-                uint8_t* dst = out + l;
+                _mm256_storeu_si256((__m256i*)(h_i8 + side * L1 + l), _mm256_permute4x64_epi64(y, 0xD8));
 #endif
-                _mm256_storeu_si256((__m256i*)dst, _mm256_permute4x64_epi64(_mm256_packus_epi16(y0, y1), 0xD8));
             }
         }
     } else {
