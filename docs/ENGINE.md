@@ -57,7 +57,7 @@ passed-pawn paths, king safety and known endgames.
   moves and continuation history. The killers get no ordering bonus of their
   own, a deletion Stockfish also made in 2024. From depth 7 a quiet move's
   change of the static eval also counts. The child's eval is read from its
-  hash entry, and from depth 11 a child without one is evaluated. Stockfish
+  hash entry, and from depth 9 a child without one is evaluated. Stockfish
   2.0 kept a table of such gains per piece and square, while here each move's
   own change counts.
 - The correction history corrects the static evaluation with pawn, non-pawn,

@@ -27,6 +27,9 @@ public:
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
     bool improving_deep = false;  // 4-ply eval trajectory (sustained improvement)
+    // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
+    // iterative reduction
+    bool re_search = false;
     Stack* previous = nullptr;
 };
 
