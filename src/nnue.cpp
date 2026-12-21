@@ -320,6 +320,7 @@ static std::string g_report;
 // g_rel_T lanes of the feature layer at evaluation (RelLanes). g_rel_T = 0 for every other format.
 static int g_rel_T = 0, g_rel_rs = 0, g_rel_ppm = 0;
 static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
+static int g_rel_block = 0;          // the form its rows are in now (Kernels::rel_block, 0 as the file has them)
 // LUMINEX_REL_CHECK (read at load): 1 = every evaluation rebuilds the relation lanes from the board and
 // aborts on a difference. 2 = also compares every piece-square lane with its exact int32 sum and counts the
 // differences (print_stats). 3 = also evaluates through the spec's formula for the relation term in plain
@@ -552,7 +553,7 @@ static void choose_kernels() {
 #endif
 }
 
-static void arrange_tails();
+static void arrange_weights();
 
 bool simd_dispatch() {
 #if defined(LUMINEX_NNUE_DISPATCH)
@@ -587,7 +588,7 @@ std::string set_simd_level(const std::string& request) {
     g_k = LEVELS[got];
     g_k_chosen = true;
 #endif
-    if (g_loaded) arrange_tails();   // the network's dense layers, in the new kernels' layout
+    if (g_loaded) arrange_weights();   // the network, in the new kernels' layout
     std::string msg = std::string("SIMD level ") + g_k->name;
     if (want >= 0 && got != want) msg += " (this CPU cannot run " + request + ")";
     return msg;
@@ -738,6 +739,41 @@ static void arrange_tails() {
     }
 }
 
+// Put the relation table's rows in the form the kernels in use read (Kernels::rel_block), in place: first back to
+// the file's order where another level's kernels had arranged them.
+static void arrange_relations() {
+    const int want = g_rel_T ? g_k->rel_block : 0;
+    if (want == g_rel_block) return;
+    const size_t T = size_t(g_rel_T), rows = T ? g_rel_w.size() / T : 0;
+    std::vector<uint8_t> old(T);
+    for (size_t r = 0; r < rows; ++r) {
+        uint8_t* const row = reinterpret_cast<uint8_t*>(g_rel_w.data()) + r * T;
+        if (const size_t B = size_t(g_rel_block)) {
+            std::memcpy(old.data(), row, T);
+            for (size_t l = 0; l < T; l += B)
+                for (size_t j = 0; j < B / 2; ++j) {
+                    row[l + j] = uint8_t(old[l + 2 * j] ^ 0x80);
+                    row[l + B / 2 + j] = uint8_t(old[l + 2 * j + 1] ^ 0x80);
+                }
+        }
+        if (const size_t B = size_t(want)) {
+            std::memcpy(old.data(), row, T);
+            for (size_t l = 0; l < T; l += B)
+                for (size_t j = 0; j < B / 2; ++j) {
+                    row[l + 2 * j] = uint8_t(old[l + j] ^ 0x80);   // plus 128, as an unsigned byte
+                    row[l + 2 * j + 1] = uint8_t(old[l + B / 2 + j] ^ 0x80);
+                }
+        }
+    }
+    g_rel_block = want;
+}
+
+// The whole network in the layout of the kernels in use
+static void arrange_weights() {
+    arrange_tails();
+    arrange_relations();
+}
+
 static bool read_tensor(std::istream& f, std::vector<float>& v, int expected) {
     int32_t n = 0;
     f.read(reinterpret_cast<char*>(&n), 4);
@@ -835,6 +871,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         for (int l = 0; l < L1; ++l) ft_b[l] = float(ft_b_i32[l]) / FT_WSCALE;
         if (!read_count(rh[1] * rh[0], "relation table")) return false;
         g_rel_w.reset(size_t(rh[1]) * size_t(rh[0]));
+        g_rel_block = 0;
         f.read(reinterpret_cast<char*>(g_rel_w.data()), std::streamsize(size_t(rh[1]) * size_t(rh[0])));
         if (!f) { std::fprintf(stderr, "nnue: truncated LNT8 tables\n"); return false; }
     } else {
@@ -919,7 +956,6 @@ static bool load_stream(std::istream& f, const std::string& name) {
         }
     }
     choose_kernels();
-    arrange_tails();
     if (lnt8) {
         g_rel_T = rh[0];
         g_rel_rs = rh[3];
@@ -927,6 +963,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         const char* chk = std::getenv("LUMINEX_REL_CHECK");
         g_rel_check = chk ? std::atoi(chk) : 0;
     }
+    arrange_weights();
     g_loaded = true;
     ++g_net_id;   // refresh-cache entries of the previous net are stale
     // The report: an info string (stdout carries UCI traffic) ending with the
@@ -1143,13 +1180,7 @@ static inline void rel_snapshot(const Position& pos, v5rel::Bd& b) {
 }
 
 static inline void rel_apply(const int16_t* parent, int16_t* child, const uint16_t* add, int na, const uint16_t* sub, int ns) {
-    const int8_t* ra[v5rel::MAX_ACTIVE];
-    const int8_t* rs[v5rel::MAX_ROWS];
-    const int8_t* const W = g_rel_w.data();
-    const size_t T = size_t(g_rel_T);
-    for (int i = 0; i < na; ++i) ra[i] = W + size_t(add[i]) * T;
-    for (int i = 0; i < ns; ++i) rs[i] = W + size_t(sub[i]) * T;
-    NNUE_K(rel_rows)(parent, child, ra, na, rs, ns, g_rel_T);
+    NNUE_K(rel_rows)(parent, child, g_rel_w.data(), add, na, sub, ns, g_rel_T);
 }
 
 // One side's relation lanes from the board alone.
@@ -1719,7 +1750,7 @@ bool check_simd(std::string& report) {
 #if defined(LUMINEX_NNUE_DISPATCH)
         g_k = LEVELS[i];
 #endif
-        arrange_tails();
+        arrange_weights();
         std::vector<CheckEval> evals;
         std::thread worker([&evals] { evals = check_games(); });
         worker.join();
@@ -1728,7 +1759,7 @@ bool check_simd(std::string& report) {
 #if defined(LUMINEX_NNUE_DISPATCH)
     g_k = in_use;
 #endif
-    arrange_tails();
+    arrange_weights();
 
     std::string names;
     for (int i : levels) names += std::string(names.empty() ? "" : " ") + LEVELS[i]->name;

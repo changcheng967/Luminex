@@ -103,6 +103,7 @@ struct Kernels {
     const char* name;      // the level: avx512vnni, avx512, avxvnni, avx2, base, dotprod
     L2Layout l2_layout;
     bool l3_batched;       // reads L3 interleaved for batched VNNI when L2 = 16 and L3 % 4 = 0
+    int rel_block;         // lanes a block of the arranged relation rows (rel_rows), 0: rows as the file has them
     // lanes = the int16-clamped bias, then + rows[0], + rows[1], ... in
     // wrapping int16 arithmetic (exact whenever the sum fits)
     void (*refresh_lanes)(int16_t* lanes, const int32_t* bias, const int16_t* const* rows, int nrows, int n);
@@ -125,10 +126,13 @@ struct Kernels {
     // base level's software version against hardware FMA.
     float (*bias_add)(float b, int32_t d, float s);
     // gen768t's relation lanes (T of them, a multiple of 64): child = parent + the
-    // int8 rows add[0..na) - the rows sub[0..ns), widened to int16 (the sums never
-    // overflow: at most 248 rows of |q| <= 127 are active in any position)
-    void (*rel_rows)(const int16_t* parent, int16_t* child, const int8_t* const* add, int na,
-                     const int8_t* const* sub, int ns, int T);
+    // table's rows add[0..na) - its rows sub[0..ns), T int8 weights a row, summed
+    // in int16 (the sums never overflow: at most 248 rows of |q| <= 127 are active
+    // in any position). Where rel_block = B is not 0 the rows are arranged first
+    // (arrange_relations in nnue.cpp): in each block of B lanes, byte 2j holds lane
+    // j and byte 2j + 1 lane B / 2 + j, each plus 128
+    void (*rel_rows)(const int16_t* parent, int16_t* child, const int8_t* table, const uint16_t* add, int na,
+                     const uint16_t* sub, int ns, int T);
     // forward_int8 for an LNT8 net: lanes 0..T-1 read with the relation term
     // (RelLanes). A separate entry keeps the relation term out of the other
     // formats' forward pass.
@@ -698,51 +702,105 @@ void refresh_cached(int32_t* entry, const int16_t* const* sub, int nsub,
 #endif
 }
 
-// gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, the int8 rows
-// widened to int16. Plain int16 adds: at most 248 rows of |q| <= 127 are ever active, so no lane overflows and
-// the order of the rows does not matter.
-void rel_rows(const int16_t* parent, int16_t* child, const int8_t* const* add, int na,
-              const int8_t* const* sub, int ns, int T) {
+// The relation kernel's vector of RELV_BLOCK / 2 int16 lanes and the steps it needs, on every level with vectors
 #if defined(LK_AVX512)
-    for (int l = 0; l < T; l += 32) {
-        __m512i v = _mm512_loadu_si512((const void*)(parent + l));
-        for (int i = 0; i < na; ++i) v = _mm512_add_epi16(v, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(add[i] + l))));
-        for (int i = 0; i < ns; ++i) v = _mm512_sub_epi16(v, _mm512_cvtepi8_epi16(_mm256_loadu_si256((const __m256i*)(sub[i] + l))));
-        _mm512_storeu_si512((void*)(child + l), v);
-    }
+#define RELV_BLOCK 64
+using RelV = __m512i;
+inline RelV relv_load(const void* p) { return _mm512_loadu_si512(p); }
+inline void relv_store(void* p, RelV v) { _mm512_storeu_si512(p, v); }
+inline RelV relv_set1(int x) { return _mm512_set1_epi16(int16_t(x)); }
+inline RelV relv_add(RelV a, RelV b) { return _mm512_add_epi16(a, b); }
+inline RelV relv_sub(RelV a, RelV b) { return _mm512_sub_epi16(a, b); }
+inline RelV relv_high(RelV a) { return _mm512_srli_epi16(a, 8); }
+inline RelV relv_to_high(RelV a) { return _mm512_slli_epi16(a, 8); }
 #elif defined(LK_AVX2)
-    for (int l = 0; l < T; l += 16) {
-        __m256i v = _mm256_loadu_si256((const __m256i*)(parent + l));
-        for (int i = 0; i < na; ++i) v = _mm256_add_epi16(v, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(add[i] + l))));
-        for (int i = 0; i < ns; ++i) v = _mm256_sub_epi16(v, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(sub[i] + l))));
-        _mm256_storeu_si256((__m256i*)(child + l), v);
-    }
+#define RELV_BLOCK 32
+using RelV = __m256i;
+inline RelV relv_load(const void* p) { return _mm256_loadu_si256((const __m256i*)p); }
+inline void relv_store(void* p, RelV v) { _mm256_storeu_si256((__m256i*)p, v); }
+inline RelV relv_set1(int x) { return _mm256_set1_epi16(int16_t(x)); }
+inline RelV relv_add(RelV a, RelV b) { return _mm256_add_epi16(a, b); }
+inline RelV relv_sub(RelV a, RelV b) { return _mm256_sub_epi16(a, b); }
+inline RelV relv_high(RelV a) { return _mm256_srli_epi16(a, 8); }
+inline RelV relv_to_high(RelV a) { return _mm256_slli_epi16(a, 8); }
 #elif defined(LK_SSE2_LANES)
-    // SSE2 has no sign-extending byte load: each byte doubled into a word and shifted back down
-    for (int l = 0; l < T; l += 8) {
-        __m128i v = _mm_loadu_si128((const __m128i*)(parent + l));
-        for (int i = 0; i < na; ++i) {
-            const __m128i b = _mm_loadl_epi64((const __m128i*)(add[i] + l));
-            v = _mm_add_epi16(v, _mm_srai_epi16(_mm_unpacklo_epi8(b, b), 8));
-        }
-        for (int i = 0; i < ns; ++i) {
-            const __m128i b = _mm_loadl_epi64((const __m128i*)(sub[i] + l));
-            v = _mm_sub_epi16(v, _mm_srai_epi16(_mm_unpacklo_epi8(b, b), 8));
-        }
-        _mm_storeu_si128((__m128i*)(child + l), v);
-    }
+#define RELV_BLOCK 16
+using RelV = __m128i;
+inline RelV relv_load(const void* p) { return _mm_loadu_si128((const __m128i*)p); }
+inline void relv_store(void* p, RelV v) { _mm_storeu_si128((__m128i*)p, v); }
+inline RelV relv_set1(int x) { return _mm_set1_epi16(int16_t(x)); }
+inline RelV relv_add(RelV a, RelV b) { return _mm_add_epi16(a, b); }
+inline RelV relv_sub(RelV a, RelV b) { return _mm_sub_epi16(a, b); }
+inline RelV relv_high(RelV a) { return _mm_srli_epi16(a, 8); }
+inline RelV relv_to_high(RelV a) { return _mm_slli_epi16(a, 8); }
 #elif defined(LK_DOTPROD)
-    for (int l = 0; l < T; l += 8) {
-        int16x8_t v = vld1q_s16(parent + l);
-        for (int i = 0; i < na; ++i) v = vaddq_s16(v, vmovl_s8(vld1_s8(add[i] + l)));
-        for (int i = 0; i < ns; ++i) v = vsubq_s16(v, vmovl_s8(vld1_s8(sub[i] + l)));
-        vst1q_s16(child + l, v);
+#define RELV_BLOCK 16
+using RelV = uint16x8_t;
+inline RelV relv_load(const void* p) { return vreinterpretq_u16_u8(vld1q_u8((const uint8_t*)p)); }
+inline void relv_store(void* p, RelV v) { vst1q_u8((uint8_t*)p, vreinterpretq_u8_u16(v)); }
+inline RelV relv_set1(int x) { return vdupq_n_u16(uint16_t(x)); }
+inline RelV relv_add(RelV a, RelV b) { return vaddq_u16(a, b); }
+inline RelV relv_sub(RelV a, RelV b) { return vsubq_u16(a, b); }
+inline RelV relv_high(RelV a) { return vshrq_n_u16(a, 8); }
+inline RelV relv_to_high(RelV a) { return vshlq_n_u16(a, 8); }
+#else
+#define RELV_BLOCK 0
+#endif
+
+#if RELV_BLOCK
+// R blocks of the relation lanes from lane l, held in registers through every row. Read as 16-bit words, a row's
+// block is e + 256 o, where e is a byte of the block's first half of lanes and o one of its second half
+// (Kernels::rel_block). w sums the words and h their high bytes, both in wrapping arithmetic, so h is the second
+// half's sum and w - 256 h the first half's: one load gives a whole block, and no byte is widened. bias, 128 a
+// row, takes the rows' offset out again.
+template <int R>
+inline void rel_tile(const int16_t* parent, int16_t* child, const int8_t* table, const uint16_t* add, int na,
+                     const uint16_t* sub, int ns, int T, RelV bias, int l) {
+    constexpr int B = RELV_BLOCK;
+    RelV w[R], h[R];
+    for (int k = 0; k < R; ++k) {
+        w[k] = relv_sub(relv_load(parent + l + B * k), bias);
+        h[k] = relv_set1(0);
     }
+    for (int i = 0; i < na; ++i) {
+        const int8_t* row = table + size_t(add[i]) * size_t(T) + l;
+        for (int k = 0; k < R; ++k) {
+            const RelV x = relv_load(row + B * k);
+            w[k] = relv_add(w[k], x);
+            h[k] = relv_add(h[k], relv_high(x));
+        }
+    }
+    for (int i = 0; i < ns; ++i) {
+        const int8_t* row = table + size_t(sub[i]) * size_t(T) + l;
+        for (int k = 0; k < R; ++k) {
+            const RelV x = relv_load(row + B * k);
+            w[k] = relv_sub(w[k], x);
+            h[k] = relv_sub(h[k], relv_high(x));
+        }
+    }
+    for (int k = 0; k < R; ++k) {
+        const RelV second = relv_sub(relv_load(parent + l + B * k + B / 2), bias);
+        relv_store(child + l + B * k, relv_sub(w[k], relv_to_high(h[k])));
+        relv_store(child + l + B * k + B / 2, relv_add(second, h[k]));
+    }
+}
+#endif
+
+// gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, in int16. At most 248
+// rows of |q| <= 127 are ever active, so no lane overflows and the order of the rows does not matter.
+void rel_rows(const int16_t* parent, int16_t* child, const int8_t* table, const uint16_t* add, int na,
+              const uint16_t* sub, int ns, int T) {
+#if RELV_BLOCK
+    constexpr int R = 4;   // blocks a tile, two registers each
+    const RelV bias = relv_set1(128 * (na - ns));
+    int l = 0;
+    for (; l + R * RELV_BLOCK <= T; l += R * RELV_BLOCK) rel_tile<R>(parent, child, table, add, na, sub, ns, T, bias, l);
+    for (; l < T; l += 64) rel_tile<64 / RELV_BLOCK>(parent, child, table, add, na, sub, ns, T, bias, l);
 #else
     for (int l = 0; l < T; ++l) {
         int v = parent[l];
-        for (int i = 0; i < na; ++i) v += add[i][l];
-        for (int i = 0; i < ns; ++i) v -= sub[i][l];
+        for (int i = 0; i < na; ++i) v += table[size_t(add[i]) * size_t(T) + size_t(l)];
+        for (int i = 0; i < ns; ++i) v -= table[size_t(sub[i]) * size_t(T) + size_t(l)];
         child[l] = int16_t(v);
     }
 #endif
@@ -1315,7 +1373,7 @@ constinit const Kernels kernels = {
 #else
 constexpr Kernels kernels = {
 #endif
-    LK_NAME, LK_L2_LAYOUT, LK_L3_BATCHED,
+    LK_NAME, LK_L2_LAYOUT, LK_L3_BATCHED, RELV_BLOCK,
     &refresh_lanes, &update_lanes, &refresh_cached,
     &forward_int8, &forward_float, &bias_add,
     &rel_rows, &forward_int8_rel,
@@ -1336,5 +1394,6 @@ constexpr Kernels kernels = {
 #undef LK_L2_PAIRS
 #undef LK_L2_LAYOUT
 #undef LK_L3_BATCHED
+#undef RELV_BLOCK
 
 #endif  // !LUMINEX_NNUE_DISPATCH || LK_NAMESPACE
