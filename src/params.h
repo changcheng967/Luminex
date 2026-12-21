@@ -177,6 +177,16 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
 
+// A default outside its own range makes the match runners refuse the engine
+// before the first move, so such a table does not compile.
+constexpr bool spsa_defaults_in_range() {
+    const SPSAParams defaults{};
+    for (const SPSAOption& o : SPSA_OPTIONS)
+        if (defaults.*o.field < o.min || defaults.*o.field > o.max) return false;
+    return true;
+}
+static_assert(spsa_defaults_in_range(), "an option's default lies outside its min and max");
+
 inline const SPSAOption* find_spsa_option(const std::string& name) {
     for (const SPSAOption& o : SPSA_OPTIONS)
         if (name == o.name) return &o;

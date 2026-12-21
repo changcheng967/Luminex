@@ -1328,10 +1328,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const bool ending = popcount(pos.pieces()) <= 12;
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
-    // tighter, and in an ending 30 tighter.
+    // tighter, and in an ending 30 tighter. It never falls below 0, where the
+    // options could take it, so a node cuts only with its eval at beta or above.
     {
-        const int rev_margin = sp.rev_fut_coeff * depth + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving)
-                             + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0);
+        const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
+                                           + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving)
+                                           + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0));
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
         if (!pv_node && !pos.is_check() && depth <= 11 && eval - rev_margin >= beta && !ss->excluded_move) {
@@ -1731,8 +1733,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // that loses nothing by exchange is a ply deeper (the chessprogramming
         // wiki's recapture extension)
         if (pv_node && m.is_capture() && (ss - 1)->current_move.is_capture()
-            && m.to() == (ss - 1)->current_move.to() && pos.see_ge(m, VALUE_ZERO))
+            && m.to() == (ss - 1)->current_move.to() && pos.see_ge(m, VALUE_ZERO)) {
             ext_count++;
+            g_stats.recapture_extensions++;
+        }
         // Forcing line extension, when nothing else extends: LMR would reduce a
         // long run of checks as late moves
         if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) {
@@ -2035,8 +2039,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // ========================================
-    // PHASE 2: Good captures + promotions (SEE >= -50)
-    // Bad captures (SEE < -50) deferred to Phase 4 (after quiets)
+    // PHASE 2: Good captures + promotions (SEE >= -70)
+    // Bad captures (SEE < -70) deferred to Phase 4 (after quiets)
     // ========================================
     MoveStorage<64> bad_storage;
     ScoredMove* const bad_captures = bad_storage.data();
@@ -2051,7 +2055,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         Square cap_opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
 
         // Score captures: MVV-LVA + SEE classification + check bonus
-        // Separate good (SEE >= -50) from bad (SEE < -50)
+        // Separate good (SEE >= -70) from bad (SEE < -70)
         static constexpr int piece_value[] = {100, 320, 330, 500, 900, 20000, 0};
         for (ScoredMove* it = captures; it != cap_end; ++it) {
             Move m = it->move;
@@ -2296,7 +2300,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // ========================================
-    // PHASE 4: Bad captures (SEE < -50), deferred from Phase 2
+    // PHASE 4: Bad captures (SEE < -70), deferred from Phase 2
     // Search after quiets: many will be pruned by cutoffs from earlier phases
     // ========================================
     for (int i = 0; i < bad_cap_count; ++i) {
