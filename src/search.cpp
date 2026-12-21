@@ -2127,13 +2127,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
         // Eval-change ordering: a quiet move's change of the raw static eval
         // (the child's, from our side, less the node's) joins its score, 225 a
-        // cp, clamped to 300 cp, up to 64 moves a node. From depth 9 every
-        // child takes part (its hash entry, or a fresh eval). At depths 7 and
-        // 8, with the network, only children found in the table: a fresh eval
+        // cp, clamped to 300 cp, up to 64 moves a node. From depth 11 every
+        // child takes part (its hash entry, or a fresh eval). At depths 7 to
+        // 10, with the network, only children found in the table: a fresh eval
         // costs more there than the order gains. key_after misses a new en
         // passant square, lost castling rights and castling, and a child in
         // check keeps no eval, so those children give none.
-        const bool eval_order = depth >= 9 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
+        const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
         const bool eo_hash_only = !eval_order && depth >= 7 && nnue::enabled() && !pos.is_check() && !known_eg
                                   && tt_store_eval != VALUE_INFINITE;
         const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
