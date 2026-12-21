@@ -51,22 +51,24 @@ passed-pawn paths, king safety and known endgames.
 - Late-move reductions are driven by history and node type. Singular
   extensions run from one to three plies, with negative extensions and
   multi-cut, and a node whose hash move is singular searches its other moves a
-  ply deeper too, as Stockfish's does. There are check extensions and internal
-  iterative reductions.
+  ply deeper too, as Stockfish's does. Where the hash value is above beta the
+  singular bound is measured from beta, the chessprogramming wiki's fail-high
+  singular test. There are check extensions, recapture extensions at PV nodes
+  and internal iterative reductions.
 - Moves are ordered by the hash move, captures by capture history, counter
   moves and continuation history. The killers get no ordering bonus of their
   own, a deletion Stockfish also made in 2024. From depth 7 a quiet move's
   change of the static eval also counts. The child's eval is read from its
-  hash entry, and from depth 11 a child without one is evaluated. Stockfish
+  hash entry, and from depth 10 a child without one is evaluated. Stockfish
   2.0 kept a table of such gains per piece and square, while here each move's
   own change counts.
 - The correction history corrects the static evaluation with pawn, non-pawn,
   minor-piece, major-piece and king-pawn tables, keyed by side to move. They
   learn by least squares on their sum, so each table moves by its share of
   the error the sum still leaves.
-- The quiescence search filters captures by SEE. At its first ply it then
-  searches the quiet checks that lose nothing by exchange, generated from the
-  enemy king's square. These are the chessprogramming wiki's checks in
+- The quiescence search filters captures by SEE. At its first two plies it
+  then searches the quiet checks that lose nothing by exchange, generated from
+  the enemy king's square. These are the chessprogramming wiki's checks in
   quiescence, which Stockfish searched until 2024. A stand pat at or above
   beta returns halfway from beta to the eval, as Stockfish 18's does.
 - Endgame tables are read by our own Syzygy reader. A node right after a

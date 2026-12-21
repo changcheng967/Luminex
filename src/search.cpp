@@ -1008,12 +1008,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
-    // Quiet checks at qsearch's first ply, outside check: after the captures, a
-    // quiet move that gives check and loses nothing by exchange is searched (the
-    // chessprogramming wiki's checks in quiescence). Its child is in check and
-    // searches its evasions. The moves come straight from the enemy king's
-    // square, so finding them costs little. The capture list's storage is reused.
-    if (!in_check && depth == 0 && !stop.load(std::memory_order_relaxed)) {
+    // Quiet checks at qsearch's first two plies, outside check: after the
+    // captures, a quiet move that gives check and loses nothing by exchange is
+    // searched (the chessprogramming wiki's checks in quiescence). Its child is
+    // in check and searches its evasions. The moves come straight from the enemy
+    // king's square, so finding them costs little. The capture list's storage
+    // is reused.
+    if (!in_check && (depth == 0 || depth == -1) && !stop.load(std::memory_order_relaxed)) {
         end = gen_quiet_checks(pos, moves);
         for (ScoredMove* it = moves; it != end; ++it) {
             const Move m = it->move;
@@ -1333,7 +1334,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                              + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0);
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
-        if (!pv_node && !pos.is_check() && depth <= 10 && eval - rev_margin >= beta && !ss->excluded_move) {
+        if (!pv_node && !pos.is_check() && depth <= 11 && eval - rev_margin >= beta && !ss->excluded_move) {
             g_stats.rev_futility_prunes++;
             return eval;
         }
@@ -1500,7 +1501,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
         && !ss->excluded_move) {
-        Value sBeta = Value(tt_value - depth * sp._singular_margin / 320);
+        // Where the hash value is above beta the bound comes from beta, so the
+        // test asks whether another move nearly reaches what the node needs (the
+        // fail-high singular test of the chessprogramming wiki)
+        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin / 320);
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label. A
         // flipped label ran most verifications, which happen at expected cut nodes, as all nodes with less reduction.
@@ -1554,7 +1558,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // plies 0 to 2) is skipped instead of counting as not improving.
         const bool skip_imp = root_eval_known && ss->ply < 1;
         const bool skip_deep = root_eval_known && ss->ply < 3;
-        if (!skip_imp && !ss->improving && !opponent_worsening) reduction_1024 += 90;
+        if (!skip_imp && !ss->improving && !opponent_worsening) reduction_1024 += 172;
         // Not improving over four plies either: a whole ply more
         if (!skip_imp && !skip_deep && !ss->improving && !ss->improving_deep && !opponent_worsening)
             reduction_1024 += 1024;
@@ -1718,12 +1722,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         // Only a check whose exchange gains at least 123 is extended: a check
         // whose piece is simply taken, or barely holds, leaves little forcing to
-        // look deeper into. Recaptures get no extension. They are captures the
-        // search already orders first and qsearch resolves.
+        // look deeper into.
         if (gives_chk && pos.see_ge(m, Value(123))) {
             ext_count++;
             g_stats.check_extensions++;
         }
+        // At a PV node a recapture on the square the opponent just captured on
+        // that loses nothing by exchange is a ply deeper (the chessprogramming
+        // wiki's recapture extension)
+        if (pv_node && m.is_capture() && (ss - 1)->current_move.is_capture()
+            && m.to() == (ss - 1)->current_move.to() && pos.see_ge(m, VALUE_ZERO))
+            ext_count++;
         // Forcing line extension, when nothing else extends: LMR would reduce a
         // long run of checks as late moves
         if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) {
@@ -1818,7 +1827,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 int r_depth = full_depth;
                 if (best_value > -VALUE_INFINITE && value > best_value + 64 + 8 * full_depth)
                     r_depth++;
-                else if (value < alpha + 32 && r_depth > 1)
+                else if (value < alpha + 36 && r_depth > 1)
                     r_depth--;
                 // Not at a depth the reduced search already ran, and not after a
                 // reduction of 0, which already searched at full depth. The flag
@@ -2059,7 +2068,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, Value(-50))) {
+                if (pos.see_ge(m, Value(-70))) {
                     score = 1500000 + mvv_lva + cap_hist;
                 } else {
                     // Bad capture: defer to Phase 4 (after quiets)
@@ -2127,13 +2136,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
         // Eval-change ordering: a quiet move's change of the raw static eval
         // (the child's, from our side, less the node's) joins its score, 225 a
-        // cp, clamped to 300 cp, up to 64 moves a node. From depth 11 every
+        // cp, clamped to 300 cp, up to 64 moves a node. From depth 10 every
         // child takes part (its hash entry, or a fresh eval). At depths 7 to
-        // 10, with the network, only children found in the table: a fresh eval
+        // 9, with the network, only children found in the table: a fresh eval
         // costs more there than the order gains. key_after misses a new en
         // passant square, lost castling rights and castling, and a child in
         // check keeps no eval, so those children give none.
-        const bool eval_order = depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
+        const bool eval_order = depth >= 10 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
         const bool eo_hash_only = !eval_order && depth >= 7 && nnue::enabled() && !pos.is_check() && !known_eg
                                   && tt_store_eval != VALUE_INFINITE;
         const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
