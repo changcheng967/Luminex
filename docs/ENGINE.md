@@ -76,6 +76,7 @@ A node can end before it searches a move. These rules are tried in this order:
 
 | Rule | The node ends when |
 |---|---|
+| Mate distance | A mate already found is shorter than any from here |
 | Hash table | It holds a deep enough bound |
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
@@ -83,8 +84,8 @@ A node can end before it searches a move. These rules are tried in this order:
 | Null move | Passing still beats beta, and the side to move has a piece besides pawns |
 | ProbCut | A capture beats beta by a margin in a shallower search |
 
-On the principal variation only the endgame tables apply. The last four rules
-need a static eval, so a node in check skips them.
+On the principal variation only mate distance and the endgame tables apply. The
+last four rules need a static eval, so a node in check skips them.
 
 ### Skipping a move
 
@@ -444,8 +445,8 @@ other engines. This section lists the ideas.
 - The HalfKAv2_hm features, and a tail chosen by the number of men
 - How moves are skipped and reduced
 - The histories and the order of quiet moves
-- The singular test, null move verification, ProbCut, razoring and what the hash
-  table replaces
+- The singular test, null move verification, ProbCut and razoring
+- The choice of the hash entry that a new one replaces
 - The value returned between beta and the eval
 - The ranking of root moves by the endgame tables
 - Stopping by node effort and by a falling score
@@ -457,7 +458,8 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 
 ### From Stash
 
-- The correction history
+- The correction history and how it learns. Stash moves each table toward the
+  newest error, here each adds its share of the error that is left
 - Stopping by the stability of the best move
 - The features of the hand-crafted evaluation
 
@@ -483,7 +485,7 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 ### Made for Luminex
 
 - The set of relations and how 256 lanes carry them
-- Correction by least squares, and the table of kings and pawns
+- The correction table of kings and pawns
 - The clock's schedule, its closed form and the stop rule's values
 - The budget that counts pondering as thinking time
 - The Syzygy reader
