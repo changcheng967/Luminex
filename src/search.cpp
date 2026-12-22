@@ -839,61 +839,6 @@ static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
     return best;
 }
 
-// The quiet moves that give check, without promotions or castling, built from the enemy king's square instead of
-// testing every quiet move: the moves to an empty check square (CheckSquares), and those moves of a blocker for which
-// move_gives_check says so.
-static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
-    const Color us = pos.side_to_move();
-    const Bitboard occ = pos.pieces();
-    const Bitboard empty = ~occ;
-    const CheckSquares cs(pos);
-    const Bitboard blockers = cs.blockers;
-    const Bitboard to_knight = cs.from[KNIGHT] & empty;
-    const Bitboard to_bishop = cs.from[BISHOP] & empty;
-    const Bitboard to_rook = cs.from[ROOK] & empty;
-    const Bitboard to_pawn = cs.from[PAWN] & empty;
-    auto emit = [&](Square from, Bitboard targets, Bitboard checks) {
-        const bool blocker = blockers & square_bb(from);
-        Bitboard b = blocker ? targets : targets & checks;
-        while (b) {
-            const Move m(from, pop_lsb(b), MF_QUIET);
-            if (!blocker || move_gives_check(pos, m)) (list++)->move = m;
-        }
-    };
-    const int up = us == WHITE ? 8 : -8;
-    Bitboard pawns = pos.pieces(us, PAWN);
-    while (pawns) {
-        const Square from = pop_lsb(pawns);
-        const Square to = Square(from + up);
-        if ((occ & square_bb(to)) || relative_rank(us, to) == RANK_8) continue;
-        const bool blocker = blockers & square_bb(from);
-        const Move one(from, to, MF_QUIET);
-        if ((to_pawn & square_bb(to)) || (blocker && move_gives_check(pos, one))) (list++)->move = one;
-        if (relative_rank(us, from) == RANK_2) {
-            const Square to2 = Square(from + 2 * up);
-            const Move two(from, to2, MF_DOUBLE_PAWN);
-            if (!(occ & square_bb(to2))
-                && ((to_pawn & square_bb(to2)) || (blocker && move_gives_check(pos, two))))
-                (list++)->move = two;
-        }
-    }
-    Bitboard pieces = pos.pieces(us, KNIGHT);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, knight_attacks_bb(s) & empty, to_knight); }
-    pieces = pos.pieces(us, BISHOP);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, bishop_attacks_bb(s, occ) & empty, to_bishop); }
-    pieces = pos.pieces(us, ROOK);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, rook_attacks_bb(s, occ) & empty, to_rook); }
-    pieces = pos.pieces(us, QUEEN);
-    while (pieces) {
-        const Square s = pop_lsb(pieces);
-        emit(s, queen_attacks_bb(s, occ) & empty, to_bishop | to_rook);
-    }
-    // The king gives no direct check, but may uncover one
-    const Square own_king = pos.king_sq(us);
-    if (blockers & square_bb(own_king)) emit(own_king, king_attacks_bb(own_king) & empty, 0);
-    return list;
-}
-
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
@@ -949,8 +894,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (tt_found) {
         Move m = tt_entry.move();
         // A colliding entry's move may not fit here. Out of check only a
-        // capture or a promotion is taken: a quiet check in the entry is
-        // searched in its own stage at qsearch's first ply, and not deeper
+        // capture or a promotion is taken, since no quiet move is searched there
         if (m && pos.legal(m)
             && (in_check || m.is_capture() || m.is_promotion())) {
             tt_move = m;
@@ -1137,43 +1081,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (value > best_value) {
             best_value = value;
             if (value > alpha) alpha = value;
-        }
-    }
-
-    // Quiet checks at qsearch's first two plies, outside check: after the
-    // captures, a quiet move that gives check and loses nothing by exchange is
-    // searched (the chessprogramming wiki's checks in quiescence). Its child is
-    // in check and searches its evasions. The moves come straight from the enemy
-    // king's square, so finding them costs little. The capture list's storage
-    // is reused.
-    if (!in_check && (depth == 0 || depth == -1) && !stop.load(std::memory_order_relaxed)) {
-        end = gen_quiet_checks(pos, moves);
-        for (ScoredMove* it = moves; it != end; ++it) {
-            const Move m = it->move;
-            if (!pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
-                continue;
-            note_move(worker, ss, false, m, pos.piece_on(m.from()));
-            if (!pos.do_move(m)) {
-                continue;   // refused, and the position is unchanged: nothing to undo
-            }
-            prefetch_eval_cache(pos.key());
-            moves_searched++;
-            Value value = -qsearch(pos, ss + 1, -beta, -alpha, depth - 1);
-            if (stop.load(std::memory_order_relaxed)) {
-                pos.undo_move(m);
-                return VALUE_ZERO;
-            }
-            pos.undo_move(m);
-            if (value >= beta) {
-                if (TT.should_store(tte, tt_found, 0))
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
-                              TT.generation());
-                return value;  // fail-soft
-            }
-            if (value > best_value) {
-                best_value = value;
-                if (value > alpha) alpha = value;
-            }
         }
     }
 
