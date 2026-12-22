@@ -1426,9 +1426,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Hindsight depth: a parent reduced 3 or more while the opponent is not
     // worsening was likely reduced too far, so add a ply. Otherwise a high sum
     // of both plies' evals takes one off, whether or not the parent was
-    // reduced, but not where it was searched deeper than its depth. From ply 1:
-    // the rule reads only the parent.
-    if (!pv_node && ss->ply >= 1 && !pos.is_check()) {
+    // reduced, but not where it was searched deeper than its depth. From ply 1,
+    // since the rule reads only the parent, and at ply 0 below a reduced root
+    // move where the root's eval is known.
+    if (!pv_node && (ss->ply >= 1 || ((ss - 1)->reduction > 0 && root_eval_known)) && !pos.is_check()) {
         int prior_reduction = (ss - 1)->reduction;
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
@@ -2481,6 +2482,12 @@ struct RootIteration {
     uint64_t nodes_on_best = 0;           // node effort of the best move's subtree
 };
 
+// The plies a late quiet root move without check loses in its first search, after `rank` others were searched
+static int root_reduction(int depth, int rank) {
+    const auto scaled_log = [](int n) { return n > 0 ? int(ROOT_LOG * std::log(double(std::min(n, 63)))) : 0; };
+    return std::clamp((scaled_log(depth) * scaled_log(rank) - ROOT_OFFSET) / LMR_PLY, 0, std::max(depth - 1, 0));
+}
+
 // One root iteration at `depth`: the aspiration loop around a root PVS. The
 // main thread and every helper run it, so a helper's hash entries are the ones
 // the main thread probes for.
@@ -2523,6 +2530,9 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             // node's entry holds its move, for the replies' histories
             note_move(worker, &worker->stack[0], pos.is_check(), it->move, pos.piece_on(it->move.from()));
             worker->stack[0].move_count = root_moves_searched + 1;
+            const bool late_quiet = root_moves_searched >= ROOT_RANK && !it->move.is_capture()
+                                    && !it->move.is_promotion() && !move_gives_check(pos, it->move);
+            const int reduction = late_quiet ? root_reduction(asp_depth, root_moves_searched) : 0;
             if (!pos.do_move(it->move)) continue;
             uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
 
@@ -2537,9 +2547,16 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 value = -search_worker(pos, worker->stack + 1, -beta, -running_alpha,
                                        asp_depth, false);
             } else {
-                // Zero-window scout search
+                // Zero-window scout search. A late quiet move's goes fewer plies deep first, which the hindsight rule
+                // of the reply reads in the root's entry, and a second one at full depth only when that beats the
+                // best. Known from Stockfish (Tord Romstad, 2009), and Hobbes and Ethereal reduce at the root too
+                worker->stack[0].reduction = reduction;
                 value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
-                                       asp_depth, true);
+                                       asp_depth - reduction, true);
+                worker->stack[0].reduction = 0;
+                if (reduction > 0 && value > running_alpha)
+                    value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
+                                           asp_depth, true);
                 // A stopped scout's value is not used
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(it->move);

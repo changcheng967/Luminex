@@ -93,6 +93,11 @@ inline constexpr int RAISED_PLIES = 2;            // what its other moves lose, 
 inline constexpr int RAISED_MIN_DEPTH = 4;        // from this depth on, plies
 inline constexpr int RAISED_MAX_DEPTH = 12;       // and below this one, plies
 
+// The first search of a late quiet move at the root: how many plies shallower the depth and its rank make it
+inline constexpr int ROOT_RANK = 3;               // once this many moves were searched before it
+inline constexpr int ROOT_LOG = 32;               // factor of the logarithms of depth and rank
+inline constexpr int ROOT_OFFSET = 2613;          // taken off their product, 1024ths of a ply
+
 // How the histories learn from a cutoff. The base of the bonus and of the penalty, before each table's own weight
 inline constexpr int BONUS_PLY = 133;             // bonus for each ply of depth, points
 inline constexpr int BONUS_OFFSET = 85;           // taken off it, points
