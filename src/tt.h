@@ -39,7 +39,7 @@ struct TTEntry {
     int32_t eval_;
     uint8_t depth_;
     uint8_t gen_bound;
-    uint8_t pv_flag;    // 1 if this was a PV node, 0 if not
+    uint8_t pv_flag;    // 1 if the position was once a PV node: whoever writes the entry again keeps it
     uint8_t search_id_; // which search wrote this entry (cross-search aging)
 
     Move move() const { return Move(move16); }

@@ -35,6 +35,7 @@ public:
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
+    bool on_pv = false;  // whether this is a PV node or its position was one before. True at the root's entry
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
     // iterative reduction
     bool re_search = false;

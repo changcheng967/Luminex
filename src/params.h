@@ -13,7 +13,7 @@ namespace luminex {
 
 // What the move loop and the history tables run on, one constant a line, grouped by rule. Evals and exchanges are in
 // centipawns, histories in points (at most 16368 either way) and reductions in 1024ths of a ply. A node is on the PV
-// when it is a PV node or its hash entry came from one. search.cpp explains each rule where it acts.
+// when it is a PV node or its position was one before. search.cpp explains each rule where it acts.
 
 // The rank reduction: what a move's rank among the node's legal moves and the node itself ask for. Pruning judges a
 // move at the depth it leaves, and the whole reduction starts from it

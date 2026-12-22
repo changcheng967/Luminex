@@ -993,6 +993,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // this copy, checked against the key again, and keeps tte only to store.
     const TTEntry tt_entry = *tte;
     tt_found = tt_found && tt_entry.key32 == uint32_t(pos.key() >> 32);
+    const bool pv_flag = tt_found && tt_entry.is_pv();   // every store here writes it back, as the main search does
     Value tt_value = tt_found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     Move tt_move = MOVE_NONE;
     bool in_check = pos.is_check();
@@ -1180,7 +1181,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // it: keep both, so the next visit cuts on the bound or tries that
             // move first.
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-                tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
+                tte->save(pos.key(), value_to_tt(value, ss->ply), pv_flag, BOUND_LOWER, 0,
                           it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
             }
             return value;  // fail-soft
@@ -1217,7 +1218,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             pos.undo_move(m);
             if (value >= beta) {
                 if (TT.should_store(tte, tt_found, 0))
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), pv_flag, BOUND_LOWER, 0, m, tt_eval_store,
                               TT.generation());
                 return value;  // fail-soft
             }
@@ -1238,7 +1239,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // should_store keeps deeper entries. The cutoffs above stored their own
     // lower bounds, so this value is below beta: an upper bound.
     if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-        tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
+        tte->save(pos.key(), value_to_tt(best_value, ss->ply), pv_flag, BOUND_UPPER, 0,
                   MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
     }
 
@@ -1334,8 +1335,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // slot, which the null move or ProbCut may have overwritten since
     const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
 
-    // ttPv: this position was a PV node when stored in TT
-    bool ttPv = found && tt_entry.is_pv();
+    // A position that was once a PV node keeps the PV flag for as long as its entry is rewritten: the node takes it from
+    // its type or its entry, every store writes it back, and pruning and reductions read it. A singular verification
+    // leaves its node's as it is. Known from Stockfish (MJZ1977, 2019)
+    if (!ss->excluded_move) ss->on_pv = pv_node || (found && tt_entry.is_pv());
 
     // TT cutoff. Never in an excluded node: the singular search probes the
     // entry under test and would prove the bound with itself. Nor near the
@@ -1375,7 +1378,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                                                                   : Value(VALUE_DRAW + wdl);
                 const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
                 if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound,
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), ss->on_pv, bound,
                               std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE, TT.generation());
                     return value;
                 }
@@ -1702,9 +1705,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // What the rules of the move loop read of the node, once for all its moves. An eval at beta or above counts as
-    // improving too, and a node whose hash entry came from a PV node still counts as on the PV
+    // improving too
     const bool improving = ss->improving || (!pos.is_check() && eval >= beta);
-    const bool on_pv = pv_node || ttPv;
+    const bool on_pv = ss->on_pv;
     const bool all_node = !pv_node && !cut_node;
     // What the reduction of a quiet move sees below alpha: the static eval, or the hash value where its bound says that
     // the eval is wrong in that direction, a lower bound above it or an upper bound below it (known from Stockfish). A
@@ -2080,7 +2083,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // move set than its key describes: it must not write the entry.
                 if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move
                     && TT.should_store(tte, found, depth + sp.tt_store_slack)) {
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), ss->on_pv, BOUND_LOWER, depth, m, tt_store_eval,
+                              TT.generation());
                 }
                 // A cutoff proves the node is worth at least `value`. Above the
                 // static eval, that says the eval was too low here, so cut nodes
@@ -2362,6 +2366,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // No legal move could be made (do_move refuses one when its state stack is full): the eval, never -INFINITE
     if (moves_played == 0 && !stop.load(std::memory_order_relaxed)) return eval;
 
+    // Where every move failed low, the opponent's move that led here was probably good, so the position joins the line
+    // and takes its parent's PV flag before it is stored. A singular verification does it too, and a node whose hash
+    // move is singular then has the flag for its moves. Known from Stockfish (MJZ1977, 2020, and Stefan Geschwentner,
+    // 2025)
+    if (best_value <= original_alpha && (ss - 1)->on_pv) ss->on_pv = true;
+
     // A stopped search's result is incomplete and is not stored.
     // An excluded (singular verification) node's result omits the TT move, so
     // it neither writes the entry nor teaches the correction history.
@@ -2374,7 +2384,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // failed least is noise. It stores none, so the entry keeps the move an
         // earlier search found (TTEntry::save preserves it).
         if (TT.should_store(tte, found, depth + sp.tt_store_slack))
-            tte->save(pos.key(), value_to_tt(best_value, ss->ply), pv_node, bound, depth,
+            tte->save(pos.key(), value_to_tt(best_value, ss->ply), ss->on_pv, bound, depth,
                       bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
 
         // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
@@ -2700,6 +2710,20 @@ static void begin_worker_search(SearchWorker* w) {
                 w->capture_history[p][s][c] /= 2;
 }
 
+// The search stack of a new search: stack[0] is the root's entry at ply -1 (it
+// holds the root move being searched), stack[1] the root moves' children at
+// ply 0
+static void init_stack(SearchWorker* w, const Position& pos) {
+    for (int i = 0; i < MAX_PLY_PLUS_6; ++i) {
+        w->stack[i].ply = i - 1;
+        w->stack[i].current_move = MOVE_NONE;
+        w->stack[i].moved_piece = NO_PIECE;
+        w->stack[i].replies = &no_replies;
+    }
+    w->stack[0].on_pv = true;
+    set_root_eval(pos, &w->stack[0]);
+}
+
 // The last iteration the search may start: "go depth", else MAX_PLY. "go mate
 // N" sets no depth: a selective search's nominal depth does not bound the
 // mates it can prove (a limit of 2N + 4 plies missed a mate in 2 on
@@ -2728,15 +2752,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
     local_nodes = 0;
     last_reported_nodes = 0;
     begin_worker_search(w);
-
-    // Initialize stack
-    for (int i = 0; i < MAX_PLY_PLUS_6; ++i) {
-        w->stack[i].ply = i - 1;
-        w->stack[i].current_move = MOVE_NONE;
-        w->stack[i].moved_piece = NO_PIECE;
-        w->stack[i].replies = &no_replies;
-    }
-    set_root_eval(pos_copy, &w->stack[0]);
+    init_stack(w, pos_copy);
 
     Move prev_best = MOVE_NONE;
     Value prev_value = -VALUE_INFINITE;
@@ -2852,16 +2868,7 @@ Move search(Position& pos, const SearchBudget& request) {
         main_search_worker = new_worker();
     }
     worker = main_search_worker;
-
-    // The search stack: stack[0] is the root's entry at ply -1 (it holds the
-    // root move being searched), stack[1] the root moves' children at ply 0
-    for (int i = 0; i < MAX_PLY_PLUS_6; ++i) {
-        worker->stack[i].ply = i - 1;
-        worker->stack[i].current_move = MOVE_NONE;
-        worker->stack[i].moved_piece = NO_PIECE;
-        worker->stack[i].replies = &no_replies;
-    }
-    set_root_eval(pos, &worker->stack[0]);
+    init_stack(worker, pos);
 
     // Time management comes before the helpers are spawned: check_time() polls
     // max_time on every node, so every worker must start with this search's
