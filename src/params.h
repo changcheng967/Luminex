@@ -53,10 +53,10 @@ struct SPSAParams {
     // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
     // its negative
     int hist_bonus_quad  = 15;
-    int hist_bonus_lin   = 366;
+    int hist_bonus_lin   = 406;
     int hist_bonus_offset = 58;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
-    int qs_see_coeff     = 23;
+    int qs_see_coeff     = 30;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
     int corr_weight_max  = 15;
 
@@ -90,10 +90,10 @@ struct SPSAParams {
     // by an eval moved sib_fut 1024ths of the way toward the best searched value when that lies below the eval (a
     // negative sib_fut moves it away). Both negative: once the searched moves fail far below alpha, the later ones
     // are reduced and pruned less.
-    int sib_lmr = -487, sib_fut = -176;
+    int sib_lmr = -523, sib_fut = -176;
     // With both queens on the board: reverse futility's margin in centipawns (negative: tighter), late move
     // pruning's count in hundredths of a move and ProbCut's margin in centipawns (positive: more moves, a higher bar)
-    int queens_rfp = -24, queens_lmp = 133, queens_pc = 73;
+    int queens_rfp = -24, queens_lmp = 133, queens_pc = 83;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -152,7 +152,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"LmrTtPv",         &SPSAParams::lmr_ttpv,            0,  4096},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
     {"HistBonusQuad",   &SPSAParams::hist_bonus_quad,     0,    64},
-    {"HistBonusLin",    &SPSAParams::hist_bonus_lin,      0,   400},
+    {"HistBonusLin",    &SPSAParams::hist_bonus_lin,      0,   800},
     {"HistBonusOffset", &SPSAParams::hist_bonus_offset,   0,   400},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
     {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
