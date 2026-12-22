@@ -33,6 +33,7 @@ public:
     int move_count = 0;  // the place of current_move among the moves searched here
     int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
+    int null_cuts = 0;  // null moves that have cut at this ply since the parent was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal

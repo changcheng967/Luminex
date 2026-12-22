@@ -1251,8 +1251,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return qsearch(pos, ss, alpha, beta, 0);
     }
 
-    // The cutoffs two plies down are counted from this node's entry (the stack has six entries to spare)
+    // The cutoffs two plies down and the null moves that cut one ply down are counted from this node's entry (the stack
+    // has six entries to spare)
     (ss + 2)->cutoff_count = 0;
+    (ss + 1)->null_cuts = 0;
 
     // Transposition table lookup. do_move and do_null_move already prefetched
     // this entry when they finished the key.
@@ -1468,20 +1470,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return qsearch(pos, ss, alpha, beta, 0);
     }
 
-    // Null move pruning. No second null in a row, and none inside a
-    // verification search's ply window. The side to move needs a piece of its
-    // own: with only king and pawns, passing is the move zugzwang forbids.
-    // piece_count (both sides' pieces) still sizes R and the verification.
-    int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
+    // Null move pruning: where passing still beats beta, a move would beat it too. Only an expected cut node passes, at
+    // any depth, once its static eval clears a bar above beta. The bar falls with the depth, when improving and with each
+    // null move that has cut at this ply under the same parent. The child goes shallower the deeper the node is and the
+    // further its eval lies above beta, up to half the ply counted from the root, and at depth 0 or below it is a
+    // qsearch. No second null move in a row, and none without a piece, since with king and pawns alone passing is the
+    // move zugzwang forbids. Known from Stockfish: Shahin M. Shahin (2024), Joost VandeVondele (2026) and pull request
+    // 7111 (2026)
     const Color stm = pos.side_to_move();
-    int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
-    bool null_move_ok = !pv_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
-                          eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) &&
-                          !ss->excluded_move &&
-                          (ss - 1)->current_move != MOVE_NULL &&
-                          ss->ply >= worker->nmp_disabled_ply;
-
-    if (null_move_ok) {
+    const int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
+    if (cut_node && !pos.is_check() && !ss->excluded_move && own_pieces >= 1 && beta >= NULL_BETA_MIN
+        && ss->ply >= worker->nmp_disabled_ply && (ss - 1)->current_move != MOVE_NULL
+        && eval + NULL_BAR_CUTS * ss->null_cuts
+           >= beta + NULL_BAR - NULL_BAR_PLY * depth - (ss->improving ? NULL_BAR_IMPROVING : 0)) {
         // The child reads this ply as its (ss-1): MOVE_NULL bans a second null,
         // a pass has no replies to learn or to read, and no LMR reduction was
         // applied to reach it.
@@ -1489,36 +1490,25 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         ss->moved_piece = NO_PIECE;
         ss->replies = &no_replies;
         ss->reduction = 0;
+        const int R = NULL_PLIES + depth / NULL_DEPTH_PART
+                    + std::clamp((eval - beta) / NULL_EVAL_PLY, 0, (ss->ply + 1) / 2);
         pos.do_null_move();
-
-        int margin = std::max(int(eval) - int(beta), 0);
-        int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, 3);
-
-        if (piece_count < 4) R -= 1;
-
-        R = std::max(2, std::min(R, depth - 1));
-        Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, !cut_node);
+        const Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
 
-        if (null_value >= beta) {
-            // Distrust mate and table-win scores from null move
-            if (null_value >= VALUE_TB_WIN_IN_MAX_PLY) null_value = beta;
-
-            // Verification: same position, nulls banned for the first
-            // 3/4 of the remaining depth. High depth always verifies, and low
-            // piece counts verify early (zugzwang-prone endgames).
-            if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
-                int saved_disable_ply = worker->nmp_disabled_ply;
+        // The value stands unless it is a proven win. A deep node confirms it by a search of its own without null moves
+        // for the first three quarters of what is left, but not inside another such search
+        if (null_value >= beta && null_value < VALUE_TB_WIN_IN_MAX_PLY) {
+            bool confirmed = depth < NULL_VERIFY_DEPTH || worker->nmp_disabled_ply != 0;
+            if (!confirmed) {
                 worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
                 ss->revisit = true;
-                Value verify = search_worker(pos, ss, beta - 1, beta, depth - R, !cut_node);
+                confirmed = search_worker(pos, ss, beta - 1, beta, depth - R, false) >= beta;
                 ss->revisit = false;
-                worker->nmp_disabled_ply = saved_disable_ply;
-                if (verify >= beta) {
-                    g_stats.null_move_prunes++;
-                    return null_value;
-                }
-            } else {
+                worker->nmp_disabled_ply = 0;
+            }
+            if (confirmed) {
+                ++ss->null_cuts;
                 g_stats.null_move_prunes++;
                 return null_value;
             }
@@ -2471,8 +2461,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         // depth-1 iteration itself searches the root's children at depth 0)
         asp_depth = std::max(asp_depth, std::min(depth - 1, 1));
 
-        // The nodes at ply 0 read the cutoffs of ply 1, which every other node clears two plies down
+        // The nodes at ply 0 read the cutoffs of ply 1 and count their own null move cuts, both of which every other
+        // node clears for the plies below it
         worker->stack[2].cutoff_count = 0;
+        worker->stack[1].null_cuts = 0;
 
         // Search all root moves with current bounds
         int root_moves_searched = 0;

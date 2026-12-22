@@ -27,6 +27,17 @@ inline constexpr int REVERSE_FUT_VALUE = 322;     // how far from beta to the ev
 // Razoring: an all node goes to qsearch when its eval lies this far below alpha
 inline constexpr int RAZOR_PLY = 265;             // for each ply of depth, centipawns
 
+// The null move: how far above beta the static eval has to lie before a cut node passes, and what the pass costs
+inline constexpr int NULL_BAR = 305;              // that bar at depth 0, centipawns
+inline constexpr int NULL_BAR_PLY = 10;           // less of it for each ply of depth, centipawns
+inline constexpr int NULL_BAR_IMPROVING = 36;     // less of it when improving, centipawns
+inline constexpr int NULL_BAR_CUTS = 39;          // less of it for each null move that has cut at this ply, centipawns
+inline constexpr int NULL_BETA_MIN = -1584;       // no null move below this beta, centipawns
+inline constexpr int NULL_PLIES = 7;              // how much shallower the child is searched, plies
+inline constexpr int NULL_DEPTH_PART = 3;         // and one part in this many of the depth more
+inline constexpr int NULL_EVAL_PLY = 204;         // and a ply more for each of these the eval lies above beta, centipawns
+inline constexpr int NULL_VERIFY_DEPTH = 16;      // a search without null moves confirms it from this depth on, plies
+
 // =====================================================================================================================
 // The move loop's constants
 // =====================================================================================================================
@@ -192,8 +203,6 @@ inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
 // Runtime-tunable search constants. Each field is also a UCI spin option (see
 // uci.cpp), so OpenBench SPSA can tune it directly.
 struct SPSAParams {
-    // Null-move pruning reduction base: R = nmp_base + the depth and eval terms below
-    int nmp_base         = 7;
     // Aspiration window initial half-size
     int aspiration_delta = 49;
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
@@ -201,10 +210,6 @@ struct SPSAParams {
 
     // ProbCut: rbeta = beta + probcut_margin
     int probcut_margin   = 173;
-    // Null-move R: the depth term is depth * 100 / nmp_depth_div, the eval
-    // term min((eval - beta) / nmp_eval_div, 3)
-    int nmp_depth_div    = 239;
-    int nmp_eval_div     = 214;
     // Double singular extension when the verification fails by more than
     // depth * dext_margin / 16
     int dext_margin      = 16;
@@ -212,11 +217,6 @@ struct SPSAParams {
     int qs_see_coeff     = 30;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
     int corr_weight_max  = 15;
-
-    // Null-move pruning at depth <= nmp_shallow_depth needs the static eval
-    // at least nmp_shallow_margin above beta (deeper: at beta)
-    int nmp_shallow_margin = 57;
-    int nmp_shallow_depth  = 5;
 
     // A main-search result replaces a same-key entry when its depth plus
     // this reaches the entry's (0 keeps only results as deep or deeper, and a
@@ -244,17 +244,12 @@ struct SPSAOption {
 };
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
-    {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
-    {"NmpDepthDiv",     &SPSAParams::nmp_depth_div,     150,   800},
-    {"NmpEvalDiv",      &SPSAParams::nmp_eval_div,       50,   600},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
     {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
-    {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
-    {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
