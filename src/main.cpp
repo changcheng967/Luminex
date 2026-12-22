@@ -214,31 +214,20 @@ int main(int argc, char* argv[]) {
         // BENCH_DEPTH (or `bench <depth>`), each from cleared tables, on one
         // thread and without a network. The HCE is integer-only, so every build
         // counts the same nodes and the count fingerprints the search. "NPS" is
-        // a short probe's search speed, which scales each worker's time control.
+        // the speed of these searches, which scales each worker's time control.
+        // Only the searches are timed, not the clearing between them.
         {
             // `bench <depth>`: 1-30, the SearchDepth option's range. On the search
             // thread below any of them runs on the stack every `go` has
             const int bench_depth = argc > 2 ? std::clamp(std::atoi(argv[2]), 1, 30) : BENCH_DEPTH;
-            long long sms = 0;
-            uint64_t probe_nps = 0, bench_nodes = 0;
+            high_resolution_clock::duration bench_time{};
+            uint64_t bench_nodes = 0;
             // On a search thread, as every `go` runs: its 32 MiB stack (SearchThread,
             // luminex.h), where Windows gives the main thread 1 MiB, which a bench
             // position overflows
             SearchThread bench_thread([&] {
-                Position probe;
-                probe.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
-                SearchBudget probe_budget;
-                probe_budget.max_depth = 11;
-                // Allocate the hash table before the clock starts, so the timed
-                // probe does not include zeroing it.
-                TT.ensure_allocated();
-                stop = false;   // search() leaves the stop flags to its caller
-                auto t0 = high_resolution_clock::now();
-                search(probe, probe_budget);
-                sms = duration_cast<milliseconds>(high_resolution_clock::now() - t0).count();
-                probe_nps = sms > 0 ? nodes.load() * 1000ULL / (uint64_t)sms : 0;
-
-                for (const char* fen : BENCH_FENS) {
+                // Searches one position from cleared tables and returns the time it took
+                auto timed_search = [](const char* fen, int depth) {
                     TT.clear();
                     TT.new_search();
                     clear_correction_history();
@@ -246,16 +235,24 @@ int main(int argc, char* argv[]) {
                     Position bp;
                     bp.set(fen);
                     SearchBudget bl;
-                    bl.max_depth = bench_depth;
-                    stop = false;
+                    bl.max_depth = depth;
+                    stop = false;   // search() leaves the stop flags to its caller
+                    const auto t0 = high_resolution_clock::now();
                     search(bp, bl);
+                    return high_resolution_clock::now() - t0;
+                };
+                // The first search of a run allocates the tables, so one that does not count comes first
+                timed_search(BENCH_FENS[0], 1);
+                for (const char* fen : BENCH_FENS) {
+                    bench_time += timed_search(fen, bench_depth);
                     bench_nodes += nodes.load();
                 }
             });
             bench_thread.join();
             std::cout << "Nodes searched " << bench_nodes << std::endl;
-            if (sms > 0)
-                std::cout << "NPS " << probe_nps << std::endl;
+            const auto us = uint64_t(duration_cast<microseconds>(bench_time).count());
+            if (us > 0)
+                std::cout << "NPS " << bench_nodes * 1000000 / us << std::endl;
         }
         return 0;
     }
