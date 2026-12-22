@@ -88,6 +88,8 @@ public:
     int game_ply() const;
     int halfmove_clock() const;
     int castling_rights() const { return st_->castling_rights; }   // the CastlingRight bits still held
+    // What the last move took from its destination square: PT_NONE for en passant, as for a move that took nothing
+    PieceType captured_type() const { return st_->captured_piece; }
 
     Key key() const;
     Key key_after(Move m) const;   // the key m leads to, nearly: for prefetching the child's hash entry

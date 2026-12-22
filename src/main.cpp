@@ -21,7 +21,6 @@ void init() {
     init_evaluation();
     // SPSA overrides from the working directory, but UCI options set later win
     SPSAParams::get().load("spsa_params.txt");
-    init_search_params();
     // The transposition table (TranspositionTable::DEFAULT_MB) is allocated on
     // first use, so a GUI's Hash setting replaces it before it is touched.
 }
