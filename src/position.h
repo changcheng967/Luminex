@@ -81,6 +81,8 @@ public:
     Key major_key() const;
 
     bool is_draw() const;
+    // Whether the side to move has a move that repeats a position and draws by the rule of is_draw
+    bool can_repeat() const;
     // Whether a position since the last capture or pawn move occurred twice
     bool repeated_since_zeroing() const;
     // The search root's place in the history: a repetition of a position

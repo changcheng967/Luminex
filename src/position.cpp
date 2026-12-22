@@ -932,6 +932,80 @@ bool Position::is_draw() const {
     return false;
 }
 
+// Every move of one piece that can be taken back (none of a pawn's) by the change it makes to a position's key, the
+// side to move included. There are 3,668 of them in 8,192 slots, each in the first free slot from its key's low 13 bits
+// on, so a search for a key ends at a free slot. init_zobrist fills the table once, before any thread searches. The
+// idea is Marcel van Kervinck's, who hashed the moves in two slots a key (cuckoo hashing). Known from Stockfish (Tom
+// Truscott, 2018), Reckless, PlentyChess, Obsidian, Viridithas, Caissa, Halogen and Integral
+namespace {
+constexpr uint32_t REVERSIBLE_SLOTS = 8192;
+struct ReversibleMove {
+    Key key;
+    Square a, b;   // the two squares, the lower one first
+};
+ReversibleMove reversible_moves[REVERSIBLE_SLOTS];
+// A byte of each slot's key, 0 in a free slot. Nearly every search for a key ends in these 8 KB and leaves the moves'
+// 128 KB alone, so the core's caches stay with the network and the histories
+uint8_t reversible_tags[REVERSIBLE_SLOTS];
+
+uint8_t reversible_tag(Key key) { return uint8_t(std::max<Key>(key >> 56, 1)); }
+
+void init_reversible_moves() {
+    std::fill(std::begin(reversible_tags), std::end(reversible_tags), uint8_t(0));
+    for (int pc = WHITE_PAWN; pc < NO_PIECE; ++pc) {
+        const PieceType pt = piece_kind(Piece(pc));
+        if (pt == PAWN) continue;
+        for (int a = 0; a < 64; ++a) {
+            const Square from = Square(a);
+            Bitboard reach = pt == KNIGHT ? knight_attacks_bb(from) : pt == BISHOP ? bishop_attacks_bb(from)
+                           : pt == ROOK ? rook_attacks_bb(from) : pt == KING ? king_attacks_bb(from)
+                                                                : bishop_attacks_bb(from) | rook_attacks_bb(from);
+            while (reach) {
+                const Square to = pop_lsb(reach);
+                if (to < from) continue;
+                const Key key = Zobrist::psq[pc][from] ^ Zobrist::psq[pc][to] ^ Zobrist::side;
+                uint32_t slot = uint32_t(key) & (REVERSIBLE_SLOTS - 1);
+                while (reversible_tags[slot]) slot = (slot + 1) & (REVERSIBLE_SLOTS - 1);
+                reversible_tags[slot] = reversible_tag(key);
+                reversible_moves[slot] = {key, from, to};
+            }
+        }
+    }
+}
+
+const ReversibleMove* find_reversible_move(Key key) {
+    const uint8_t tag = reversible_tag(key);
+    for (uint32_t slot = uint32_t(key) & (REVERSIBLE_SLOTS - 1); reversible_tags[slot];
+         slot = (slot + 1) & (REVERSIBLE_SLOTS - 1))
+        if (reversible_tags[slot] == tag && reversible_moves[slot].key == key) return &reversible_moves[slot];
+    return nullptr;
+}
+} // namespace
+
+// An earlier position an odd number of plies back, three or more, whose key differs from this one's by one such move of
+// a piece of the side to move, with nothing between the two squares: that piece can go back and repeat it. The
+// repetition is a draw by the rule of is_draw, at once inside the search, and for a position from before it (the root
+// included) only when that position also occurred earlier. Both keys hold the castling rights and the en passant
+// square, so those agree too, and the position was legal once, so the move is. Nothing is claimed right after a null
+// move, whose position the history does not hold, and across one the sides do not match and no key is found
+bool Position::can_repeat() const {
+    const int limit = std::min(st_->halfmove_clock, history_size - 1);
+    if (limit < 3 || position_history[history_size - 1] != st_->key) return false;
+    for (int i = 3; i <= limit; i += 2) {
+        const int idx = history_size - 1 - i;
+        const ReversibleMove* const r = find_reversible_move(st_->key ^ position_history[idx]);
+        if (!r) continue;
+        const Square from = board[r->a] != NO_PIECE ? r->a : r->b;
+        const Square to = from == r->a ? r->b : r->a;
+        if (board[to] != NO_PIECE || color_of_piece(board[from]) != side_to_move_ || (between_bb(from, to) & pieces()))
+            continue;
+        if (idx >= root_history_size_) return true;
+        for (int j = i + 2; j <= limit; j += 2)
+            if (position_history[history_size - 1 - j] == position_history[idx]) return true;
+    }
+    return false;
+}
+
 bool Position::repeated_since_zeroing() const {
     const int window = std::min(st_->halfmove_clock, history_size - 1);
     for (int a = 0; a + 4 <= window; ++a) {
@@ -944,6 +1018,7 @@ bool Position::repeated_since_zeroing() const {
 
 void init_zobrist() {
     Zobrist::init();
+    init_reversible_moves();
 }
 
 Direction Position::pawn_push(Color c) const {

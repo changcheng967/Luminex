@@ -16,9 +16,8 @@ namespace luminex {
 // How quiet moves did after one earlier move, by the type of the piece that moves and its destination. Each table is of
 // one side's moves, so it needs no colour
 struct ReplyRows {
-    int16_t one_ply[6][64];    // the other side's answers to it
-    int16_t two_ply[6][64];    // its own side's moves two, four and six plies after it
-    int16_t three_ply[6][64];  // the other side's moves three plies after it
+    int16_t one_ply[6][64];  // the other side's moves one and three plies after it
+    int16_t two_ply[6][64];  // its own side's moves two, four and six plies after it
 };
 
 // Search stack
@@ -31,12 +30,17 @@ public:
     ReplyRows* replies = nullptr;  // what is known of the moves after current_move, zeros after a pass and after none
     int16_t* capture_entry = nullptr;  // where the capture history keeps current_move, for its child to teach
     Value static_eval = VALUE_ZERO;
-    int move_count = 0;  // the place of current_move among the moves searched here
+    int move_count = 0;  // the place of current_move among the legal moves met here, pruned ones too
+    // What the histories say of current_move and what it takes, in 1024ths of a ply as the reduction counts it. 0 for a
+    // pass, in ProbCut and at the root. The child teaches more by refuting a move of good record
+    int record = 0;
     int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int null_cuts = 0;  // null moves that have cut at this ply since the parent was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
+    bool hash_move = false;  // whether this node has one, which is then its first move
+    bool on_pv = false;  // whether this is a PV node or its position was one before. True at the root's entry
     bool on_line = false;  // whether the moves from the root to here are the last finished iteration's best line
     // Set by the node only around the null move's verification, a search at this same entry, which must not teach the
     // opponent's move its eval change again
