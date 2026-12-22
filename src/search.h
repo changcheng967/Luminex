@@ -22,14 +22,17 @@ public:
     Move excluded_move = MOVE_NONE;
     Piece moved_piece = NO_PIECE;
     Value static_eval = VALUE_ZERO;
-    int move_count = 0;
-    int reduction = 0;  // LMR reduction applied at this ply (for hindsight adjustment)
+    int move_count = 0;  // the place of current_move among the moves searched here
+    int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
+    int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
-    bool improving_deep = false;  // 4-ply eval trajectory (sustained improvement)
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
     // iterative reduction
     bool re_search = false;
+    // Set by the node only around the searches it runs at this same entry, the null move's verification and internal
+    // iterative deepening, which must not teach the opponent's move its eval change again
+    bool revisit = false;
     Stack* previous = nullptr;
 };
 
@@ -170,9 +173,6 @@ class TranspositionTable;
 
 // Root search
 Move search(Position& pos, const SearchBudget& request);
-
-// Rebuild the tables derived from SPSAParams (call after changing a param)
-void init_search_params();
 
 // Correction history: clear on new game
 void clear_correction_history();
