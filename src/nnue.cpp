@@ -191,18 +191,19 @@ struct Bd {
     uint64_t pawns;   // the hash key of both sides' pawns, which the finder does not read
 };
 
-constexpr int MAX_ROWS = 96;     // rows one move may add or remove for one perspective (with more, that side is rebuilt)
+constexpr int MAX_ROWS = 96;     // room for the rows of one move and perspective, about twice what a move can change
 constexpr int MAX_ACTIVE = 256;  // rows a position can have (the spec's bound is 248)
 constexpr int MORE_ROWS = 8;     // room behind either for a network's rows of other families
 
+// The rows a move takes away and adds, by perspective. A row is the place it has in memory (n_places).
 struct RowLists {
-    int na[2], ns[2];
-    bool overflow[2];
-    uint32_t add[2][MAX_ROWS + MORE_ROWS], sub[2][MAX_ROWS + MORE_ROWS];
+    struct List { int n[2]; uint32_t row[2][MAX_ROWS + MORE_ROWS]; } sub, add;
 };
 
-void init();     // builds the tables (once, later calls return at once)
-int n_rows();    // 55,960: the 54,472 relation rows, then the 1,488 pawn-pair rows
+void init();             // builds the tables (once, later calls return at once)
+int n_rows();            // the file's rows, 55,960: the 54,472 relation rows, then the 1,488 pawn-pair rows
+int n_places();          // the places the rows have in memory, where the finder needs no index table to find one
+int file_row(int place); // the file's row that stands at a place, or -1. A few rows stand at two places
 
 // The rows the move m adds and removes for each perspective p with need[p], from the board before it.
 // ppm: 0 = pawn pairs in contact, 1 = every pawn pair on the same or adjacent files.
@@ -438,15 +439,17 @@ struct PlyDelta {
     Piece moved = NO_PIECE;        // the moving piece before the move (a pawn for promotions)
     PieceType captured = PT_NONE;
     uint8_t ksq[2] = {0, 0};       // both kings' squares after the move
+    uint8_t block = 0;             // the phase block after the move (PB3, 0 for every other net)
+    // What is special about the ply, then what of it is computed (eight bytes, which one_step reads as two words)
     uint8_t rebuild = 0;           // bit p: side p is rebuilt here, not updated (its own king moved, or a
                                    // capture changed the phase block: both sides)
-    uint8_t block = 0;             // the phase block after the move (PB3, 0 for every other net)
     bool null_move = false;
+    bool relflip[2] = {false, false};   // gen768t: this side's own king crossed the d/e files here
     bool current[2] = {false, false};
     bool relc[2] = {false, false};      // gen768t: this ply's relation lanes are computed, per side
-    bool relflip[2] = {false, false};   // gen768t: this side's own king crossed the d/e files here
     bool own = false;                   // gen768w: this ply's own_stack() record is its board's
 };
+static_assert(offsetof(PlyDelta, relc) == offsetof(PlyDelta, rebuild) + 6);
 // The board after a king move, which the deferred rebuild of the mover's side reads.
 struct KingBoard { Bitboard pieces[2][6]; };
 
@@ -926,10 +929,16 @@ static bool load_stream(std::istream& f, const std::string& name) {
         ft_b.resize(L1);
         for (int l = 0; l < L1; ++l) ft_b[l] = float(ft_b_i32[l]) / FT_WSCALE;
         if (!read_count(rh[1] * rh[0], "relation table")) return false;
-        g_rel_w.reset(size_t(rh[1]) * size_t(rh[0]));
-        g_rel_block = 0;
-        f.read(reinterpret_cast<char*>(g_rel_w.data()), std::streamsize(size_t(rh[1]) * size_t(rh[0])));
+        const size_t T = size_t(rh[0]);
+        std::vector<int8_t> rows(size_t(rh[1]) * T);
+        f.read(reinterpret_cast<char*>(rows.data()), std::streamsize(rows.size()));
         if (!f) { std::fprintf(stderr, "nnue: truncated LNT8 tables\n"); return false; }
+        const int places = v5rel::n_places(), attacks = v5rel::n_rows();   // the rows of other families follow the attacks' places in the file's order
+        g_rel_w.reset(size_t(places + rh[1] - attacks) * T);
+        g_rel_block = 0;
+        for (int at = 0; at < places; ++at)
+            if (const int r = v5rel::file_row(at); r >= 0) std::memcpy(g_rel_w.data() + size_t(at) * T, rows.data() + size_t(r) * T, T);
+        std::memcpy(g_rel_w.data() + size_t(places) * T, rows.data() + size_t(attacks) * T, size_t(rh[1] - attacks) * T);
         if (rh[5] == 2) {
             int32_t families = 0;
             f.read(reinterpret_cast<char*>(&families), 4);
@@ -943,7 +952,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
                 std::vector<int64_t> keys(static_cast<size_t>(fam[1]));
                 f.read(reinterpret_cast<char*>(keys.data()), std::streamsize(keys.size() * sizeof(int64_t)));
                 const int first = at - v5rel::n_rows();   // of the rows kept in 16 bits
-                if (std::strcmp(tag, "PASS") == 0 && fam[0] == PASS_ROWS && keys.empty()) pass_base = at;
+                if (std::strcmp(tag, "PASS") == 0 && fam[0] == PASS_ROWS && keys.empty()) pass_base = places + first;
                 else if (std::strcmp(tag, "PAWN") == 0 && fam[0] == fam[1] + SHAPE_COARSE && first + fam[0] <= 0xFFFF) {
                     shapes = true;
                     g_shape_first = first;
@@ -1279,6 +1288,9 @@ static inline void rel_snapshot(const Position& pos, v5rel::Bd& b) {
 static inline void rel_apply(const int16_t* parent, int16_t* child, const uint32_t* add, int na, const uint32_t* sub, int ns) {
     NNUE_K(rel_rows)(parent, child, g_rel_w.data(), add, na, sub, ns, g_rel_T);
 }
+static inline void rel_apply(const int16_t* parent, int16_t* child, const v5rel::RowLists& L, int p) {
+    rel_apply(parent, child, L.add.row[p], L.add.n[p], L.sub.row[p], L.sub.n[p]);
+}
 
 // gen768w: two families of rows that change only where a pawn moves or a piece falls. They stand in the relation lanes
 // with the others.
@@ -1433,7 +1445,7 @@ static void own_rows_at(int i, const v5rel::Bd* boards, PlyDelta* ds, OwnRows* r
 }
 
 // The k-th of the four row numbers in a word of OwnRows::row, as a row of the table
-static inline uint32_t own_row(uint64_t word, int k) { return uint32_t(v5rel::n_rows()) + uint32_t(word >> 16 * k & 0xFFFF); }
+static inline uint32_t own_row(uint64_t word, int k) { return uint32_t(v5rel::n_places()) + uint32_t(word >> 16 * k & 0xFFFF); }
 
 // One side's relation lanes from the board alone, `own` its record.
 static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, const OwnRows& own) {
@@ -1535,8 +1547,8 @@ static void ply_rows(int i, const v5rel::Bd* boards, PlyDelta* ds, const bool ne
             const uint64_t was = S[i - 1].row[p][h], now = S[i].row[p][h];
             for (uint64_t differ = was ^ now; differ; ) {
                 const int k = std::countr_zero(differ) / 16;
-                L.sub[p][L.ns[p]++] = own_row(was, k);
-                L.add[p][L.na[p]++] = own_row(now, k);
+                L.sub.row[p][L.sub.n[p]++] = own_row(was, k);
+                L.add.row[p][L.add.n[p]++] = own_row(now, k);
                 differ &= ~(0xFFFFULL << 16 * k);
             }
         }
@@ -1608,9 +1620,8 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
                     ply_rows(i, boards, ds, need, local);
                     L = &local;
                 }
-                if (L->overflow[p]) rel_rebuild(boards[i], p, rel_side(R, i, p), S[i]);
-                else rel_apply(rel_side(R, i - 1, p), rel_side(R, i, p), L->add[p], L->na[p], L->sub[p], L->ns[p]);
-                if (pr) { g_rel_rows += L->na[p] + L->ns[p]; ++g_rel_plies; }
+                rel_apply(rel_side(R, i - 1, p), rel_side(R, i, p), *L, p);
+                if (pr) { g_rel_rows += L->add.n[p] + L->sub.n[p]; ++g_rel_plies; }
             }
             ds[i].relc[p] = true;
         }
@@ -1686,6 +1697,27 @@ static void rel_check(const Position& pos) {
     }
 }
 
+// The most frequent catch-up, about four in five: the ply before is computed whole, this one not at all, and its move is
+// neither a king's nor a null move and keeps the phase block, so each side's lanes are one step away. Does it and says so,
+// or leaves the ply to make_current. (Nets without relation lanes never have relc set.)
+static inline bool one_step(PlyDelta* ds, int ply) {
+    uint32_t before, special, computed;
+    if (ply == 0) return false;
+    std::memcpy(&before, ds[ply - 1].current, 4);
+    std::memcpy(&special, &ds[ply].rebuild, 4);
+    std::memcpy(&computed, ds[ply].current, 4);
+    if (before != 0x01010101 || (special | computed)) return false;
+    static constexpr bool BOTH[2] = {true, true};
+    v5rel::RowLists rows;
+    ply_rows(ply, rel_boards(), ds, BOTH, rows);
+    Accumulator* const acc = nnue_acc_stack();
+    apply_delta(ds[ply], acc[ply - 1], acc[ply], 0, 2);
+    int16_t* const R = rel_lane_stack();
+    for (int p = 0; p < 2; ++p) rel_apply(rel_side(R, ply - 1, p), rel_side(R, ply, p), rows, p);
+    std::memcpy(ds[ply].current, &before, 4);
+    return true;
+}
+
 // Bring both sides of the accumulator at pos's ply up to date. Each side walks
 // back to the latest ply that is computed or rebuilds that side (its own king
 // moved there) and rebuilds that one from its board snapshot if needed. Then
@@ -1696,6 +1728,7 @@ static void make_current(const Position& pos) {
     PlyDelta* const ds = nnue_deltas();
     if (ds[ply].current[0] && ds[ply].current[1] && (!g_rel_T || (ds[ply].relc[0] && ds[ply].relc[1]))) return;
     const bool pr = profile_on();
+    if (!pr && one_step(ds, ply)) return;
     const long long t0 = pr ? rdtsc() : 0;
     Accumulator* const acc_stack = nnue_acc_stack();
     RelPlan relp;
@@ -1917,6 +1950,7 @@ std::string relation_rows(const Position& pos, int ppm) {
     for (int p = 0; p < 2; ++p) {
         uint32_t rows[v5rel::MAX_ACTIVE];
         const int n = v5rel::enumerate(b, p, ppm, rows);
+        for (int i = 0; i < n; ++i) rows[i] = uint32_t(v5rel::file_row(int(rows[i])));
         std::sort(rows, rows + n);
         out += "relrows " + std::to_string(p) + " " + std::to_string(n);
         for (int i = 0; i < n; ++i) out += " " + std::to_string(rows[i]);
@@ -2210,16 +2244,24 @@ struct Tables {
     u64 below[64], files3[8];
     u64 e_pup[64], e_pdn[64], e_n[64], e_k[64], e_d[64], e_o[64];   // empty-board attack sets ("up" = toward rank 8)
     u64 patt[2][64];                                                // squares a pawn of colour c on s attacks
-    // A block's rows follow the victims' squares its attackers can have. The blocks share a few such shapes (a rook's lines,
-    // the same without the pawns' first and last rank), so a row is the block's base, the attacker square's offset in the
-    // shape and the victim's place among its bits. Kept by shape, these tables stay in the first-level cache.
-    static constexpr int SHAPES = 24;
-    int n_shape = 0, n_rel = 0, n_pp = 0;
-    u64 shape[SHAPES][64];
-    uint16_t off[SHAPES][64];
-    struct Cls { uint16_t base; uint8_t shape, how; } cls[12][16][2];   // [attacker piece][victim piece][perspective]
-    enum : uint8_t { ON = 1, SWAP = 2, UNORDERED = 4 };                 // how: has rows, told the other way round, lower square first
-    int16_t pp[96][96];
+
+    // Where the rows stand in memory. The file counts a block's rows through its attackers' squares and their victims, so to
+    // find one there takes an attack set and a running sum. In memory a row stands at 64 x its group + the attacker's square,
+    // and the group is the block's first one + that of the step from the attacker to the victim. Two steps that one square can
+    // take are never in one group, and a kind of piece still needs no more groups than it can have victims (a queen 27). Two
+    // pieces of one kind may tell their attack either way round, so their rows stand at both places.
+    struct Cls { uint16_t group, has; } cls[12][16][2] = {};        // [attacker piece][victim piece][perspective], has: 1 with rows, else 0
+    uint8_t step_group[6][127] = {};                                // by the attacker's type and 63 + victim's square - attacker's
+    int pair_group = 0, n_rel = 0, n_pp = 0;
+    std::vector<int32_t> file_row;                                  // by place: the row in the file, or -1
+
+    int place(Cls c, int kind, int x, int y) const { return 64 * (c.group + step_group[kind][63 + y - x]) + x; }
+    // A pair of pawns, each given as its square in the view + 64 when it is the other side's. The groups go by whose the pawns
+    // are, by the files between them and by the later one's rank
+    int pair_place(int a, int b) const {
+        if (a > b) std::swap(a, b);
+        return 64 * (pair_group + 18 * ((a >> 6) + (b >> 6)) + 6 * ((b & 7) - (a & 7) + 1) + (b >> 3 & 7) - 1) + (a & 63);
+    }
 
     // The lines and the diagonals as seen from z, blockers included. They are computed (the hyperbola quintessence of the chess
     // programming wiki, with a small table for the ranks), because the search's attack tables take 860 KB and a lookup in
@@ -2270,6 +2312,31 @@ struct Tables {
         }
         return m;
     }
+    // Groups for the steps a kind of piece can make, given its attack sets by square: the step with the most groups ruled
+    // out by the steps before it goes first, into the lowest one left. Returns how many groups that takes.
+    static int group_steps(std::initializer_list<const u64*> attacks, uint8_t* group) {
+        bool clash[127][127] = {}, left[127] = {};      // clash: some square can take both
+        u64 out[127] = {};                              // the groups ruled out for a step
+        for (const u64* from_square : attacks)
+            for (int x = 0; x < 64; ++x)
+                for (u64 v = from_square[x]; v;) {
+                    const int d = 63 + pop(v) - x;
+                    left[d] = true;
+                    for (u64 w = from_square[x]; w;) clash[d][63 + pop(w) - x] = true;
+                }
+        for (int n = 0;;) {
+            int next = -1;
+            for (int d = 0; d < 127; ++d)
+                if (left[d] && (next < 0 || popc(out[d]) > popc(out[next]) || (popc(out[d]) == popc(out[next]) && std::abs(d - 63) <= std::abs(next - 63)))) next = d;
+            if (next < 0) return n;
+            const int g = std::countr_one(out[next]);
+            group[next] = uint8_t(g);
+            left[next] = false;
+            n = std::max(n, g + 1);
+            for (int d = 0; d < 127; ++d)
+                if (clash[next][d]) out[d] |= bit(g);
+        }
+    }
     Tables() {
         static const int KN[8][2] = {{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}};
         static const int KD[8][2] = {{1, 1}, {-1, 1}, {-1, -1}, {1, -1}, {1, 0}, {0, 1}, {-1, 0}, {0, -1}};
@@ -2316,44 +2383,43 @@ struct Tables {
             files3[f] = 0;
             for (int g = std::max(0, f - 1); g <= std::min(7, f + 1); ++g) files3[f] |= 0x0101010101010101ULL << g;
         }
-        Cls blk[2][6][2][5];        // by [attacker side][type][victim side][type]
+        u64 e_q[64];
+        for (int s = 0; s < 64; ++s) e_q[s] = e_d[s] | e_o[s];
+        const int kind_groups[6] = {group_steps({e_pup, e_pdn}, step_group[0]), group_steps({e_n}, step_group[1]), group_steps({e_d}, step_group[2]),
+                                    group_steps({e_o}, step_group[3]), group_steps({e_q}, step_group[4]), group_steps({e_k}, step_group[5])};
+        int groups = 0;
+        const auto take = [&](int n) {
+            groups += n;
+            file_row.resize(size_t(64 * groups), -1);
+            return uint16_t(groups - n);
+        };
+        Cls blk[2][6][2][5] = {};       // by [attacker side][type][victim side][type]
         for (int sa = 0; sa < 2; ++sa)
             for (int ta = 0; ta < 6; ++ta)
                 for (int sv = 0; sv < 2; ++sv)
                     for (int tv = 0; tv < 5; ++tv) {
-                        int size = 0, k = 0;
-                        for (int x = 0; x < 64; ++x) {
-                            shape[n_shape][x] = block_mask(sa, ta, sv, tv, x);
-                            off[n_shape][x] = uint16_t(size);
-                            size += popc(shape[n_shape][x]);
-                        }
-                        while (std::memcmp(shape[k], shape[n_shape], sizeof shape[k])) ++k;
-                        if (size && k == n_shape) ++n_shape;     // a shape of its own (the last entry is the scratch one)
-                        blk[sa][ta][sv][tv] = {uint16_t(n_rel), uint8_t(k), uint8_t(size ? ON : 0)};
-                        n_rel += size;
+                        u64 victims[64], any = 0;
+                        for (int x = 0; x < 64; ++x) any |= victims[x] = block_mask(sa, ta, sv, tv, x);
+                        if (!any) continue;
+                        const Cls c = blk[sa][ta][sv][tv] = {take(kind_groups[ta]), 1};
+                        if (ta == tv && sa != sv) blk[sv][ta][sa][tv] = {take(kind_groups[ta]), 1};
+                        const Cls back = blk[sv][ta][sa][tv];       // the attack told by the victim, when it is of the same kind
+                        for (int x = 0; x < 64; ++x)
+                            for (u64 v = victims[x]; v; ++n_rel) {
+                                const int y = pop(v);
+                                file_row[size_t(place(c, ta, x, y))] = n_rel;
+                                if (ta == tv) file_row[size_t(place(back, ta, y, x))] = n_rel;
+                            }
                     }
-        for (int i = 0; i < 96; ++i)
-            for (int j = 0; j < 96; ++j) {
-                pp[i][j] = -1;
-                if (j <= i) continue;
-                const int qi = i % 48, qj = j % 48;
-                if (qi == qj || std::abs(((qi + 8) & 7) - ((qj + 8) & 7)) > 1) continue;
-                pp[i][j] = int16_t(n_pp++);
-            }
+        pair_group = take(3 * 18);
+        for (int a = 0; a < 128; ++a)
+            for (int b = a + 1; b < 128; ++b)
+                if ((bit(a & 63) & RANKS27) && (bit(b & 63) & RANKS27) && b != a + 64 && std::abs((a & 7) - (b & 7)) <= 1)
+                    file_row[size_t(pair_place(a, b))] = n_rel + n_pp++;
         for (int persp = 0; persp < 2; ++persp)
             for (int pa = 0; pa < 12; ++pa)
-                for (int pv = 0; pv < 12; ++pv) {
-                    const int ta = pa % 6, tv = pv % 6;
-                    int sa = (pa / 6) != persp, sv = (pv / 6) != persp, how = 0;
-                    Cls& c = cls[pa][pv][persp] = {0, 0, 0};
-                    if (tv == 5) continue;
-                    if (ta == tv && ta >= 1 && ta <= 4) {
-                        if (sa == sv) how = UNORDERED;
-                        else if (sa == 1) { how = SWAP; std::swap(sa, sv); }
-                    }
-                    c = blk[sa][ta][sv][tv];
-                    c.how |= uint8_t(how);
-                }
+                for (int pv = 0; pv < 12; ++pv)
+                    if (pv % 6 != 5) cls[pa][pv][persp] = blk[(pa / 6) != persp][pa % 6][(pv / 6) != persp][pv % 6];
     }
 };
 const Tables* g_t = nullptr;
@@ -2370,41 +2436,33 @@ inline bool rel_ok(const Tables& t, int pa, int x, int pv, int y) {
     return true;
 }
 
-// The row of the attack from x to y, of class c in a view with orientation ox. It means something only when the class has rows.
-inline int rel_row(const Tables& t, Tables::Cls c, int ox, int x, int y) {
-    int xo = x ^ ox, yo = y ^ ox;
-    if (c.how & (Tables::SWAP | Tables::UNORDERED)) [[unlikely]]     // two pieces of one kind
-        if ((c.how & Tables::SWAP) || xo > yo) std::swap(xo, yo);
-    return c.base + t.off[c.shape][xo] + popc(t.shape[c.shape][xo] & (bit(yo) - 1));
-}
+// The row of two pawns, p1 on s1 and p2 on s2, for side p's view with orientation ox
 inline int pair_row(const Tables& t, int p, int ox, int s1, int s2, int p1, int p2) {
-    int i = ((p1 / 6) != p) * 48 + (s1 ^ ox) - 8, j = ((p2 / 6) != p) * 48 + (s2 ^ ox) - 8;
-    if (i > j) std::swap(i, j);
-    return t.n_rel + t.pp[i][j];
+    return t.pair_place(((p1 / 6) != p) * 64 + (s1 ^ ox), ((p2 / 6) != p) * 64 + (s2 ^ ox));
 }
 inline int orient_of(const Bd& b, int p) {       // XOR 56 for Black, XOR 7 when that side's king is on files a-d
     return (p ? 56 : 0) ^ ((std::countr_zero(b.by[p ? 11 : 5]) & 7) < 4 ? 7 : 0);
 }
 
 // The rows a move changes, found in the steps above. Two pieces have at most one attack to tell between them: of two that
-// attack each other the lower kind tells it (a pawn, then bishop, rook, queen), and of two of one kind the lower square. So
-// a step gathers the pieces a square has to do with in one set, with a second set saying who tells, and walks it once.
+// attack each other the lower kind tells it (a pawn, then bishop, rook, queen), and of two of one kind either can. So a step
+// gathers the pieces a square has to do with in one set, with a second set saying who tells, and walks it once.
 struct Finder {
+    using List = RowLists::List;
     const Bd* b;                    // the board before the move. A step passes the squares it sees taken, so only castling copies one
     const Tables& t;
     const int ppm;
     const int ox[2], need[2];
-    struct List { uint32_t* row[2]; int n[2]; } went, came;   // the rows a step takes away and adds, by view
+    List &went, &came;              // the rows a step takes away and adds
     u64 kind[6];                    // the squares of each kind of piece, both colours
     u64 before[6];                  // of the kinds that tell an attack before this one when both attack each other
 
-    // A row for each view that keeps its lanes. The lists have room for twice what a move can change, so a row that does not
-    // count is written and then overwritten.
+    // A row for each view that keeps its lanes (need 1, else 0). A row that does not count is written and then overwritten.
     void rel(List& s, int x, int px, int y, int py) {
         for (int p = 0; p < 2; ++p) {
             const Tables::Cls c = t.cls[px][py][p];
-            s.row[p][s.n[p]] = uint32_t(rel_row(t, c, ox[p], x, y));
-            s.n[p] += c.how & need[p];      // need is 0 or ON
+            s.row[p][s.n[p]] = uint32_t(t.place(c, px < 6 ? px : px - 6, x ^ ox[p], y ^ ox[p]));
+            s.n[p] += c.has & need[p];
         }
     }
     void pair(List& s, int x, int px, int y, int py) {
@@ -2436,7 +2494,7 @@ struct Finder {
             hits &= ~kind[0];
             hit_by &= ~kind[0];
         }
-        const u64 tells = hits & ~(hit_by & (before[k] | (kind[k] & t.below[z])));
+        const u64 tells = hits & ~(hit_by & before[k]);
         for (u64 s = hits | hit_by; s;) {
             const int y = pop(s), q = b->pc[y];
             const bool mine = tells >> y & 1;
@@ -2505,16 +2563,12 @@ void init() {
     g_t = &t;
 }
 int n_rows() { return g_t->n_rel + g_t->n_pp; }
+int n_places() { return int(g_t->file_row.size()); }
+int file_row(int place) { return g_t->file_row[size_t(place)]; }
 
 void find(const Bd& before, Move m, int ppm, const bool need[2], RowLists& out) {
-    Finder f{&before, *g_t, ppm, {orient_of(before, 0), orient_of(before, 1)}, {need[0], need[1]},
-             {{out.sub[0], out.sub[1]}, {0, 0}}, {{out.add[0], out.add[1]}, {0, 0}}, {}, {}};
-    f.move(m);
-    for (int p = 0; p < 2; ++p) {
-        out.ns[p] = f.went.n[p];
-        out.na[p] = f.came.n[p];
-        out.overflow[p] = false;
-    }
+    for (RowLists::List* l : {&out.sub, &out.add}) l->n[0] = l->n[1] = 0;
+    Finder{&before, *g_t, ppm, {orient_of(before, 0), orient_of(before, 1)}, {need[0], need[1]}, out.sub, out.add, {}, {}}.move(m);
 }
 
 int enumerate(const Bd& b, int persp, int ppm, uint32_t* out) {
@@ -2537,7 +2591,7 @@ int enumerate(const Bd& b, int persp, int ppm, uint32_t* out) {
             const int y = pop(v);
             if (!rel_ok(t, p, s, b.pc[y], y)) continue;
             const Tables::Cls c = t.cls[p][b.pc[y]][persp];
-            if ((c.how & Tables::ON) && n < MAX_ACTIVE) out[n++] = uint32_t(rel_row(t, c, ox, s, y));
+            if (c.has && n < MAX_ACTIVE) out[n++] = uint32_t(t.place(c, p % 6, s ^ ox, y ^ ox));
         }
         if (p % 6 == 0) {
             const u64 partners = ppm ? (pawns & t.files3[s & 7]) : ((t.patt[p >= 6][s] & pawns) | (t.patt[1][s] & b.by[0]) | (t.patt[0][s] & b.by[6]));
