@@ -894,6 +894,21 @@ static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
     return list;
 }
 
+// A draw's value for the side to move, with one point of noise either way by the count of nodes and the contempt of the
+// side the engine plays
+static Value draw_value(const Position& pos) {
+    const Value noise = (local_nodes & 2) - 1;
+    const bool own_side = int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed);
+    return VALUE_DRAW + noise - (own_side ? params.contempt / 2 : -params.contempt / 2);
+}
+
+// That value where it lies above alpha and the side to move can repeat a position now, else the lowest value
+static Value repetition_draw(const Position& pos, Value alpha) {
+    if (pos.halfmove_clock() < 3) return -VALUE_INFINITE;
+    const Value draw = draw_value(pos);
+    return draw > alpha && pos.can_repeat() ? draw : -VALUE_INFINITE;
+}
+
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
@@ -926,12 +941,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     ++local_nodes;
     g_stats.qs_nodes++;
 
-    if (pos.is_draw()) {
-        Value draw_noise = (local_nodes & 2) - 1;
-        const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
-        // A draw returns its own value (contempt and noise) even at or below
-        // alpha, so the bound its parent gets is the draw's, not alpha
-        return draw_value;
+    // A draw returns its own value even at or below alpha, so the bound its
+    // parent gets is the draw's, not alpha
+    if (pos.is_draw()) return draw_value(pos);
+
+    // The draw a side to move can have at once, as in the main search below
+    if (!ss->excluded_move) {
+        const Value draw = repetition_draw(pos, alpha);
+        if (draw >= beta) return draw;
+        alpha = std::max(alpha, draw);
     }
 
     // TT probe. An entry of depth 0 or more is at least as deep as qsearch.
@@ -1209,13 +1227,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return VALUE_ZERO;
     }
 
-    if (pos.is_draw()) {
-        Value draw_noise = (local_nodes & 2) - 1;
-        const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
-        // A draw returns its own value (contempt and noise) even at or below
-        // alpha, so the bound its parent gets is the draw's, not alpha
-        return draw_value;
-    }
+    // As in qsearch, a draw returns its own value even at or below alpha
+    if (pos.is_draw()) return draw_value(pos);
 
     // A horizon node (depth <= 0) is counted by qsearch, which it calls below: count it once
     if (depth > 0) {
@@ -1252,6 +1265,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // The cutoffs two plies down are counted from this node's entry (the stack has six entries to spare)
     (ss + 2)->cutoff_count = 0;
+
+    // A side to move that can repeat a position now has the draw at least, so alpha rises to it, and a node whose beta
+    // it reaches ends here. Not in a singular verification, whose excluded move may be the one that repeats
+    if (!ss->excluded_move) {
+        const Value draw = repetition_draw(pos, alpha);
+        if (draw >= beta) return draw;
+        if (draw > alpha) alpha = original_alpha = draw;
+    }
 
     // Transposition table lookup. do_move and do_null_move already prefetched
     // this entry when they finished the key.
