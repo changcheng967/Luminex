@@ -127,12 +127,12 @@ struct Kernels {
     float (*bias_add)(float b, int32_t d, float s);
     // gen768t's relation lanes (T of them, a multiple of 64): child = parent + the
     // table's rows add[0..na) - its rows sub[0..ns), T int8 weights a row, summed
-    // in int16 (the sums never overflow: at most 248 rows of |q| <= 127 are active
-    // in any position). Where rel_block = B is not 0 the rows are arranged first
+    // in int16 (the sums never overflow: at most 248 relation rows and gen768w's 7
+    // of |q| <= 127 are kept in them). Where rel_block = B is not 0 the rows are arranged first
     // (arrange_relations in nnue.cpp): in each block of B lanes, byte 2j holds lane
     // j and byte 2j + 1 lane B / 2 + j, each plus 128
-    void (*rel_rows)(const int16_t* parent, int16_t* child, const int8_t* table, const uint16_t* add, int na,
-                     const uint16_t* sub, int ns, int T);
+    void (*rel_rows)(const int16_t* parent, int16_t* child, const int8_t* table, const uint32_t* add, int na,
+                     const uint32_t* sub, int ns, int T);
     // forward_int8 for an LNT8 net: lanes 0..T-1 read with the relation term
     // (RelLanes). A separate entry keeps the relation term out of the other
     // formats' forward pass.
@@ -754,8 +754,8 @@ inline RelV relv_to_high(RelV a) { return vshlq_n_u16(a, 8); }
 // half's sum and w - 256 h the first half's: one load gives a whole block, and no byte is widened. bias, 128 a
 // row, takes the rows' offset out again.
 template <int R>
-inline void rel_tile(const int16_t* parent, int16_t* child, const int8_t* table, const uint16_t* add, int na,
-                     const uint16_t* sub, int ns, int T, RelV bias, int l) {
+inline void rel_tile(const int16_t* parent, int16_t* child, const int8_t* table, const uint32_t* add, int na,
+                     const uint32_t* sub, int ns, int T, RelV bias, int l) {
     constexpr int B = RELV_BLOCK;
     RelV w[R], h[R];
     for (int k = 0; k < R; ++k) {
@@ -786,10 +786,10 @@ inline void rel_tile(const int16_t* parent, int16_t* child, const int8_t* table,
 }
 #endif
 
-// gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, in int16. At most 248
-// rows of |q| <= 127 are ever active, so no lane overflows and the order of the rows does not matter.
-void rel_rows(const int16_t* parent, int16_t* child, const int8_t* table, const uint16_t* add, int na,
-              const uint16_t* sub, int ns, int T) {
+// gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, in int16. At most 255
+// rows of |q| <= 127 are ever kept in them, so no lane overflows and the order of the rows does not matter.
+void rel_rows(const int16_t* parent, int16_t* child, const int8_t* table, const uint32_t* add, int na,
+              const uint32_t* sub, int ns, int T) {
 #if RELV_BLOCK
     constexpr int R = 4;   // blocks a tile, two registers each
     const RelV bias = relv_set1(128 * (na - ns));

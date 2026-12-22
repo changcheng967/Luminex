@@ -190,9 +190,6 @@ void Position::set(const std::string& fen) {
 
     set_check_info(st_);
 
-    // Seed the NNUE accumulator for the root position (full rebuild). No-op if no net loaded.
-    if (nnue::loaded()) nnue::refresh(*this);
-
     // Position key
     Key k = (side_to_move_ == BLACK) ? Zobrist::side : 0;
 
@@ -269,6 +266,10 @@ void Position::set(const std::string& fen) {
     // Initialize position history for repetition detection
     history_size = 0;
     position_history[history_size++] = st_->key;
+
+    // Seed the NNUE accumulator for the root position (full rebuild), last, since it reads the pawn key too. No-op if no
+    // net loaded.
+    if (nnue::loaded()) nnue::refresh(*this);
 }
 
 std::string Position::fen() const {

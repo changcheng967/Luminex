@@ -188,15 +188,17 @@ struct Bd {
     uint8_t pc[64];
     uint64_t by[13];
     uint64_t occ;
+    uint64_t pawns;   // the hash key of both sides' pawns, which the finder does not read
 };
 
 constexpr int MAX_ROWS = 96;     // rows one move may add or remove for one perspective (with more, that side is rebuilt)
 constexpr int MAX_ACTIVE = 256;  // rows a position can have (the spec's bound is 248)
+constexpr int MORE_ROWS = 8;     // room behind either for a network's rows of other families
 
 struct RowLists {
     int na[2], ns[2];
     bool overflow[2];
-    uint16_t add[2][MAX_ROWS], sub[2][MAX_ROWS];
+    uint32_t add[2][MAX_ROWS + MORE_ROWS], sub[2][MAX_ROWS + MORE_ROWS];
 };
 
 void init();     // builds the tables (once, later calls return at once)
@@ -207,7 +209,7 @@ int n_rows();    // 55,960: the 54,472 relation rows, then the 1,488 pawn-pair r
 void find(const Bd& before, Move m, int ppm, const bool need[2], RowLists& out);
 
 // Every active row of one perspective on a board, in the order they are found. Returns their number.
-int enumerate(const Bd& b, int persp, int ppm, uint16_t* out);
+int enumerate(const Bd& b, int persp, int ppm, uint32_t* out);
 
 }  // namespace luminex::v5rel
 
@@ -322,16 +324,43 @@ static std::string g_report;
 static int g_rel_T = 0, g_rel_rs = 0, g_rel_ppm = 0;
 static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
 static int g_rel_block = 0;          // the form its rows are in now (Kernels::rel_block, 0 as the file has them)
-// gen768w (LNT8 nets of LAYOUT 2): more families of rows stand in the same table after v5rel's, each found from the
-// board at an evaluation and added to its lanes there. For each the first row, 0 for a net without the family.
-// The passed pawns' (passed_rows)
+// gen768w (LNT8 nets of LAYOUT 2): more families of rows stand in the same table after v5rel's.
+// The passed pawns' (passed_rows), found at an evaluation and added to its lanes there: the first row, 0 for a net
+// without them.
 static int g_pass_base = 0;
 constexpr int PASS_ROWS = 2 * 3 * 4 * 4 * 2 * 6 * 3 * 3;   // 10,368: the parts are passed_rows()'s
-// The pawns' shapes (shape_rows): the exact ones of the network's vocabulary, then the coarse ones
-static int g_shape_base = 0, g_shape_exact = 0;
+// The pawns' shapes and the balance (OwnRows), kept move by move with the relation rows. Their rows are counted from
+// v5rel::n_rows(), so that 16 bits hold them.
 constexpr int SHAPE_WINDOWS = 6, SHAPE_COARSE = SHAPE_WINDOWS * 6 * 6 * 6;
-static std::vector<uint64_t> g_shape_slots;   // that vocabulary, open-addressed: key << 16 | row + 1, 0 for an empty slot
-static size_t shape_slot(uint64_t key) { return size_t(key * 0x9E3779B97F4A7C15ULL >> 32) & (g_shape_slots.size() - 1); }
+static bool g_shapes = false, g_balance = false;   // whether the net has them
+static bool g_own_rows = false;                    // whether it has rows of any of the three families
+static int g_shape_first = 0, g_shape_exact = 0;   // the first shape row, and how many exact shapes come before the coarse ones
+static int g_balance_first = 0, g_balance_keys = 0;   // the first balance row, and how many keys come before the last row
+// A network's vocabulary of such rows, open-addressed: key << 16 | row + 1, 0 for an empty slot
+struct RowSlots {
+    std::vector<uint64_t> slots;
+    size_t at(uint64_t key) const { return size_t(key * 0x9E3779B97F4A7C15ULL >> 32) & (slots.size() - 1); }
+    void reset(size_t keys) { slots.assign(std::bit_ceil(keys * 2 + 2), 0); }
+    void add(uint64_t key, size_t row) {
+        size_t s = at(key);
+        while (slots[s]) s = (s + 1) & (slots.size() - 1);
+        slots[s] = key << 16 | (row + 1);
+    }
+    int find(uint64_t key) const {   // -1 for a key the network does not have
+        for (size_t s = at(key); slots[s]; s = (s + 1) & (slots.size() - 1))
+            if (slots[s] >> 16 == key) return int(slots[s] & 0xFFFF) - 1;
+        return -1;
+    }
+};
+static RowSlots g_shape_rows, g_balance_rows;
+// A shape's key as a network has it, each side's 18 places rank by rank, with them file by file as shape_row() reads them
+static uint64_t shape_key_by_file(uint64_t key) {
+    uint64_t v = key >> 36 << 36;
+    for (int side = 0; side < 36; side += 18)
+        for (int r = 0; r < 6; ++r)
+            for (int f = 0; f < 3; ++f) v |= (key >> (side + 3 * r + f) & 1) << (side + 6 * f + r);
+    return v;
+}
 // LUMINEX_REL_CHECK (read at load): 1 = every evaluation rebuilds the relation lanes from the board and
 // aborts on a difference. 2 = also compares every piece-square lane with its exact int32 sum and counts the
 // differences (print_stats). 3 = also evaluates through the spec's formula for the relation term in plain
@@ -416,6 +445,7 @@ struct PlyDelta {
     bool current[2] = {false, false};
     bool relc[2] = {false, false};      // gen768t: this ply's relation lanes are computed, per side
     bool relflip[2] = {false, false};   // gen768t: this side's own king crossed the d/e files here
+    bool own = false;                   // gen768w: this ply's own_stack() record is its board's
 };
 // The board after a king move, which the deferred rebuild of the mover's side reads.
 struct KingBoard { Bitboard pieces[2][6]; };
@@ -819,8 +849,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // between rel and the tails: int32 families, then for each in the table's
     // order its four-letter tag, int32 rows, int32 keys and int64 key[keys].
     // This engine knows PASS, the passed pawns' 10,368 rows, which have no
-    // keys, and PAWN, the pawns' shapes, a row for each key and 1,296 coarse
-    // ones.
+    // keys, PAWN, the pawns' shapes, a row for each key and 1,296 coarse
+    // ones, and BALN, the balance, a row for each key and one for the rest.
     const bool lnt8 = (mg == "LNT8");
     if (mg != "LNN1" && mg != "LNI8" && mg != "LNB8" && mg != "LNR8" && !lnt8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
     const bool rows = (mg == "LNR8" || lnt8);
@@ -875,8 +905,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_buckets = NB;
     g_L1 = L1; g_L2 = L2; g_L3 = L3;
     g_blocks = blocks;
-    g_rel_T = g_pass_base = g_shape_base = 0;   // an LNT8 net sets them again once it has loaded whole
-    int pass_base = 0, shape_base = 0;
+    g_rel_T = g_pass_base = 0;   // an LNT8 net sets these again once it has loaded whole
+    g_shapes = g_balance = g_own_rows = false;
+    int pass_base = 0;
+    bool shapes = false, balance = false;
     long long clamped = 0;
     if (lnt8) {
         // The feature layer as the engine holds it: int16 rows, feature-major, on the grid, and the bias in int32.
@@ -910,17 +942,20 @@ static bool load_stream(std::istream& f, const std::string& name) {
                 if (!f || fam[1] < 0 || fam[0] < fam[1] || fam[0] > rh[1] - at) break;
                 std::vector<int64_t> keys(static_cast<size_t>(fam[1]));
                 f.read(reinterpret_cast<char*>(keys.data()), std::streamsize(keys.size() * sizeof(int64_t)));
+                const int first = at - v5rel::n_rows();   // of the rows kept in 16 bits
                 if (std::strcmp(tag, "PASS") == 0 && fam[0] == PASS_ROWS && keys.empty()) pass_base = at;
-                else if (std::strcmp(tag, "PAWN") == 0 && fam[0] == fam[1] + SHAPE_COARSE && fam[0] <= 0xFFFF) {
-                    shape_base = at;
+                else if (std::strcmp(tag, "PAWN") == 0 && fam[0] == fam[1] + SHAPE_COARSE && first + fam[0] <= 0xFFFF) {
+                    shapes = true;
+                    g_shape_first = first;
                     g_shape_exact = fam[1];
-                    g_shape_slots.assign(std::bit_ceil(keys.size() * 2 + 2), 0);
-                    for (size_t r = 0; r < keys.size(); ++r) {
-                        const uint64_t key = uint64_t(keys[r]);
-                        size_t s = shape_slot(key);
-                        while (g_shape_slots[s]) s = (s + 1) & (g_shape_slots.size() - 1);
-                        g_shape_slots[s] = key << 16 | (r + 1);
-                    }
+                    g_shape_rows.reset(keys.size());
+                    for (size_t r = 0; r < keys.size(); ++r) g_shape_rows.add(shape_key_by_file(uint64_t(keys[r])), r);
+                } else if (std::strcmp(tag, "BALN") == 0 && fam[0] == fam[1] + 1 && first + fam[0] <= 0xFFFF) {
+                    balance = true;
+                    g_balance_first = first;
+                    g_balance_keys = fam[1];
+                    g_balance_rows.reset(keys.size());
+                    for (size_t r = 0; r < keys.size(); ++r) g_balance_rows.add(uint64_t(keys[r]), r);
                 } else {
                     std::fprintf(stderr, "nnue: LNT8 layout 2 with rows of the family %s (%d, %d keys), which this engine does not know\n",
                                  tag, fam[0], fam[1]);
@@ -1017,7 +1052,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
         g_rel_rs = rh[3];
         g_rel_ppm = rh[4];
         g_pass_base = pass_base;
-        g_shape_base = shape_base;
+        g_shapes = shapes;
+        g_balance = balance;
+        g_own_rows = shapes || balance || pass_base;
         const char* chk = std::getenv("LUMINEX_REL_CHECK");
         g_rel_check = chk ? std::atoi(chk) : 0;
     }
@@ -1236,96 +1273,185 @@ static inline void rel_snapshot(const Position& pos, v5rel::Bd& b) {
         for (int pt = PAWN; pt <= KING; ++pt) b.by[c * 6 + pt] = pos.pieces(Color(c), PieceType(pt));
     b.by[12] = 0;
     b.occ = pos.pieces();
+    b.pawns = pos.pawn_key();
 }
 
-static inline void rel_apply(const int16_t* parent, int16_t* child, const uint16_t* add, int na, const uint16_t* sub, int ns) {
+static inline void rel_apply(const int16_t* parent, int16_t* child, const uint32_t* add, int na, const uint32_t* sub, int ns) {
     NNUE_K(rel_rows)(parent, child, g_rel_w.data(), add, na, sub, ns, g_rel_T);
 }
 
-// gen768w: the pawns' shapes, six rows a view counted from g_shape_base, one for every three neighbouring files (a to c up
-// to f to h) of the board as the view sees it, its own pawns moving up and its king on files e to h. A row is the exact
-// places of both sides' pawns on them, ranks 2 to 7, where the network's vocabulary has that shape, else a coarse row by
-// what stands on each of the three files. The rows stand in the relation lanes with the others. They change only where a
-// pawn moves or falls, so each ply keeps their numbers.
-struct ShapeRows { uint16_t row[2][SHAPE_WINDOWS]; };
-static inline ShapeRows* shape_stack() {
-    thread_local std::vector<ShapeRows> store(NNUE_MAX_PLY);
+// gen768w: two families of rows that change only where a pawn moves or a piece falls. They stand in the relation lanes
+// with the others.
+//
+// The pawns' shapes, six rows a view, one for every three neighbouring files (a to c up to f to h) of the board as the
+// view sees it, its own pawns moving up and its king on files e to h. A row is the exact places of both sides' pawns on
+// them, ranks 2 to 7, where the network's vocabulary has that shape, else a coarse row by what stands on each file.
+//
+// The balance, one row a view: each side's knights, bishops and rooks (up to 2 of each) and queens (none or some), whether
+// single bishops run on opposite colours, each side's pawns on either half of the board as the view sees it (up to 4) and
+// its passed pawns (up to 2), where the vocabulary has that balance. Else a row by the pieces, each side's number of
+// pawns and whether one half of the board has none, or the last row where that is not in it either.
+//
+// Each ply has a record of its board's rows. A search meets the same pawns and the same balances again and again, so a
+// thread keeps what it has worked out for them (OwnKept).
+struct OwnRows {
+    uint64_t row[2][2];   // each view's rows, counted from v5rel::n_rows(), 16 bits each: the six shapes', the balance's, a 0
+    Bitboard passed;      // both sides' passed pawns on their fifth to seventh ranks (passed_rows)
+    uint32_t pawns[2];    // what a view's balance reads of the pawns: their part of its key, then from bit 16 on that of its second key
+};
+static inline OwnRows* own_stack() {
+    thread_local std::vector<OwnRows> store(NNUE_MAX_PLY);
     return store.data();
 }
-
-// The board with its files the other way round
-static inline Bitboard files_reversed(Bitboard b) {
-    b = (b >> 1 & 0x5555555555555555ULL) | (b & 0x5555555555555555ULL) << 1;
-    b = (b >> 2 & 0x3333333333333333ULL) | (b & 0x3333333333333333ULL) << 2;
-    return (b >> 4 & 0x0F0F0F0F0F0F0F0FULL) | (b & 0x0F0F0F0F0F0F0F0FULL) << 4;
-}
-
-// The row of files w to w + 2, the pawns as the view sees them
-static uint16_t shape_row(Bitboard own, Bitboard enemy, int w) {
-    const auto places = [w](Bitboard pawns) {   // 18 bits, rank by rank
-        uint64_t v = 0;
-        for (int r = 1; r < 7; ++r) v |= (pawns >> (8 * r + w) & 7) << (3 * r - 3);
-        return v;
-    };
-    const uint64_t key = uint64_t(w) << 36 | places(own) << 18 | places(enemy);
-    for (size_t s = shape_slot(key); g_shape_slots[s]; s = (s + 1) & (g_shape_slots.size() - 1))
-        if (g_shape_slots[s] >> 16 == key) return uint16_t((g_shape_slots[s] & 0xFFFF) - 1);
-    int row = w;
-    for (int f = w; f < w + 3; ++f) {   // 0 no pawn, 1 own ones, 2 enemy ones, or of both sides 3 a pair locked head on, 4 some still to meet, 5 all past each other
-        const Bitboard a = own >> f & 0x0101010101010101ULL, b = enemy >> f & 0x0101010101010101ULL;
-        row = row * 6 + (!a ? (b ? 2 : 0) : !b ? 1 : (a << 8 & b) ? 3 : b > (a & (0 - a)) ? 4 : 5);
+struct OwnKept {
+    static constexpr size_t PAWNS = 1024, BALANCES = 1024;   // about one in four is worked out again
+    struct Pawns { uint64_t key = 0; OwnRows rows; };                // by the pawns and the kings' halves, no balance in the rows
+    struct Balance { uint64_t key = 0; uint32_t row[2] = {0, 0}; };  // both views' rows by everything a balance reads
+    std::vector<Pawns> pawns{PAWNS};
+    std::vector<Balance> balances{BALANCES};
+    uint32_t net_id = 0;   // the network they are of
+};
+static inline OwnKept& own_kept() {
+    thread_local OwnKept kept;
+    if (kept.net_id != g_net_id) {
+        std::fill(kept.pawns.begin(), kept.pawns.end(), OwnKept::Pawns{});
+        std::fill(kept.balances.begin(), kept.balances.end(), OwnKept::Balance{});
+        kept.net_id = g_net_id;
     }
-    return uint16_t(g_shape_exact + row);
+    return kept;
 }
-
-// Side p's shape rows for the board b: those that `files` (a bit each) are in worked out again and changed in `rows` and
-// in the lanes, or, on a rebuild, all six put in for the first time.
-static void shape_change(const v5rel::Bd& b, int p, unsigned files, bool rebuild, uint16_t (&rows)[SHAPE_WINDOWS], int16_t* lanes) {
-    const bool mirrored = (std::countr_zero(b.by[p * 6 + KING]) & 7) < 4;
-    const auto seen = [&](Bitboard x) {
-        if (p) x = std::byteswap(x);
-        return mirrored ? files_reversed(x) : x;
-    };
-    if (mirrored) files = unsigned(files_reversed(files) & 0xFF);
-    const unsigned windows = files | files >> 1 | files >> 2;
-    const Bitboard own = seen(b.by[p * 6 + PAWN]), enemy = seen(b.by[(1 - p) * 6 + PAWN]);
-    uint16_t add[SHAPE_WINDOWS], sub[SHAPE_WINDOWS];
-    int n = 0;
-    for (int w = 0; w < SHAPE_WINDOWS; ++w) {
-        if (!(windows >> w & 1)) continue;
-        const uint16_t row = shape_row(own, enemy, w);
-        if (!rebuild && row == rows[w]) continue;
-        sub[n] = rows[w];
-        add[n++] = rows[w] = row;
-    }
-    if (n) NNUE_K(rel_rows)(lanes, lanes, g_rel_w.data() + size_t(g_shape_base) * size_t(g_rel_T), add, n, sub, rebuild ? 0 : n, g_rel_T);
-}
-
-// The files on which the pawns of two boards differ, a bit each
-static inline unsigned pawn_files_changed(const v5rel::Bd& a, const v5rel::Bd& b) {
-    Bitboard d = (a.by[PAWN] ^ b.by[PAWN]) | (a.by[6 + PAWN] ^ b.by[6 + PAWN]);
-    d |= d >> 32; d |= d >> 16; d |= d >> 8;
-    return unsigned(d & 0xFF);
-}
-
-// One side's relation lanes from the board alone, with its shape rows, whose numbers go to `shapes`.
-static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, uint16_t (&shapes)[SHAPE_WINDOWS]) {
-    alignas(64) static const int16_t zero[NNUE_L1_MAX] = {};
-    uint16_t rows[v5rel::MAX_ACTIVE];
-    const int n = v5rel::enumerate(b, p, g_rel_ppm, rows);
-    rel_apply(zero, lanes, rows, n, nullptr, 0);
-    if (g_shape_base) shape_change(b, p, 0xFF, true, shapes, lanes);
-}
-
-// gen768w: one table row for each passed pawn on its fifth rank or further, counted from g_pass_base. A row binds what
-// decides whether the pawn queens, all of it seen from the pawn's side: its rank and its file by the distance from the
-// edge, its stop square (0 free, 1 free but attacked by the enemy, 2 an own piece on it, 3 an enemy piece on it),
-// whether the enemy attacks the queening square, the enemy king's distance to that square, the own king's to the stop
-// square, and the enemy's force (0 pawns only, 1 a minor piece, 2 a rook or queen). Attacks are those on the board as
-// it stands. A view's own pawns have the first half of the rows, the other side's the second. rows[p] gets the rows of
-// side p's view, in one order for both. Returns how many there are.
-constexpr int PASS_MAX = 16;
 constexpr Bitboard FAR_RANKS[2] = {0x00FFFFFF00000000ULL, 0x00000000FFFFFF00ULL};   // the fifth to seventh of each side
+
+// A view's pawns by files: the places of ranks 2 to 7, six bits a file, from the view's file a on
+static inline uint64_t pawn_places(Bitboard b, int p, bool mirrored) {
+    if (p) b = std::byteswap(b);
+    uint64_t t = (b ^ b << 28) & 0x0F0F0F0F00000000ULL;   // turned about the long diagonal, file f is byte f
+    b ^= t ^ t >> 28;
+    t = (b ^ b << 14) & 0x3333000033330000ULL;
+    b ^= t ^ t >> 14;
+    t = (b ^ b << 7) & 0x5500550055005500ULL;
+    b ^= t ^ t >> 7;
+    if (mirrored) b = std::byteswap(b);
+    b = b >> 1 & 0x3F3F3F3F3F3F3F3FULL;
+    b = (b & 0x003F003F003F003FULL) | (b >> 2 & 0x0FC00FC00FC00FC0ULL);
+    b = (b & 0x00000FFF00000FFFULL) | (b >> 4 & 0x00FFF00000FFF000ULL);
+    return (b & 0xFFFFFFULL) | (b >> 8 & 0xFFFFFF000000ULL);
+}
+
+static int shape_row(uint64_t own, uint64_t enemy, int w) {
+    const uint64_t a = own >> 6 * w & 0x3FFFF, b = enemy >> 6 * w & 0x3FFFF;
+    if (const int row = g_shape_rows.find(uint64_t(w) << 36 | a << 18 | b); row >= 0) return g_shape_first + row;
+    int row = w;
+    for (int f = 0; f < 18; f += 6) {   // 0 no pawn, 1 own ones, 2 enemy ones, or of both sides 3 a pair locked head on, 4 some still to meet, 5 all past each other
+        const unsigned o = unsigned(a >> f) & 63, e = unsigned(b >> f) & 63;
+        row = row * 6 + (!o ? (e ? 2 : 0) : !e ? 1 : (o << 1 & e) ? 3 : e > (o & (0 - o)) ? 4 : 5);
+    }
+    return g_shape_first + g_shape_exact + row;
+}
+
+// The pieces of a balance: White's knights, bishops, rooks and queens in seven bits, Black's in the next seven, then
+// whether single bishops run on opposite colours
+static inline uint64_t balance_pieces(const v5rel::Bd& b) {
+    const auto pieces = [&](int c) {
+        const auto count = [&](PieceType pt, int most) { return std::min(popcount(b.by[c * 6 + pt]), most); };
+        return uint64_t(count(KNIGHT, 2) | count(BISHOP, 2) << 2 | count(ROOK, 2) << 4 | count(QUEEN, 1) << 6);
+    };
+    constexpr Bitboard LIGHT = 0x55AA55AA55AA55AAULL;
+    const Bitboard white = b.by[BISHOP], black = b.by[6 + BISHOP];
+    const bool opposite = popcount(white) == 1 && popcount(black) == 1 && !(white & LIGHT) != !(black & LIGHT);
+    return pieces(WHITE) | pieces(BLACK) << 7 | uint64_t(opposite) << 14;
+}
+
+// The balance's row for a view, its own pieces first in `pieces` (balance_pieces) and `pawns` its OwnRows::pawns
+static int balance_row(uint64_t pieces, uint32_t pawns) {
+    int row = g_balance_rows.find(pieces << 16 | (pawns & 0xFFFF));
+    if (row < 0) row = g_balance_rows.find(1ULL << 40 | pieces << 9 | pawns >> 16);
+    return g_balance_first + (row < 0 ? g_balance_keys : row);
+}
+
+// Puts the balance's rows into a record that has everything else
+static void put_balance(const v5rel::Bd& b, OwnRows& o) {
+    const uint64_t pieces = balance_pieces(b);
+    const uint64_t key = 1ULL << 63 | pieces << 41 | uint64_t(o.pawns[1] & 0xFFFF) << 25 | o.pawns[0];   // the rest of pawns[1] is in pawns[0]
+    OwnKept::Balance& k = own_kept().balances[(key * 0x9E3779B97F4A7C15ULL >> 40) % OwnKept::BALANCES];
+    if (k.key != key) {
+        k.key = key;
+        k.row[0] = uint32_t(balance_row(pieces, o.pawns[0]));
+        k.row[1] = uint32_t(balance_row((pieces >> 7 & 0x7F) | (pieces & 0x7F) << 7 | (pieces & 1 << 14), o.pawns[1]));
+    }
+    for (int p = 0; p < 2; ++p) o.row[p][1] = (o.row[p][1] & 0xFFFFFFFF) | uint64_t(k.row[p]) << 32;
+}
+
+// Is side p's king on files a to d, so that its view is mirrored?
+static inline bool mirrored_view(const v5rel::Bd& b, int p) { return (std::countr_zero(b.by[p * 6 + KING]) & 7) < 4; }
+
+// Everything of a record but the balance's rows, worked out from the board
+static void find_pawn_rows(const v5rel::Bd& b, OwnRows& o) {
+    const Bitboard white = b.by[PAWN], black = b.by[6 + PAWN];
+    // Where a pawn still has an enemy pawn ahead of it on its file or a file beside: below Black's pawns, above White's
+    Bitboard below = black >> 8, above = white << 8;
+    below |= below >> 8; below |= below >> 16; below |= below >> 32;
+    above |= above << 8; above |= above << 16; above |= above << 32;
+    const Bitboard passed[2] = {white & ~(below | shift_e(below) | shift_w(below)), black & ~(above | shift_e(above) | shift_w(above))};
+    o.passed = (passed[0] & FAR_RANKS[0]) | (passed[1] & FAR_RANKS[1]);
+    const auto upto = [](uint64_t pawns, int most) { return uint32_t(std::min(popcount(pawns), most)); };
+    for (int p = 0; p < 2; ++p) {
+        const bool mirrored = mirrored_view(b, p);
+        const uint64_t own = pawn_places(b.by[p * 6 + PAWN], p, mirrored), enemy = pawn_places(b.by[(1 - p) * 6 + PAWN], p, mirrored), all = own | enemy;
+        uint64_t row[SHAPE_WINDOWS] = {};
+        if (g_shapes)
+            for (int w = 0; w < SHAPE_WINDOWS; ++w) row[w] = uint64_t(shape_row(own, enemy, w));
+        o.row[p][0] = row[0] | row[1] << 16 | row[2] << 32 | row[3] << 48;
+        o.row[p][1] = row[4] | row[5] << 16;
+        const uint32_t halves = upto(own & 0xFFFFFF, 4) | upto(own >> 24, 4) << 3 | upto(enemy & 0xFFFFFF, 4) << 6 | upto(enemy >> 24, 4) << 9;
+        const uint32_t numbers = upto(own, 8) << 5 | upto(enemy, 8) << 1 | uint32_t(!(all & 0xFFFFFF) || !(all >> 24));
+        o.pawns[p] = upto(passed[p], 2) | upto(passed[1 - p], 2) << 2 | halves << 4 | numbers << 16;
+    }
+}
+
+// The record of the board b
+static void own_rows(const v5rel::Bd& b, OwnRows& o) {
+    const uint64_t key = b.pawns ^ (1 + uint64_t(mirrored_view(b, 0)) + 2 * uint64_t(mirrored_view(b, 1))) * 0x9E3779B97F4A7C15ULL;
+    OwnKept::Pawns& k = own_kept().pawns[key % OwnKept::PAWNS];
+    if (k.key != key) {
+        find_pawn_rows(b, k.rows);
+        k.key = key;
+    }
+    o = k.rows;
+    if (g_balance) put_balance(b, o);
+}
+
+// Ply i's record: its parent's where the move changed nothing the rows depend on
+static void own_rows_at(int i, const v5rel::Bd* boards, PlyDelta* ds, OwnRows* records) {
+    PlyDelta& d = ds[i];
+    if (d.own) return;
+    d.own = true;
+    if (i > 0 && ds[i - 1].own && boards[i].pawns == boards[i - 1].pawns && !d.relflip[0] && !d.relflip[1]) {
+        records[i] = records[i - 1];
+        if (g_balance && !d.null_move && d.captured != PT_NONE) put_balance(boards[i], records[i]);
+    } else own_rows(boards[i], records[i]);
+}
+
+// The k-th of the four row numbers in a word of OwnRows::row, as a row of the table
+static inline uint32_t own_row(uint64_t word, int k) { return uint32_t(v5rel::n_rows()) + uint32_t(word >> 16 * k & 0xFFFF); }
+
+// One side's relation lanes from the board alone, `own` its record.
+static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, const OwnRows& own) {
+    alignas(64) static const int16_t zero[NNUE_L1_MAX] = {};
+    uint32_t active[v5rel::MAX_ACTIVE + v5rel::MORE_ROWS];
+    int n = v5rel::enumerate(b, p, g_rel_ppm, active);
+    for (int k = g_shapes ? 0 : SHAPE_WINDOWS; k < SHAPE_WINDOWS + int(g_balance); ++k) active[n++] = own_row(own.row[p][k >> 2], k & 3);
+    rel_apply(zero, lanes, active, n, nullptr, 0);
+}
+
+// gen768w: one table row for each passed pawn on its fifth rank or further (OwnRows::passed). A row binds what decides
+// whether the pawn queens, all of it seen from the pawn's side: its rank and its file by the distance from the edge, its
+// stop square (0 free, 1 free but attacked by the enemy, 2 an own piece on it, 3 an enemy piece on it), whether the
+// enemy attacks the queening square, the enemy king's distance to that square, the own king's to the stop square, and
+// the enemy's force (0 pawns only, 1 a minor piece, 2 a rook or queen). Attacks are those on the board as it stands. A
+// view's own pawns have the first half of the rows, the other side's the second. rows[p] gets the rows of side p's
+// view, in one order for both. Returns how many there are.
+constexpr int PASS_MAX = 16;
 
 // Every square's diagonals on an empty board
 constexpr auto DIAGONALS = [] {
@@ -1347,17 +1473,12 @@ static bool attacked_by(const Position& pos, Color c, Square s, Bitboard occ) {
     return (straight && (rook_attacks_bb(s, occ) & straight)) || (diagonal && (bishop_attacks_bb(s, occ) & diagonal));
 }
 
-static int passed_rows(const Position& pos, uint16_t (&rows)[2][PASS_MAX]) {
+static int passed_rows(const Position& pos, Bitboard both, uint32_t (&rows)[2][PASS_MAX]) {
     int n = 0;
     for (const Color us : {WHITE, BLACK}) {
-        Bitboard passed = pos.pieces(us, PAWN) & FAR_RANKS[us];
+        Bitboard passed = both & pos.pieces(us, PAWN);
         if (!passed) continue;
         const Color them = Color(us ^ 1);
-        // Where an enemy pawn is ahead on the file or a file beside it: one or two ranks behind their pawns, which is
-        // all that can matter from the fifth rank on
-        const Bitboard theirs = pos.pieces(them, PAWN), behind = us == WHITE ? theirs >> 8 | theirs >> 16 : theirs << 8 | theirs << 16;
-        passed &= ~(behind | shift_e(behind) | shift_w(behind));
-        if (!passed) continue;
         const Bitboard occ = pos.pieces();
         const int force = pos.pieces(them, ROOK, QUEEN) ? 2 : pos.pieces(them, KNIGHT, BISHOP) ? 1 : 0;
         do {
@@ -1367,9 +1488,9 @@ static int passed_rows(const Position& pos, uint16_t (&rows)[2][PASS_MAX]) {
             const int state = pos.pieces(them) & square_bb(stop) ? 3 : pos.pieces(us) & square_bb(stop) ? 2 : stop == last ? held : attacked_by(pos, them, stop, occ);
             const int their_king = std::clamp(distance(pos.king_sq(them), last) - 1, 0, 5);
             const int our_king = std::clamp(distance(pos.king_sq(us), stop) - 1, 0, 2);
-            const int row = ((((((rank - 4) * 4 + std::min(file, 7 - file)) * 4 + state) * 2 + held) * 6 + their_king) * 3 + our_king) * 3 + force;
-            rows[us][n] = uint16_t(row);
-            rows[them][n] = uint16_t(row + PASS_ROWS / 2);
+            const int row = g_pass_base + ((((((rank - 4) * 4 + std::min(file, 7 - file)) * 4 + state) * 2 + held) * 6 + their_king) * 3 + our_king) * 3 + force;
+            rows[us][n] = uint32_t(row);
+            rows[them][n] = uint32_t(row + PASS_ROWS / 2);
             ++n;
         } while (passed);
     }
@@ -1383,12 +1504,12 @@ static void relation_lanes(const Position& pos, const int16_t* (&lanes)[2], int1
     int16_t* const R = rel_lane_stack();
     for (int p = 0; p < 2; ++p) lanes[p] = rel_side(R, pos.state_ply(), p);
     if (!g_pass_base) return;
-    uint16_t rows[2][PASS_MAX];
-    const int n = passed_rows(pos, rows);
-    if (!n) return;
-    const int8_t* const table = g_rel_w.data() + size_t(g_pass_base) * size_t(g_rel_T);
+    const Bitboard passed = own_stack()[pos.state_ply()].passed;
+    if (!passed) return;
+    uint32_t rows[2][PASS_MAX];
+    const int n = passed_rows(pos, passed, rows);
     for (int p = 0; p < 2; ++p) {
-        NNUE_K(rel_rows)(lanes[p], buf[p], table, rows[p], n, nullptr, 0, g_rel_T);
+        rel_apply(lanes[p], buf[p], rows[p], n, nullptr, 0);
         lanes[p] = buf[p];
     }
 }
@@ -1400,8 +1521,30 @@ struct RelPlan {
     bool buffered;   // the rows of plies lo..ply sit in rel_buf()
 };
 
+// The rows ply i's move adds and removes for each side p with need[p]: the finder's, then the shapes' and the balance's
+// in which its record differs from its parent's.
+static void ply_rows(int i, const v5rel::Bd* boards, PlyDelta* ds, const bool need[2], v5rel::RowLists& L) {
+    v5rel::find(boards[i - 1], ds[i].move, g_rel_ppm, need, L);
+    if (!g_own_rows) return;
+    OwnRows* const S = own_stack();
+    own_rows_at(i - 1, boards, ds, S);
+    own_rows_at(i, boards, ds, S);
+    for (int p = 0; p < 2; ++p) {
+        if (!need[p]) continue;
+        for (int h = 0; h < 2; ++h) {
+            const uint64_t was = S[i - 1].row[p][h], now = S[i].row[p][h];
+            for (uint64_t differ = was ^ now; differ; ) {
+                const int k = std::countr_zero(differ) / 16;
+                L.sub[p][L.ns[p]++] = own_row(was, k);
+                L.add[p][L.na[p]++] = own_row(now, k);
+                differ &= ~(0xFFFFULL << 16 * k);
+            }
+        }
+    }
+}
+
 // Before the piece-square work: which plies each side's relation lanes need, and their rows.
-static void rel_plan(int ply, const PlyDelta* ds, RelPlan& rp, bool pr) {
+static void rel_plan(int ply, PlyDelta* ds, RelPlan& rp, bool pr) {
     rp.lo = ply + 1;
     rp.buffered = false;
     for (int p = 0; p < 2; ++p) {
@@ -1422,8 +1565,7 @@ static void rel_plan(int ply, const PlyDelta* ds, RelPlan& rp, bool pr) {
     for (int i = rp.lo; i <= ply; ++i) {
         if (ds[i].null_move) continue;
         const bool need[2] = {rp.todo[0] && !rp.cold[0] && i > rp.start[0], rp.todo[1] && !rp.cold[1] && i > rp.start[1]};
-        v5rel::RowLists& L = buf[i - rp.lo];
-        v5rel::find(boards[i - 1], ds[i].move, g_rel_ppm, need, L);
+        ply_rows(i, boards, ds, need, buf[i - rp.lo]);
     }
     rp.buffered = true;
     if (pr) { st_rel_find.cyc += rdtsc() - t0; st_rel_find.n += ply - rp.lo + 1; }
@@ -1432,47 +1574,42 @@ static void rel_plan(int ply, const PlyDelta* ds, RelPlan& rp, bool pr) {
 // After the piece-square work: bring this ply's relation lanes up to date.
 static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan& rp, bool pr) {
     int16_t* const R = rel_lane_stack();
-    ShapeRows* const S = shape_stack();
+    OwnRows* const S = own_stack();
     v5rel::Bd* const boards = rel_boards();
     for (int p = 0; p < 2; ++p) {
         if (!rp.todo[p]) continue;
         if (rp.cold[p]) {
             const long long t0 = pr ? rdtsc() : 0;
             rel_snapshot(pos, boards[ply]);
-            rel_rebuild(boards[ply], p, rel_side(R, ply, p), S[ply].row[p]);
-            ds[ply].relc[p] = true;
+            if (g_own_rows) own_rows(boards[ply], S[ply]);
+            rel_rebuild(boards[ply], p, rel_side(R, ply, p), S[ply]);
+            ds[ply].relc[p] = ds[ply].own = true;
             if (pr) { st_rel_rebuild.cyc += rdtsc() - t0; st_rel_rebuild.n++; }
             continue;
         }
         const int j = rp.start[p];
         if (!ds[j].relc[p]) {   // this side's king crossed d/e at j: every row changed
             const long long t0 = pr ? rdtsc() : 0;
-            rel_rebuild(boards[j], p, rel_side(R, j, p), S[j].row[p]);
+            if (g_own_rows) own_rows_at(j, boards, ds, S);
+            rel_rebuild(boards[j], p, rel_side(R, j, p), S[j]);
             ds[j].relc[p] = true;
             if (pr) { st_rel_rebuild.cyc += rdtsc() - t0; st_rel_rebuild.n++; }
         }
         const long long t0 = pr ? rdtsc() : 0;
         for (int i = j + 1; i <= ply; ++i) {
-            if (ds[i].null_move) {
-                std::memcpy(rel_side(R, i, p), rel_side(R, i - 1, p), sizeof(int16_t) * size_t(g_rel_T));
-                std::memcpy(S[i].row[p], S[i - 1].row[p], sizeof(S[i].row[p]));
-            } else {
+            if (g_own_rows) own_rows_at(i, boards, ds, S);
+            if (ds[i].null_move) std::memcpy(rel_side(R, i, p), rel_side(R, i - 1, p), sizeof(int16_t) * size_t(g_rel_T));
+            else {
                 v5rel::RowLists local;
                 const v5rel::RowLists* L;
                 if (rp.buffered) L = &rel_buf()[i - rp.lo];
                 else {   // a walk longer than the buffer: find the rows here
                     const bool need[2] = {p == 0, p == 1};
-                    v5rel::find(boards[i - 1], ds[i].move, g_rel_ppm, need, local);
+                    ply_rows(i, boards, ds, need, local);
                     L = &local;
                 }
-                if (L->overflow[p]) rel_rebuild(boards[i], p, rel_side(R, i, p), S[i].row[p]);
-                else {
-                    rel_apply(rel_side(R, i - 1, p), rel_side(R, i, p), L->add[p], L->na[p], L->sub[p], L->ns[p]);
-                    if (g_shape_base) {
-                        std::memcpy(S[i].row[p], S[i - 1].row[p], sizeof(S[i].row[p]));
-                        if (const unsigned files = pawn_files_changed(boards[i - 1], boards[i])) shape_change(boards[i], p, files, false, S[i].row[p], rel_side(R, i, p));
-                    }
-                }
+                if (L->overflow[p]) rel_rebuild(boards[i], p, rel_side(R, i, p), S[i]);
+                else rel_apply(rel_side(R, i - 1, p), rel_side(R, i, p), L->add[p], L->na[p], L->sub[p], L->ns[p]);
                 if (pr) { g_rel_rows += L->na[p] + L->ns[p]; ++g_rel_plies; }
             }
             ds[i].relc[p] = true;
@@ -1508,10 +1645,20 @@ static void rel_check(const Position& pos) {
     rel_snapshot(pos, b);
     const int ply = pos.state_ply();
     int16_t* const R = rel_lane_stack();
+    OwnRows own;   // worked out here, not looked up
+    find_pawn_rows(b, own);
+    if (g_balance) {
+        const uint64_t pieces = balance_pieces(b);
+        own.row[0][1] |= uint64_t(balance_row(pieces, own.pawns[0])) << 32;
+        own.row[1][1] |= uint64_t(balance_row((pieces >> 7 & 0x7F) | (pieces & 0x7F) << 7 | (pieces & 1 << 14), own.pawns[1])) << 32;
+    }
+    if (g_own_rows && own.passed != own_stack()[ply].passed) {
+        std::fprintf(stderr, "NNUE PASSED PAWNS MISMATCH ply=%d fen=%s\n", ply, pos.fen().c_str());
+        std::abort();
+    }
     for (int p = 0; p < 2; ++p) {
         alignas(64) int16_t want[NNUE_L1_MAX];
-        uint16_t shapes[SHAPE_WINDOWS];
-        rel_rebuild(b, p, want, shapes);
+        rel_rebuild(b, p, want, own);
         const int16_t* have = rel_side(R, ply, p);
         if (std::memcmp(want, have, sizeof(int16_t) * size_t(g_rel_T)) != 0) {
             int l = 0;
@@ -1604,10 +1751,11 @@ void refresh(Position& pos) {
         v5rel::Bd& b = rel_boards()[pos.state_ply()];
         rel_snapshot(pos, b);
         int16_t* const R = rel_lane_stack();
-        ShapeRows& shapes = shape_stack()[pos.state_ply()];
-        rel_rebuild(b, 0, rel_side(R, pos.state_ply(), 0), shapes.row[0]);
-        rel_rebuild(b, 1, rel_side(R, pos.state_ply(), 1), shapes.row[1]);
-        d.relc[0] = d.relc[1] = true;
+        OwnRows& own = own_stack()[pos.state_ply()];
+        if (g_own_rows) own_rows(b, own);
+        rel_rebuild(b, 0, rel_side(R, pos.state_ply(), 0), own);
+        rel_rebuild(b, 1, rel_side(R, pos.state_ply(), 1), own);
+        d.relc[0] = d.relc[1] = d.own = true;
         d.relflip[0] = d.relflip[1] = false;
     }
     if (pr) { st_refresh.cyc += rdtsc() - t0; st_refresh.n++; }
@@ -1625,7 +1773,7 @@ void copy_for_null(Position& pos) {
     if (g_rel_T) {
         v5rel::Bd* const boards = rel_boards();
         boards[pos.state_ply()] = boards[pos.state_ply() - 1];
-        d.relc[0] = d.relc[1] = false;
+        d.relc[0] = d.relc[1] = d.own = false;
         d.relflip[0] = d.relflip[1] = false;
     }
 }
@@ -1659,7 +1807,7 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
     d.current[0] = d.current[1] = false;
     if (g_rel_T) {
         rel_snapshot(pos, rel_boards()[ply]);
-        d.relc[0] = d.relc[1] = false;
+        d.relc[0] = d.relc[1] = d.own = false;
         d.relflip[0] = d.relflip[1] = false;
         if (moved_pt == KING && ((int(m.from()) & 7) < 4) != ((int(m.to()) & 7) < 4)) d.relflip[us == WHITE ? 0 : 1] = true;
     }
@@ -1767,7 +1915,7 @@ std::string relation_rows(const Position& pos, int ppm) {
     rel_snapshot(pos, b);
     std::string out;
     for (int p = 0; p < 2; ++p) {
-        uint16_t rows[v5rel::MAX_ACTIVE];
+        uint32_t rows[v5rel::MAX_ACTIVE];
         const int n = v5rel::enumerate(b, p, ppm, rows);
         std::sort(rows, rows + n);
         out += "relrows " + std::to_string(p) + " " + std::to_string(n);
@@ -2223,9 +2371,9 @@ struct Finder {
 
     void emit(int sign, int p, int row) {
         if (sign > 0) {
-            if (o.na[p] < MAX_ROWS) o.add[p][o.na[p]++] = uint16_t(row); else o.overflow[p] = true;
+            if (o.na[p] < MAX_ROWS) o.add[p][o.na[p]++] = uint32_t(row); else o.overflow[p] = true;
         } else {
-            if (o.ns[p] < MAX_ROWS) o.sub[p][o.ns[p]++] = uint16_t(row); else o.overflow[p] = true;
+            if (o.ns[p] < MAX_ROWS) o.sub[p][o.ns[p]++] = uint32_t(row); else o.overflow[p] = true;
         }
     }
     void rel(int sign, int x, int y, int px, int py) {
@@ -2349,7 +2497,7 @@ void find(const Bd& before, Move m, int ppm, const bool need[2], RowLists& out) 
     f.move(m);
 }
 
-int enumerate(const Bd& b, int persp, int ppm, uint16_t* out) {
+int enumerate(const Bd& b, int persp, int ppm, uint32_t* out) {
     const Tables& t = *g_t;
     const int ox = orient_of(b, persp);
     const u64 pawns = b.by[0] | b.by[6];
@@ -2369,13 +2517,13 @@ int enumerate(const Bd& b, int persp, int ppm, uint16_t* out) {
             const int y = pop(v);
             if (!rel_ok(t, p, s, b.pc[y], y)) continue;
             const int row = rel_row(t, persp, ox, s, y, p, b.pc[y]);
-            if (row >= 0 && n < MAX_ACTIVE) out[n++] = uint16_t(row);
+            if (row >= 0 && n < MAX_ACTIVE) out[n++] = uint32_t(row);
         }
         if (p % 6 == 0) {
             const u64 partners = ppm ? (pawns & t.files3[s & 7]) : ((t.patt[p >= 6][s] & pawns) | (t.patt[1][s] & b.by[0]) | (t.patt[0][s] & b.by[6]));
             for (u64 c = partners & ~(bit(s) | t.below[s]); c;) {
                 const int y = pop(c);
-                if (n < MAX_ACTIVE) out[n++] = uint16_t(pair_row(t, persp, ox, s, y, p, b.pc[y]));
+                if (n < MAX_ACTIVE) out[n++] = uint32_t(pair_row(t, persp, ox, s, y, p, b.pc[y]));
             }
         }
     }
