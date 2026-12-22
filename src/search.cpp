@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -1280,8 +1281,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // slot, which the null move or ProbCut may have overwritten since
     const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
 
-    // ttPv: this position was a PV node when stored in TT
-    bool ttPv = found && tt_entry.is_pv();
+    // ttPv: this position was a PV node when stored in TT. Such a node still counts as on the PV
+    const bool ttPv = found && tt_entry.is_pv();
+    const bool on_pv = pv_node || ttPv;
+    const bool all_node = !pv_node && !cut_node;
 
     // TT cutoff. Never in an excluded node: the singular search probes the
     // entry under test and would prove the bound with itself. Nor near the
@@ -1430,36 +1433,39 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
-    // An ending: 12 men or fewer, kings and pawns counted
-    const bool ending = popcount(pos.pieces()) <= 12;
 
-    // Reverse futility pruning. With both queens on the margin is queens_rfp
-    // tighter, and in an ending 30 tighter. It never falls below 0, where the
-    // options could take it, so a node cuts only with its eval at beta or above.
-    {
-        const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
-                                           + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving)
-                                           + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0));
-        // Not in a singular verification: ProbCut and the null move skip it too,
-        // since pruning there shortcuts the measurement it exists to make
-        if (!pv_node && !pos.is_check() && depth <= 11 && eval - rev_margin >= beta && !ss->excluded_move) {
+    // What the two rules below take the node to be worth: the static eval, or the hash value where its bound says that
+    // the static eval is wrong in that direction, a lower bound above it or an upper bound below it. Not in a singular
+    // verification, where Stockfish, which the rule is from, reads the static eval too
+    const Value worth = !pos.is_check() && !ss->excluded_move
+                        && (tt_bound_probed & (tt_value > eval ? BOUND_LOWER : BOUND_UPPER)) ? tt_value : eval;
+
+    // Reverse futility pruning: a node worth more than beta by a margin ends. A ply of the margin costs more the deeper
+    // the node is, up to a limit, and less without a hash entry. The margin is smaller when the side to move is
+    // improving or the opponent worsening, and a large correction widens it, since the eval errs here. Never on the PV,
+    // under a quiet hash move, with a known win or where beta is a proven loss. A singular verification whose hash move
+    // is a capture takes part, as in Stockfish. Known from there: Stefan Geschwentner (2021), Michael Chaly (2023),
+    // Taras Vuk (2023), Daniel Monroe (2025) and FauziAkram (2026)
+    if (!on_pv && !pos.is_check() && depth <= REVERSE_FUT_DEPTH && worth >= beta && worth < VALUE_KNOWN_WIN
+        && beta > -VALUE_TB_WIN_IN_MAX_PLY
+        && (tt_move == MOVE_NONE || tt_move.is_capture() || tt_move.promotion_type() == QUEEN)) {
+        const int ply_cost = std::min(REVERSE_FUT_PLY + REVERSE_FUT_PLY_DEPTH * depth, REVERSE_FUT_PLY_MAX)
+                           - (found ? 0 : REVERSE_FUT_NO_HASH);
+        const int margin = ply_cost * depth
+                         - ply_cost * ((ss->improving ? REVERSE_FUT_IMPROVING : 0)
+                                       + (opponent_worsening ? REVERSE_FUT_WORSENING : 0)) / 100
+                         + std::abs(correction) * REVERSE_FUT_CORRECTION / 10;
+        if (worth - margin >= beta) {
             g_stats.rev_futility_prunes++;
-            return eval;
+            return Value(((1024 - REVERSE_FUT_VALUE) * beta + REVERSE_FUT_VALUE * worth) / 1024);
         }
     }
 
-    // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
-    if (!pv_node && !pos.is_check() && depth <= 4) {
-        Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
-        if (eval + razor_margin < alpha) {
-            // qsearch fail-high against the (alpha-1, alpha) window returns
-            // exactly alpha, which is an upper bound, not a confirmed fail-low
-            Value qsearch_value = qsearch(pos, ss, alpha - 1, alpha, 0);
-            if (qsearch_value < alpha) {
-                g_stats.razoring_prunes++;
-                return qsearch_value;  // Confirmed losing, prune
-            }
-        }
+    // Razoring: an expected all node worth far less than alpha goes to qsearch at any depth, and what that says is
+    // returned without a second look. Known from Stockfish: Michael Chaly and Adrian Ladoni (2026)
+    if (all_node && !pos.is_check() && worth < alpha - RAZOR_PLY * depth) {
+        g_stats.razoring_prunes++;
+        return qsearch(pos, ss, alpha, beta, 0);
     }
 
     // Null move pruning. No second null in a row, and none inside a
@@ -1647,10 +1653,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // What the rules of the move loop read of the node, once for all its moves. An eval at beta or above counts as
-    // improving too, and a node whose hash entry came from a PV node still counts as on the PV
+    // improving too
     const bool improving = ss->improving || (!pos.is_check() && eval >= beta);
-    const bool on_pv = pv_node || ttPv;
-    const bool all_node = !pv_node && !cut_node;
     const int gap_eval = pos.is_check() ? ss->static_eval : eval;   // in check the one carried from two plies back
     const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + (on_pv ? RANK_ON_PV : 0);
     const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100

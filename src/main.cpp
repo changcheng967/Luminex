@@ -18,8 +18,6 @@ namespace luminex {
 void init() {
     init_zobrist();
     init_evaluation();
-    // SPSA overrides from the working directory, but UCI options set later win
-    SPSAParams::get().load("spsa_params.txt");
     // The transposition table (TranspositionTable::DEFAULT_MB) is allocated on
     // first use, so a GUI's Hash setting replaces it before it is touched.
 }

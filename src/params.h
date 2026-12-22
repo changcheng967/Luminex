@@ -2,10 +2,30 @@
 
 #include "types.h"
 
-#include <cstdio>
 #include <string>
 
 namespace luminex {
+
+// =====================================================================================================================
+// The constants of a node before its move loop
+// =====================================================================================================================
+
+// What a node runs on before it tries its moves, one constant a line, grouped by rule in the order the rules act. The
+// units are those of the move loop below.
+
+// Reverse futility: a node ends when its eval beats beta by a margin
+inline constexpr int REVERSE_FUT_DEPTH = 18;      // it acts up to this depth, plies
+inline constexpr int REVERSE_FUT_PLY = 35;        // the margin for each ply of depth, centipawns
+inline constexpr int REVERSE_FUT_PLY_DEPTH = 3;   // more of that for each ply of depth, centipawns
+inline constexpr int REVERSE_FUT_PLY_MAX = 68;    // the most the two give, centipawns
+inline constexpr int REVERSE_FUT_NO_HASH = 16;    // taken off it without a hash entry, centipawns
+inline constexpr int REVERSE_FUT_IMPROVING = 272;   // taken off the margin when improving, hundredths of a ply's part
+inline constexpr int REVERSE_FUT_WORSENING = 31;  // and when the opponent is worsening, hundredths of a ply's part
+inline constexpr int REVERSE_FUT_CORRECTION = 7;  // added for each centipawn of the eval's correction, tenths of one
+inline constexpr int REVERSE_FUT_VALUE = 322;     // how far from beta to the eval the node's value lies, 1024ths
+
+// Razoring: an all node goes to qsearch when its eval lies this far below alpha
+inline constexpr int RAZOR_PLY = 265;             // for each ply of depth, centipawns
 
 // =====================================================================================================================
 // The move loop's constants
@@ -170,26 +190,15 @@ inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
 // =====================================================================================================================
 
 // Runtime-tunable search constants. Each field is also a UCI spin option (see
-// uci.cpp), so OpenBench SPSA can tune it directly. A spsa_params.txt in the
-// working directory (the first 6 integers, one per line, in field order) is
-// read once at startup. UCI options set afterwards take precedence.
+// uci.cpp), so OpenBench SPSA can tune it directly.
 struct SPSAParams {
     // Null-move pruning reduction base: R = nmp_base + the depth and eval terms below
     int nmp_base         = 7;
-    // Razoring: prune if eval + razor_base + depth^2 * razor_coeff < alpha
-    int razor_base       = 285;
-    int razor_coeff      = 57;
-    // Reverse futility (static null move): prune if eval - rev_fut_coeff * depth >= beta
-    int rev_fut_coeff    = 69;
     // Aspiration window initial half-size
     int aspiration_delta = 49;
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
     int _singular_margin = 255;
 
-    static constexpr int COUNT = 6;  // fields read from and written to spsa_params.txt
-
-    // Reverse futility: extra margin when neither side's eval trend helps us
-    int rfp_not_improving = 26;
     // ProbCut: rbeta = beta + probcut_margin
     int probcut_margin   = 173;
     // Null-move R: the depth term is depth * 100 / nmp_depth_div, the eval
@@ -217,33 +226,8 @@ struct SPSAParams {
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
     int ext_path_cap = 10;
-    // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
-    // positive: a higher bar)
-    int queens_rfp = -24, queens_pc = 83;
-
-    // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
-    bool load(const std::string& path) {
-        FILE* f = std::fopen(path.c_str(), "r");
-        if (!f) return false;
-        int* p[COUNT] = {&nmp_base, &razor_base, &razor_coeff,
-                         &rev_fut_coeff, &aspiration_delta, &_singular_margin};
-        int v[COUNT];
-        for (int i = 0; i < COUNT; ++i)
-            if (std::fscanf(f, "%d", &v[i]) != 1) { std::fclose(f); return false; }
-        std::fclose(f);
-        for (int i = 0; i < COUNT; ++i) *p[i] = v[i];
-        return true;
-    }
-
-    // Save to file (for SPSA loop to write perturbed values)
-    void save(const std::string& path) const {
-        FILE* f = std::fopen(path.c_str(), "w");
-        if (!f) return;
-        std::fprintf(f, "%d\n%d\n%d\n%d\n%d\n%d\n",
-                     nmp_base, razor_base, razor_coeff,
-                     rev_fut_coeff, aspiration_delta, _singular_margin);
-        std::fclose(f);
-    }
+    // With both queens on the board ProbCut's bar lies this much higher, in centipawns
+    int queens_pc = 83;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -261,12 +245,8 @@ struct SPSAOption {
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
-    {"RazorBase",       &SPSAParams::razor_base,        150,   500},
-    {"RazorCoeff",      &SPSAParams::razor_coeff,        30,   120},
-    {"RfpCoeff",        &SPSAParams::rev_fut_coeff,      30,   160},
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
-    {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
     {"NmpDepthDiv",     &SPSAParams::nmp_depth_div,     150,   800},
     {"NmpEvalDiv",      &SPSAParams::nmp_eval_div,       50,   600},
@@ -277,7 +257,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
-    {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
 
