@@ -1463,7 +1463,7 @@ static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, const OwnRows
 // the enemy's force (0 pawns only, 1 a minor piece, 2 a rook or queen). Attacks are those on the board as it stands. A
 // view's own pawns have the first half of the rows, the other side's the second. rows[p] gets the rows of side p's
 // view, in one order for both. Returns how many there are.
-constexpr int PASS_MAX = 16;
+constexpr int MAX_PASSED = 16;
 
 // Every square's diagonals on an empty board
 constexpr auto DIAGONALS = [] {
@@ -1485,7 +1485,7 @@ static bool attacked_by(const Position& pos, Color c, Square s, Bitboard occ) {
     return (straight && (rook_attacks_bb(s, occ) & straight)) || (diagonal && (bishop_attacks_bb(s, occ) & diagonal));
 }
 
-static int passed_rows(const Position& pos, Bitboard both, uint32_t (&rows)[2][PASS_MAX]) {
+static int passed_rows(const Position& pos, Bitboard both, uint32_t (&rows)[2][MAX_PASSED]) {
     int n = 0;
     for (const Color us : {WHITE, BLACK}) {
         Bitboard passed = both & pos.pieces(us, PAWN);
@@ -1518,7 +1518,7 @@ static void relation_lanes(const Position& pos, const int16_t* (&lanes)[2], int1
     if (!g_pass_base) return;
     const Bitboard passed = own_stack()[pos.state_ply()].passed;
     if (!passed) return;
-    uint32_t rows[2][PASS_MAX];
+    uint32_t rows[2][MAX_PASSED];
     const int n = passed_rows(pos, passed, rows);
     for (int p = 0; p < 2; ++p) {
         rel_apply(lanes[p], buf[p], rows[p], n, nullptr, 0);
