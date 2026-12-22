@@ -1843,15 +1843,39 @@ inline bool same_diag(int x, int y) { return std::abs((x & 7) - (y & 7)) == std:
 
 // Tables, generated from the rules (no constant is typed in).
 struct Tables {
-    u64 below[64], beyond[64][64], files3[8];
+    // What the finder needs of a square, on one cache line: its file, its rank and its two diagonals (without the square
+    // itself), then what a knight, a king, a White pawn and a Black pawn on it attack.
+    alignas(64) u64 from[64][8];
+    uint8_t axis[64][64];           // which of from[z]'s four lines goes through x
+    uint8_t rank_hits[64][8];       // the files a rook on file f sees along a rank, by what stands on the files b to g
+    u64 below[64], files3[8];
     u64 e_pup[64], e_pdn[64], e_n[64], e_k[64], e_d[64], e_o[64];   // empty-board attack sets ("up" = toward rank 8)
     u64 patt[2][64];                                                // squares a pawn of colour c on s attacks
-    int16_t blk[2][6][2][5];                                        // block of [attacker side][type][victim side][type]
-    int n_blk = 0, n_rel = 0, n_pp = 0;
-    u64 mask[128][64];
-    int boff[128][64];                                              // the block's base + the square's offset
+    // A block's rows follow the victims' squares its attackers can have. The blocks share a few such shapes (a rook's lines,
+    // the same without the pawns' first and last rank), so a row is the block's base, the attacker square's offset in the
+    // shape and the victim's place among its bits. Kept by shape, these tables stay in the first-level cache.
+    static constexpr int SHAPES = 24;
+    int n_shape = 0, n_rel = 0, n_pp = 0;
+    u64 shape[SHAPES][64];
+    uint16_t off[SHAPES][64];
+    struct Cls { uint16_t base; uint8_t shape, how; } cls[12][16][2];   // [attacker piece][victim piece][perspective]
+    enum : uint8_t { ON = 1, SWAP = 2, UNORDERED = 4 };                 // how: has rows, told the other way round, lower square first
     int16_t pp[96][96];
-    struct Cls { int16_t blk; uint8_t swap, unordered; } cls[2][12][12];   // [perspective][attacker piece][victim piece]
+
+    // The lines and the diagonals as seen from z, blockers included. They are computed (the hyperbola quintessence of the chess
+    // programming wiki, with a small table for the ranks), because the search's attack tables take 860 KB and a lookup in
+    // them would mostly wait for memory here.
+    struct Sight { u64 lines, diagonals; };
+    Sight look(int z, u64 occ) const {
+        const u64* m = from[z];
+        const u64 r = 1ULL << z, back = std::byteswap(r);
+        const auto along = [&](u64 line) {
+            const u64 o = occ & line;
+            return ((o - r) ^ std::byteswap(std::byteswap(o) - back)) & line;
+        };
+        const int row = z & 56;
+        return {along(m[0]) | u64(rank_hits[occ >> (row + 1) & 63][z & 7]) << row, along(m[2]) | along(m[3])};
+    }
 
     static int step(int s, int df, int dr) {
         const int f = (s & 7) + df, r = (s >> 3) + dr;
@@ -1890,7 +1914,16 @@ struct Tables {
     Tables() {
         static const int KN[8][2] = {{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}};
         static const int KD[8][2] = {{1, 1}, {-1, 1}, {-1, -1}, {1, -1}, {1, 0}, {0, 1}, {-1, 0}, {0, -1}};
-        std::memset(beyond, 0, sizeof beyond);
+        for (int o = 0; o < 64; ++o)
+            for (int f = 0; f < 8; ++f) {
+                int seen = 0;
+                for (int way = -1; way <= 1; way += 2)
+                    for (int g = f + way; g >= 0 && g < 8; g += way) {
+                        seen |= 1 << g;
+                        if (o << 1 >> g & 1) break;
+                    }
+                rank_hits[o][f] = uint8_t(seen);
+            }
         for (int s = 0; s < 64; ++s) {
             below[s] = bit(s) - 1;
             e_pup[s] = e_pdn[s] = e_n[s] = e_k[s] = e_d[s] = e_o[s] = 0;
@@ -1905,35 +1938,39 @@ struct Tables {
                 const int t = step(s, d[0], d[1]);
                 if (t >= 0) e_n[s] |= bit(t);
             }
+            for (int k = 0; k < 4; ++k) from[s][k] = 0;
             for (int i = 0; i < 8; ++i) {
-                int ray[8], n = 0;
-                for (int t = step(s, KD[i][0], KD[i][1]); t >= 0; t = step(t, KD[i][0], KD[i][1])) ray[n++] = t;
-                if (n) e_k[s] |= bit(ray[0]);
-                for (int a = 0; a < n; ++a) {
-                    (i < 4 ? e_d[s] : e_o[s]) |= bit(ray[a]);
-                    for (int c = a + 1; c < n; ++c) beyond[s][ray[a]] |= bit(ray[c]);
+                const int line = i < 4 ? 2 + i % 2 : i % 2 ? 0 : 1;      // KD's ways by line: the diagonals, then rank and file
+                if (const int t = step(s, KD[i][0], KD[i][1]); t >= 0) e_k[s] |= bit(t);
+                for (int t = step(s, KD[i][0], KD[i][1]); t >= 0; t = step(t, KD[i][0], KD[i][1])) {
+                    from[s][line] |= bit(t);
+                    axis[s][t] = uint8_t(line);
+                    (i < 4 ? e_d[s] : e_o[s]) |= bit(t);
                 }
             }
+            from[s][4] = e_n[s];
+            from[s][5] = e_k[s];
+            from[s][6] = patt[0][s];
+            from[s][7] = patt[1][s];
         }
         for (int f = 0; f < 8; ++f) {
             files3[f] = 0;
             for (int g = std::max(0, f - 1); g <= std::min(7, f + 1); ++g) files3[f] |= 0x0101010101010101ULL << g;
         }
+        Cls blk[2][6][2][5];        // by [attacker side][type][victim side][type]
         for (int sa = 0; sa < 2; ++sa)
             for (int ta = 0; ta < 6; ++ta)
                 for (int sv = 0; sv < 2; ++sv)
                     for (int tv = 0; tv < 5; ++tv) {
-                        int size = 0;
-                        for (int x = 0; x < 64; ++x) size += popc(block_mask(sa, ta, sv, tv, x));
-                        if (!size) { blk[sa][ta][sv][tv] = -1; continue; }
-                        const int b = n_blk++;
-                        blk[sa][ta][sv][tv] = int16_t(b);
-                        int acc = 0;
+                        int size = 0, k = 0;
                         for (int x = 0; x < 64; ++x) {
-                            mask[b][x] = block_mask(sa, ta, sv, tv, x);
-                            boff[b][x] = n_rel + acc;
-                            acc += popc(mask[b][x]);
+                            shape[n_shape][x] = block_mask(sa, ta, sv, tv, x);
+                            off[n_shape][x] = uint16_t(size);
+                            size += popc(shape[n_shape][x]);
                         }
+                        while (std::memcmp(shape[k], shape[n_shape], sizeof shape[k])) ++k;
+                        if (size && k == n_shape) ++n_shape;     // a shape of its own (the last entry is the scratch one)
+                        blk[sa][ta][sv][tv] = {uint16_t(n_rel), uint8_t(k), uint8_t(size ? ON : 0)};
                         n_rel += size;
                     }
         for (int i = 0; i < 96; ++i)
@@ -1947,32 +1984,20 @@ struct Tables {
         for (int persp = 0; persp < 2; ++persp)
             for (int pa = 0; pa < 12; ++pa)
                 for (int pv = 0; pv < 12; ++pv) {
-                    Cls& c = cls[persp][pa][pv];
                     const int ta = pa % 6, tv = pv % 6;
-                    int sa = (pa / 6) != persp, sv = (pv / 6) != persp;
-                    c.swap = c.unordered = 0;
-                    c.blk = -1;
+                    int sa = (pa / 6) != persp, sv = (pv / 6) != persp, how = 0;
+                    Cls& c = cls[pa][pv][persp] = {0, 0, 0};
                     if (tv == 5) continue;
                     if (ta == tv && ta >= 1 && ta <= 4) {
-                        if (sa == sv) c.unordered = 1;
-                        else if (sa == 1) { c.swap = 1; std::swap(sa, sv); }
+                        if (sa == sv) how = UNORDERED;
+                        else if (sa == 1) { how = SWAP; std::swap(sa, sv); }
                     }
-                    c.blk = blk[sa][ta][sv][tv];
+                    c = blk[sa][ta][sv][tv];
+                    c.how |= uint8_t(how);
                 }
     }
 };
 const Tables* g_t = nullptr;
-
-inline void put(Bd& b, int s, int p) {
-    b.pc[s] = uint8_t(p);
-    b.by[p] |= bit(s);
-    b.occ |= bit(s);
-}
-inline void take(Bd& b, int s) {
-    b.by[b.pc[s]] &= ~bit(s);
-    b.occ &= ~bit(s);
-    b.pc[s] = NOPC;
-}
 
 // Is the attack from x to y (known to hold on the board) a member of the canonical set?
 inline bool rel_ok(const Tables& t, int pa, int x, int pv, int y) {
@@ -1986,12 +2011,12 @@ inline bool rel_ok(const Tables& t, int pa, int x, int pv, int y) {
     return true;
 }
 
-inline int rel_row(const Tables& t, int p, int ox, int x, int y, int px, int py) {
-    const Tables::Cls& c = t.cls[p][px][py];
-    if (c.blk < 0) return -1;
+// The row of the attack from x to y, of class c in a view with orientation ox. It means something only when the class has rows.
+inline int rel_row(const Tables& t, Tables::Cls c, int ox, int x, int y) {
     int xo = x ^ ox, yo = y ^ ox;
-    if (c.swap || (c.unordered && xo > yo)) std::swap(xo, yo);
-    return t.boff[c.blk][xo] + popc(t.mask[c.blk][xo] & (bit(yo) - 1));
+    if (c.how & (Tables::SWAP | Tables::UNORDERED)) [[unlikely]]     // two pieces of one kind
+        if ((c.how & Tables::SWAP) || xo > yo) std::swap(xo, yo);
+    return c.base + t.off[c.shape][xo] + popc(t.shape[c.shape][xo] & (bit(yo) - 1));
 }
 inline int pair_row(const Tables& t, int p, int ox, int s1, int s2, int p1, int p2) {
     int i = ((p1 / 6) != p) * 48 + (s1 ^ ox) - 8, j = ((p2 / 6) != p) * 48 + (s2 ^ ox) - 8;
@@ -2002,124 +2027,116 @@ inline int orient_of(const Bd& b, int p) {       // XOR 56 for Black, XOR 7 when
     return (p ? 56 : 0) ^ ((std::countr_zero(b.by[p ? 11 : 5]) & 7) < 4 ? 7 : 0);
 }
 
+// The rows a move changes, found in the steps above. Two pieces have at most one attack to tell between them: of two that
+// attack each other the lower kind tells it (a pawn, then bishop, rook, queen), and of two of one kind the lower square. So
+// a step gathers the pieces a square has to do with in one set, with a second set saying who tells, and walks it once.
 struct Finder {
-    Bd& b;
+    const Bd* b;                    // the board before the move. A step passes the squares it sees taken, so only castling copies one
     const Tables& t;
     const int ppm;
-    const int ox[2];
-    const bool need[2];
-    RowLists& o;
+    const int ox[2], need[2];
+    struct List { uint16_t* row[2]; int n[2]; } went, came;   // the rows a step takes away and adds, by view
+    u64 kind[6];                    // the squares of each kind of piece, both colours
+    u64 before[6];                  // of the kinds that tell an attack before this one when both attack each other
 
-    void emit(int sign, int p, int row) {
-        if (sign > 0) {
-            if (o.na[p] < MAX_ROWS) o.add[p][o.na[p]++] = uint16_t(row); else o.overflow[p] = true;
-        } else {
-            if (o.ns[p] < MAX_ROWS) o.sub[p][o.ns[p]++] = uint16_t(row); else o.overflow[p] = true;
-        }
-    }
-    void rel(int sign, int x, int y, int px, int py) {
+    // A row for each view that keeps its lanes. The lists have room for twice what a move can change, so a row that does not
+    // count is written and then overwritten.
+    void rel(List& s, int x, int px, int y, int py) {
         for (int p = 0; p < 2; ++p) {
-            if (!need[p]) continue;
-            const int row = rel_row(t, p, ox[p], x, y, px, py);
-            if (row >= 0) emit(sign, p, row);
+            const Tables::Cls c = t.cls[px][py][p];
+            s.row[p][s.n[p]] = uint16_t(rel_row(t, c, ox[p], x, y));
+            s.n[p] += c.how & need[p];      // need is 0 or ON
         }
     }
-    void pair(int sign, int s1, int s2) {
-        if (s1 > s2) std::swap(s1, s2);
-        for (int p = 0; p < 2; ++p)
-            if (need[p]) emit(sign, p, pair_row(t, p, ox[p], s1, s2, b.pc[s1], b.pc[s2]));
+    void pair(List& s, int x, int px, int y, int py) {
+        for (int p = 0; p < 2; ++p) {
+            s.row[p][s.n[p]] = uint16_t(pair_row(t, p, ox[p], x, y, px, py));
+            s.n[p] += need[p];
+        }
     }
-    // Every feature the piece on z takes part in, as attacker, victim or pawn of a pair.
-    // dz, oz: the diagonal and line attack sets from z (they do not depend on what stands on z).
-    void piece(int z, int sign, u64 dz, u64 oz) {
-        const int pz = b.pc[z], tz = pz % 6;
-        const u64 pawns = b.by[0] | b.by[6], knights = b.by[1] | b.by[7], bishops = b.by[2] | b.by[8],
-                  rooks = b.by[3] | b.by[9], queens = b.by[4] | b.by[10], kings = b.by[5] | b.by[11];
-        const u64 pawn_att = (t.patt[1][z] & b.by[0]) | (t.patt[0][z] & b.by[6]);   // pawns attacking z
-        const u64 own_att = tz == 0 ? t.patt[pz >= 6][z] : 0;                        // what a pawn on z attacks
-        const u64 lo = t.below[z];
-        u64 v;
-        switch (tz) {                    // z as attacker: victims, with every rule of the canonical set as a mask
-            case 0:  v = own_att & b.occ & ~pawns; break;
-            case 1:  v = t.e_n[z] & b.occ & ~(knights & lo); break;
-            case 2:  v = dz & b.occ & ~(bishops & lo) & ~pawn_att; break;
-            case 3:  v = oz & b.occ & ~(rooks & lo); break;
-            case 4:  v = ((dz & ~bishops) | (oz & ~rooks)) & b.occ & ~(queens & lo) & ~pawn_att; break;
-            default: v = t.e_k[z] & b.occ; break;
-        }
-        v &= ~kings;
-        while (v) {
-            const int y = pop(v);
-            rel(sign, z, y, pz, b.pc[y]);
-        }
-        if (tz != 5) {                   // z as victim: attackers
-            const u64 nA = t.e_n[z] & knights, kA = t.e_k[z] & kings;
-            const u64 dB = dz & bishops, dQ = dz & queens, oR = oz & rooks, oQ = oz & queens;
-            u64 a;
-            switch (tz) {
-                case 0:  a = nA | kA | ((dB | dQ) & ~own_att) | oR | oQ; break;
-                case 1:  a = pawn_att | (nA & lo) | kA | dB | dQ | oR | oQ; break;
-                case 2:  a = pawn_att | nA | kA | (dB & lo) | oR | oQ; break;
-                case 3:  a = pawn_att | nA | kA | dB | dQ | (oR & lo); break;
-                default: a = pawn_att | nA | kA | dB | oR | ((dQ | oQ) & lo); break;
+    // How a piece attacks: by which of from[z]'s jumps, along the lines, along the diagonals (each all squares or none).
+    struct Way { u64 jumps, lines, diagonals; int jump; };
+    static constexpr u64 NO = 0, YES = ~0ULL;
+    static constexpr Way WAYS[12] = {{YES, NO, NO, 6}, {YES, NO, NO, 4}, {NO, NO, YES, 0}, {NO, YES, NO, 0}, {NO, YES, YES, 0}, {YES, NO, NO, 5},
+                                     {YES, NO, NO, 7}, {YES, NO, NO, 4}, {NO, NO, YES, 0}, {NO, YES, NO, 0}, {NO, YES, YES, 0}, {YES, NO, NO, 5}};
+
+    // All that is told between piece p on z and the pieces around it, with the squares occ taken and seen the lines from z.
+    void meet(List& list, int z, int p, u64 occ, Tables::Sight seen) {
+        const u64* m = t.from[z];
+        const Way& w = WAYS[p];
+        const int k = p < 6 ? p : p - 6;
+        u64 hits = ((m[w.jump] & w.jumps) | (seen.lines & w.lines) | (seen.diagonals & w.diagonals)) & occ & ~kind[5];
+        u64 hit_by = (seen.diagonals & (kind[2] | kind[4])) | (seen.lines & (kind[3] | kind[4])) | (m[4] & kind[1]) | (m[5] & kind[5]) |
+                     (m[7] & b->by[0]) | (m[6] & b->by[6]);
+        hit_by &= k == 5 ? NO : occ;
+        if (k == 0) {               // two pawns make a pair instead
+            for (u64 c = ppm ? kind[0] & occ & t.files3[z & 7] & ~bit(z) : (hits | hit_by) & kind[0]; c;) {
+                const int y = pop(c);
+                pair(list, z, p, y, b->pc[y]);
             }
-            while (a) {
-                const int x = pop(a);
-                rel(sign, x, z, b.pc[x], pz);
-            }
+            hits &= ~kind[0];
+            hit_by &= ~kind[0];
         }
-        if (tz == 0)
-            for (u64 c = ppm ? (pawns & t.files3[z & 7] & ~bit(z)) : ((own_att & pawns) | pawn_att); c;) pair(sign, z, pop(c));
-    }
-    // With z empty: (slider to the first piece beyond z) for every slider whose line reaches z.
-    void through(int z, int sign, u64 dz, u64 oz) {
-        const u64 queens = b.by[4] | b.by[10];
-        const u64 ends = (dz | oz) & b.occ;
-        for (u64 s = (dz & (b.by[2] | b.by[8] | queens)) | (oz & (b.by[3] | b.by[9] | queens)); s;) {
-            const int x = pop(s);
-            const u64 w = ends & t.beyond[x][z];
-            if (!w) continue;
-            const int y = std::countr_zero(w);
-            if (rel_ok(t, b.pc[x], x, b.pc[y], y)) rel(sign, x, y, b.pc[x], b.pc[y]);
+        const u64 tells = hits & ~(hit_by & (before[k] | (kind[k] & t.below[z])));
+        for (u64 s = hits | hit_by; s;) {
+            const int y = pop(s), q = b->pc[y];
+            const bool mine = tells >> y & 1;
+            rel(list, mine ? z : y, mine ? p : q, mine ? y : z, mine ? q : p);
         }
     }
-    void remove(int z) {
-        const u64 dz = bishop_attacks_bb(Square(z), b.occ), oz = rook_attacks_bb(Square(z), b.occ);
-        piece(z, -1, dz, oz);
-        take(b, z);
-        through(z, +1, dz, oz);
+    // What is told across the empty square z: a slider that reaches it attacks the first piece beyond.
+    void across(List& list, int z, u64 occ, Tables::Sight seen) {
+        const u64 ends = (seen.lines | seen.diagonals) & occ;
+        const u64 sliders = occ & ((seen.diagonals & (kind[2] | kind[4])) | (seen.lines & (kind[3] | kind[4])));
+        for (u64 s = sliders; s;) {
+            const int x = pop(s), p = b->pc[x], k = p < 6 ? p : p - 6;
+            const u64 far = ends & t.from[z][t.axis[z][x]] & ~(bit(x) | kind[5]);
+            if (!far || (far & sliders & (before[k] | (kind[k] & t.below[x])))) continue;   // nothing there, or it tells it itself
+            const int y = std::countr_zero(far);
+            rel(list, x, p, y, b->pc[y]);
+        }
     }
-    void add(int z, int p) {
-        const u64 dz = bishop_attacks_bb(Square(z), b.occ), oz = rook_attacks_bb(Square(z), b.occ);
-        through(z, -1, dz, oz);
-        put(b, z, p);
-        piece(z, +1, dz, oz);
+    void remove(int z, int p, u64& occ) {
+        const Tables::Sight seen = t.look(z, occ);
+        meet(went, z, p, occ, seen);
+        across(came, z, occ, seen);
+        occ &= ~bit(z);
     }
-    void replace(int z, int p) {
-        const u64 dz = bishop_attacks_bb(Square(z), b.occ), oz = rook_attacks_bb(Square(z), b.occ);
-        piece(z, -1, dz, oz);
-        take(b, z);
-        put(b, z, p);
-        piece(z, +1, dz, oz);
+    void add(int z, int p, u64& occ) {
+        const Tables::Sight seen = t.look(z, occ);
+        across(went, z, occ, seen);
+        meet(came, z, p, occ, seen);
+        occ |= bit(z);
+    }
+    void replace(int z, int p, int np, u64 occ) {
+        const Tables::Sight seen = t.look(z, occ);
+        meet(went, z, p, occ, seen);
+        meet(came, z, np, occ, seen);
     }
     void move(Move m) {
-        const int from = int(m.from()), to = int(m.to()), pm = b.pc[from], us = pm / 6;
+        const int from = int(m.from()), to = int(m.to()), pm = b->pc[from], us = pm / 6;
+        u64 occ = b->occ;
+        for (int k = 0; k < 6; ++k) kind[k] = b->by[k] | b->by[k + 6];
+        before[0] = before[1] = before[3] = before[5] = 0;
+        before[2] = kind[0];
+        before[4] = kind[0] | kind[2] | kind[3];
+        remove(from, pm, occ);
         if (m.is_castling()) {
             const bool kingside = (to & 7) == 6;
-            const int rank = from & 56, rf = rank + (kingside ? 7 : 0), rt = rank + (kingside ? 5 : 3);
-            remove(from);
-            remove(rf);
-            add(to, us * 6 + 5);
-            add(rt, us * 6 + 3);
+            const int rank = from & 56, rook = us * 6 + 3;
+            remove(rank + (kingside ? 7 : 0), rook, occ);
+            add(to, pm, occ);
+            Bd king = *b;           // the rook finds the king on its new square
+            king.pc[to] = uint8_t(pm);
+            kind[5] |= bit(to);
+            b = &king;
+            add(rank + (kingside ? 5 : 3), rook, occ);
             return;
         }
-        const int np = m.is_promotion() ? us * 6 + int(m.promotion_type()) : pm;
-        remove(from);
-        if (m.is_en_passant()) {
-            remove(to + (us == 0 ? -8 : 8));
-            add(to, np);
-        } else if (b.pc[to] != NOPC) replace(to, np);
-        else add(to, np);
+        const int np = m.is_promotion() ? us * 6 + int(m.promotion_type()) : pm, taken = b->pc[to];
+        if (m.is_en_passant()) remove(to + (us == 0 ? -8 : 8), us == 0 ? 6 : 0, occ);
+        if (taken == NOPC) add(to, np, occ);
+        else replace(to, taken, np, occ);
     }
 };
 }  // namespace
@@ -2131,11 +2148,14 @@ void init() {
 int n_rows() { return g_t->n_rel + g_t->n_pp; }
 
 void find(const Bd& before, Move m, int ppm, const bool need[2], RowLists& out) {
-    Bd b = before;
-    out.na[0] = out.na[1] = out.ns[0] = out.ns[1] = 0;
-    out.overflow[0] = out.overflow[1] = false;
-    Finder f{b, *g_t, ppm, {orient_of(before, 0), orient_of(before, 1)}, {need[0], need[1]}, out};
+    Finder f{&before, *g_t, ppm, {orient_of(before, 0), orient_of(before, 1)}, {need[0], need[1]},
+             {{out.sub[0], out.sub[1]}, {0, 0}}, {{out.add[0], out.add[1]}, {0, 0}}, {}, {}};
     f.move(m);
+    for (int p = 0; p < 2; ++p) {
+        out.ns[p] = f.went.n[p];
+        out.na[p] = f.came.n[p];
+        out.overflow[p] = false;
+    }
 }
 
 int enumerate(const Bd& b, int persp, int ppm, uint16_t* out) {
@@ -2157,8 +2177,8 @@ int enumerate(const Bd& b, int persp, int ppm, uint16_t* out) {
         for (u64 v = att & b.occ; v;) {
             const int y = pop(v);
             if (!rel_ok(t, p, s, b.pc[y], y)) continue;
-            const int row = rel_row(t, persp, ox, s, y, p, b.pc[y]);
-            if (row >= 0 && n < MAX_ACTIVE) out[n++] = uint16_t(row);
+            const Tables::Cls c = t.cls[p][b.pc[y]][persp];
+            if ((c.how & Tables::ON) && n < MAX_ACTIVE) out[n++] = uint16_t(rel_row(t, c, ox, s, y));
         }
         if (p % 6 == 0) {
             const u64 partners = ppm ? (pawns & t.files3[s & 7]) : ((t.patt[p >= 6][s] & pawns) | (t.patt[1][s] & b.by[0]) | (t.patt[0][s] & b.by[6]));
