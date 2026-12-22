@@ -32,6 +32,10 @@ public:
     ReplyRows* replies = nullptr;  // what is known of the moves after current_move, zeros after a pass and after none
     Value static_eval = VALUE_ZERO;
     int move_count = 0;  // the place of current_move among the legal moves met here, pruned ones too
+    // What the histories say of current_move and what it takes, in 1024ths of a ply as the reduction counts it. 0 for a
+    // pass, in ProbCut and at the root. The child teaches more by refuting a move of good record
+    int record = 0;
+    bool hash_move = false;  // whether this node has one, which is then its first move
     int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)

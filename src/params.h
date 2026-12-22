@@ -99,11 +99,13 @@ inline constexpr int ROOT_RANK = 3;               // once this many moves were s
 inline constexpr int ROOT_LOG = 32;               // factor of the logarithms of depth and rank
 inline constexpr int ROOT_OFFSET = 2613;          // taken off their product, 1024ths of a ply
 
-// How the histories learn from a cutoff. The base of the bonus and of the penalty, before each table's own weight
+// How the histories learn from a cutoff, and from a PV node that ends in its window. The base of the bonus and of the
+// penalty, before each table's own weight
 inline constexpr int BONUS_PLY = 133;             // bonus for each ply of depth, points
 inline constexpr int BONUS_OFFSET = 85;           // taken off it, points
 inline constexpr int BONUS_MAX = 1379;            // the most the two give, points
 inline constexpr int BONUS_HASH_MOVE = 378;       // added when the hash move cut, points
+inline constexpr int BONUS_REFUTED = 354;         // added for the record of the move it refutes, thousandths of that
 inline constexpr int BONUS_FAILED = 256;          // one part in this many more for each move that failed before
 inline constexpr int PENALTY_PLY = 968;           // penalty for each ply of depth, points
 inline constexpr int PENALTY_OFFSET = 235;        // taken off it, points
@@ -132,6 +134,10 @@ inline constexpr int HASH_CUT_BONUS = 324;        // main history, points a ply 
 inline constexpr int HASH_CUT_REPLY = 7;          // the one-ply reply table takes one part in this many of it
 inline constexpr int HASH_CUT_TWO_PLY = 2;        // and the two-ply reply table this many parts of that
 inline constexpr int HASH_CUT_PARTS = 3;          // of so many
+// What a quiet move that is refuted early loses in the two reply tables, REPLY_FIXED included, points
+inline constexpr int EARLY_RANK = 4;              // by a hash cutoff, up to this place in its node, moves
+inline constexpr int EARLY_ONE_PLY = 865, EARLY_TWO_PLY = 611;
+inline constexpr int FIRST_ONE_PLY = 584, FIRST_TWO_PLY = 421;   // by a search, as its node's first, at PENALTY_MAX
 
 // From the change of the static eval a quiet move made
 inline constexpr int EVAL_CHANGE_CP = 29;         // for each centipawn of the change, points
@@ -144,6 +150,7 @@ inline constexpr int EVAL_CHANGE_MIN = -149, EVAL_CHANGE_MAX = 138;   // the cha
 inline constexpr int HELD_OFFSET = -235;          // to start with
 inline constexpr int HELD_PLY = 59;               // for each ply of depth
 inline constexpr int HELD_PLY_MAX = 431;          // the most that gives
+inline constexpr int HELD_RECORD = 88;            // taken off for the move's record, thousandths of that
 inline constexpr int HELD_LATE = 200;             // when it was its node's HELD_LATE_RANK-th legal move or later
 inline constexpr int HELD_LATE_RANK = 9;          // moves
 inline constexpr int HELD_BELOW_EVAL = 152;       // when the value lies HELD_EVAL_GAP below the node's eval

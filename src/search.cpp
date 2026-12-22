@@ -476,18 +476,13 @@ inline void prefetch_row(const int16_t (*row)[64]) {
     }
 }
 
-// The main history and the reply tables learn a quiet move by piece pc played at the node of ss, each by its own step.
-// The one-ply table adds a fixed part, whatever the step, so every quiet move that leads to a failing node gains a
-// little as a reply (known from Stockfish). The moves made three, four and six plies before it learn too, by their parts
-// of the two-ply step, but not where the node was in check. The move three plies back is the other side's, as the last
-// one is, so its rows are the one-ply ones. Known from Stockfish: loco-loco (four plies, 2016) and Michael Chaly (six in
-// 2019 and three in 2023)
-inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece pc, Move m, int main_step,
-                        int one_ply_step, int two_ply_step) {
+// The reply tables learn a quiet move by piece pc played at the node of ss. The moves made three, four and six plies
+// before it learn too, by their parts of the two-ply step, but not where the node was in check. The move three plies
+// back is the other side's, as the last one is, so its rows are the one-ply ones. Known from Stockfish: loco-loco (four
+// plies, 2016) and Michael Chaly (six in 2019 and three in 2023)
+inline void teach_replies(const Stack* ss, bool in_check, Piece pc, Move m, int one_ply_step, int two_ply_step) {
     const int pt = piece_type_of(pc), to = int(m.to());
-    history_step(main_history(w, pc, m), main_step);
-    if (ReplyRows& r = replies_to(ss, 1); &r != &no_replies)
-        history_step(r.one_ply[pt][to], one_ply_step + REPLY_FIXED);
+    if (ReplyRows& r = replies_to(ss, 1); &r != &no_replies) history_step(r.one_ply[pt][to], one_ply_step);
     if (ReplyRows& r = replies_to(ss, 2); &r != &no_replies) history_step(r.two_ply[pt][to], two_ply_step);
     if (in_check) return;
     if (ReplyRows& r = replies_to(ss, 3); &r != &no_replies)
@@ -498,10 +493,29 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
         history_step(r.two_ply[pt][to], two_ply_step * REPLY_SIX_PLY / REPLY_PARTS);
 }
 
-// A quiet move searched at the node of ss cut there (steps above 0), or failed before one that did (below 0): the pawn
-// history's row of the node and near the root the low-ply history learn it beside those tables
+// The main history and the reply tables learn it, each by its own step. The one-ply table adds a fixed part, whatever
+// the step, so every quiet move that leads to a failing node gains a little as a reply. Known from Stockfish
+inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece pc, Move m, int main_step,
+                        int one_ply_step, int two_ply_step) {
+    history_step(main_history(w, pc, m), main_step);
+    teach_replies(ss, in_check, pc, m, one_ply_step + REPLY_FIXED, two_ply_step);
+}
+
+// The opponent's last move, when it was quiet, is refuted at the node of ss although its own node turned to it early.
+// It loses these steps in its side's reply tables. Known from Stockfish (Joost VandeVondele, 2019, and Michael Chaly,
+// 2020), and Reckless and Obsidian share it
+inline void teach_refuted(const Stack* ss, int one_ply_step, int two_ply_step) {
+    const Move m = (ss - 1)->current_move;
+    const Piece pc = (ss - 1)->moved_piece;
+    if (pc != NO_PIECE && !m.is_capture() && !m.is_promotion())
+        teach_replies(ss - 1, (ss - 1)->forced_ply_count > 0, pc, m, -one_ply_step, -two_ply_step);
+}
+
+// A quiet move searched at the node of ss was the right one there (steps above 0 as a rule), or failed (below 0): the
+// pawn history's row of the node and near the root the low-ply history learn it beside those tables
 inline void teach_searched(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, bool in_check, Piece pc, Move m,
                            int main_step, int one_ply_step, int two_ply_step) {
+    main_step = std::clamp(main_step, -HISTORY_MAX, HISTORY_MAX);   // before the pawn history takes its share
     teach_quiet(w, ss, in_check, pc, m, main_step, one_ply_step, two_ply_step);
     history_step(pawn_row[int(pc)][int(m.to())], main_step * (main_step > 0 ? BONUS_PAWNS : PENALTY_PAWNS) / 1000);
     if (ss->ply >= 1 && ss->ply <= 3) history_step(w->low_ply_history[ss->ply][int(pc)][int(m.to())], main_step);
@@ -1347,6 +1361,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             tt_move = m;
         }
     }
+    ss->hash_move = tt_move != MOVE_NONE;
     Value tt_value = found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     // probe() ages depth() by 2 plies per search since the store, so stale
     // entries lose cutoff authority and replacement priority together.
@@ -1369,12 +1384,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         g_stats.tt_cutoffs++;
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the one-ply reply table a seventh as much as the main one and the two-ply table two
-        // thirds of that
-        if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion()) {
-            const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
-            const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
-            teach_searched(worker, ss, pawn_history_row(worker, pos), pos.is_check(), pos.piece_on(tt_move.from()),
-                           tt_move, bonus, reply_bonus, reply_bonus * HASH_CUT_TWO_PLY / HASH_CUT_PARTS);
+        // thirds of that. Whatever the hash move is, the opponent's last move pays if it came early in its node
+        if (tt_value >= beta && tt_move) {
+            if (!tt_move.is_capture() && !tt_move.is_promotion()) {
+                const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
+                const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
+                teach_searched(worker, ss, pawn_history_row(worker, pos), pos.is_check(), pos.piece_on(tt_move.from()),
+                               tt_move, bonus, reply_bonus, reply_bonus * HASH_CUT_TWO_PLY / HASH_CUT_PARTS);
+            }
+            if ((ss - 1)->move_count <= EARLY_RANK) teach_refuted(ss, EARLY_ONE_PLY, EARLY_TWO_PLY);
         }
         return tt_value;
     }
@@ -1556,11 +1574,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     if (null_move_ok) {
         // The child reads this ply as its (ss-1): MOVE_NULL bans a second null,
-        // a pass has no replies to learn or to read, and no LMR reduction was
-        // applied to reach it.
+        // a pass has no replies to learn or to read and no record, and no LMR
+        // reduction was applied to reach it.
         ss->current_move = MOVE_NULL;
         ss->moved_piece = NO_PIECE;
         ss->replies = &no_replies;
+        ss->record = 0;
         ss->reduction = 0;
         pos.do_null_move();
 
@@ -1624,6 +1643,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
             // The child's (ss-1) must describe this capture, not a stale move
             note_move(worker, ss, false, m, pos.piece_on(m.from()));
+            ss->record = 0;
             ss->reduction = 0;
             if (!pos.do_move(m)) continue;
 
@@ -1673,6 +1693,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 tt_move = iid_move;
             }
         }
+        ss->hash_move = tt_move != MOVE_NONE;
     }
 
     // Singular extension: check if TT move is significantly better than alternatives
@@ -1762,6 +1783,51 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017)
     auto quiet_moves_done = [&]() -> bool {
         return !pos.is_check() && may_prune() && moves_met >= (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+    };
+
+    // The histories learn from a node that a move decided, by a cutoff or as the last to raise alpha in a PV node's
+    // window: that move gains and the moves that failed pay. The bonus rests on a depth one higher where the static
+    // eval did not foresee the value, is larger for the hash move and against a move of good record, and grows with the
+    // moves that failed. The penalty is far larger, and falls by a tenth with each failed quiet move. The quiet moves
+    // pay only where a quiet move was right, since a capture says nothing of which quiet move was. The reply tables
+    // learn about seven times slower than the main one. The opponent's last move pays too when it was its node's first
+    // beside a hash move. The shape and the rates are Stockfish's, in these tables' units: the rates apart by Shawn Xu
+    // (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda
+    // (2026)
+    auto teach_node = [&](Move best, Piece pc, bool is_quiet, PieceType victim, Value value) {
+        const bool cut = value >= beta, in_check = pos.is_check();
+        const int learn_depth = depth + (!in_check && eval <= value ? 1 : 0);
+        int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX)
+                  + (best == tt_move ? BONUS_HASH_MOVE : 0) + BONUS_REFUTED * (ss - 1)->record / 1000;
+        bonus += bonus * (cut ? moves_played - 1 : quiet_count + capturesSearched_count) / BONUS_FAILED;
+        const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
+        if ((ss - 1)->move_count == ((ss - 1)->hash_move ? 2 : 1)) {
+            // At a cutoff by the penalty of the depth as it is
+            const int share = cut ? std::min(PENALTY_PLY * depth - PENALTY_OFFSET, PENALTY_MAX) : penalty;
+            teach_refuted(ss, FIRST_ONE_PLY * share / PENALTY_MAX, FIRST_TWO_PLY * share / PENALTY_MAX);
+        }
+        if (is_quiet) {
+            teach_searched(worker, ss, pawn_row, in_check, pc, best, bonus * BONUS_MAIN / 100,
+                           bonus * BONUS_ONE_PLY / 100 * REPLY_STEP / 100,
+                           bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
+            // The failed quiet moves pay in their order. A cutoff move stands last in the list
+            int malus = -(penalty * PENALTY_MAIN / 100);
+            for (int i = 0; i < quiet_count - (cut ? 1 : 0); ++i) {
+                const Move qm = quiets_searched[i];
+                malus = malus * PENALTY_FADE / 100;
+                teach_searched(worker, ss, pawn_row, in_check, pos.piece_on(qm.from()), qm, malus,
+                               malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100,
+                               malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
+            }
+        } else if (victim != PT_NONE)
+            history_step(worker->capture_history[int(pc)][int(best.to())][int(victim)], bonus * BONUS_CAPTURE / 100);
+
+        // Every capture that failed pays, whatever move was right. A capture that cut stands last in the list
+        const bool last_is_best = capturesSearched_count > 0 && capturesSearched[capturesSearched_count - 1] == best;
+        const int cap_malus = -(penalty * PENALTY_CAPTURE / 100);
+        for (int i = 0; i < capturesSearched_count - (last_is_best ? 1 : 0); ++i)
+            history_step(worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())]
+                                                [int(capturesSearched_cap[i])], cap_malus);
     };
 
     // Searches one move. Returns true on a beta cutoff
@@ -1902,6 +1968,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // scale at all nodes by Stefan Geschwentner (2025), alpha less the eval by Adarsh Das (2026) and the bound by
         // the root's depth by Joost VandeVondele (2026). The chessprogramming wiki describes the product of logarithms
         const bool reduced = depth >= 2 && moves_played > 0;
+        // The move's record, which that sum takes off: what its histories say of it, and for a capture what it takes.
+        // The child reads it too, whether the move is reduced or not
+        const int record = is_quiet ? (LMR_MAIN * quiet_hist.main + LMR_ONE_PLY * quiet_hist.one_ply
+                                       + LMR_TWO_PLY * quiet_hist.two_ply) / 1024 * LMR_HISTORY / 100
+                         : m.is_capture() ? LMR_VICTIM[captured_pt] * LMR_VICTIM_WEIGHT / 100
+                                          + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100
+                                          : 0;
         Depth new_depth = full_depth;
         if (reduced || (depth >= 2 && !pv_node)) {
             int r = rank_reduction + lmr_node_part - LMR_RANK * moves_met;
@@ -1915,16 +1988,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 r += LMR_CUTOFFS_2 + (child_cutoffs > 2 ? LMR_CUTOFFS_3 : 0) + (all_node ? LMR_CUTOFFS_ALL : 0);
             else if (m == tt_move)
                 r -= LMR_HASH_MOVE;
-            if (is_quiet) {
-                r -= (LMR_MAIN * quiet_hist.main + LMR_ONE_PLY * quiet_hist.one_ply + LMR_TWO_PLY * quiet_hist.two_ply)
-                   / 1024 * LMR_HISTORY / 100;
-                // How far the eval falls short of alpha
-                if (std::abs(int(alpha)) < VALUE_TB_WIN_IN_MAX_PLY)
-                    r += LMR_ALPHA_GAP * std::clamp(int(alpha) - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
-            } else if (m.is_capture()) {
-                r -= LMR_VICTIM[captured_pt] * LMR_VICTIM_WEIGHT / 100
-                   + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100;
-            }
+            r -= record;
+            // For a quiet move how far the eval falls short of alpha
+            if (is_quiet && std::abs(int(alpha)) < VALUE_TB_WIN_IN_MAX_PLY)
+                r += LMR_ALPHA_GAP * std::clamp(int(alpha) - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
@@ -1942,10 +2009,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        // The child reads the move, its piece, its place among the legal moves met and its reduction (the hindsight
-        // rule), which leaves the extensions out and is below 0 for a move searched deeper
+        // The child reads the move, its piece, its place among the legal moves met, its record and its reduction (the
+        // hindsight rule), which leaves the extensions out and is below 0 for a move searched deeper
         note_move(worker, ss, pos.is_check(), m, mover);
         ss->move_count = moves_met;
+        ss->record = record;
         ss->reduction = reduced ? full_depth - new_depth : 0;
 
         if (!pos.do_move(m)) {
@@ -2021,18 +2089,20 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         pos.undo_move(m);
 
-        int moves_played_before = moves_played;
         moves_played++;
         if (is_quiet) g_stats.quiets_searched++;
         else g_stats.captures_searched++;
 
+        // A move that raises alpha without a cutoff did not fail, so neither list below takes it (Stockfish's rule)
+        const bool raised = value > alpha && value < beta;
+
         // Track quiet moves for history gravity
-        if (is_quiet && quiet_count < 64) {
+        if (is_quiet && quiet_count < 64 && !raised) {
             quiets_searched[quiet_count++] = m;
         }
 
         // Track captures for capture history malus
-        if (!is_quiet && captured_pt != PT_NONE && capturesSearched_count < 64) {
+        if (!is_quiet && captured_pt != PT_NONE && capturesSearched_count < 64 && !raised) {
             capturesSearched[capturesSearched_count] = m;
             capturesSearched_piece[capturesSearched_count] = pos.piece_on(m.from());
             capturesSearched_cap[capturesSearched_count] = captured_pt;
@@ -2061,46 +2131,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (std::abs(int(value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
                     best_value = value = (value * depth + beta) / (depth + 1);
 
-                // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth
-                // one higher where the static eval did not foresee the cutoff, is larger for the hash move and grows
-                // with the moves that failed. The penalty is far larger, and falls by a tenth with each failed quiet
-                // move. The quiet moves pay only where a quiet move cuts, since a capture that cuts says nothing of
-                // which quiet move was right. The reply tables learn about seven times slower than the main one. The
-                // shape and the rates are Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and
-                // KazApps (2025), the falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda
-                // (2026)
-                const int learn_depth = depth + (!pos.is_check() && eval <= value ? 1 : 0);
-                int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX)
-                          + (m == tt_move ? BONUS_HASH_MOVE : 0);
-                bonus += bonus * moves_played_before / BONUS_FAILED;
-                const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
-                if (is_quiet) {
-                    const bool in_check = pos.is_check();
-                    teach_searched(worker, ss, pawn_row, in_check, mover, m, bonus * BONUS_MAIN / 100,
-                                   bonus * BONUS_ONE_PLY / 100 * REPLY_STEP / 100,
-                                   bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
-                    // The quiet moves before it pay in their order. The last one searched is the cutoff move
-                    int malus = -(penalty * PENALTY_MAIN / 100);
-                    for (int i = 0; i < quiet_count - 1; ++i) {
-                        const Move qm = quiets_searched[i];
-                        malus = malus * PENALTY_FADE / 100;
-                        teach_searched(worker, ss, pawn_row, in_check, pos.piece_on(qm.from()), qm, malus,
-                                       malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100,
-                                       malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
-                    }
-                } else if (captured_pt != PT_NONE)
-                    history_step(worker->capture_history[int(mover)][int(m.to())][int(captured_pt)],
-                                 bonus * BONUS_CAPTURE / 100);
-
-                // Every capture searched is penalized except the cutoff move, when
-                // it is the last capture searched (a non-capture promotion is not
-                // in the list)
-                int cap_malus_end = (!is_quiet && capturesSearched_count > 0 && capturesSearched[capturesSearched_count - 1] == m)
-                                  ? capturesSearched_count - 1 : capturesSearched_count;
-                const int cap_malus = -(penalty * PENALTY_CAPTURE / 100);
-                for (int i = 0; i < cap_malus_end; ++i)
-                    history_step(worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())]
-                                                        [int(capturesSearched_cap[i])], cap_malus);
+                teach_node(m, mover, is_quiet, captured_pt, value);
 
                 // An excluded (singular verification) node searched a different
                 // move set than its key describes: it must not write the entry.
@@ -2118,7 +2149,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     && depth >= 2) {
                     update_all_corrections(pos, ss, depth, value - eval);
                 }
-                if (moves_played_before == 0) g_stats.first_move_cutoffs++;
+                if (moves_played == 1) g_stats.first_move_cutoffs++;
                 return true;  // beta cutoff
                 }
             }
@@ -2410,11 +2441,20 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             tte->save(pos.key(), value_to_tt(best_value, ss->ply), ss->on_pv, bound, depth,
                       bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
 
+        // A PV node that ends in its window was decided too, by the last move that raised alpha (Stockfish's rule)
+        if (bound == BOUND_EXACT && best_move_found != MOVE_NONE) {
+            const Move best = best_move_found;
+            const PieceType victim = best.is_en_passant() ? PAWN
+                                   : best.is_capture() ? pos.piece_type_on(best.to()) : PT_NONE;
+            teach_node(best, pos.piece_on(best.from()), !best.is_capture() && !best.is_promotion(), victim, best_value);
+        }
+
         // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
         // capture earns a fixed step. A quiet move earns more with the depth and with how much better it did than
-        // expected: it came late among its node's legal moves, or the value here lies well below the static eval of
-        // this node or of its own. At shallow depth it takes one of those to earn more than the fixed part of a reply.
-        // The rule is Stockfish's (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe, 2025)
+        // expected: its record was bad, it came late among its node's legal moves, or the value here lies well below
+        // the static eval of this node or of its own. At shallow depth it takes one of those to earn more than the
+        // fixed part of a reply. The rule is Stockfish's (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe,
+        // 2025)
         const Move prev_move = (ss - 1)->current_move;
         const Piece prev_pc = (ss - 1)->moved_piece;
         if (bound == BOUND_UPPER && prev_move != MOVE_NONE && prev_pc != NO_PIECE) {
@@ -2425,7 +2465,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             } else if (!prev_move.is_promotion()) {
                 // The parent's own static eval counts unless it was in check, or is a root's that is not known
                 const bool parent_eval_known = ss->ply >= 1 - root_reach && (ss - 1)->forced_ply_count == 0;
-                int weight = HELD_OFFSET + std::min(HELD_PLY * depth, HELD_PLY_MAX);
+                int weight = HELD_OFFSET + std::min(HELD_PLY * depth, HELD_PLY_MAX)
+                           - HELD_RECORD * (ss - 1)->record / 1000;
                 if ((ss - 1)->move_count >= HELD_LATE_RANK) weight += HELD_LATE;
                 if (!pos.is_check() && best_value <= eval - HELD_EVAL_GAP) weight += HELD_BELOW_EVAL;
                 if (parent_eval_known && best_value <= -(ss - 1)->static_eval - HELD_PARENT_GAP)
