@@ -162,6 +162,8 @@ inline constexpr int ORDER_PAWNS = 114;           // weight of the pawn history,
 inline constexpr int ORDER_LESSER[6] = {0, 17800, 18800, 29070, 57830, 0};   // pawn to king
 inline constexpr int ORDER_CHECK = 18670;         // for one that loses at most ORDER_CHECK_LOSS by exchange
 inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
+// A quiet move whose sum lies below this waits until after the bad captures
+inline constexpr int ORDER_LATE_QUIET = -16000;   // points
 
 // The order of the captures: by the piece taken and the capture history. One that loses more by exchange than its own
 // two allow waits until after the quiet moves

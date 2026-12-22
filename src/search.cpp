@@ -2105,6 +2105,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
+    // Phase 4's loop, the best bad capture first. Returns true on a beta cutoff
+    auto search_bad_captures = [&]() -> bool {
+        const int count = std::exchange(bad_cap_count, 0);   // each is searched once
+        for (int i = 0; i < count; ++i) {
+            if (stop.load(std::memory_order_relaxed)) return false;
+            std::swap(bad_captures[i], *best_scored(bad_captures + i, bad_captures + count));
+            if (search_move(bad_captures[i].move, false) && !stop.load(std::memory_order_relaxed)) return true;
+        }
+        return false;
+    };
+
     // PHASE 3: Quiet moves (only if no cutoff from good captures, and not once
     // late move pruning's count is reached)
     // ========================================
@@ -2184,6 +2195,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
 
+            // The bad captures go before the worst quiet moves, whose turn may never come then. Known from Stockfish
+            // (mstembera, 2024)
+            if (bad_cap_count > 0 && it->value < ORDER_LATE_QUIET) {
+                if (search_bad_captures()) return best_value;
+                if (quiet_moves_done()) {
+                    g_stats.lmp_prunes += quiet_end - it;
+                    break;
+                }
+            }
+
             if (search_move(it->move, true)) {
                 if (!stop.load(std::memory_order_relaxed)) {
                     g_stats.pmg_quiet_cutoffs++;
@@ -2194,31 +2215,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // ========================================
-    // PHASE 4: Bad captures (SEE < -70), deferred from Phase 2
+    // PHASE 4: Bad captures, deferred from Phase 2
     // Search after quiets: many will be pruned by cutoffs from earlier phases
     // ========================================
-    for (int i = 0; i < bad_cap_count; ++i) {
-        if (stop.load(std::memory_order_relaxed)) break;
-
-        // Pick best remaining bad capture
-        {
-            int best_idx = i;
-            for (int j = i + 1; j < bad_cap_count; ++j) {
-                if (bad_captures[j].value > bad_captures[best_idx].value) best_idx = j;
-            }
-            if (best_idx != i) {
-                ScoredMove tmp = bad_captures[i];
-                bad_captures[i] = bad_captures[best_idx];
-                bad_captures[best_idx] = tmp;
-            }
-        }
-
-        if (search_move(bad_captures[i].move, false)) {
-            if (!stop.load(std::memory_order_relaxed)) {
-                return best_value;
-            }
-        }
-    }
+    if (search_bad_captures()) return best_value;
 
     // Checkmate/stalemate detection: only when NO legal moves exist
     if (moves_met == 0 && !stop.load(std::memory_order_relaxed)) {
