@@ -448,14 +448,11 @@ inline void prefetch_row(const int16_t (*row)[64]) {
     }
 }
 
-// The main history and the reply tables learn a quiet move by piece pc played at the node of ss, each by its own step.
-// The moves made three, four and six plies before it learn too, by their parts of the two-ply step, but not where the
-// node was in check. Known from Stockfish: loco-loco (four plies, 2016) and Michael Chaly (six in 2019 and three in
-// 2023)
-inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece pc, Move m, int main_step,
-                        int one_ply_step, int two_ply_step) {
+// The reply tables learn a quiet move by piece pc played at the node of ss. The moves made three, four and six plies
+// before it learn too, by their parts of the two-ply step, but not where the node was in check. Known from Stockfish:
+// loco-loco (four plies, 2016) and Michael Chaly (six in 2019 and three in 2023)
+inline void teach_replies(const Stack* ss, bool in_check, Piece pc, Move m, int one_ply_step, int two_ply_step) {
     const int pt = piece_type_of(pc), to = int(m.to());
-    history_step(main_history(w, pc, m), main_step);
     if (ReplyRows& r = replies_to(ss, 1); &r != &no_replies) history_step(r.one_ply[pt][to], one_ply_step);
     if (ReplyRows& r = replies_to(ss, 2); &r != &no_replies) history_step(r.two_ply[pt][to], two_ply_step);
     if (in_check) return;
@@ -465,6 +462,23 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
         history_step(r.two_ply[pt][to], two_ply_step * REPLY_FOUR_PLY / REPLY_PARTS);
     if (ReplyRows& r = replies_to(ss, 6); &r != &no_replies)
         history_step(r.two_ply[pt][to], two_ply_step * REPLY_SIX_PLY / REPLY_PARTS);
+}
+
+// The main history and the reply tables learn it, each by its own step
+inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece pc, Move m, int main_step,
+                        int one_ply_step, int two_ply_step) {
+    history_step(main_history(w, pc, m), main_step);
+    teach_replies(ss, in_check, pc, m, one_ply_step, two_ply_step);
+}
+
+// The opponent's last move, when it was quiet, is refuted at the node of ss although its own node turned to it early.
+// It loses these steps in its side's reply tables. Known from Stockfish (Joost VandeVondele, 2019, and Michael Chaly,
+// 2020), and Reckless and Obsidian share it
+inline void teach_refuted(const Stack* ss, int one_ply_step, int two_ply_step) {
+    const Move m = (ss - 1)->current_move;
+    const Piece pc = (ss - 1)->moved_piece;
+    if (pc != NO_PIECE && !m.is_capture() && !m.is_promotion())
+        teach_replies(ss - 1, (ss - 1)->forced_ply_count > 0, pc, m, -one_ply_step, -two_ply_step);
 }
 
 // A quiet move searched at the node of ss cut there (steps above 0), or failed before one that did (below 0): the pawn
@@ -1367,22 +1381,44 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (depth >= 2 && lost > HINDSIGHT_LOSS) depth--;
     }
 
-    // TT cutoff. Never in an excluded node: the singular search probes the
-    // entry under test and would prove the bound with itself. Nor near the
-    // 50-move draw: a bound proven with more clock left does not transfer.
-    if (!pv_node && !ss->excluded_move && found && tt_depth >= depth &&
-        pos.halfmove_clock() < 88 &&
-        (tt_value >= beta ? (tt_bound_probed & BOUND_LOWER) : (tt_bound_probed & BOUND_UPPER))) {
-        g_stats.tt_cutoffs++;
-        // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
-        // are Stockfish's too), the reply tables a seventh as much as the main one
-        if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion()) {
-            const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
-            const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
-            teach_searched(worker, ss, pawn_history_row(worker, pos), pos.is_check(), pos.piece_on(tt_move.from()),
-                           tt_move, bonus, reply_bonus, reply_bonus);
+    // TT cutoff. Never in an excluded node: the singular search probes the entry under test and would prove the bound
+    // with itself. Nor near the 50-move draw: a bound proven with more clock left does not transfer. A value above beta
+    // cuts only from an entry a ply deeper than the node, and near the leaves a cutoff has to fit the node's type, a
+    // fail high a cut node and a fail low an all node. Known from Stockfish (Stefan Geschwentner, 2023, and Nonlinear2,
+    // 2024), and Integral, Berserk, Obsidian and Stormphrax share the half with the type
+    if (!pv_node && !ss->excluded_move && found && tt_depth >= depth + (tt_value > beta ? 1 : 0)) {
+        const bool fails_high = tt_value >= beta;
+        if (!(tt_bound_probed & (fails_high ? BOUND_LOWER : BOUND_UPPER))) {
+            // A deep entry whose bound points the wrong way ages by a ply (Dubslow, 2026), unless a helper thread has
+            // taken the slot since it was read
+            if (depth >= HASH_AGE_DEPTH && tte->key32 == tt_entry.key32 && tte->depth() > DEPTH_ZERO) --tte->depth_;
+        } else if (pos.halfmove_clock() < HASH_CUT_CLOCK && (depth > HASH_CUT_TYPE_DEPTH || cut_node == fails_high)) {
+            if (fails_high && tt_move != MOVE_NONE) {
+                // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own
+                // (they are Stockfish's too), the reply tables a seventh as much as the main one
+                if (!tt_move.is_capture() && !tt_move.is_promotion()) {
+                    const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
+                    const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
+                    teach_searched(worker, ss, pawn_history_row(worker, pos), pos.is_check(),
+                                   pos.piece_on(tt_move.from()), tt_move, bonus, reply_bonus, reply_bonus);
+                }
+                // Whatever the hash move is, the opponent's last move pays if it came early in its node
+                if ((ss - 1)->move_count <= EARLY_RANK) teach_refuted(ss, EARLY_ONE_PLY, EARLY_TWO_PLY);
+            }
+            // Away from the leaves the entry after the hash move, where there is one, has to lie on the same side of
+            // beta (Daniel Monroe, 2025)
+            bool agreed = true;
+            if (depth >= HASH_CUT_AGREE_DEPTH && tt_move != MOVE_NONE
+                && std::abs(int(tt_value)) < VALUE_TB_WIN_IN_MAX_PLY && pos.do_move(tt_move)) {
+                if (const TTEntry* next = TT.peek(pos.key()))
+                    agreed = fails_high == (-value_from_tt(next->value(), ss->ply + 1) >= beta);
+                pos.undo_move(tt_move);
+            }
+            if (agreed) {
+                g_stats.tt_cutoffs++;
+                return tt_value;
+            }
         }
-        return tt_value;
     }
 
     // TT hit but not deep enough for cutoff

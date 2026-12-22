@@ -18,6 +18,12 @@ inline constexpr int HINDSIGHT_MORE = 3;          // a ply comes back from this 
 inline constexpr int HINDSIGHT_LESS = 2;          // one more goes from this many on, where it lost more than
 inline constexpr int HINDSIGHT_LOSS = 130;        // this much by the two evals, centipawns
 
+// The hash cutoff
+inline constexpr int HASH_CUT_CLOCK = 96;         // none from this count of the 50-move rule on, plies
+inline constexpr int HASH_CUT_TYPE_DEPTH = 4;     // up to this depth it has to fit the node's type, plies
+inline constexpr int HASH_CUT_AGREE_DEPTH = 7;    // from this depth on the entry after the hash move has to agree, plies
+inline constexpr int HASH_AGE_DEPTH = 6;          // from this depth on a deep entry of the wrong bound ages, plies
+
 // Reverse futility: a node ends when its eval beats beta by a margin
 inline constexpr int REVERSE_FUT_DEPTH = 18;      // it acts up to this depth, plies
 inline constexpr int REVERSE_FUT_PLY = 35;        // the margin for each ply of depth, centipawns
@@ -163,6 +169,9 @@ inline constexpr int REPLY_PARTS = 345;           // the parts of the whole step
 // From a cutoff by the hash entry
 inline constexpr int HASH_CUT_BONUS = 324;        // main history, points a ply of depth
 inline constexpr int HASH_CUT_REPLY = 7;          // the reply tables take one part in this many of it
+// What the opponent's last quiet move loses in the two reply tables when it is refuted early, points
+inline constexpr int EARLY_RANK = 4;              // by a hash cutoff, up to this place in its node, moves
+inline constexpr int EARLY_ONE_PLY = 865, EARLY_TWO_PLY = 611;
 
 // From the change of the static eval a quiet move made
 inline constexpr int EVAL_CHANGE_CP = 29;         // for each centipawn of the change, points
