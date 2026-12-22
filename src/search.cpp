@@ -1988,6 +1988,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more
                 ss->cutoff_count += pv_node || ext_count < 2 ? 1 : 0;
 
+                // The node returns, stores and teaches the value drawn toward beta, by half at depth 1 and less the
+                // deeper it is, but not near the known wins. Known from Stockfish (Michael Chaly, 2024)
+                if (std::abs(int(value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
+                    best_value = value = (value * depth + beta) / (depth + 1);
+
                 // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth
                 // one higher where the static eval did not foresee the cutoff, is larger for the hash move and grows
                 // with the moves that failed. The penalty is far larger, and falls by a tenth with each failed quiet
