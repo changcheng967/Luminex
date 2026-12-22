@@ -433,6 +433,12 @@ inline int combined_history(const QuietHistory& h) {
     return h.main + h.one_ply * ORDER_ONE_PLY / 100 + h.two_ply * ORDER_TWO_PLY / 100;
 }
 
+// The order of a quiet move in check, in the main search and in qsearch alike: the main history and the replies to the
+// check alone. Known from Stockfish
+inline int evasion_history(const QuietRows& rows, PieceType pt, Move m) {
+    return rows.main[int(m.from())][int(m.to())] + rows.one_ply[pt][int(m.to())] * ORDER_EVASION / 100;
+}
+
 // Loads ahead what a node's quiet moves read of one row, two cache lines for each of the side to move's six pieces
 inline void prefetch_row(const int16_t (*row)[64]) {
     for (int pt = PAWN; pt <= KING; ++pt) {
@@ -1030,7 +1036,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             } else if (m.is_promotion())
                 it->value = 1900000;
             else
-                it->value = combined_history(quiet_history(rows, pos.piece_type_on(m.from()), m));
+                it->value = evasion_history(rows, pos.piece_type_on(m.from()), m);
         }
     }
 
@@ -2121,16 +2127,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ========================================
     if (!quiet_moves_done()) {
         g_stats.pmg_quiet_generated++;
-        // The rows that the order alone reads: what is known of the moves after those three, four and six plies back,
-        // the side to move's half of the pawn structure's row, and the low-ply history's at plies 1 to 3. In check only
-        // the last, since Stockfish orders evasions without the others. Every row loads while the moves are generated
+        // The rows that the order alone reads, and none of them in check: what is known of the moves after those three,
+        // four and six plies back, the side to move's half of the pawn structure's row, and the low-ply history's at
+        // plies 1 to 3. Every row loads while the moves are generated
         const bool in_check = pos.is_check();
-        const auto after = [&](int back) -> const ReplyRows& { return in_check ? no_replies : replies_to(ss, back); };
-        const int16_t (&three_ply)[6][64] = after(3).three_ply;
-        const int16_t (&four_ply)[6][64] = after(4).two_ply;
-        const int16_t (&six_ply)[6][64] = after(6).two_ply;
+        const int16_t (&three_ply)[6][64] = replies_to(ss, 3).three_ply;
+        const int16_t (&four_ply)[6][64] = replies_to(ss, 4).two_ply;
+        const int16_t (&six_ply)[6][64] = replies_to(ss, 6).two_ply;
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
-        const int16_t (*const pawns)[64] = in_check ? no_replies.two_ply : &pawn_row[our_pawn];
+        const int16_t (*const pawns)[64] = &pawn_row[our_pawn];
         const int16_t (*const low_ply)[64] = ss->ply >= 1 && ss->ply <= 3 ? &worker->low_ply_history[ss->ply][our_pawn]
                                                                           : no_replies.two_ply;
         prefetch_row(rows.one_ply);
@@ -2154,18 +2159,22 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const Color them = Color(stm ^ 1);
         const Bitboard occ = pos.pieces();
         Bitboard lesser[6] = {};
-        lesser[KNIGHT] = lesser[BISHOP] = lesser[ROOK] = pawn_attacks_bb(them, pos.pieces(them, PAWN));
-        for (Bitboard b = pos.pieces(them, KNIGHT); b;) lesser[ROOK] |= knight_attacks_bb(pop_lsb(b));
-        for (Bitboard b = pos.pieces(them, BISHOP); b;) lesser[ROOK] |= bishop_attacks_bb(pop_lsb(b), occ);
-        lesser[QUEEN] = lesser[ROOK];
-        for (Bitboard b = pos.pieces(them, ROOK); b;) lesser[QUEEN] |= rook_attacks_bb(pop_lsb(b), occ);
-        if (!check_squares) check_squares.emplace(pos);
+        if (!in_check) {
+            lesser[KNIGHT] = lesser[BISHOP] = lesser[ROOK] = pawn_attacks_bb(them, pos.pieces(them, PAWN));
+            for (Bitboard b = pos.pieces(them, KNIGHT); b;) lesser[ROOK] |= knight_attacks_bb(pop_lsb(b));
+            for (Bitboard b = pos.pieces(them, BISHOP); b;) lesser[ROOK] |= bishop_attacks_bb(pop_lsb(b), occ);
+            lesser[QUEEN] = lesser[ROOK];
+            for (Bitboard b = pos.pieces(them, ROOK); b;) lesser[QUEEN] |= rook_attacks_bb(pop_lsb(b), occ);
+            if (!check_squares) check_squares.emplace(pos);
+        }
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             const Move m = it->move;
             int score = 0;
 
             if (m == tt_move) {
                 score = -1;  // Already searched
+            } else if (in_check) {
+                score = evasion_history(rows, pos.piece_type_on(m.from()), m);
             } else {
                 const PieceType pt = pos.piece_type_on(m.from());
                 const int to = int(m.to());
