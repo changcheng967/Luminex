@@ -47,9 +47,9 @@ passed-pawn paths, king safety and known endgames.
   pawns.
 - The move loop prunes as Stockfish's does. No quiet move is searched past a
   count of legal moves that grows with the depth, and a move is judged at the
-  depth its rank leaves it: a quiet one by its reply history, by futility and
-  by exchange, its whole history moving that depth, a capture by futility and
-  by exchange.
+  depth its rank leaves it: a quiet one by its record after the last two moves
+  and in this pawn structure, by futility and by exchange, its whole history
+  moving that depth, a capture by futility and by exchange.
 - One sum sets a move's reduction, in Stockfish's shape: its rank, the node
   type, the hash entry, the size of the correction, how often the child's ply
   has cut, the move's history and how far the eval lies below alpha. It can
@@ -62,16 +62,24 @@ passed-pawn paths, king safety and known endgames.
   beta the singular bound is measured from beta, as for the fail-high singular
   moves of Anantharaman, Campbell and Hsu (1988). There are check extensions,
   recapture extensions at PV nodes and internal iterative reductions.
-- Moves are ordered by the hash move, captures by capture history, counter
-  moves and continuation history. From depth 7 a quiet move's change of the
-  static eval also counts. The child's eval is read from its hash entry, and
-  from depth 10 a child without one is evaluated. Stockfish 2.0 kept a table
-  of such gains per piece and square, while here each move's own change
-  counts.
+- The hash move is searched first, then the captures by what they take and by
+  their history, then the quiet moves, and last the captures that lose
+  material. A quiet move is ordered by its histories, by whether it leaves or
+  enters the attack of a lesser piece and by whether it gives check, as in
+  Stockfish, and from depth 7 by its change of the static eval too. The
+  child's eval is read from its hash entry, and from depth 10 a child without
+  one is evaluated. Stockfish 2.0 kept a table of such gains per piece and
+  square, while here each move's own change counts.
+- A quiet move has a history by the squares it leaves and enters, one by the
+  pawn structure it is played in, and one after each of the moves made one,
+  two, three, four and six plies before it. What followed a move that answered
+  a check, or that captured, is kept apart. The tables are Stockfish's, and
+  they take about 19 MiB a thread.
 - The histories learn at Stockfish's rates, turned into our units: from a
-  cutoff the move that cut and the moves that failed before it, from the
-  change of the static eval the quiet move that made it, and where every move
-  failed low the opponent's move that led there.
+  cutoff the move that cut and the moves that failed before it, the quiet ones
+  only where a quiet move cut, from the change of the static eval the quiet
+  move that made it, and where every move failed low the opponent's move that
+  led there.
 - The correction history corrects the static evaluation with pawn, non-pawn,
   minor-piece, major-piece and king-pawn tables, keyed by side to move. They
   learn by least squares on their sum, so each table moves by its share of
@@ -252,7 +260,8 @@ src/
   bitboard.h/.cpp    bitboards and the magic attack tables
   position.h/.cpp    the position: make and unmake, keys, SEE, legality, draws
   movegen.h/.cpp     move generation
-  largepages.h       large-page memory for the hash table and the network
+  largepages.h       large-page memory for the hash table, the network and the
+                     histories
   tt.h/.cpp          the hash table
   evaluate.h         the hand-crafted evaluation's interface, feature space and fitted values
   evaluation.cpp     the hand-crafted evaluation
