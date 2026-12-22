@@ -166,8 +166,6 @@ struct SearchStats {
 
     // Extension stats
     StatCount singular_extensions = 0;
-    StatCount check_extensions = 0;
-    StatCount recapture_extensions = 0;
 
     // Move ordering stats
     StatCount captures_generated = 0;

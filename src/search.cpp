@@ -1701,10 +1701,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         ++moves_met;
         TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
 
-        // What the pruning rules and the reduction read of the move, once for all of them: whether it gives check, its
-        // history, and in 1024ths of a ply what its rank and the node alone take off its depth
+        // What the pruning rules and the reduction read of the move, once for all of them: its history, and in 1024ths of
+        // a ply what its rank and the node alone take off its depth
         const Piece mover = pos.piece_on(m.from());
-        const bool gives_chk = gives_check(m);
         const QuietHistory quiet_hist = is_quiet ? quiet_history(rows, piece_type_of(mover), m) : QuietHistory{};
         const int cap_hist = m.is_capture()
                            ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
@@ -1718,6 +1717,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Joona Kiiski (2010) and Stefano80 (2016)
         if (may_prune() && !m.is_promotion()) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
+            const bool gives_chk = gives_check(m);
             // A node in check has no eval, and a known win's is no scale for a margin
             const bool eval_tells = !pos.is_check() && std::abs(int(eval)) < VALUE_KNOWN_WIN;
             if (m.is_capture() || gives_chk) {
@@ -1775,21 +1775,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (m == tt_move) {
             ext_count += singular_extension;
             if (singular_extension > 0) g_stats.singular_extensions++;
-        }
-        // Only a check whose exchange gains at least 123 is extended: a check
-        // whose piece is simply taken, or barely holds, leaves little forcing to
-        // look deeper into.
-        if (gives_chk && pos.see_ge(m, Value(123))) {
-            ext_count++;
-            g_stats.check_extensions++;
-        }
-        // At a PV node a recapture on the square the opponent just captured on
-        // that loses nothing by exchange is a ply deeper (the chessprogramming
-        // wiki's recapture extension)
-        if (pv_node && m.is_capture() && (ss - 1)->current_move.is_capture()
-            && m.to() == (ss - 1)->current_move.to() && pos.see_ge(m, VALUE_ZERO)) {
-            ext_count++;
-            g_stats.recapture_extensions++;
         }
         // Forcing line extension, when nothing else extends: LMR would reduce a
         // long run of checks as late moves
@@ -3194,7 +3179,7 @@ Move search(Position& pos, const SearchBudget& request) {
                 "null_move=%lld futility=%lld rev_futility=%lld razoring=%lld "
                 "probcut=%lld lmp=%lld history_prune=%lld "
                 "lmr_total=%lld lmr_research_permille=%d "
-                "check_ext=%lld singular_ext=%lld recapture_ext=%lld "
+                "singular_ext=%lld "
                 "first_move_cutoff_pct=%d.%d quiet_search_pct=%d.%d "
                 "quiets_gen=%lld quiets_searched=%lld caps_searched=%lld "
                 "pmg_tt_cutoffs=%lld pmg_cap_cutoffs=%lld pmg_quiet_cutoffs=%lld\n",
@@ -3212,8 +3197,7 @@ Move search(Position& pos, const SearchBudget& request) {
                 (long long)g_stats.history_prunes,
                 (long long)g_stats.lmr_total,
                 g_stats.lmr_total > 0 ? (int)(g_stats.lmr_researches * 1000 / g_stats.lmr_total) : 0,
-                (long long)g_stats.check_extensions, (long long)g_stats.singular_extensions,
-                (long long)g_stats.recapture_extensions,
+                (long long)g_stats.singular_extensions,
                 first_move_pct / 10, first_move_pct % 10,
                 quiet_search_pct / 10, quiet_search_pct % 10,
                 (long long)g_stats.quiets_generated, (long long)g_stats.quiets_searched,
@@ -3333,10 +3317,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
         // Extensions
         std::ostringstream ext;
-        ext << "info string STATS extensions: singular=" << g_stats.singular_extensions
-            << " check=" << g_stats.check_extensions
-            << " recapture=" << g_stats.recapture_extensions
-            << "\n";
+        ext << "info string STATS extensions: singular=" << g_stats.singular_extensions << "\n";
         uci_safe_output(ext.str());
 
         // PMG phase statistics
