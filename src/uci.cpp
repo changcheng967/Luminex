@@ -256,20 +256,24 @@ static bool load_default_net() {
 // NNUEFile empty or at its default name selects the default network. Any
 // other value names a file. A file that will not load leaves the net in use
 // in place, or the default when there is none yet. Search state learned
-// under the previous eval is cleared on every successful load.
+// under the previous eval is cleared whenever the eval changes: after a load,
+// and where a damaged file took the net in use with it and left none.
 static void ensure_net_loaded(bool force = false) {
     if (!g_use_nnue) return;
     if (!force && (g_net_attempted || nnue::loaded())) return;
     g_net_attempted = true;
 
+    const bool had_net = nnue::loaded();
     const bool wants_default = g_net_option.empty() || g_net_option == nnue::DEFAULT_NET;
     bool ok = !wants_default && load_net_file(g_net_option);
     if (!ok && (wants_default || !nnue::loaded())) ok = load_default_net();
-    if (ok) {
+    if (ok || (had_net && !nnue::loaded())) {
         TT.clear();
         TT.new_search();
         clear_correction_history();
         clear_search_history();
+    }
+    if (ok) {
         nnue::refresh(pos);  // pos was set before this net existed
         return;
     }
