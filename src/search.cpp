@@ -383,7 +383,8 @@ inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece p
 }
 
 // The move m has beaten alpha at the node of ss, so the best line from there on is m and the best line of the node it
-// led to. The root's entry stands at ply -1, so its line is the first row, and each row holds a move less than the last
+// led to. The root's entry stands at ply -1, so its line is the first row. No line goes further than LINE_MOVES moves
+// from the root, so each row has room for what stands below it
 inline void keep_line(SearchWorker* w, const Stack* ss, Move m) {
     const int row = ss->ply + 1;
     if (row >= LINE_MOVES) return;
@@ -1458,7 +1459,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Opponent worsening: their last move did not help them. A parent in check
     // holds the eval it carried.
-    bool opponent_worsening = (ss->ply >= 1 - root_reach && eval > -(ss - 1)->static_eval);
+    const bool opponent_worsening = (ss->ply >= 1 - root_reach && eval > -(ss - 1)->static_eval);
 
     // The opponent's last move, when it was quiet, learns in the main history from the change it made to the static
     // eval, seen from its own side and before any search. Neither side in check, and once a visit. The rule is

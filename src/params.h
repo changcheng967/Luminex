@@ -232,7 +232,8 @@ inline constexpr int HELD_PAWNS = 802;            // pawn history, points for 10
 inline constexpr int HELD_STEP = 100;             // weight of the four, percent
 inline constexpr int HELD_CAPTURE = 1300;         // capture history when that move was a capture, points
 
-// The order of ProbCut's captures: the piece each takes, beside its history. A queen outweighs all that this can say
+// The order of ProbCut's captures: the piece each takes and its history, on a scale where a queen outweighs all that
+// the history can say. Known from Stockfish (VoyagerOne, 2022)
 inline constexpr int ORDER_VICTIM[6] = {2229, 8370, 8842, 13675, 27200, 0};   // pawn to king, points
 
 // The order of the quiet moves. How it reads the histories, beside the main one
