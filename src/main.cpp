@@ -16,7 +16,6 @@
 namespace luminex {
 
 void init() {
-    init_magic_bitboards();
     init_zobrist();
     init_evaluation();
     // SPSA overrides from the working directory, but UCI options set later win

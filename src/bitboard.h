@@ -192,81 +192,69 @@ constexpr bool more_than_one(Bitboard b) {
     return b & (b - 1);
 }
 
-// ============================================================
-// Magic Bitboard tables for sliding piece attacks
-// ============================================================
-
-// A slider's attack set is looked up by hashing the occupancy of the
-// squares on its lines (the multiply-shift technique known as magic
-// bitboards). Luminex's layout: each square's entry is 24 bytes, beside its
-// neighbours', and indexes one exact-size table holding every rook attack
-// set, then every bishop one. The multipliers are our own search's.
-struct SliderHash {
-    Bitboard mask;     // the squares whose occupancy changes the attack set
-    Bitboard factor;   // multiplies that occupancy into a perfect index
-    uint32_t offset;   // this square's first slot in SliderAttacks
-    uint32_t shift;    // 64 less the index's bits
-};
-
-constexpr int ROOK_ATTACK_SLOTS = 102400;    // sum over squares of 2^(mask bits)
-constexpr int BISHOP_ATTACK_SLOTS = 5248;
-extern SliderHash RookHash[64];
-extern SliderHash BishopHash[64];
-extern Bitboard SliderAttacks[ROOK_ATTACK_SLOTS + BISHOP_ATTACK_SLOTS];
-
-inline Bitboard rook_attacks_bb(Square s, Bitboard occupied) {
-    const SliderHash& h = RookHash[int(s)];
-    return SliderAttacks[h.offset + uint32_t(((occupied & h.mask) * h.factor) >> h.shift)];
-}
-
-inline Bitboard bishop_attacks_bb(Square s, Bitboard occupied) {
-    const SliderHash& h = BishopHash[int(s)];
-    return SliderAttacks[h.offset + uint32_t(((occupied & h.mask) * h.factor) >> h.shift)];
-}
-
-inline Bitboard rook_attacks_bb(Square s) {
-    return rank_bb(rank_of(s)) | file_bb(file_of(s));
-}
-
-inline Bitboard bishop_attacks_bb(Square s) {
-    Bitboard attacks = BB_EMPTY;
-    for (int d : {-1, 1}) {
-        for (int dr : {-1, 1}) {
-            Square sq = s;
-            while (true) {
-                int f = file_of(sq) + d;
-                int r = rank_of(sq) + dr;
-                if (f < 0 || f > 7 || r < 0 || r > 7) break;
-                sq = make_square(File(f), Rank(r));
-                attacks |= square_bb(sq);
-            }
+// Sliding pieces. Their attacks are computed, not looked up: a table of every attack set takes 860 KB, more than a core's
+// second-level cache, and pushes the network's rows and the histories out of it. These two take 2.5 KB.
+namespace attack_tables {
+// The four lines through a square, without the square itself
+struct alignas(32) Lines { Bitboard rank, file, rising, falling; };
+inline constexpr std::array<Lines, 64> LINES = [] {
+    std::array<Lines, 64> t{};
+    for (int s = 0; s < 64; ++s)
+        for (int o = 0; o < 64; ++o) {
+            const int df = o % 8 - s % 8, dr = o / 8 - s / 8;
+            if (o == s) continue;
+            if (dr == 0) t[s].rank |= Bitboard(1) << o;
+            if (df == 0) t[s].file |= Bitboard(1) << o;
+            if (df == dr) t[s].rising |= Bitboard(1) << o;
+            if (df == -dr) t[s].falling |= Bitboard(1) << o;
         }
-    }
-    return attacks;
+    return t;
+}();
+// What a rook on a file sees along its rank, by what stands on the files b to g
+inline constexpr std::array<std::array<uint8_t, 8>, 64> RANK = [] {
+    std::array<std::array<uint8_t, 8>, 64> t{};
+    for (int inner = 0; inner < 64; ++inner)
+        for (int f = 0; f < 8; ++f)
+            for (int way = -1; way <= 1; way += 2)
+                for (int g = f + way; g >= 0 && g < 8; g += way) {
+                    t[inner][f] |= uint8_t(1 << g);
+                    if (inner << 1 >> g & 1) break;
+                }
+    return t;
+}();
+}  // namespace attack_tables
+
+// The squares a slider sees along one line (hyperbola quintessence, as the chessprogramming wiki gives it): subtracting the
+// slider's bit from the line's pieces changes every bit up to the first piece above it, and the same on the board with its
+// bytes swapped finds the first one below.
+constexpr Bitboard line_attacks_bb(Bitboard line, Bitboard occupied, Bitboard slider) {
+    const Bitboard on_line = occupied & line;
+    return ((on_line - slider) ^ std::byteswap(std::byteswap(on_line) - std::byteswap(slider))) & line;
 }
 
-inline Bitboard queen_attacks_bb(Square s, Bitboard occupied) {
+constexpr Bitboard rook_attacks_bb(Square s, Bitboard occupied) {
+    const int sq = int(s), rank = sq & 56;
+    return line_attacks_bb(attack_tables::LINES[sq].file, occupied, Bitboard(1) << sq)
+         | Bitboard(attack_tables::RANK[occupied >> (rank + 1) & 63][sq & 7]) << rank;
+}
+
+constexpr Bitboard bishop_attacks_bb(Square s, Bitboard occupied) {
+    const attack_tables::Lines& l = attack_tables::LINES[int(s)];
+    const Bitboard slider = Bitboard(1) << int(s);
+    return line_attacks_bb(l.rising, occupied, slider) | line_attacks_bb(l.falling, occupied, slider);
+}
+
+constexpr Bitboard queen_attacks_bb(Square s, Bitboard occupied) {
     return rook_attacks_bb(s, occupied) | bishop_attacks_bb(s, occupied);
 }
 
-inline Bitboard queen_attacks_bb(Square s) {
-    return rook_attacks_bb(s) | bishop_attacks_bb(s);
+// The same on an empty board
+constexpr Bitboard rook_attacks_bb(Square s) {
+    return attack_tables::LINES[int(s)].rank | attack_tables::LINES[int(s)].file;
 }
 
-// Aliases of rook_attacks_bb (whole rook attacks, not one line)
-inline Bitboard bb_rank_attacks(Square s, Bitboard occupied) {
-    return rook_attacks_bb(s, occupied);
+constexpr Bitboard bishop_attacks_bb(Square s) {
+    return attack_tables::LINES[int(s)].rising | attack_tables::LINES[int(s)].falling;
 }
-
-inline Bitboard bb_file_attacks(Square s, Bitboard occupied) {
-    return rook_attacks_bb(s, occupied);
-}
-
-inline Bitboard bb_diag_attacks(Square s, Bitboard occupied) {
-    return bishop_attacks_bb(s, occupied);
-}
-
-// Initialize magic bitboard tables. Call once at startup
-void init_magic_bitboards();
 
 } // namespace luminex

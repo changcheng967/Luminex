@@ -412,7 +412,7 @@ src/
   luminex.h           the name and version, and every header in one
 
   types.h             squares, pieces, values, moves
-  bitboard.h/.cpp     bitboards and the magic attack tables
+  bitboard.h          bitboards and the attacks of every piece
   position.h/.cpp     the position: moves, keys, exchange, legality, draws
   movegen.h/.cpp      move generation
 
