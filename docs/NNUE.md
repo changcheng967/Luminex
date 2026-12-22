@@ -2,7 +2,7 @@
 
 The specification of every network architecture the engine reads, oldest first, each in the template's
 seven parts (the template is last). A network is named `luminex_<architecture>_<NN>.nnue`, its architecture
-the network name in its section (README, "Networks are named").
+the network name in its section ([ENGINE.md](ENGINE.md#networks) explains the names).
 
 - [V1-GEN768](#v1-gen768): gen768
 - [V2-GEN768Q](#v2-gen768q): gen768q

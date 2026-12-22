@@ -261,8 +261,8 @@ if(LUMINEX_DISPATCH)
 endif()
 
 # Source files: UCI, the opening book, main, the threads, the search, the
-# endgame tables, the position, move generation, magic bitboards, the hash
-# table, the evaluations and the network.
+# endgame tables, the position, move generation, the hash table, the
+# evaluations and the network.
 set(SOURCES
     src/uci.cpp
     src/book.cpp
@@ -272,7 +272,6 @@ set(SOURCES
     src/tbprobe.cpp
     src/position.cpp
     src/movegen.cpp
-    src/bitboard.cpp
     src/tt.cpp
     src/evaluation.cpp
     src/kpk.cpp

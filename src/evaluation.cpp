@@ -786,7 +786,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
             mg_score += sign * (PieceValueMG[BISHOP] + PST_MG_TABLE[int(c)][int(BISHOP)][int(sq)]);
             eg_score += sign * (PieceValueEG[BISHOP] + PST_EG_TABLE[int(c)][int(BISHOP)][int(sq)]);
 
-            Bitboard attacks = bb_diag_attacks(sq, occupied);
+            Bitboard attacks = bishop_attacks_bb(sq, occupied);
             attacks_by[c][BISHOP] |= attacks;
             all_attacks[c] |= attacks;
 
@@ -937,7 +937,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
             eg_score += sign * (PieceValueEG[QUEEN] + PST_EG_TABLE[int(c)][int(QUEEN)][int(sq)]);
 
             // Queen mobility: x-ray through own bishops/rooks
-            Bitboard attacks = bb_diag_attacks(sq, occupied ^ pos.pieces(c, BISHOP))
+            Bitboard attacks = bishop_attacks_bb(sq, occupied ^ pos.pieces(c, BISHOP))
                              | rook_attacks_bb(sq, occupied ^ pos.pieces(c, ROOK));
             attacks_by[c][QUEEN] |= attacks;
             all_attacks[c] |= attacks;
@@ -1127,7 +1127,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 while (our_sliders) {
                     Square sniper = pop_lsb(our_sliders);
                     Bitboard ray_sniper = (piece_type_of(pos.piece_on(sniper)) == BISHOP)
-                        ? bb_diag_attacks(their_ksq, Bitboard(0)) : rook_attacks_bb(their_ksq, Bitboard(0));
+                        ? bishop_attacks_bb(their_ksq, Bitboard(0)) : rook_attacks_bb(their_ksq, Bitboard(0));
                     if (!(ray_sniper & square_bb(sniper))) continue;
                     Bitboard between = between_bb(their_ksq, sniper) & occupied;
                     if (between && !more_than_one(between) && (between & pos.pieces(them))) {
@@ -1318,7 +1318,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
         Bitboard safe = ~our_pawn_attacks;
 
         // Precompute king check rays (invariant across piece loops)
-        Bitboard king_diag_rays = bb_diag_attacks(our_ksq, Bitboard(0));
+        Bitboard king_diag_rays = bishop_attacks_bb(our_ksq, Bitboard(0));
         Bitboard king_orth_rays = rook_attacks_bb(our_ksq, Bitboard(0));
 
         // Pawn attacks on king zone

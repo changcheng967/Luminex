@@ -103,9 +103,12 @@ enum Piece : uint8_t {
     NO_PIECE = 12
 };
 
-inline Piece make_piece(Color c, PieceType pt) { return static_cast<Piece>(std::to_underlying(c) * 6 + std::to_underlying(pt)); }
-inline PieceType piece_type_of(Piece p) { return p == NO_PIECE ? PT_NONE : static_cast<PieceType>(std::to_underlying(p) % 6); }
-inline Color color_of_piece(Piece p) { return p == NO_PIECE ? NO_COLOR : static_cast<Color>(std::to_underlying(p) / 6); }
+constexpr Piece make_piece(Color c, PieceType pt) { return static_cast<Piece>(std::to_underlying(c) * 6 + std::to_underlying(pt)); }
+// One comparison gives both, where a division and its remainder took the multiplier. p is a piece, not NO_PIECE
+constexpr Color piece_color(Piece p) { return p >= BLACK_PAWN ? BLACK : WHITE; }
+constexpr PieceType piece_kind(Piece p) { return static_cast<PieceType>(p >= BLACK_PAWN ? p - 6 : p); }
+constexpr PieceType piece_type_of(Piece p) { return p == NO_PIECE ? PT_NONE : piece_kind(p); }
+constexpr Color color_of_piece(Piece p) { return p == NO_PIECE ? NO_COLOR : piece_color(p); }
 
 // Move flags (16-bit move encoding: from(6) to(6) flags(4))
 // Bits 0-5: destination square

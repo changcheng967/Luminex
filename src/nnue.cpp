@@ -1699,7 +1699,7 @@ static void rel_check(const Position& pos) {
 
 // The most frequent catch-up, about four in five: the ply before is computed whole, this one not at all, and its move is
 // neither a king's nor a null move and keeps the phase block, so each side's lanes are one step away. Does it and says so,
-// or leaves the ply to make_current. (Nets without relation lanes never have relc set.)
+// or leaves the ply to make_current. Only for a net with relation lanes: relc may still stand from one loaded before it.
 static inline bool one_step(PlyDelta* ds, int ply) {
     const auto flags = [ds](int i, size_t at) {      // four of a ply's flags as one word
         uint32_t w;
@@ -1729,7 +1729,7 @@ static void make_current(const Position& pos) {
     PlyDelta* const ds = nnue_deltas();
     if (ds[ply].current[0] && ds[ply].current[1] && (!g_rel_T || (ds[ply].relc[0] && ds[ply].relc[1]))) return;
     const bool pr = profile_on();
-    if (!pr && one_step(ds, ply)) return;
+    if (g_rel_T && !pr && one_step(ds, ply)) return;
     const long long t0 = pr ? rdtsc() : 0;
     Accumulator* const acc_stack = nnue_acc_stack();
     RelPlan relp;

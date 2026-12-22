@@ -16,7 +16,6 @@
 namespace luminex {
 
 void init() {
-    init_magic_bitboards();
     init_zobrist();
     init_evaluation();
     // SPSA overrides from the working directory, but UCI options set later win
@@ -223,9 +222,10 @@ int main(int argc, char* argv[]) {
             high_resolution_clock::duration bench_time{};
             uint64_t bench_nodes = 0;
             // On a search thread, as every `go` runs: its 32 MiB stack (SearchThread,
-            // luminex.h), where Windows gives the main thread 1 MiB, which a bench
+            // thread.h), where Windows gives the main thread 1 MiB, which a bench
             // position overflows
-            SearchThread bench_thread([&] {
+            SearchThread bench_thread;
+            bench_thread.run([&] {
                 // Searches one position from cleared tables and returns the time it took
                 auto timed_search = [](const char* fen, int depth) {
                     TT.clear();
@@ -248,7 +248,7 @@ int main(int argc, char* argv[]) {
                     bench_nodes += nodes.load();
                 }
             });
-            bench_thread.join();
+            bench_thread.wait();
             std::cout << "Nodes searched " << bench_nodes << std::endl;
             const auto us = uint64_t(duration_cast<microseconds>(bench_time).count());
             if (us > 0)
