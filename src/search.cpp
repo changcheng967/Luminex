@@ -246,8 +246,9 @@ static thread_local SearchWorker* worker = nullptr;
 // Persistent main worker that keeps history alive across searches within a game
 static SearchWorker* main_search_worker = nullptr;
 
-// Lazy SMP helper threads
-static std::vector<SearchThread> helper_threads;   // large stacks: SearchThread (luminex.h)
+// Lazy SMP helper threads, helper i on helper_threads[i - 1]. They wait for the
+// next search like the main one (SearchThread, thread.h)
+static std::vector<std::unique_ptr<SearchThread>> helper_threads;
 static std::atomic<bool> helpers_running{false};
 // Helper workers persist across searches like the main worker, indexed by
 // thread id (0 unused): a helper keeps its histories and corrections from one
@@ -2635,8 +2636,8 @@ static bool mate_proven(Value v) {
 // decisions or output. A helper never starts an iteration below the main
 // thread's depth (that tree is in the hash table already). Odd-numbered helpers
 // run one ply ahead of it, even ones at its depth.
-static void helper_thread_func(Position pos_copy, int thread_id) {
-    // Seed this thread's NNUE accumulator (each thread has its own, empty at start).
+static void helper_thread_func(Position& pos_copy, int thread_id) {
+    // Seed this thread's NNUE accumulator (each thread has its own, which holds its last search's positions).
     if (nnue::loaded()) nnue::refresh(pos_copy);
     SearchWorker* w = helper_workers[thread_id];   // persistent (search() made it)
     worker = w;
@@ -2860,7 +2861,7 @@ Move search(Position& pos, const SearchBudget& request) {
         max_time = 0;
     }
 
-    // Launch helper threads for lazy SMP (after the time budget is published).
+    // Start the helpers for lazy SMP (after the time budget is published).
     // Their workers persist across searches like the main worker (each helper
     // clears its own per-search state as it starts), and main_depth starts at 0 so
     // no helper jumps to the previous search's depth.
@@ -2869,8 +2870,12 @@ Move search(Position& pos, const SearchBudget& request) {
     for (int i = 1; i < num_threads; ++i)
         if (!helper_workers[i]) helper_workers[i] = new_worker();
     helpers_running = true;
+    helper_threads.resize(num_threads - 1);   // ends those a lower Threads leaves over
     for (int i = 1; i < num_threads; ++i) {
-        helper_threads.emplace_back([pos, i] { helper_thread_func(pos, i); });
+        std::unique_ptr<SearchThread>& thread = helper_threads[i - 1];
+        if (!thread) thread = std::make_unique<SearchThread>();
+        auto copy = std::make_shared<Position>(pos);
+        thread->run([copy, i] { helper_thread_func(*copy, i); });
     }
 
     begin_worker_search(worker);
@@ -3146,10 +3151,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
     // Signal and stop helper threads
     stop.store(true, std::memory_order_relaxed);
-    for (auto& t : helper_threads) {
-        if (t.joinable()) t.join();
-    }
-    helper_threads.clear();
+    for (const auto& thread : helper_threads) thread->wait();
     helpers_running = false;
 
     // This search's own time (for the next own move's lag sample) is taken

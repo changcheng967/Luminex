@@ -46,7 +46,7 @@ static Position pos;
 int g_search_depth = 0;
 int g_nodes_per_move = 0;  // NodesPerMove: >0 = fixed-node search (SPSA tuning, no clock forfeits)
 
-// Search thread management: one search thread at a time, on a large stack (SearchThread, luminex.h)
+// The thread of every search, one after another (SearchThread, thread.h)
 static SearchThread search_thread;
 static std::mutex io_mutex;
 
@@ -105,10 +105,10 @@ void uci_safe_output(const std::string& msg) {
     safe_output(msg);
 }
 
-static void search_worker(Position pos_copy, SearchBudget request);
+static void search_worker(Position& pos_copy, const SearchBudget& request);
 
 static void wait_for_search_thread() {
-    if (search_thread.joinable()) search_thread.join();
+    search_thread.wait();
 }
 
 // End the search, if one runs, and wait for it. Both stop flags are set: a
@@ -122,14 +122,13 @@ static void end_search() {
     g_stop_requested = false;
 }
 
-// Launch the search on its own thread with a large stack, on every platform: the
+// Give the search to its own thread, which has a large stack on every platform: the
 // default for secondary threads (1 MiB on Windows, 512 KiB on macOS) is too small
 static void launch_search_thread(const Position& pos, const SearchBudget& request) {
-    wait_for_search_thread();
-    // The copy of the position (~230 KB) is made on the heap, not on this thread's
-    // stack, which may be as small as a default secondary thread's
+    // The search's own copy of the position (~230 KB), on the heap for as long as the
+    // search runs
     auto copy = std::make_shared<Position>(pos);
-    search_thread = SearchThread([copy, request] { search_worker(*copy, request); });
+    search_thread.run([copy, request] { search_worker(*copy, request); });
 }
 
 // The legal move a coordinate move names (from, to, the promotion piece or
@@ -151,9 +150,9 @@ static Move find_legal_move(Position& pos, Square from, Square to, PieceType pro
     return MOVE_NONE;
 }
 
-static void search_worker(Position pos_copy, SearchBudget request) {
-    // The search runs in its own thread, so its thread-local NNUE accumulator is empty.
-    // Seed it here (the main thread's Position::set refreshed only the main thread's).
+static void search_worker(Position& pos_copy, const SearchBudget& request) {
+    // The search's thread has an NNUE accumulator of its own, which holds the last search's
+    // positions. Seed it here (the main thread's Position::set refreshed only the main thread's).
     if (nnue::loaded()) nnue::refresh(pos_copy);
 
     // No book move when the GUI restricted the moves (searchmoves) or asked for a mate
