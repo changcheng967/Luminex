@@ -21,6 +21,8 @@ struct ReplyRows {
     int16_t three_ply[6][64];  // the other side's moves three plies after it
 };
 
+constexpr int LINE_MOVES = 64;   // the moves a line has room for, with the MOVE_NONE that closes it
+
 // Search stack
 class Stack {
 public:
@@ -42,6 +44,9 @@ public:
     // Set by the node only around the searches it runs at this same entry, the null move's verification and internal
     // iterative deepening, which must not teach the opponent's move its eval change again
     bool revisit = false;
+    // Whether this node lies on the last finished iteration's best line. True at the root's entry
+    bool on_followed_line = false;
+    Move line[LINE_MOVES] = {};  // the best line this node has found, closed by MOVE_NONE
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the

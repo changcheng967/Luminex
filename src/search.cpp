@@ -203,6 +203,7 @@ constexpr int EVAL_CACHE_SIZE = 65536;
 
 struct SearchWorker {
     Stack stack[MAX_PLY_PLUS_6];
+    Move followed_line[LINE_MOVES] = {};   // the last finished iteration's best line, the root move first (join_line)
     // 16 bits suffice (history_step). The main history is indexed by the side
     // to move and the move's from and to squares: the reply tables and the
     // pawn history already index the moving piece and its destination, and
@@ -307,10 +308,10 @@ inline uint64_t kingpawns_key(const Position& pos) {
          ^ (uint64_t(pos.king_sq(BLACK)) * 0x58DEDDC021B79D2AULL);
 }
 
-// What the pair of the opponent's last move and our move `back` plies before the node of ss has taught: at 2 the move it
-// answered and at 4 the one before. Null where either is missing or a pass. The tables above key on where the pieces
-// stand, and this one on how the position arose. Known from Stockfish (Omer Faruk Tutkun, 2024) and shared by most
-// strong engines since
+// What the pair of the opponent's last move and our move `back` plies before the node of ss has taught, at 2 the move
+// it answered and at 4 the one before. Null where either is missing or a pass. The tables above key on where the
+// pieces stand, and this one on how the position arose. Known from Stockfish (Omer Faruk Tutkun, 2024) and shared by
+// most strong engines since
 inline int16_t* pair_correction(SearchWorker* w, const Stack* ss, int back) {
     if (ss->ply < back - 1) return nullptr;   // the root's entry stands at ply -1
     const Stack* const theirs = ss - 1;
@@ -406,6 +407,19 @@ inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece p
     ss->current_move = m;
     ss->moved_piece = pc;
     ss->replies = &w->replies[(kind * 12 + int(pc)) * 64 + int(m.to())];
+}
+
+// The followed line. Every node keeps in its entry the best line it has found, its own move first and then what the
+// search after that move left there, and a finished iteration's whole line, the root move first, goes to the worker. A
+// node of the next iteration lies on that line when its parent does and the move between them is the line's there
+inline void join_line(Move* line, Move m, const Move* rest) {
+    line[0] = m;
+    int n = 1;
+    for (; n < LINE_MOVES - 1 && rest[n - 1] != MOVE_NONE; ++n) line[n] = rest[n - 1];
+    line[n] = MOVE_NONE;
+}
+inline bool lies_on_followed_line(const SearchWorker* w, const Stack* ss) {
+    return (ss - 1)->on_followed_line && ss->ply < LINE_MOVES && (ss - 1)->current_move == w->followed_line[ss->ply];
 }
 
 // What is known of the moves after the one made `back` plies before the node of ss, zeros where there was none
@@ -1288,6 +1302,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return alpha;
     }
 
+    ss->line[0] = MOVE_NONE;   // nothing found yet
+
     if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
@@ -1299,6 +1315,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // The cutoffs two plies down are counted from this node's entry (the stack has six entries to spare)
     (ss + 2)->cutoff_count = 0;
+    ss->on_followed_line = lies_on_followed_line(worker, ss);
 
     // A side to move that can repeat a position now has the draw at least, so alpha rises to it, and a node whose beta
     // it reaches ends here. Not in a singular verification, whose excluded move may be the one that repeats
@@ -1335,9 +1352,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // slot, which the null move or ProbCut may have overwritten since
     const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
 
-    // A position that was once a PV node keeps the PV flag for as long as its entry is rewritten: the node takes it from
-    // its type or its entry, every store writes it back, and pruning and reductions read it. A singular verification
-    // leaves its node's as it is. Known from Stockfish (MJZ1977, 2019)
+    // A position that was once a PV node keeps the PV flag for as long as its entry is rewritten. The node takes it
+    // from its type or its entry, every store writes it back, and pruning and reductions read it. A singular
+    // verification leaves its node's as it is. Known from Stockfish (MJZ1977, 2019)
     if (!ss->excluded_move) ss->on_pv = pv_node || (found && tt_entry.is_pv());
 
     // TT cutoff. Never in an excluded node: the singular search probes the
@@ -1801,9 +1818,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     g_stats.futility_prunes++;
                     return false;
                 }
-            } else {
+            } else if (!(pv_node && ss->on_followed_line)) {
                 // Any other quiet move goes when what the replies and the pawn structure say of it is too bad for the
-                // depth
+                // depth. A PV node on the last finished iteration's line prunes none, so it cannot lose the reply that
+                // iteration rested on. Known from Stockfish (ZlomenyMesic, 2026)
                 const int context = (QUIET_ONE_PLY * quiet_hist.one_ply + QUIET_TWO_PLY * quiet_hist.two_ply
                                      + QUIET_PAWNS * pawn_row[int(mover)][int(m.to())]) / 1024;
                 if (context < -QUIET_HIST_FLOOR * depth) {
@@ -2028,6 +2046,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
                     && std::abs(int(value)) < VALUE_TB_WIN_IN_MAX_PLY)
                     depth -= RAISED_PLIES;
+                join_line(ss->line, m, (ss + 1)->line);
 
                 if (value >= beta) {
                 // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more
@@ -2531,6 +2550,9 @@ struct RootIteration {
     Value proven_value = -VALUE_INFINITE;
     int aspiration_attempts = 0;
     uint64_t nodes_on_best = 0;           // node effort of the best move's subtree
+    // The last move that beat alpha and the line after it. In a finished
+    // iteration that is the best line
+    Move line[LINE_MOVES] = {};
 };
 
 // The plies a late quiet root move without check loses in its first search, after `rank` others were searched
@@ -2642,6 +2664,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             }
             if (value > running_alpha) {
                 running_alpha = value;
+                join_line(r.line, it->move, worker->stack[1].line);
             }
             if (value >= beta) break;  // Beta cutoff
         }
@@ -2720,7 +2743,8 @@ static void init_stack(SearchWorker* w, const Position& pos) {
         w->stack[i].moved_piece = NO_PIECE;
         w->stack[i].replies = &no_replies;
     }
-    w->stack[0].on_pv = true;
+    w->stack[0].on_pv = w->stack[0].on_followed_line = true;
+    w->followed_line[0] = MOVE_NONE;   // no iteration has finished yet
     set_root_eval(pos, &w->stack[0]);
 }
 
@@ -2782,6 +2806,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
         if (r.best_move != MOVE_NONE) {
             prev_best = r.best_move;
             prev_value = r.best_value;
+            std::copy(std::begin(r.line), std::end(r.line), w->followed_line);
         }
 
         d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1));
@@ -3128,6 +3153,9 @@ Move search(Position& pos, const SearchBudget& request) {
             last_aspiration_attempts = aspiration_attempts;
             best_value = depth_best_value;
             best_move = depth_best_move;
+            // The next iteration follows this one's line, and so do the other
+            // lines of MultiPV below
+            std::copy(std::begin(iter.line), std::end(iter.line), worker->followed_line);
             depth1_done.store(true, std::memory_order_relaxed);
         }
 
