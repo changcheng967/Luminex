@@ -188,18 +188,24 @@ struct CorrHistTable {
     int16_t data[2][CORRHIST_SIZE];  // [side to move][key]
 };
 
+constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
+constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
+using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
+
 struct SearchWorker {
     Stack stack[MAX_PLY_PLUS_6];
     // 16 bits suffice (history_step). The main history is indexed by the side
-    // to move and the move's from and to squares: the continuation tables
-    // already index the moving piece and its destination, and this table adds
-    // where the move starts.
+    // to move and the move's from and to squares: the reply tables and the
+    // pawn history already index the moving piece and its destination, and
+    // this table adds where the move starts.
     int16_t history[2][64][64] = {};
     int16_t capture_history[12][64][7] = {};
-    Move counter_move_table[12][64] = {};
-    // Per worker, not shared: these are written on every beta cutoff.
-    int16_t counter_moves[12][64][12][64] = {};
-    int16_t continuation_history[12][64][12][64] = {};
+    // Per worker, not shared: these are written on every beta cutoff. They
+    // stand on large pages, since each node reads rows far apart in them.
+    LargeArray<ReplyRows> replies;            // 6.75 MiB
+    LargeArray<PieceToHistory> pawn_history;  // 12 MiB, its rows aged one by one (pawn_history_row)
+    uint16_t pawn_row_search[PAWN_ROWS] = {};   // the search each of them was last aged for
+    uint16_t searches = 0;                      // the searches begun, modulo 65536
     int16_t low_ply_history[4][12][64] = {};  // Plies 1-3 history (index 0 unused)
     // Per worker: shared, these 384 KiB (six 64 KiB tables) would be written six
     // times per node by every thread.
@@ -211,6 +217,11 @@ struct SearchWorker {
     // Ply below which null moves are banned while a null-move verification
     // search is running (0 = no ban)
     int nmp_disabled_ply = 0;
+
+    SearchWorker() {
+        replies.reset(REPLY_ROWS);
+        pawn_history.reset(PAWN_ROWS);
+    }
 };
 
 static thread_local SearchWorker* worker = nullptr;
@@ -343,59 +354,99 @@ inline int16_t& main_history(SearchWorker* w, Piece pc, Move m) {
     return w->history[int(color_of_piece(pc))][int(m.from())][int(m.to())];
 }
 
-// What the tables hold of a quiet move by piece pc at the node of ss: the main history, the counter-move table (the
-// reply to the opponent's last move, one ply back) and the continuation table (after our own last move, two plies
-// back), 0 where that move is missing or a pass
+// The reply rows of a stack entry that holds no move or a pass: zeros, read as any others are and never written
+alignas(64) static ReplyRows no_replies{};
+
+// Notes the move m by piece pc in the entry of the node about to make it, where the nodes below look for it. Its reply
+// rows are found here, once for all their readers. The replies to a move that answered a check, and to one that
+// captured or promoted, have rows apart from the others'. Known from Stockfish (VoyagerOne, 2019)
+inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece pc) {
+    const int kind = (in_check ? 2 : 0) + (m.is_capture() || m.is_promotion() ? 1 : 0);
+    ss->current_move = m;
+    ss->moved_piece = pc;
+    ss->replies = &w->replies[(kind * 12 + int(pc)) * 64 + int(m.to())];
+}
+
+// What is known of the moves after the one made `back` plies before the node of ss, zeros where there was none
+inline ReplyRows& replies_to(const Stack* ss, int back) {
+    return ss->ply >= back - 1 ? *(ss - back)->replies : no_replies;   // the root's entry stands at ply -1
+}
+
+// The pawn history's row for the pawn structure on the board. The main history is halved before every search, and a
+// row takes the halvings it missed when a search first asks for it: a pass over the whole table before every search
+// would cost milliseconds. Known from Stockfish (Michael Chaly, 2023)
+inline PieceToHistory& pawn_history_row(SearchWorker* w, const Position& pos) {
+    const uint32_t r = uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1);
+    PieceToHistory& row = w->pawn_history[r];
+    if (const int missed = uint16_t(w->searches - w->pawn_row_search[r])) {
+        if (missed >= 14)
+            std::memset(row, 0, sizeof(row));   // which is what so many leave of HISTORY_MAX
+        else
+            for (int n = 0; n < missed; ++n)
+                for (auto& by_piece : row)
+                    for (int16_t& entry : by_piece) entry /= 2;
+        w->pawn_row_search[r] = w->searches;
+    }
+    return row;
+}
+
+// The rows that say what is known of a node's quiet moves, found once for all of them: the main history's by the
+// squares a move leaves and enters, and those of the replies to the opponent's last move and of the moves after our own
+// last one, by the type of the piece that moves and its destination
+struct QuietRows {
+    const int16_t (*main)[64];
+    const int16_t (*one_ply)[64];
+    const int16_t (*two_ply)[64];
+    QuietRows(const SearchWorker* w, const Stack* ss, Color us)
+        : main(w->history[int(us)]), one_ply(replies_to(ss, 1).one_ply), two_ply(replies_to(ss, 2).two_ply) {}
+};
 struct QuietHistory {
     int main = 0, one_ply = 0, two_ply = 0;
 };
-inline QuietHistory quiet_history(const SearchWorker* w, const Stack* ss, Piece pc, Move m) {
-    const Square to = m.to();
-    QuietHistory h;
-    h.main = w->history[int(color_of_piece(pc))][int(m.from())][int(to)];
-
-    // (ss - 1) is a stack entry at every ply, the root's (stack[0], which
-    // holds the root move) at ply 0, and (ss - 2) from ply 1: a reply to the
-    // root move reads the root move's tables, as every reader below does
-    if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE)
-        h.one_ply = w->counter_moves[int((ss - 1)->moved_piece)][int((ss - 1)->current_move.to())][int(pc)][int(to)];
-    if (ss->ply >= 1 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE)
-        h.two_ply = w->continuation_history[int((ss - 2)->moved_piece)][int((ss - 2)->current_move.to())][int(pc)]
-                                           [int(to)];
-    return h;
+inline QuietHistory quiet_history(const QuietRows& rows, PieceType pt, Move m) {
+    const int to = int(m.to());
+    return {rows.main[int(m.from())][to], rows.one_ply[pt][to], rows.two_ply[pt][to]};
 }
 
 // Their sum as the order of the quiet moves weighs it, the reply tables about twice (Stockfish's shape)
-inline int combined_history(const SearchWorker* w, const Stack* ss, Piece pc, Move m) {
-    const QuietHistory h = quiet_history(w, ss, pc, m);
+inline int combined_history(const QuietHistory& h) {
     return h.main + h.one_ply * ORDER_ONE_PLY / 100 + h.two_ply * ORDER_TWO_PLY / 100;
 }
 
-// The three tables learn a quiet move by piece pc played at the node of ss, each by its own step
-inline void teach_quiet(SearchWorker* w, const Stack* ss, Piece pc, Move m, int main_step, int one_ply_step,
-                        int two_ply_step) {
+// Loads ahead what a node's quiet moves read of one row, two cache lines for each of the side to move's six pieces
+inline void prefetch_row(const int16_t (*row)[64]) {
+    for (int pt = PAWN; pt <= KING; ++pt) {
+        __builtin_prefetch(&row[pt][0]);
+        __builtin_prefetch(&row[pt][32]);
+    }
+}
+
+// The main history and the reply tables learn a quiet move by piece pc played at the node of ss, each by its own step.
+// The moves made three, four and six plies before it learn too, by their parts of the two-ply step, but not where the
+// node was in check. Known from Stockfish: loco-loco (four plies, 2016) and Michael Chaly (six in 2019 and three in
+// 2023)
+inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece pc, Move m, int main_step,
+                        int one_ply_step, int two_ply_step) {
+    const int pt = piece_type_of(pc), to = int(m.to());
     history_step(main_history(w, pc, m), main_step);
-    if (ss->ply >= 0 && (ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE)
-        history_step(w->counter_moves[int((ss - 1)->moved_piece)][int((ss - 1)->current_move.to())][int(pc)]
-                                     [int(m.to())], one_ply_step);
-    if (ss->ply >= 1 && (ss - 2)->current_move != MOVE_NONE && (ss - 2)->moved_piece != NO_PIECE)
-        history_step(w->continuation_history[int((ss - 2)->moved_piece)][int((ss - 2)->current_move.to())][int(pc)]
-                                            [int(m.to())], two_ply_step);
+    if (ReplyRows& r = replies_to(ss, 1); &r != &no_replies) history_step(r.one_ply[pt][to], one_ply_step);
+    if (ReplyRows& r = replies_to(ss, 2); &r != &no_replies) history_step(r.two_ply[pt][to], two_ply_step);
+    if (in_check) return;
+    if (ReplyRows& r = replies_to(ss, 3); &r != &no_replies)
+        history_step(r.three_ply[pt][to], two_ply_step * REPLY_THREE_PLY / REPLY_PARTS);
+    if (ReplyRows& r = replies_to(ss, 4); &r != &no_replies)
+        history_step(r.two_ply[pt][to], two_ply_step * REPLY_FOUR_PLY / REPLY_PARTS);
+    if (ReplyRows& r = replies_to(ss, 6); &r != &no_replies)
+        history_step(r.two_ply[pt][to], two_ply_step * REPLY_SIX_PLY / REPLY_PARTS);
 }
 
-// The low-ply history's entry of that move, or nullptr outside plies 1 to 3, where it keeps none
-inline int16_t* low_ply_entry(SearchWorker* w, const Stack* ss, Piece pc, Move m) {
-    return ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_history[ss->ply][int(pc)][int(m.to())] : nullptr;
-}
-
-// A quiet move cut at the node of ss: it becomes the counter move to the opponent's last one, and the three tables and
-// the low-ply history learn it
-inline void teach_cutoff(SearchWorker* w, const Stack* ss, Piece pc, Move m, int main_step, int one_ply_step,
-                         int two_ply_step) {
-    teach_quiet(w, ss, pc, m, main_step, one_ply_step, two_ply_step);
-    if (int16_t* low = low_ply_entry(w, ss, pc, m)) history_step(*low, main_step);
-    if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE)
-        w->counter_move_table[int((ss - 1)->moved_piece)][int((ss - 1)->current_move.to())] = m;
+// A quiet move searched at the node of ss cut there (steps above 0), or failed before one that did (below 0): the pawn
+// history's row of the node and near the root the low-ply history learn it beside those tables
+inline void teach_searched(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, bool in_check, Piece pc, Move m,
+                           int main_step, int one_ply_step, int two_ply_step) {
+    teach_quiet(w, ss, in_check, pc, m, main_step, one_ply_step, two_ply_step);
+    history_step(pawn_row[int(pc)][int(m.to())], main_step * (main_step > 0 ? BONUS_PAWNS : PENALTY_PAWNS) / 1000);
+    if (ss->ply >= 1 && ss->ply <= 3) history_step(w->low_ply_history[ss->ply][int(pc)][int(m.to())], main_step);
 }
 
 inline Value eval_cached(const Position& pos) {
@@ -1002,6 +1053,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Evasions: the TT move, then captures by MVV-LVA, then the rest by
         // history
         static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
+        const QuietRows rows(worker, ss, pos.side_to_move());
         for (ScoredMove* it = moves; it != end; ++it) {
             const Move m = it->move;
             if (m == tt_move)
@@ -1012,7 +1064,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             } else if (m.is_promotion())
                 it->value = 1900000;
             else
-                it->value = combined_history(worker, ss, pos.piece_on(m.from()), m);
+                it->value = combined_history(quiet_history(rows, pos.piece_type_on(m.from()), m));
         }
     }
 
@@ -1044,8 +1096,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             continue;
         }
 
-        ss->current_move = it->move;
-        ss->moved_piece = pos.piece_on(it->move.from());
+        note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
 
         if (!pos.do_move(it->move)) {
             continue;   // refused, and the position is unchanged: nothing to undo
@@ -1093,8 +1144,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             const Move m = it->move;
             if (!pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
                 continue;
-            ss->current_move = m;
-            ss->moved_piece = pos.piece_on(m.from());
+            note_move(worker, ss, false, m, pos.piece_on(m.from()));
             if (!pos.do_move(m)) {
                 continue;   // refused, and the position is unchanged: nothing to undo
             }
@@ -1240,7 +1290,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion()) {
             const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
             const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
-            teach_cutoff(worker, ss, pos.piece_on(tt_move.from()), tt_move, bonus, reply_bonus, reply_bonus);
+            teach_searched(worker, ss, pawn_history_row(worker, pos), pos.is_check(), pos.piece_on(tt_move.from()),
+                           tt_move, bonus, reply_bonus, reply_bonus);
         }
         return tt_value;
     }
@@ -1320,15 +1371,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // The opponent's last move, when it was quiet, learns in the main history from the change it made to the static
     // eval, seen from its own side and before any search. Neither side in check, and once a visit. The rule is
-    // Stockfish's (Guenther Demetz, 2020)
+    // Stockfish's (Guenther Demetz, 2020). Where the hash holds no entry the pawn history learns it too, unless a pawn
+    // moved and the structure is no longer the one it was played in (Michael Chaly, 2023)
     if (!pos.is_check() && ss->ply >= 1 - root_reach && !ss->excluded_move && !ss->revisit
         && (ss - 1)->forced_ply_count == 0) {
         const Move prev_move = (ss - 1)->current_move;
         const Piece prev_pc = (ss - 1)->moved_piece;
         if (prev_move != MOVE_NONE && prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion()) {
             const int change = std::clamp(-(int(eval) + int((ss - 1)->static_eval)), EVAL_CHANGE_MIN, EVAL_CHANGE_MAX);
-            history_step(main_history(worker, prev_pc, prev_move),
-                         (EVAL_CHANGE_CP * change + EVAL_CHANGE_OFFSET) * EVAL_CHANGE_WEIGHT / 1024);
+            const int step = (EVAL_CHANGE_CP * change + EVAL_CHANGE_OFFSET) * EVAL_CHANGE_WEIGHT / 1024;
+            history_step(main_history(worker, prev_pc, prev_move), step);
+            if (!found && piece_type_of(prev_pc) != PAWN)
+                history_step(pawn_history_row(worker, pos)[int(prev_pc)][int(prev_move.to())],
+                             step * EVAL_CHANGE_PAWNS / 1000);
         }
     }
 
@@ -1417,10 +1472,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     if (null_move_ok) {
         // The child reads this ply as its (ss-1): MOVE_NULL bans a second null,
-        // NO_PIECE keeps it out of the continuation histories, and no LMR
-        // reduction was applied to reach it.
+        // a pass has no replies to learn or to read, and no LMR reduction was
+        // applied to reach it.
         ss->current_move = MOVE_NULL;
         ss->moved_piece = NO_PIECE;
+        ss->replies = &no_replies;
         ss->reduction = 0;
         pos.do_null_move();
 
@@ -1483,8 +1539,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (!pos.legal(m)) continue;
 
             // The child's (ss-1) must describe this capture, not a stale move
-            ss->current_move = m;
-            ss->moved_piece = pos.piece_on(m.from());
+            note_move(worker, ss, false, m, pos.piece_on(m.from()));
             ss->reduction = 0;
             if (!pos.do_move(m)) continue;
 
@@ -1539,7 +1594,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
     // Don't extend shuffling moves. (ss - 4) is the root's entry at ply 3,
-    // which holds the root move (combined_history)
+    // which holds the root move
     bool is_shuffling = false;
     if (ss->ply >= 3 && !tt_move.is_capture() &&
         (ss - 2)->moved_piece != NO_PIECE && (ss - 4)->moved_piece != NO_PIECE) {
@@ -1597,6 +1652,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                             - (on_pv ? LMR_ON_PV + (pv_node ? LMR_PV_NODE : 0) : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
+    const QuietRows rows(worker, ss, stm);
+    PieceToHistory& pawn_row = pawn_history_row(worker, pos);
 
     // Whether a move gives check, the node's check squares worked out at the first question
     std::optional<CheckSquares> check_squares;
@@ -1643,7 +1700,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // history, and in 1024ths of a ply what its rank and the node alone take off its depth
         const Piece mover = pos.piece_on(m.from());
         const bool gives_chk = gives_check(m);
-        const QuietHistory quiet_hist = is_quiet ? quiet_history(worker, ss, mover, m) : QuietHistory{};
+        const QuietHistory quiet_hist = is_quiet ? quiet_history(rows, piece_type_of(mover), m) : QuietHistory{};
         const int cap_hist = m.is_capture()
                            ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[std::min(moves_met, 255)];
@@ -1677,15 +1734,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     return false;
                 }
             } else {
-                // Any other quiet move goes when its reply history is too bad for the depth
-                const int reply_hist = (QUIET_ONE_PLY * quiet_hist.one_ply + QUIET_TWO_PLY * quiet_hist.two_ply) / 1024;
-                if (reply_hist < -QUIET_HIST_FLOOR * depth) {
+                // Any other quiet move goes when what the replies and the pawn structure say of it is too bad for the
+                // depth
+                const int context = (QUIET_ONE_PLY * quiet_hist.one_ply + QUIET_TWO_PLY * quiet_hist.two_ply
+                                     + QUIET_PAWNS * pawn_row[int(mover)][int(m.to())]) / 1024;
+                if (context < -QUIET_HIST_FLOOR * depth) {
                     g_stats.history_prunes++;
                     return false;
                 }
                 // Its whole history then moves the depth it is judged at, most at depths 8 and 9
                 const int n = std::min(depth, QUIET_HIST_DEPTH_MAX);
-                left += (reply_hist + QUIET_MAIN * quiet_hist.main / 1024)
+                left += (context + QUIET_MAIN * quiet_hist.main / 1024)
                       / (QUIET_HIST_PLY + QUIET_HIST_CURVE * (n - 9) * (n - 8));
                 // It goes when the eval and a margin do not beat alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
@@ -1792,8 +1851,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // The child reads the move, its piece, its place among the moves searched and its reduction (the hindsight
         // rule), which leaves the extensions out and is below 0 for a move searched deeper
-        ss->current_move = m;
-        ss->moved_piece = mover;
+        note_move(worker, ss, pos.is_check(), m, mover);
         ss->move_count = moves_played + 1;
         ss->reduction = reduced ? full_depth - new_depth : 0;
 
@@ -1917,19 +1975,31 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth
                 // one higher where the static eval did not foresee the cutoff, is larger for the hash move and grows
                 // with the moves that failed. The penalty is far larger, and falls by a tenth with each failed quiet
-                // move. The reply tables learn about seven times slower than the main one. The shape and the rates are
-                // Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and KazApps (2025), the
-                // falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda (2026)
+                // move. The quiet moves pay only where a quiet move cuts, since a capture that cuts says nothing of
+                // which quiet move was right. The reply tables learn about seven times slower than the main one. The
+                // shape and the rates are Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and
+                // KazApps (2025), the falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda
+                // (2026)
                 const int learn_depth = depth + (!pos.is_check() && eval <= value ? 1 : 0);
                 int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX)
                           + (m == tt_move ? BONUS_HASH_MOVE : 0);
                 bonus += bonus * moves_played_before / BONUS_FAILED;
                 const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
-                if (is_quiet)
-                    teach_cutoff(worker, ss, mover, m, bonus * BONUS_MAIN / 100,
-                                 (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
-                                 bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
-                else if (captured_pt != PT_NONE)
+                if (is_quiet) {
+                    const bool in_check = pos.is_check();
+                    teach_searched(worker, ss, pawn_row, in_check, mover, m, bonus * BONUS_MAIN / 100,
+                                   (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
+                                   bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
+                    // The quiet moves before it pay in their order. The last one searched is the cutoff move
+                    int malus = -(penalty * PENALTY_MAIN / 100);
+                    for (int i = 0; i < quiet_count - 1; ++i) {
+                        const Move qm = quiets_searched[i];
+                        malus = malus * PENALTY_FADE / 100;
+                        teach_searched(worker, ss, pawn_row, in_check, pos.piece_on(qm.from()), qm, malus,
+                                       malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100,
+                                       malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
+                    }
+                } else if (captured_pt != PT_NONE)
                     history_step(worker->capture_history[int(mover)][int(m.to())][int(captured_pt)],
                                  bonus * BONUS_CAPTURE / 100);
 
@@ -1943,17 +2013,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     history_step(worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())]
                                                         [int(capturesSearched_cap[i])], cap_malus);
 
-                // So is every quiet move searched, in their order, except the last when it is the cutoff move
-                int malus = -(penalty * PENALTY_MAIN / 100);
-                int quiet_malus_end = !is_quiet ? quiet_count : (quiet_count > 0 ? quiet_count - 1 : 0);
-                for (int i = 0; i < quiet_malus_end; ++i) {
-                    const Move qm = quiets_searched[i];
-                    const Piece qpc = pos.piece_on(qm.from());
-                    malus = malus * PENALTY_FADE / 100;
-                    teach_quiet(worker, ss, qpc, qm, malus, malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100,
-                                malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
-                    if (int16_t* low = low_ply_entry(worker, ss, qpc, qm)) history_step(*low, malus);
-                }
                 // An excluded (singular verification) node searched a different
                 // move set than its key describes: it must not write the entry.
                 if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move
@@ -2085,14 +2144,45 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ========================================
     if (!quiet_moves_done()) {
         g_stats.pmg_quiet_generated++;
+        // The rows that the order alone reads: what is known of the moves after those three, four and six plies back,
+        // the side to move's half of the pawn structure's row, and the low-ply history's at plies 1 to 3. In check only
+        // the last, since Stockfish orders evasions without the others. Every row loads while the moves are generated
+        const bool in_check = pos.is_check();
+        const auto after = [&](int back) -> const ReplyRows& { return in_check ? no_replies : replies_to(ss, back); };
+        const int16_t (&three_ply)[6][64] = after(3).three_ply;
+        const int16_t (&four_ply)[6][64] = after(4).two_ply;
+        const int16_t (&six_ply)[6][64] = after(6).two_ply;
+        const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
+        const int16_t (*const pawns)[64] = in_check ? no_replies.two_ply : &pawn_row[our_pawn];
+        const int16_t (*const low_ply)[64] = ss->ply >= 1 && ss->ply <= 3 ? &worker->low_ply_history[ss->ply][our_pawn]
+                                                                          : no_replies.two_ply;
+        prefetch_row(rows.one_ply);
+        prefetch_row(rows.two_ply);
+        if (!in_check) {
+            prefetch_row(three_ply);
+            prefetch_row(four_ply);
+            prefetch_row(six_ply);
+            prefetch_row(pawns);
+        }
+
         MoveStorage<MAX_MOVES> quiet_storage;
         ScoredMove* const quiets = quiet_storage.data();
         ScoredMove* quiet_end = generate<MOVES_QUIETS>(pos, quiets);
         g_stats.quiets_generated += (quiet_end - quiets);
 
-        // Score quiets: history + counter move + escape-aware + danger-aware
-        Bitboard enemy_pawn_attacks = pawn_attacks_bb(Color(pos.side_to_move() ^ 1), pos.pieces(Color(pos.side_to_move() ^ 1), PAWN));
-        Square opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
+        // A quiet move's score sums its histories, its worth where it leaves a square that a lesser piece attacks, the
+        // same taken off where it enters one, and a fixed amount for a direct check that loses little by exchange.
+        // Known from Stockfish: Michael Chaly (leaving, 2022), rn5f107s2 (entering, 2023) and mstembera (checks, 2022).
+        // The squares a lesser piece attacks, by the type of the piece that moves:
+        const Color them = Color(stm ^ 1);
+        const Bitboard occ = pos.pieces();
+        Bitboard lesser[6] = {};
+        lesser[KNIGHT] = lesser[BISHOP] = lesser[ROOK] = pawn_attacks_bb(them, pos.pieces(them, PAWN));
+        for (Bitboard b = pos.pieces(them, KNIGHT); b;) lesser[ROOK] |= knight_attacks_bb(pop_lsb(b));
+        for (Bitboard b = pos.pieces(them, BISHOP); b;) lesser[ROOK] |= bishop_attacks_bb(pop_lsb(b), occ);
+        lesser[QUEEN] = lesser[ROOK];
+        for (Bitboard b = pos.pieces(them, ROOK); b;) lesser[QUEEN] |= rook_attacks_bb(pop_lsb(b), occ);
+        if (!check_squares) check_squares.emplace(pos);
         // Eval-change ordering: a quiet move's change of the raw static eval
         // (the child's, from our side, less the node's) joins its score, 225 a
         // cp, clamped to 300 cp, up to 64 moves a node. From depth 10 every
@@ -2110,75 +2200,21 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (it->move != tt_move && !it->move.is_castling()) TT.prefetch(pos.key_after(it->move));
         int eval_ordered = 0;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
-            Move m = it->move;
+            const Move m = it->move;
             int score = 0;
 
             if (m == tt_move) {
                 score = -1;  // Already searched
             } else {
-                Piece pc = pos.piece_on(m.from());
-                if (pc != NO_PIECE) {
-                    score = combined_history(worker, ss, pc, m);
-                    // Low-ply history: extra history for plies 1-3 (better opening ordering)
-                    if (ss->ply >= 1 && ss->ply <= 3) {
-                        score += worker->low_ply_history[ss->ply][int(pc)][int(m.to())];
-                    }
-                }
-
-                // The counter move gets a bonus on top of history
-                if ((ss - 1)->current_move != MOVE_NONE && (ss - 1)->moved_piece != NO_PIECE) {
-                    Move prev_move = (ss - 1)->current_move;
-                    Piece prev_pc = (ss - 1)->moved_piece;
-                    if (m == worker->counter_move_table[int(prev_pc)][int(prev_move.to())]) {
-                        score += 28433;
-                    }
-                }
-
-                // Escape-Aware + Centralization + Pawn Threat ordering
-                Piece moved_piece = pos.piece_on(m.from());
-                if (moved_piece != NO_PIECE) {
-                    PieceType pt = piece_type_of(moved_piece);
-
-                    if (pt != PAWN) {
-                        // Escape-aware: pieces under pawn attack should move first
-                        if (enemy_pawn_attacks & square_bb(m.from())) {
-                            score += 15000;
-                        }
-
-                        // A piece moving next to the enemy king creates threats (Lasker)
-                        int kdist = std::max(abs(int(m.to() % 8) - int(opp_ksq % 8)),
-                                             abs(int(m.to() / 8) - int(opp_ksq / 8)));
-                        if (kdist <= 1) score += 3000;
-
-                        // Centralization (Nimzowitsch), by piece type: knights most, queens least
-                        static constexpr int center_order[64] = {
-                            0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0,200,300,300,200, 0, 0,
-                            0,200,400,500,500,400,200, 0,
-                            0,200,400,500,500,400,200, 0,
-                            0, 0,200,300,300,200, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0,
-                            0, 0, 0, 0, 0, 0, 0, 0
-                        };
-                        int cbo = center_order[m.to()];
-                        if (pt == KNIGHT) cbo = cbo * 2;
-                        else if (pt == BISHOP) cbo = cbo * 3 / 2;
-                        else if (pt == QUEEN) cbo = cbo / 2;
-                        score += cbo;
-                    } else {
-                        // A pawn move that attacks enemy pieces is forcing (Philidor)
-                        Bitboard enemy_pieces = pos.pieces(Color(pos.side_to_move() ^ 1));
-                        Bitboard pawn_att = pawn_attacks_bb(pos.side_to_move(), square_bb(m.to()));
-                        if (pawn_att & enemy_pieces) score += 2000;
-                        // A pawn check
-                        if (pawn_att & square_bb(opp_ksq)) score += 5000;
-                    }
-
-                    // A knight check
-                    if (pt == KNIGHT && (knight_attacks_bb(m.to()) & square_bb(opp_ksq)))
-                        score += 5000;
-                }
+                const PieceType pt = pos.piece_type_on(m.from());
+                const int to = int(m.to());
+                score = combined_history(quiet_history(rows, pt, m)) + low_ply[pt][to]
+                      + (three_ply[pt][to] + four_ply[pt][to] + six_ply[pt][to]) * ORDER_TWO_PLY / 100
+                      + pawns[pt][to] * ORDER_PAWNS / 100;
+                if (lesser[pt] & square_bb(m.from())) score += ORDER_LESSER[pt];
+                if (lesser[pt] & square_bb(m.to())) score -= ORDER_LESSER[pt];
+                if ((check_squares->from[pt] & square_bb(m.to())) && pos.see_ge(m, Value(-ORDER_CHECK_LOSS)))
+                    score += ORDER_CHECK;
 
                 if ((eval_order || eo_hash_only) && eval_ordered < 64 && pos.legal(m, true)) {
                     Value child = VALUE_INFINITE;
@@ -2300,9 +2336,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     weight += HELD_BELOW_PARENT;
                 const int gain = std::clamp(HELD_BONUS_PLY * depth - HELD_BONUS_OFFSET, 0, HELD_BONUS_MAX)
                                * std::max(0, weight) * HELD_STEP / 100;
-                if (gain > 0)
-                    teach_quiet(worker, ss - 1, prev_pc, prev_move, gain * HELD_MAIN / 10000,
-                                gain * HELD_ONE_PLY / 10000, gain * HELD_TWO_PLY / 10000);
+                if (gain > 0) {
+                    teach_quiet(worker, ss - 1, (ss - 1)->forced_ply_count > 0, prev_pc, prev_move,
+                                gain * HELD_MAIN / 10000, gain * HELD_ONE_PLY / 10000, gain * HELD_TWO_PLY / 10000);
+                    // The pawn structure is the one it was played in, unless a pawn made it
+                    if (piece_type_of(prev_pc) != PAWN)
+                        history_step(pawn_row[int(prev_pc)][int(prev_move.to())], gain / 10 * HELD_PAWNS / 1000);
+                }
             }
         }
 
@@ -2460,8 +2500,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
             // The root's stack entry holds the move it searches, as every
             // node's entry holds its move, for the replies' histories
-            worker->stack[0].current_move = it->move;
-            worker->stack[0].moved_piece = pos.piece_on(it->move.from());
+            note_move(worker, &worker->stack[0], pos.is_check(), it->move, pos.piece_on(it->move.from()));
             worker->stack[0].move_count = root_moves_searched + 1;
             if (!pos.do_move(it->move)) continue;
             uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
@@ -2568,8 +2607,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
 // Ages a worker that persists across searches: half of the history and capture
 // history goes (the gravity formula decays them within a search, while across
-// searches they only age gently).
+// searches they only age gently), and the pawn history's rows see from the
+// count that they are a halving behind.
 static void begin_worker_search(SearchWorker* w) {
+    ++w->searches;
     for (int c = 0; c < 2; ++c)
         for (int f = 0; f < 64; ++f)
             for (int t = 0; t < 64; ++t)
@@ -2614,6 +2655,7 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
         w->stack[i].ply = i - 1;
         w->stack[i].current_move = MOVE_NONE;
         w->stack[i].moved_piece = NO_PIECE;
+        w->stack[i].replies = &no_replies;
         w->stack[i].previous = i > 0 ? &w->stack[i - 1] : nullptr;
         w->stack[i].pv[0] = MOVE_NONE;
     }
@@ -2740,6 +2782,7 @@ Move search(Position& pos, const SearchBudget& request) {
         worker->stack[i].ply = i - 1;
         worker->stack[i].current_move = MOVE_NONE;
         worker->stack[i].moved_piece = NO_PIECE;
+        worker->stack[i].replies = &no_replies;
         worker->stack[i].previous = i > 0 ? &worker->stack[i - 1] : nullptr;
         worker->stack[i].pv[0] = MOVE_NONE;
     }
@@ -3452,10 +3495,9 @@ void clear_search_history() {
     auto clear = [](SearchWorker* w) {
         std::memset(w->history, 0, sizeof(w->history));
         std::memset(w->capture_history, 0, sizeof(w->capture_history));
-        std::memset(w->counter_move_table, 0, sizeof(w->counter_move_table));
         std::memset(w->low_ply_history, 0, sizeof(w->low_ply_history));
-        std::memset(w->counter_moves, 0, sizeof(w->counter_moves));
-        std::memset(w->continuation_history, 0, sizeof(w->continuation_history));
+        std::memset(w->replies.data(), 0, w->replies.size() * sizeof(ReplyRows));
+        std::memset(w->pawn_history.data(), 0, w->pawn_history.size() * sizeof(PieceToHistory));
     };
     if (main_search_worker) clear(main_search_worker);
     for (SearchWorker* w : helper_workers)
