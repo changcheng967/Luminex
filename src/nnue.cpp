@@ -17,6 +17,7 @@
 #include "luminex.h"
 #include "nnue_kernels.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -321,10 +322,16 @@ static std::string g_report;
 static int g_rel_T = 0, g_rel_rs = 0, g_rel_ppm = 0;
 static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
 static int g_rel_block = 0;          // the form its rows are in now (Kernels::rel_block, 0 as the file has them)
-// gen768w (LNT8 nets of LAYOUT 2): the passed pawns' rows stand in the same table after v5rel's. This is the first of
-// them, 0 for a net without them. passed_rows() finds a position's, and an evaluation adds them to its lanes.
+// gen768w (LNT8 nets of LAYOUT 2): more families of rows stand in the same table after v5rel's, each found from the
+// board at an evaluation and added to its lanes there. For each the first row, 0 for a net without the family.
+// The passed pawns' (passed_rows)
 static int g_pass_base = 0;
 constexpr int PASS_ROWS = 2 * 3 * 4 * 4 * 2 * 6 * 3 * 3;   // 10,368: the parts are passed_rows()'s
+// The pawns' shapes (shape_rows): the exact ones of the network's vocabulary, then the coarse ones
+static int g_shape_base = 0, g_shape_exact = 0;
+constexpr int SHAPE_WINDOWS = 6, SHAPE_COARSE = SHAPE_WINDOWS * 6 * 6 * 6;
+static std::vector<uint64_t> g_shape_slots;   // that vocabulary, open-addressed: key << 16 | row + 1, 0 for an empty slot
+static size_t shape_slot(uint64_t key) { return size_t(key * 0x9E3779B97F4A7C15ULL >> 32) & (g_shape_slots.size() - 1); }
 // LUMINEX_REL_CHECK (read at load): 1 = every evaluation rebuilds the relation lanes from the board and
 // aborts on a difference. 2 = also compares every piece-square lane with its exact int32 sum and counts the
 // differences (print_stats). 3 = also evaluates through the spec's formula for the relation term in plain
@@ -809,9 +816,11 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // psq[NI][L1] (feature-major, x 2^FS). int32 psq_bias[L1]. int8 rel[NR][T],
     // then the NB tails and any tagged sections exactly as in LNR8. LAYOUT 2
     // (gen768w) has more rows in rel after the 55,960 and says what they are
-    // between rel and the tails: int32 families, then for each its four-letter
-    // tag, int32 rows, int32 keys and int64 key[keys]. This engine knows PASS,
-    // the passed pawns' 10,368 rows, which have no keys.
+    // between rel and the tails: int32 families, then for each in the table's
+    // order its four-letter tag, int32 rows, int32 keys and int64 key[keys].
+    // This engine knows PASS, the passed pawns' 10,368 rows, which have no
+    // keys, and PAWN, the pawns' shapes, a row for each key and 1,296 coarse
+    // ones.
     const bool lnt8 = (mg == "LNT8");
     if (mg != "LNN1" && mg != "LNI8" && mg != "LNB8" && mg != "LNR8" && !lnt8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
     const bool rows = (mg == "LNR8" || lnt8);
@@ -834,9 +843,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
             std::fprintf(stderr, "nnue: LNT8 feature grid x2^%d, this engine's is x%d\n", rh[2], int(NNUE_FT_SCALE));
             return false;
         }
-        if (!(rh[5] == 1 && rh[1] == v5rel::n_rows()) && !(rh[5] == 2 && rh[1] == v5rel::n_rows() + PASS_ROWS)) {
-            std::fprintf(stderr, "nnue: LNT8 layout %d with %d rows; this engine knows layout 1 with %d rows and layout 2 with %d\n",
-                         rh[5], rh[1], v5rel::n_rows(), v5rel::n_rows() + PASS_ROWS);
+        if (!(rh[5] == 1 && rh[1] == v5rel::n_rows()) && !(rh[5] == 2 && rh[1] > v5rel::n_rows() && rh[1] < 1 << 20)) {
+            std::fprintf(stderr, "nnue: LNT8 layout %d with %d rows; this engine knows layout 1 with %d rows and layout 2 with more\n",
+                         rh[5], rh[1], v5rel::n_rows());
             return false;
         }
         if (rh[3] < 0 || rh[3] > 6 || rh[4] < 0 || rh[4] > 1) {
@@ -866,7 +875,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_buckets = NB;
     g_L1 = L1; g_L2 = L2; g_L3 = L3;
     g_blocks = blocks;
-    g_rel_T = g_pass_base = 0;   // an LNT8 net sets them again once it has loaded whole
+    g_rel_T = g_pass_base = g_shape_base = 0;   // an LNT8 net sets them again once it has loaded whole
+    int pass_base = 0, shape_base = 0;
     long long clamped = 0;
     if (lnt8) {
         // The feature layer as the engine holds it: int16 rows, feature-major, on the grid, and the bias in int32.
@@ -889,16 +899,36 @@ static bool load_stream(std::istream& f, const std::string& name) {
         f.read(reinterpret_cast<char*>(g_rel_w.data()), std::streamsize(size_t(rh[1]) * size_t(rh[0])));
         if (!f) { std::fprintf(stderr, "nnue: truncated LNT8 tables\n"); return false; }
         if (rh[5] == 2) {
-            char tag[5] = {};
-            int32_t families = 0, fam[2] = {0, 0};   // rows, keys
+            int32_t families = 0;
             f.read(reinterpret_cast<char*>(&families), 4);
-            f.read(tag, 4);
-            f.read(reinterpret_cast<char*>(fam), sizeof(fam));
-            if (!f || families != 1 || std::strcmp(tag, "PASS") != 0 || fam[0] != PASS_ROWS || fam[1] != 0) {
-                std::fprintf(stderr, "nnue: LNT8 layout 2 with %d row families, the first %s with %d rows and %d keys; "
-                                     "this engine knows PASS with %d rows\n", families, tag, fam[0], fam[1], PASS_ROWS);
-                return false;
+            int at = v5rel::n_rows();
+            for (int i = 0; f && i < families; ++i) {
+                char tag[5] = {};
+                int32_t fam[2] = {0, 0};   // rows, keys
+                f.read(tag, 4);
+                f.read(reinterpret_cast<char*>(fam), sizeof(fam));
+                if (!f || fam[1] < 0 || fam[0] < fam[1] || fam[0] > rh[1] - at) break;
+                std::vector<int64_t> keys(static_cast<size_t>(fam[1]));
+                f.read(reinterpret_cast<char*>(keys.data()), std::streamsize(keys.size() * sizeof(int64_t)));
+                if (std::strcmp(tag, "PASS") == 0 && fam[0] == PASS_ROWS && keys.empty()) pass_base = at;
+                else if (std::strcmp(tag, "PAWN") == 0 && fam[0] == fam[1] + SHAPE_COARSE && fam[0] <= 0xFFFF) {
+                    shape_base = at;
+                    g_shape_exact = fam[1];
+                    g_shape_slots.assign(std::bit_ceil(keys.size() * 2 + 2), 0);
+                    for (size_t r = 0; r < keys.size(); ++r) {
+                        const uint64_t key = uint64_t(keys[r]);
+                        size_t s = shape_slot(key);
+                        while (g_shape_slots[s]) s = (s + 1) & (g_shape_slots.size() - 1);
+                        g_shape_slots[s] = key << 16 | (r + 1);
+                    }
+                } else {
+                    std::fprintf(stderr, "nnue: LNT8 layout 2 with rows of the family %s (%d, %d keys), which this engine does not know\n",
+                                 tag, fam[0], fam[1]);
+                    return false;
+                }
+                at += fam[0];
             }
+            if (!f || at != rh[1]) { std::fprintf(stderr, "nnue: LNT8 layout 2 whose row families do not fill its table\n"); return false; }
         }
     } else {
     std::vector<float> ft_w_raw;
@@ -986,7 +1016,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
         g_rel_T = rh[0];
         g_rel_rs = rh[3];
         g_rel_ppm = rh[4];
-        g_pass_base = rh[5] == 2 ? v5rel::n_rows() : 0;
+        g_pass_base = pass_base;
+        g_shape_base = shape_base;
         const char* chk = std::getenv("LUMINEX_REL_CHECK");
         g_rel_check = chk ? std::atoi(chk) : 0;
     }
@@ -1001,7 +1032,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     if (lnt8)
         g_report = std::format("info string NNUE evaluation using {} ({}: int8 L1={} L2={} L3={}{}, {} output buckets, "
                                "a scale per row, relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
-                               name, g_pass_base ? "gen768w" : g_blocks > 1 ? "gen768u" : "gen768t", L1, L2, L3,
+                               name, rh[5] == 2 ? "gen768w" : g_blocks > 1 ? "gen768u" : "gen768t", L1, L2, L3,
                                g_blocks > 1 ? std::format(", {} phase blocks", g_blocks) : std::string(), NB,
                                g_rel_T, rh[1], g_rel_rs, g_rel_ppm ? "all" : "in contact",
                                g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
@@ -1211,12 +1242,79 @@ static inline void rel_apply(const int16_t* parent, int16_t* child, const uint16
     NNUE_K(rel_rows)(parent, child, g_rel_w.data(), add, na, sub, ns, g_rel_T);
 }
 
-// One side's relation lanes from the board alone.
-static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes) {
+// gen768w: the pawns' shapes, six rows a view counted from g_shape_base, one for every three neighbouring files (a to c up
+// to f to h) of the board as the view sees it, its own pawns moving up and its king on files e to h. A row is the exact
+// places of both sides' pawns on them, ranks 2 to 7, where the network's vocabulary has that shape, else a coarse row by
+// what stands on each of the three files. The rows stand in the relation lanes with the others. They change only where a
+// pawn moves or falls, so each ply keeps their numbers.
+struct ShapeRows { uint16_t row[2][SHAPE_WINDOWS]; };
+static inline ShapeRows* shape_stack() {
+    thread_local std::vector<ShapeRows> store(NNUE_MAX_PLY);
+    return store.data();
+}
+
+// The board with its files the other way round
+static inline Bitboard files_reversed(Bitboard b) {
+    b = (b >> 1 & 0x5555555555555555ULL) | (b & 0x5555555555555555ULL) << 1;
+    b = (b >> 2 & 0x3333333333333333ULL) | (b & 0x3333333333333333ULL) << 2;
+    return (b >> 4 & 0x0F0F0F0F0F0F0F0FULL) | (b & 0x0F0F0F0F0F0F0F0FULL) << 4;
+}
+
+// The row of files w to w + 2, the pawns as the view sees them
+static uint16_t shape_row(Bitboard own, Bitboard enemy, int w) {
+    const auto places = [w](Bitboard pawns) {   // 18 bits, rank by rank
+        uint64_t v = 0;
+        for (int r = 1; r < 7; ++r) v |= (pawns >> (8 * r + w) & 7) << (3 * r - 3);
+        return v;
+    };
+    const uint64_t key = uint64_t(w) << 36 | places(own) << 18 | places(enemy);
+    for (size_t s = shape_slot(key); g_shape_slots[s]; s = (s + 1) & (g_shape_slots.size() - 1))
+        if (g_shape_slots[s] >> 16 == key) return uint16_t((g_shape_slots[s] & 0xFFFF) - 1);
+    int row = w;
+    for (int f = w; f < w + 3; ++f) {   // 0 no pawn, 1 own ones, 2 enemy ones, or of both sides 3 a pair locked head on, 4 some still to meet, 5 all past each other
+        const Bitboard a = own >> f & 0x0101010101010101ULL, b = enemy >> f & 0x0101010101010101ULL;
+        row = row * 6 + (!a ? (b ? 2 : 0) : !b ? 1 : (a << 8 & b) ? 3 : b > (a & (0 - a)) ? 4 : 5);
+    }
+    return uint16_t(g_shape_exact + row);
+}
+
+// Side p's shape rows for the board b: those that `files` (a bit each) are in worked out again and changed in `rows` and
+// in the lanes, or, on a rebuild, all six put in for the first time.
+static void shape_change(const v5rel::Bd& b, int p, unsigned files, bool rebuild, uint16_t (&rows)[SHAPE_WINDOWS], int16_t* lanes) {
+    const bool mirrored = (std::countr_zero(b.by[p * 6 + KING]) & 7) < 4;
+    const auto seen = [&](Bitboard x) {
+        if (p) x = std::byteswap(x);
+        return mirrored ? files_reversed(x) : x;
+    };
+    if (mirrored) files = unsigned(files_reversed(files) & 0xFF);
+    const unsigned windows = files | files >> 1 | files >> 2;
+    const Bitboard own = seen(b.by[p * 6 + PAWN]), enemy = seen(b.by[(1 - p) * 6 + PAWN]);
+    uint16_t add[SHAPE_WINDOWS], sub[SHAPE_WINDOWS];
+    int n = 0;
+    for (int w = 0; w < SHAPE_WINDOWS; ++w) {
+        if (!(windows >> w & 1)) continue;
+        const uint16_t row = shape_row(own, enemy, w);
+        if (!rebuild && row == rows[w]) continue;
+        sub[n] = rows[w];
+        add[n++] = rows[w] = row;
+    }
+    if (n) NNUE_K(rel_rows)(lanes, lanes, g_rel_w.data() + size_t(g_shape_base) * size_t(g_rel_T), add, n, sub, rebuild ? 0 : n, g_rel_T);
+}
+
+// The files on which the pawns of two boards differ, a bit each
+static inline unsigned pawn_files_changed(const v5rel::Bd& a, const v5rel::Bd& b) {
+    Bitboard d = (a.by[PAWN] ^ b.by[PAWN]) | (a.by[6 + PAWN] ^ b.by[6 + PAWN]);
+    d |= d >> 32; d |= d >> 16; d |= d >> 8;
+    return unsigned(d & 0xFF);
+}
+
+// One side's relation lanes from the board alone, with its shape rows, whose numbers go to `shapes`.
+static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, uint16_t (&shapes)[SHAPE_WINDOWS]) {
     alignas(64) static const int16_t zero[NNUE_L1_MAX] = {};
     uint16_t rows[v5rel::MAX_ACTIVE];
     const int n = v5rel::enumerate(b, p, g_rel_ppm, rows);
     rel_apply(zero, lanes, rows, n, nullptr, 0);
+    if (g_shape_base) shape_change(b, p, 0xFF, true, shapes, lanes);
 }
 
 // gen768w: one table row for each passed pawn on its fifth rank or further, counted from g_pass_base. A row binds what
@@ -1334,13 +1432,14 @@ static void rel_plan(int ply, const PlyDelta* ds, RelPlan& rp, bool pr) {
 // After the piece-square work: bring this ply's relation lanes up to date.
 static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan& rp, bool pr) {
     int16_t* const R = rel_lane_stack();
+    ShapeRows* const S = shape_stack();
     v5rel::Bd* const boards = rel_boards();
     for (int p = 0; p < 2; ++p) {
         if (!rp.todo[p]) continue;
         if (rp.cold[p]) {
             const long long t0 = pr ? rdtsc() : 0;
             rel_snapshot(pos, boards[ply]);
-            rel_rebuild(boards[ply], p, rel_side(R, ply, p));
+            rel_rebuild(boards[ply], p, rel_side(R, ply, p), S[ply].row[p]);
             ds[ply].relc[p] = true;
             if (pr) { st_rel_rebuild.cyc += rdtsc() - t0; st_rel_rebuild.n++; }
             continue;
@@ -1348,7 +1447,7 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
         const int j = rp.start[p];
         if (!ds[j].relc[p]) {   // this side's king crossed d/e at j: every row changed
             const long long t0 = pr ? rdtsc() : 0;
-            rel_rebuild(boards[j], p, rel_side(R, j, p));
+            rel_rebuild(boards[j], p, rel_side(R, j, p), S[j].row[p]);
             ds[j].relc[p] = true;
             if (pr) { st_rel_rebuild.cyc += rdtsc() - t0; st_rel_rebuild.n++; }
         }
@@ -1356,6 +1455,7 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
         for (int i = j + 1; i <= ply; ++i) {
             if (ds[i].null_move) {
                 std::memcpy(rel_side(R, i, p), rel_side(R, i - 1, p), sizeof(int16_t) * size_t(g_rel_T));
+                std::memcpy(S[i].row[p], S[i - 1].row[p], sizeof(S[i].row[p]));
             } else {
                 v5rel::RowLists local;
                 const v5rel::RowLists* L;
@@ -1365,8 +1465,14 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
                     v5rel::find(boards[i - 1], ds[i].move, g_rel_ppm, need, local);
                     L = &local;
                 }
-                if (L->overflow[p]) rel_rebuild(boards[i], p, rel_side(R, i, p));
-                else rel_apply(rel_side(R, i - 1, p), rel_side(R, i, p), L->add[p], L->na[p], L->sub[p], L->ns[p]);
+                if (L->overflow[p]) rel_rebuild(boards[i], p, rel_side(R, i, p), S[i].row[p]);
+                else {
+                    rel_apply(rel_side(R, i - 1, p), rel_side(R, i, p), L->add[p], L->na[p], L->sub[p], L->ns[p]);
+                    if (g_shape_base) {
+                        std::memcpy(S[i].row[p], S[i - 1].row[p], sizeof(S[i].row[p]));
+                        if (const unsigned files = pawn_files_changed(boards[i - 1], boards[i])) shape_change(boards[i], p, files, false, S[i].row[p], rel_side(R, i, p));
+                    }
+                }
                 if (pr) { g_rel_rows += L->na[p] + L->ns[p]; ++g_rel_plies; }
             }
             ds[i].relc[p] = true;
@@ -1404,7 +1510,8 @@ static void rel_check(const Position& pos) {
     int16_t* const R = rel_lane_stack();
     for (int p = 0; p < 2; ++p) {
         alignas(64) int16_t want[NNUE_L1_MAX];
-        rel_rebuild(b, p, want);
+        uint16_t shapes[SHAPE_WINDOWS];
+        rel_rebuild(b, p, want, shapes);
         const int16_t* have = rel_side(R, ply, p);
         if (std::memcmp(want, have, sizeof(int16_t) * size_t(g_rel_T)) != 0) {
             int l = 0;
@@ -1497,8 +1604,9 @@ void refresh(Position& pos) {
         v5rel::Bd& b = rel_boards()[pos.state_ply()];
         rel_snapshot(pos, b);
         int16_t* const R = rel_lane_stack();
-        rel_rebuild(b, 0, rel_side(R, pos.state_ply(), 0));
-        rel_rebuild(b, 1, rel_side(R, pos.state_ply(), 1));
+        ShapeRows& shapes = shape_stack()[pos.state_ply()];
+        rel_rebuild(b, 0, rel_side(R, pos.state_ply(), 0), shapes.row[0]);
+        rel_rebuild(b, 1, rel_side(R, pos.state_ply(), 1), shapes.row[1]);
         d.relc[0] = d.relc[1] = true;
         d.relflip[0] = d.relflip[1] = false;
     }
