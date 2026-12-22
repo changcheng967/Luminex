@@ -190,6 +190,7 @@ struct CorrHistTable {
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
 constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
+constexpr int PAIR_ROWS = 12 * 64;        // the first moves of a pair told apart, by their piece and destination
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
 // The key's low bits choose the slot and its high half tells the position, as in
@@ -222,6 +223,9 @@ struct SearchWorker {
     CorrHistTable corrhist_minor = {};
     CorrHistTable corrhist_major = {};
     CorrHistTable corrhist_kingpawns = {};   // King safety: pawn structure + king squares
+    // By pairs of moves (pair_correction): a row for each move of the side to move, by its piece and destination, and
+    // in it the opponent's answers
+    LargeArray<PieceToHistory> corrhist_pairs;   // 1.13 MiB
     // Per worker: shared, every miss write would bounce cache lines across
     // threads, and the TT already shares evals between threads. It keeps its
     // entries from one search to the next (clear_search_history clears it).
@@ -233,6 +237,7 @@ struct SearchWorker {
     SearchWorker() {
         replies.reset(REPLY_ROWS);
         pawn_history.reset(PAWN_ROWS);
+        corrhist_pairs.reset(PAIR_ROWS);
     }
 };
 
@@ -290,45 +295,73 @@ inline int16_t corrhist_score(const CorrHistTable& table, Color stm, uint64_t ke
     return table.data[stm][uint32_t(key) & (CORRHIST_SIZE - 1)] / CORRHIST_GRAIN;
 }
 
+// The pawn table's key takes a constant while a queen is on the board, so the error of a pawn structure with queens
+// shares no entry with its error without them. Known from Stockfish (mstembera, 2026)
+inline uint64_t pawn_correction_key(const Position& pos) {
+    return pos.pawn_key() ^ (pos.pieces(QUEEN) ? 0xD6E8FEB86659FD93ULL : 0);
+}
+
 inline uint64_t kingpawns_key(const Position& pos) {
     return pos.pawn_key()
          ^ (uint64_t(pos.king_sq(WHITE)) * 0x9E3779B97F4A7C15ULL)
          ^ (uint64_t(pos.king_sq(BLACK)) * 0x58DEDDC021B79D2AULL);
 }
 
-inline int get_total_correction(const Position& pos) {
-    const SearchWorker* w = worker;
-    const Color stm = pos.side_to_move();
-    return corrhist_score(w->corrhist_pawn, stm, pos.pawn_key())
-         + corrhist_score(w->corrhist_nonpawn[0], stm, pos.nonpawn_key(WHITE))
-         + corrhist_score(w->corrhist_nonpawn[1], stm, pos.nonpawn_key(BLACK))
-         + corrhist_score(w->corrhist_minor, stm, pos.minor_key())
-         + corrhist_score(w->corrhist_major, stm, pos.major_key())
-         + corrhist_score(w->corrhist_kingpawns, stm, kingpawns_key(pos));
+// What the pair of the opponent's last move and our move `back` plies before the node of ss has taught: at 2 the move it
+// answered and at 4 the one before. Null where either is missing or a pass. The tables above key on where the pieces
+// stand, and this one on how the position arose. Known from Stockfish (Omer Faruk Tutkun, 2024) and shared by most
+// strong engines since
+inline int16_t* pair_correction(SearchWorker* w, const Stack* ss, int back) {
+    if (ss->ply < back - 1) return nullptr;   // the root's entry stands at ply -1
+    const Stack* const theirs = ss - 1;
+    const Stack* const ours = ss - back;
+    if (theirs->moved_piece == NO_PIECE || ours->moved_piece == NO_PIECE) return nullptr;
+    return &w->corrhist_pairs[int(ours->moved_piece) * 64 + int(ours->current_move.to())]
+                             [int(theirs->moved_piece)][int(theirs->current_move.to())];
 }
 
-// `error` is the search value less the corrected eval. Each table moves by
-// weight/256 of it (stochastic least squares on the six tables' sum). Together
-// they move 6 x weight/256 of the miss a step, which must stay below the whole
-// miss: a CorrWeightMax past about 42 overshoots. Each table is clamped to 32 cp.
-static_assert(CORRHIST_GRAIN == CORRHIST_WEIGHT_SCALE,
-              "the step below is error x weight in grain units only when the two scales are equal");
-inline void corrhist_update(CorrHistTable& table, Color stm, uint64_t key, int16_t weight, int32_t error) {
-    int16_t& entry = table.data[stm][uint32_t(key) & (CORRHIST_SIZE - 1)];
-    const int32_t step = error * (int32_t)weight;   // error x GRAIN x weight / WEIGHT_SCALE, in grain units
-    entry = (int16_t)std::clamp((int32_t)entry + step, -CORRHIST_MAX, CORRHIST_MAX);
-}
-
-inline void update_all_corrections(const Position& pos, int depth, int error) {
+// What all of them say of the node of ss together. At the root no move came before, so there is no pair
+inline int get_total_correction(const Position& pos, const Stack* ss) {
     SearchWorker* w = worker;
     const Color stm = pos.side_to_move();
-    int16_t weight = (int16_t)std::min(SPSAParams::get().corr_weight_max, depth + 1);
-    corrhist_update(w->corrhist_pawn, stm, pos.pawn_key(), weight, error);
+    int sum = corrhist_score(w->corrhist_pawn, stm, pawn_correction_key(pos))
+            + corrhist_score(w->corrhist_nonpawn[0], stm, pos.nonpawn_key(WHITE))
+            + corrhist_score(w->corrhist_nonpawn[1], stm, pos.nonpawn_key(BLACK))
+            + corrhist_score(w->corrhist_minor, stm, pos.minor_key())
+            + corrhist_score(w->corrhist_major, stm, pos.major_key())
+            + corrhist_score(w->corrhist_kingpawns, stm, kingpawns_key(pos));
+    if (const int16_t* entry = pair_correction(w, ss, 2)) sum += *entry / CORRHIST_GRAIN;
+    if (const int16_t* entry = pair_correction(w, ss, 4)) sum += *entry / CORRHIST_GRAIN;
+    return sum;
+}
+
+// `error` is the search value less the corrected eval. Each entry moves by
+// weight/256 of it (stochastic least squares on the sum of them all), and the
+// pair four plies back by half of that. Together they move 7.5 x weight/256 of
+// the miss a step, which must stay below the whole miss: a CorrWeightMax past
+// about 34 overshoots. Each entry is clamped to 32 cp.
+static_assert(CORRHIST_GRAIN == CORRHIST_WEIGHT_SCALE,
+              "the step below is error x weight in grain units only when the two scales are equal");
+inline void correction_step(int16_t& entry, int32_t weight, int32_t error) {
+    const int32_t step = error * weight;   // error x GRAIN x weight / WEIGHT_SCALE, in grain units
+    entry = (int16_t)std::clamp((int32_t)entry + step, -CORRHIST_MAX, CORRHIST_MAX);
+}
+inline void corrhist_update(CorrHistTable& table, Color stm, uint64_t key, int32_t weight, int32_t error) {
+    correction_step(table.data[stm][uint32_t(key) & (CORRHIST_SIZE - 1)], weight, error);
+}
+
+inline void update_all_corrections(const Position& pos, const Stack* ss, int depth, int error) {
+    SearchWorker* w = worker;
+    const Color stm = pos.side_to_move();
+    const int32_t weight = std::min(SPSAParams::get().corr_weight_max, depth + 1);
+    corrhist_update(w->corrhist_pawn, stm, pawn_correction_key(pos), weight, error);
     corrhist_update(w->corrhist_nonpawn[0], stm, pos.nonpawn_key(WHITE), weight, error);
     corrhist_update(w->corrhist_nonpawn[1], stm, pos.nonpawn_key(BLACK), weight, error);
     corrhist_update(w->corrhist_minor, stm, pos.minor_key(), weight, error);
     corrhist_update(w->corrhist_major, stm, pos.major_key(), weight, error);
     corrhist_update(w->corrhist_kingpawns, stm, kingpawns_key(pos), weight, error);
+    if (int16_t* entry = pair_correction(w, ss, 2)) correction_step(*entry, weight, error);
+    if (int16_t* entry = pair_correction(w, ss, 4)) correction_step(*entry, weight / 2, error);
 }
 
 // Correction size probe (a build with -DLUMINEX_STATS_BUILD, run with NNUE_CORR_STATS=1): samples the correction
@@ -457,14 +490,14 @@ inline void teach_searched(SearchWorker* w, const Stack* ss, PieceToHistory& paw
     if (ss->ply >= 1 && ss->ply <= 3) history_step(w->low_ply_history[ss->ply][int(pc)][int(m.to())], main_step);
 }
 
-inline Value eval_cached(const Position& pos) {
+inline Value eval_cached(const Position& pos, const Stack* ss) {
     // Known endgames are taken as they are: no cache, and no correction, whose
     // hashed keys would add position-dependent noise to the mating gradient
     Value known;
     if (known_endgame(pos, known)) return known;
 
     const Value eval = cached_evaluate(pos, false, g_stats.eval_cache_hits_main, g_stats.eval_cache_misses_main);
-    return Value(eval + std::clamp(get_total_correction(pos), -200, 200));
+    return Value(eval + std::clamp(get_total_correction(pos, ss), -200, 200));
 }
 
 // The eval cache's value without the correction: the TT keeps the
@@ -483,7 +516,7 @@ static void set_root_eval(const Position& pos, Stack* root) {
         root->static_eval = known;
         return;
     }
-    const Value base = Value(eval_cached_raw(pos) + std::clamp(get_total_correction(pos), -200, 200));
+    const Value base = Value(eval_cached_raw(pos) + std::clamp(get_total_correction(pos, root), -200, 200));
     root->static_eval = pos.halfmove_clock() > 0 ? Value(base * (200 - pos.halfmove_clock()) / 200) : base;
 }
 
@@ -1003,12 +1036,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // correction
             raw_eval = tt_entry.eval();
             tt_eval_store = raw_eval;
-            raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos))));
+            raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos, ss))));
         } else {
             // Qsearch reads and fills the cache in the HCE's tactical mode
             raw_eval = cached_evaluate(pos, true, g_stats.eval_cache_hits_qs, g_stats.eval_cache_misses_qs);
             tt_eval_store = raw_eval;   // uncorrected
-            int correction = get_total_correction(pos);
+            int correction = get_total_correction(pos, ss);
             correction = std::max(-200, std::min(200, correction));
             raw_eval = Value(raw_eval + correction);
             corr_sample(correction);
@@ -1219,7 +1252,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
-        return eval_cached(pos);
+        return eval_cached(pos, ss);
     }
     if (ss->ply > sel_depth) sel_depth = ss->ply;
 
@@ -1370,7 +1403,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             base_eval = known_value;
         } else {
             tt_store_eval = (found && tt_entry.eval() != VALUE_INFINITE) ? tt_entry.eval() : eval_cached_raw(pos);
-            correction = std::clamp(get_total_correction(pos), -200, 200);
+            correction = std::clamp(get_total_correction(pos, ss), -200, 200);
             base_eval = Value(tt_store_eval + correction);
         }
         // Draw-clock damping: decisive evals count for less as the 50-move
@@ -2056,7 +2089,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     && !pos.is_check() && !m.is_capture() && value > eval && !known_eg
                     && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN
                     && depth >= 2) {
-                    update_all_corrections(pos, depth, value - eval);
+                    update_all_corrections(pos, ss, depth, value - eval);
                 }
                 if (moves_played_before == 0) g_stats.first_move_cutoffs++;
                 return true;  // beta cutoff
@@ -2382,7 +2415,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!pv_node && !pos.is_check() && best_value < eval && !known_eg
             && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
             && moves_played > 0 && depth >= 2) {
-            update_all_corrections(pos, depth, best_value - eval);
+            update_all_corrections(pos, ss, depth, best_value - eval);
         }
     }
 
@@ -3534,6 +3567,7 @@ void clear_correction_history() {
         std::memset(&w->corrhist_minor, 0, sizeof(CorrHistTable));
         std::memset(&w->corrhist_major, 0, sizeof(CorrHistTable));
         std::memset(&w->corrhist_kingpawns, 0, sizeof(CorrHistTable));
+        std::memset(w->corrhist_pairs.data(), 0, w->corrhist_pairs.size() * sizeof(PieceToHistory));
     };
     if (main_search_worker) clear(main_search_worker);
     for (SearchWorker* w : helper_workers)
