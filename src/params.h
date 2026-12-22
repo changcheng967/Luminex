@@ -163,6 +163,13 @@ inline constexpr int ORDER_LESSER[6] = {0, 17800, 18800, 29070, 57830, 0};   // 
 inline constexpr int ORDER_CHECK = 18670;         // for one that loses at most ORDER_CHECK_LOSS by exchange
 inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
 
+// The captures search below the last ply, outside check
+inline constexpr int QS_CAPTURES = 2;             // the searched moves after which few captures still are, moves
+inline constexpr int QS_FUT_BASE = 247;           // futility's margin, centipawns. CAPTURE_FUT_VICTIM joins it
+inline constexpr int QS_FUT_EXCHANGE = 51;        // what an exchange must win of the rest to alpha, percent
+inline constexpr int QS_LOOSE_PLIES = 4;          // a capture may lose more by exchange down to here, below nothing, plies
+inline constexpr int QS_CAPTURE_STEP = 363;       // capture history of one that cuts, and taken off those before it, points
+
 } // namespace luminex
 
 // =====================================================================================================================
@@ -199,7 +206,8 @@ struct SPSAParams {
     // Double singular extension when the verification fails by more than
     // depth * dext_margin / 16
     int dext_margin      = 16;
-    // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
+    // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0),
+    // and below 0 past QS_LOOSE_PLIES
     int qs_see_coeff     = 30;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
     int corr_weight_max  = 15;

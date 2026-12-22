@@ -362,6 +362,18 @@ inline int16_t& main_history(SearchWorker* w, Piece pc, Move m) {
     return w->history[int(color_of_piece(pc))][int(m.from())][int(m.to())];
 }
 
+// The capture history entries of a node's captures, each told by the piece that takes, its destination and the piece it
+// takes. The position must be the node's own when one is asked for
+struct CaptureEntries {
+    SearchWorker* const w;
+    const Position& pos;
+
+    int16_t& operator()(Move m) {
+        const PieceType victim = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
+        return w->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(victim)];
+    }
+};
+
 // The reply rows of a stack entry that holds no move or a pass: zeros, read as any others are and never written
 alignas(64) static ReplyRows no_replies{};
 
@@ -847,9 +859,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
     if (ss->ply > sel_depth) sel_depth = ss->ply;
 
-    // Captures stop at depth -4. A side in check must not stand pat, so
-    // evasions go on to the hard cap at -12, where a side with no legal
-    // evasion must score as mated, not by its eval.
+    // Captures are followed until the exchanges end, as in the chessprogramming
+    // wiki's quiescence search, which has no depth limit, and evasions while
+    // the checks go on. A hard cap at -12 ends what is left. A side in check
+    // must not stand pat there: with no legal evasion it scores as mated, not
+    // by its eval.
     if (depth < -12) {
         if (pos.is_check()) {
             ScoredMove cap_moves[MAX_MOVES];
@@ -858,9 +872,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 return -VALUE_MATE + ss->ply;
             }
         }
-        return evaluate(pos, true);
-    }
-    if (depth < -4 && !pos.is_check()) {
         return evaluate(pos, true);
     }
 
@@ -984,15 +995,18 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     int moves_searched = 0;
+    CaptureEntries capture_entry{worker, pos};
 
-    // Captures by MVV-LVA, the TT move first
+    // Captures by MVV-LVA and half their history, the TT move first. The history
+    // is known from Stockfish's move picker, and Reckless, Berserk and Integral
+    // teach it in qsearch too (at the cutoff below)
     if (!in_check) {
         for (ScoredMove* it = moves; it != end; ++it) {
             static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
             if (it->move.is_capture()) {
                 PieceType captured = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
                 PieceType attacker = pos.piece_type_on(it->move.from());
-                it->value = pv[captured] * 10 - pv[attacker];
+                it->value = pv[captured] * 10 - pv[attacker] + capture_entry(it->move) / 2;
                 if (it->move.is_promotion()) it->value += pv[it->move.promotion_type()];
             } else {
                 // Quiet queen promotion: ordered by its material gain (Q - P),
@@ -1020,6 +1034,23 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
+    // What a capture outside check may lose by exchange: more with every ply
+    // down to QS_LOOSE_PLIES, and nothing below them
+    const int exchange_bar = depth < -QS_LOOSE_PLIES ? 0 : SPSAParams::get().qs_see_coeff * depth;
+    // The square of the opponent's last move, none after a pass
+    const Square last_to = (ss - 1)->moved_piece != NO_PIECE ? (ss - 1)->current_move.to() : SQUARE_NONE;
+
+    // Whether a move gives check, the node's check squares worked out at the first question
+    std::optional<CheckSquares> check_squares;
+    auto gives_check = [&](Move m) -> bool {
+        if (!check_squares) check_squares.emplace(pos);
+        return check_squares->gives_check(pos, m);
+    };
+
+    // The captures searched without a cutoff, which pay where a later one cuts
+    Move captures_searched[32];
+    int capture_count = 0;
+
     for (ScoredMove* it = moves; it != end; ++it) {
         if (stop.load(std::memory_order_relaxed)) break;
 
@@ -1033,24 +1064,45 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             *it = *best;
             *best = tmp;
         }
+        const Move m = it->move;
 
         if (in_check) {
-            // For evasions, legal() check already done by MOVES_LEGAL
-        } else if (!pos.legal(it->move, true)) {
+            // The evasions are legal already. Once a move returned anything
+            // better than a mate or a table loss, no quiet one is searched. The
+            // hash move, the captures and the promotions come before every other
+            // quiet evasion, so only those are left and the loop ends. Known from
+            // Stockfish (Michael Chaly 2022, today's rule by Shawn Xu 2024),
+            // Obsidian, PlentyChess, Viridithas and Berserk
+            if (best_value > -VALUE_TB_WIN_IN_MAX_PLY && !m.is_capture() && !m.is_promotion()) break;
+        } else if (!pos.legal(m, true)) {
             continue;
+        } else if (!m.is_promotion() && m.to() != last_to) {
+            // Two rules leave a capture out, but no promotion, no recapture on the square of the opponent's last move
+            // and none that gives check. The first takes every other capture once QS_CAPTURES moves were searched.
+            // Known from Stockfish (Michael Chaly's count in qsearch), Reckless, PlentyChess, Obsidian and Halogen.
+            // The second is futility. A capture goes when the eval, a margin and its victim do not beat alpha, or when
+            // its exchange falls short of about half of what the eval and the margin leave to alpha (the exchange
+            // counts a pawn as 100). That sum, or the smaller of alpha and the eval with its margin, joins best_value.
+            // A known win's eval is no scale for the margin. Known from Stockfish (Michael Chaly, 2023)
+            const bool late = moves_searched >= QS_CAPTURES;
+            const bool eval_tells = std::abs(int(eval)) < VALUE_KNOWN_WIN;
+            const int base = int(eval) + QS_FUT_BASE;
+            const int sum = base + CAPTURE_FUT_VICTIM[m.is_en_passant() ? PAWN : pos.piece_type_on(m.to())];
+            const bool futile = eval_tells && sum <= alpha;
+            if ((late || futile || (eval_tells && !pos.see_ge(m, Value((alpha - base) * QS_FUT_EXCHANGE / 100))))
+                && !gives_check(m)) {
+                if (!late) best_value = std::max(best_value, Value(futile ? sum : std::min(int(alpha), base)));
+                continue;
+            }
         }
-        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
+        TT.prefetch(pos.key_after(m));   // loads during the exchange test below
 
-        // Skip captures that fail the SEE threshold (never promotions or
-        // evasions). The threshold falls with depth, tolerating worse captures.
-        if (!in_check && !it->move.is_promotion()
-            && !pos.see_ge(it->move, Value(SPSAParams::get().qs_see_coeff * depth))) {
-            continue;
-        }
+        // The exchange test takes no promotion and no evasion
+        if (!in_check && !m.is_promotion() && !pos.see_ge(m, Value(exchange_bar))) continue;
 
-        note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
+        note_move(worker, ss, in_check, m, pos.piece_on(m.from()));
 
-        if (!pos.do_move(it->move)) {
+        if (!pos.do_move(m)) {
             continue;   // refused, and the position is unchanged: nothing to undo
         }
         prefetch_eval_cache(pos.key());
@@ -1061,23 +1113,35 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // A stopped search's value is not used
         if (stop.load(std::memory_order_relaxed)) {
-            pos.undo_move(it->move);
+            pos.undo_move(m);
             return VALUE_ZERO;
         }
 
-        pos.undo_move(it->move);
+        pos.undo_move(m);
 
         if (value >= beta) {
             g_stats.qs_cap_cutoffs++;
+            // A capture that cuts gains in the capture history, and the ones before it lose as much
+            if (m.is_capture()) {
+                history_step(capture_entry(m), QS_CAPTURE_STEP);
+                for (int i = 0; i < capture_count; ++i)
+                    history_step(capture_entry(captures_searched[i]), -QS_CAPTURE_STEP);
+            }
+            // The node returns the value halfway to beta, as its stand pat does,
+            // and as it is near the known-win scores. Known from Stockfish
+            // (Michael Chaly, 2023)
+            if (std::abs(int(value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
+                value = (value + beta) / 2;
             // A cutoff proves a lower bound and names the move that proved
             // it: keep both, so the next visit cuts on the bound or tries that
             // move first.
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
                 tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
-                          it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
+                          m, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
             }
             return value;  // fail-soft
         }
+        if (m.is_capture() && capture_count < 32) captures_searched[capture_count++] = m;
         if (value > best_value) {
             best_value = value;
             if (value > alpha) alpha = value;
