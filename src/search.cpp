@@ -8,6 +8,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -233,10 +234,11 @@ static std::atomic<int> main_depth{0};
 
 
 
+// The key's low bits choose the slot and its high half tells the position, as in
+// the TT, so an entry is 8 bytes and the cache half a megabyte.
 struct EvalCacheEntry {
-    uint64_t key;
+    uint32_t check;
     int32_t value;
-    uint8_t tactical;  // 1 = HCE tactical_only eval (qsearch), 0 = full eval
 };
 constexpr int EVAL_CACHE_SIZE = 65536;
 // Thread-local: shared, every miss write would bounce cache lines across
@@ -244,10 +246,27 @@ constexpr int EVAL_CACHE_SIZE = 65536;
 static thread_local std::vector<EvalCacheEntry> eval_cache(EVAL_CACHE_SIZE);
 
 // Prefetches the child's eval-cache entry, called right after do_move: a node
-// whose hash entry holds no eval probes this 1 MB cache next. (do_move cannot
+// whose hash entry holds no eval probes this cache next. (do_move cannot
 // call it: the tools link the position without the search.)
 inline void prefetch_eval_cache(uint64_t key) {
     __builtin_prefetch(&eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)], 0, 3);
+}
+
+// The uncorrected eval from the thread's cache, or computed and kept there.
+// tactical is the HCE's qsearch mode. A loaded net gives both modes one value,
+// and without one their entries take different checks.
+inline Value cached_evaluate(const Position& pos, bool tactical, int64_t& hits, int64_t& misses) {
+    const uint64_t key = pos.key();
+    EvalCacheEntry& e = eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
+    const uint32_t check = uint32_t(key >> 32) ^ (tactical && !nnue::loaded() ? 0x9E3779B9u : 0u);
+    if (e.check == check) {
+        hits++;
+    } else {
+        misses++;
+        e.value = int32_t(evaluate(pos, tactical));
+        e.check = check;
+    }
+    return Value(e.value);
 }
 
 inline int16_t corrhist_score(const CorrHistTable& table, Color stm, uint64_t key) {
@@ -355,43 +374,14 @@ inline Value eval_cached(const Position& pos) {
     Value known;
     if (known_endgame(pos, known)) return known;
 
-    uint64_t key = pos.key();
-    uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-
-    // The tactical bit only gates under HCE, where the two eval modes differ.
-    // A loaded net makes both writers store the same value, so any entry hits.
-    if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical == 0)) {
-        g_stats.eval_cache_hits_main++;
-        int correction = get_total_correction(pos);
-        correction = std::max(-200, std::min(200, correction));
-        return Value(eval_cache[idx].value + correction);
-    }
-
-    g_stats.eval_cache_misses_main++;
-    Value eval = evaluate(pos);
-    eval_cache[idx].key = key;
-    eval_cache[idx].value = int32_t(eval);
-    eval_cache[idx].tactical = 0;
-    int correction = get_total_correction(pos);
-    correction = std::max(-200, std::min(200, correction));
-    return Value(eval + correction);
+    const Value eval = cached_evaluate(pos, false, g_stats.eval_cache_hits_main, g_stats.eval_cache_misses_main);
+    return Value(eval + std::clamp(get_total_correction(pos), -200, 200));
 }
 
 // The eval cache's value without the correction: the TT keeps the
 // uncorrected eval, and every read adds the current correction
 inline Value eval_cached_raw(const Position& pos) {
-    uint64_t key = pos.key();
-    uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-    if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical == 0)) {
-        g_stats.eval_cache_hits_main++;
-        return Value(eval_cache[idx].value);
-    }
-    g_stats.eval_cache_misses_main++;
-    Value eval = evaluate(pos);
-    eval_cache[idx].key = key;
-    eval_cache[idx].value = int32_t(eval);
-    eval_cache[idx].tactical = 0;
-    return eval;
+    return cached_evaluate(pos, false, g_stats.eval_cache_hits_main, g_stats.eval_cache_misses_main);
 }
 
 // The root's static eval, built as search_worker's prologue builds any node's (the cached evaluation plus the
@@ -623,7 +613,7 @@ bool check_time() {
 }
 
 // Whether a pseudo-legal move gives check: direct, discovered (en passant too), by the castling rook, or as the
-// promoted piece. The search's move loop and qsearch's quiet checks both ask.
+// promoted piece, worked out on the board after the move. CheckSquares below answers for most moves at once.
 static bool move_gives_check(const Position& pos, Move m) {
     Color us = pos.side_to_move();
     Color them = Color(us ^ 1);
@@ -687,27 +677,97 @@ static bool move_gives_check(const Position& pos, Move m) {
     return bishop_snipers != 0 || rook_snipers != 0;
 }
 
+// Check seen from the enemy king's square, one look at the board for every move of a node: the squares from which
+// each kind of piece attacks the king, and our pieces that alone stand between one of our sliders and the king, which
+// may uncover a check by moving. Stockfish keeps the same sets in its position's state.
+struct CheckSquares {
+    Bitboard from[KING + 1];
+    Bitboard blockers = 0;
+
+    explicit CheckSquares(const Position& pos) {
+        const Color us = pos.side_to_move(), them = Color(us ^ 1);
+        const Square ksq = pos.king_sq(them);
+        const Bitboard occ = pos.pieces();
+        from[PAWN] = pawn_attacks_bb(them, ksq);
+        from[KNIGHT] = knight_attacks_bb(ksq);
+        from[BISHOP] = bishop_attacks_bb(ksq, occ);
+        from[ROOK] = rook_attacks_bb(ksq, occ);
+        from[QUEEN] = from[BISHOP] | from[ROOK];
+        from[KING] = 0;
+        Bitboard snipers = (rook_attacks_bb(ksq) & pos.pieces(us, ROOK, QUEEN))
+                         | (bishop_attacks_bb(ksq) & pos.pieces(us, BISHOP, QUEEN));
+        while (snipers) {
+            const Bitboard b = between_bb(ksq, pop_lsb(snipers)) & occ;
+            if (b && !more_than_one(b) && (b & pos.pieces(us))) blockers |= b;
+        }
+    }
+
+    // move_gives_check, for a move of the node. A piece that already stood on the line it moves along would have the
+    // king in check before the move, so its own square never hides a direct check. Promotions, castling and en
+    // passant change more of the board, and a blocker may stay on its line: the full test takes those
+    bool gives_check(const Position& pos, Move m) const {
+        const uint16_t f = m.flags();
+        if ((f != MF_QUIET && f != MF_CAPTURE && f != MF_DOUBLE_PAWN) || (blockers & square_bb(m.from())))
+            return move_gives_check(pos, m);
+        return (from[pos.piece_type_on(m.from())] & square_bb(m.to())) != 0;
+    }
+};
+
+// The first of the highest-scored moves in [it, end), it < end, as a scan finds it that keeps a move only when it
+// beats the best so far. From eight moves up it takes eight scores a step: each lane keeps its best score and that
+// move's place, the last step overlaps the one before, and the lanes then meet as 64-bit keys, the score above the
+// inverted place, so that of equal scores the earliest wins.
+static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
+#if defined(__GNUC__) || defined(__clang__)
+    static_assert(sizeof(ScoredMove) == 8 && offsetof(ScoredMove, value) == 4, "a score is its move's second half");
+    if (const int n = int(end - it); n >= 8) {
+        typedef int32_t I32x8 __attribute__((vector_size(32)));
+        typedef int64_t I64x4 __attribute__((vector_size(32)));
+        typedef int64_t I64x2 __attribute__((vector_size(16)));
+        auto scores = [&](int i) {
+            I32x8 a, b;
+            std::memcpy(&a, it + i, sizeof a);
+            std::memcpy(&b, it + i + 4, sizeof b);
+            return __builtin_shufflevector(a, b, 1, 3, 9, 11, 5, 7, 13, 15);   // in an order AVX2 has in one shuffle
+        };
+        const I32x8 place = {0, 1, 4, 5, 2, 3, 6, 7};
+        I32x8 best = scores(0), at = place;
+        auto step = [&](int i) {
+            const I32x8 v = scores(i), better = v > best;
+            best = better ? v : best;
+            at = better ? place + i : at;
+        };
+        for (int i = 8; i + 8 <= n; i += 8) step(i);
+        if (n % 8) step(n - 8);
+        const I32x8 inverted = ~at;
+        const I64x4 lo = (I64x4)__builtin_shufflevector(inverted, best, 0, 8, 1, 9, 4, 12, 5, 13);
+        const I64x4 hi = (I64x4)__builtin_shufflevector(inverted, best, 2, 10, 3, 11, 6, 14, 7, 15);
+        const I64x4 four = lo > hi ? lo : hi;
+        const I64x2 a = __builtin_shufflevector(four, four, 0, 1), b = __builtin_shufflevector(four, four, 2, 3);
+        const I64x2 two = a > b ? a : b;
+        const int64_t key = two[0] > two[1] ? two[0] : two[1];
+        return it + int(~uint32_t(key));
+    }
+#endif
+    ScoredMove* best = it;
+    for (ScoredMove* jt = it + 1; jt != end; ++jt)
+        if (jt->value > best->value) best = jt;
+    return best;
+}
+
 // The quiet moves that give check, without promotions or castling, built from the enemy king's square instead of
-// testing every quiet move. A piece that moves to an empty square from which it attacks the king gives a direct
-// check: those squares are the king's own attacks for each piece type. A piece of ours that alone stands between one
-// of our sliders and the king may uncover a check, and each of its quiet moves is kept when move_gives_check says so.
+// testing every quiet move: the moves to an empty check square (CheckSquares), and those moves of a blocker for which
+// move_gives_check says so.
 static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
     const Color us = pos.side_to_move();
-    const Color them = Color(us ^ 1);
-    const Square ksq = pos.king_sq(them);
     const Bitboard occ = pos.pieces();
     const Bitboard empty = ~occ;
-    Bitboard blockers = 0;
-    Bitboard snipers = (rook_attacks_bb(ksq) & pos.pieces(us, ROOK, QUEEN))
-                     | (bishop_attacks_bb(ksq) & pos.pieces(us, BISHOP, QUEEN));
-    while (snipers) {
-        const Bitboard b = between_bb(ksq, pop_lsb(snipers)) & occ;
-        if (b && !more_than_one(b) && (b & pos.pieces(us))) blockers |= b;
-    }
-    const Bitboard to_knight = knight_attacks_bb(ksq) & empty;
-    const Bitboard to_bishop = bishop_attacks_bb(ksq, occ) & empty;
-    const Bitboard to_rook = rook_attacks_bb(ksq, occ) & empty;
-    const Bitboard to_pawn = pawn_attacks_bb(them, ksq) & empty;
+    const CheckSquares cs(pos);
+    const Bitboard blockers = cs.blockers;
+    const Bitboard to_knight = cs.from[KNIGHT] & empty;
+    const Bitboard to_bishop = cs.from[BISHOP] & empty;
+    const Bitboard to_rook = cs.from[ROOK] & empty;
+    const Bitboard to_pawn = cs.from[PAWN] & empty;
     auto emit = [&](Square from, Bitboard targets, Bitboard checks) {
         const bool blocker = blockers & square_bb(from);
         Bitboard b = blocker ? targets : targets & checks;
@@ -843,20 +903,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             tt_eval_store = raw_eval;
             raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos))));
         } else {
-            // Qsearch fills the cache itself, uncorrected. The tactical bit
-            // gates only under HCE.
-            uint64_t key = pos.key();
-            uint32_t idx = uint32_t(key) & (EVAL_CACHE_SIZE - 1);
-            if (eval_cache[idx].key == key && (nnue::loaded() || eval_cache[idx].tactical != 0)) {
-                raw_eval = Value(eval_cache[idx].value);
-                g_stats.eval_cache_hits_qs++;
-            } else {
-                raw_eval = evaluate(pos, true);
-                eval_cache[idx].key = key;
-                eval_cache[idx].value = int32_t(raw_eval);
-                eval_cache[idx].tactical = 1;
-                g_stats.eval_cache_misses_qs++;
-            }
+            // Qsearch reads and fills the cache in the HCE's tactical mode
+            raw_eval = cached_evaluate(pos, true, g_stats.eval_cache_hits_qs, g_stats.eval_cache_misses_qs);
             tt_eval_store = raw_eval;   // uncorrected
             int correction = get_total_correction(pos);
             correction = std::max(-200, std::min(200, correction));
@@ -1618,8 +1666,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return std::max(1, std::min(reduction, depth - 2));
     };
 
-    // Whether a move gives check (move_gives_check above, which qsearch asks too)
-    auto gives_check = [&](Move m) -> bool { return move_gives_check(pos, m); };
+    // Whether a move gives check, the node's check squares worked out at the first question
+    std::optional<CheckSquares> check_squares;
+    auto gives_check = [&](Move m) -> bool {
+        if (!check_squares) check_squares.emplace(pos);
+        return check_squares->gives_check(pos, m);
+    };
 
     // Late move pruning: past a depth-dependent count (in hundredths of a
     // move, one more when improving or the opponent is worsening, queens_lmp
@@ -2275,17 +2327,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
 
             // Pick best remaining
-            {
-                ScoredMove* best = it;
-                for (ScoredMove* jt = it + 1; jt != quiet_end; ++jt) {
-                    if (jt->value > best->value) best = jt;
-                }
-                if (best != it) {
-                    ScoredMove tmp = *it;
-                    *it = *best;
-                    *best = tmp;
-                }
-            }
+            std::swap(*it, *best_scored(it, quiet_end));
 
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
