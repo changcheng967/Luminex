@@ -163,6 +163,12 @@ inline constexpr int ORDER_LESSER[6] = {0, 17800, 18800, 29070, 57830, 0};   // 
 inline constexpr int ORDER_CHECK = 18670;         // for one that loses at most ORDER_CHECK_LOSS by exchange
 inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
 
+// The order of the captures: by the piece taken and the capture history. One that loses more by exchange than its own
+// two allow waits until after the quiet moves
+inline constexpr int ORDER_VICTIM[6] = {2229, 8370, 8842, 13675, 27200, 0};   // the piece taken, pawn to king, points
+inline constexpr int GOOD_CAPTURE_VICTIM[6] = {32, 121, 128, 198, 395, 0};   // what it may lose for it, centipawns
+inline constexpr int GOOD_CAPTURE_HIST = 15;      // more of that for 1024 points of capture history, centipawns
+
 // The captures search below the last ply, outside check
 inline constexpr int QS_CAPTURES = 2;             // the searched moves after which few captures still are, moves
 inline constexpr int QS_FUT_BASE = 247;           // futility's margin, centipawns. CAPTURE_FUT_VICTIM joins it

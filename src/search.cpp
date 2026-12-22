@@ -1169,6 +1169,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 [[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
     Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
+    CaptureEntries capture_entry{worker, pos};
 
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
@@ -2016,8 +2017,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // ========================================
-    // PHASE 2: Good captures + promotions (SEE >= -70)
-    // Bad captures (SEE < -70) deferred to Phase 4 (after quiets)
+    // PHASE 2: Good captures + promotions
+    // Bad captures, which lose too much by exchange, deferred to Phase 4 (after quiets)
     // ========================================
     MoveStorage<64> bad_storage;
     ScoredMove* const bad_captures = bad_storage.data();
@@ -2031,9 +2032,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // For the capture check bonus
         Square cap_opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
 
-        // Score captures: MVV-LVA + SEE classification + check bonus
-        // Separate good (SEE >= -70) from bad (SEE < -70)
-        static constexpr int piece_value[] = {100, 320, 330, 500, 900, 20000, 0};
+        // A capture is ordered by the piece it takes and its history alone. It is a good one when it loses no more by
+        // exchange than those two allow, so a sacrifice that has worked goes early and an even trade that never does
+        // waits. Both are known from Stockfish (VoyagerOne, 2022), and the bar from Viridithas too. A good one that
+        // gives check gets a bonus
         for (ScoredMove* it = captures; it != cap_end; ++it) {
             Move m = it->move;
             int score = 0;
@@ -2043,19 +2045,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             } else if (m.is_promotion()) {
                 score = 1800000 + m.promotion_type() * 10000;
             } else {
-                // EP target square is empty. Treat the victim as a pawn so
-                // the 7-entry value/history tables stay in bounds.
+                // EP target square is empty, the victim is a pawn
                 PieceType captured = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
                 PieceType attacker = pos.piece_type_on(m.from());
-                int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
-                int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, Value(-70))) {
-                    score = 1500000 + mvv_lva + cap_hist;
+                const int cap_hist = capture_entry(m);
+                const int order = ORDER_VICTIM[captured] + cap_hist;
+                const int may_lose = GOOD_CAPTURE_VICTIM[captured] + GOOD_CAPTURE_HIST * cap_hist / 1024;
+                if (pos.see_ge(m, Value(-may_lose))) {
+                    score = 1500000 + order;
                 } else {
                     // Bad capture: defer to Phase 4 (after quiets)
                     if (bad_cap_count < 64) {
                         bad_captures[bad_cap_count].move = m;
-                        bad_captures[bad_cap_count].value = mvv_lva + cap_hist / 2;
+                        bad_captures[bad_cap_count].value = order;
                         bad_cap_count++;
                     }
                     score = -2;  // Skip in this phase
