@@ -105,8 +105,8 @@ every binary) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.
   [Stash](https://github.com/mhouppin/stash-bot) by Morgan Houppin, namely the
   correction history, several search constants and the hand-crafted
   evaluation's feature set. Both are GPL-3.0.
-- Ideas from other engines are credited where
-  [docs/ENGINE.md](docs/ENGINE.md) describes them.
+- Ideas from other engines are credited in
+  [docs/ENGINE.md](docs/ENGINE.md#credits).
 - The networks contain information from Leela Chess Zero's training data,
   which is made available
   ([license](https://storage.lczero.org/files/training_data/LICENSE.txt)) under
