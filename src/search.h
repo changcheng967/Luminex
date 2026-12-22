@@ -39,7 +39,7 @@ public:
     bool improving = false;
     bool hash_move = false;  // whether this node has one, which is then its first move
     bool on_pv = false;  // whether this is a PV node or its position was one before. True at the root's entry
-    bool on_line = false;  // whether every move from the root to this node is the last finished iteration's best line's
+    bool on_line = false;  // whether the moves from the root to here are the last finished iteration's best line
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
     // iterative reduction
     bool re_search = false;

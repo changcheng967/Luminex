@@ -436,7 +436,8 @@ inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece p
 }
 
 // The move m has beaten alpha at the node of ss, so the best line from there on is m and the best line of the node it
-// led to. The root's entry stands at ply -1, so its line is the first row, and each row holds a move less than the last
+// led to. The root's entry stands at ply -1, so its line is the first row. No line goes further than LINE_MOVES moves
+// from the root, so each row has room for what stands below it
 inline void keep_line(SearchWorker* w, const Stack* ss, Move m) {
     const int row = ss->ply + 1;
     if (row >= LINE_MOVES) return;
@@ -1877,7 +1878,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const Piece mover = pos.piece_on(m.from());
         const bool gives_chk = gives_check(m);
         const QuietHistory quiet_hist = is_quiet ? quiet_history(rows, piece_type_of(mover), m) : QuietHistory{};
-        const int16_t* const cap_entry = capture_entry(m);
+        int16_t* const cap_entry = capture_entry(m);
         const int cap_hist = cap_entry ? *cap_entry : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[std::min(moves_met, 255)];
         const int rank_reduction = log_product + (improving ? 0 : log_product * RANK_NOT_IMPROVING / 512)
