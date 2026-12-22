@@ -38,6 +38,9 @@ inline constexpr int NULL_DEPTH_PART = 3;         // and one part in this many o
 inline constexpr int NULL_EVAL_PLY = 204;         // and a ply more for each of these the eval lies above beta, centipawns
 inline constexpr int NULL_VERIFY_DEPTH = 16;      // a search without null moves confirms it from this depth on, plies
 
+// Internal iterative reduction: a node without a hash move is searched a ply shallower
+inline constexpr int NO_HASH_DEPTH = 6;           // from this depth on, plies
+
 // =====================================================================================================================
 // The move loop's constants
 // =====================================================================================================================

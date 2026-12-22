@@ -201,6 +201,8 @@ struct EvalCacheEntry {
 };
 constexpr int EVAL_CACHE_SIZE = 65536;
 
+constexpr int LINE_MOVES = 63;   // the most moves of a best line, from the root's on
+
 struct SearchWorker {
     Stack stack[MAX_PLY_PLUS_6];
     // 16 bits suffice (history_step). The main history is indexed by the side
@@ -230,6 +232,10 @@ struct SearchWorker {
     // Ply below which null moves are banned while a null-move verification
     // search is running (0 = no ban)
     int nmp_disabled_ply = 0;
+    // The best line from the root on and from the node of each ply on (keep_line), and the root's of the last finished
+    // iteration, which the next one follows (Stack::on_line). MOVE_NONE ends a line
+    Move best_line[LINE_MOVES][LINE_MOVES + 1] = {};
+    Move followed_line[LINE_MOVES + 1] = {};
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -374,6 +380,18 @@ inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece p
     ss->current_move = m;
     ss->moved_piece = pc;
     ss->replies = &w->replies[(kind * 12 + int(pc)) * 64 + int(m.to())];
+}
+
+// The move m has beaten alpha at the node of ss, so the best line from there on is m and the best line of the node it
+// led to. The root's entry stands at ply -1, so its line is the first row, and each row holds a move less than the last
+inline void keep_line(SearchWorker* w, const Stack* ss, Move m) {
+    const int row = ss->ply + 1;
+    if (row >= LINE_MOVES) return;
+    Move* line = w->best_line[row];
+    *line++ = m;
+    if (row + 1 < LINE_MOVES)
+        for (const Move* below = w->best_line[row + 1]; *below != MOVE_NONE; ++below) *line++ = *below;
+    *line = MOVE_NONE;
 }
 
 // What is known of the moves after the one made `back` plies before the node of ss, zeros where there was none
@@ -1246,6 +1264,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return VALUE_ZERO;
     }
 
+    // The best line from here on is empty until a move beats alpha (keep_line)
+    if (ss->ply + 1 < LINE_MOVES) worker->best_line[ss->ply + 1][0] = MOVE_NONE;
+
     // Quiescence search at depth 0
     if (depth <= 0) {
         return qsearch(pos, ss, alpha, beta, 0);
@@ -1255,6 +1276,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // has six entries to spare)
     (ss + 2)->cutoff_count = 0;
     (ss + 1)->null_cuts = 0;
+
+    // The node lies on the last finished iteration's best line when its parent does and the parent's move is the line's
+    // move there. At ply 0 the parent is the root
+    ss->on_line = (ss - 1)->on_line && ss->ply < LINE_MOVES && worker->followed_line[ss->ply] == (ss - 1)->current_move;
 
     // Transposition table lookup. do_move and do_null_move already prefetched
     // this entry when they finished the key.
@@ -1424,14 +1449,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
-    // Internal iterative reduction without a TT move, from depth 4. Not in the
-    // zero-window re-search after a reduced fail-high: that child lacks a hash
-    // move only because its reduced search failed low and stored none
-    if (!pv_node && tt_move == MOVE_NONE && depth >= 4 && !ss->re_search) {
-        depth--;
-        g_stats.iir_reductions++;
-    }
-
     // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
@@ -1515,6 +1532,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
+    // Internal iterative reduction: a PV node or an expected cut node without a hash move is searched a ply shallower,
+    // and an expected all node never. Not in check, nor on the last finished iteration's best line. Known from
+    // Stockfish: Daniel Monroe (2025) and ZlomenyMesic (2026)
+    if (tt_move == MOVE_NONE && depth >= NO_HASH_DEPTH && !all_node && !pos.is_check() && !ss->on_line) {
+        depth--;
+        g_stats.iir_reductions++;
+    }
+
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
     // higher.
@@ -1577,20 +1602,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     Piece capturesSearched_piece[64];
     PieceType capturesSearched_cap[64];
     int capturesSearched_count = 0;
-
-    // Internal iterative deepening: a PV node without a TT move finds one
-    if (pv_node && tt_move == MOVE_NONE && depth >= 4) {
-        ss->revisit = true;
-        search_worker(pos, ss, alpha, beta, depth - 2, false);
-        ss->revisit = false;
-        TTEntry* iid_tte = TT.probe(pos.key(), found);
-        if (found) {
-            Move iid_move = iid_tte->move();
-            if (iid_move && iid_move.from() < SQUARE_NONE && iid_move.to() < SQUARE_NONE && pos.legal(iid_move)) {
-                tt_move = iid_move;
-            }
-        }
-    }
 
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
@@ -1866,13 +1877,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                   + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
                                   - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
                 // Not at a depth the reduced search already ran, and not after one
-                // that was not shallower than the full depth. The flag keeps the
-                // child from its internal iterative reduction
-                if (r_depth > new_depth && new_depth < full_depth) {
-                    (ss + 1)->re_search = true;
+                // that was not shallower than the full depth
+                if (r_depth > new_depth && new_depth < full_depth)
                     value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, !cut_node);
-                    (ss + 1)->re_search = false;
-                }
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(m);
                     return false;
@@ -1936,6 +1943,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
             if (value > alpha) {
                 alpha = value;
+                keep_line(worker, ss, m);
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
                 if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
@@ -2529,6 +2537,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             }
             if (value > running_alpha) {
                 running_alpha = value;
+                keep_line(worker, &worker->stack[0], it->move);
             }
             if (value >= beta) break;  // Beta cutoff
         }
@@ -2632,7 +2641,9 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
         w->stack[i].current_move = MOVE_NONE;
         w->stack[i].moved_piece = NO_PIECE;
         w->stack[i].replies = &no_replies;
+        w->stack[i].on_line = i == 0;
     }
+    w->followed_line[0] = MOVE_NONE;
     set_root_eval(pos_copy, &w->stack[0]);
 
     Move prev_best = MOVE_NONE;
@@ -2663,6 +2674,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
         if (r.best_move != MOVE_NONE) {
             prev_best = r.best_move;
             prev_value = r.best_value;
+            std::ranges::copy(w->best_line[0], w->followed_line);
         }
 
         d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1));
@@ -2757,7 +2769,9 @@ Move search(Position& pos, const SearchBudget& request) {
         worker->stack[i].current_move = MOVE_NONE;
         worker->stack[i].moved_piece = NO_PIECE;
         worker->stack[i].replies = &no_replies;
+        worker->stack[i].on_line = i == 0;
     }
+    worker->followed_line[0] = MOVE_NONE;
     set_root_eval(pos, &worker->stack[0]);
 
     // Time management comes before the helpers are spawned: check_time() polls
@@ -3018,6 +3032,8 @@ Move search(Position& pos, const SearchBudget& request) {
             last_aspiration_attempts = aspiration_attempts;
             best_value = depth_best_value;
             best_move = depth_best_move;
+            // The next iteration follows this one's best line. With MultiPV that is the first line, for the others too
+            std::ranges::copy(worker->best_line[0], worker->followed_line);
             depth1_done.store(true, std::memory_order_relaxed);
         }
 
