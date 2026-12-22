@@ -3161,8 +3161,14 @@ Move search(Position& pos, const SearchBudget& request) {
     worker = nullptr;
 
     // Search statistics are opt-in (LUMINEX_SEARCH_STATS=1): STATS info strings
-    // plus one line per search appended to /tmp/luminex_game_stats.txt.
+    // plus one line per search appended to /tmp/luminex_game_stats.txt. Only a
+    // build that counts prints them (StatCount, search.h), another would print
+    // zeros.
+#ifdef LUMINEX_STATS_BUILD
     static const bool search_stats = std::getenv("LUMINEX_SEARCH_STATS") != nullptr;
+#else
+    constexpr bool search_stats = false;
+#endif
     {
         // Node distribution
         int64_t total_nodes = g_stats.main_nodes + g_stats.qs_nodes;
