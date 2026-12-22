@@ -412,7 +412,7 @@ src/
   luminex.h           the name and version, and every header in one
 
   types.h             squares, pieces, values, moves
-  bitboard.h/.cpp     bitboards and the magic attack tables
+  bitboard.h          bitboards and the attacks of every piece
   position.h/.cpp     the position: moves, keys, exchange, legality, draws
   movegen.h/.cpp      move generation
 
@@ -475,8 +475,9 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 - Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio.
 - Above beta the singular test follows the fail-high singular moves of
   Anantharaman, Campbell and Hsu (1988).
-- Quiet checks at the end of a line and recapture extensions are in the
-  chessprogramming wiki.
+- Quiet checks at the end of a line, recapture extensions, the exchange test
+  with a threshold and the lines of sliding pieces by subtraction (hyperbola
+  quintessence) are in the chessprogramming wiki.
 - The endgame tables are Ronald de Man's Syzygy tables. We learned the format
   from Niklas Fiekas' python-chess.
 - Stockfish 2.0 kept the eval changes of quiet moves by piece and square. Here

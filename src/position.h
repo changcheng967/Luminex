@@ -13,20 +13,17 @@ namespace luminex {
 // Position state for undo
 struct StateInfo {
     Key key = 0;
+    Key next_key = 0;             // key for the other side to move and without the en passant square: a child's starts here
     Key pawn_key = 0;
     Key nonpawn_key[2] = {0, 0};  // Non-pawn hash per color [WHITE, BLACK]
     Key minor_key = 0;            // Minor piece hash (knights + bishops)
     Key major_key = 0;            // Major piece hash (rooks + queens)
     Bitboard checkers = 0;
-    Bitboard pinned = 0;
     Bitboard block_checkers = 0;
-    Square ep_square = SQUARE_NONE;
-    int castling_rights = 0;
-    int ply = 0;
-    Move move = MOVE_NONE;
-    PieceType captured_piece = PT_NONE;
-    bool move_was_executed = true;  // Tracks if do_move actually executed the move (vs. returning early)
+    int castling_rights = 0;      // the CastlingRight bits of both sides
     int halfmove_clock = 0;  // Half-moves since last pawn push or capture (for 50-move rule)
+    Square ep_square = SQUARE_NONE;
+    PieceType captured_piece = PT_NONE;
 };
 
 class Position {
@@ -42,21 +39,9 @@ public:
         for (int i = 0; i < NO_COLOR; ++i) {
             pieces_by_color[i] = 0;
             king_square[i] = SQUARE_NONE;
-            castling_rights_[i] = 0;
-            castling_rook_square_[i][0] = SQUARE_NONE;
-            castling_rook_square_[i][1] = SQUARE_NONE;
-            castling_path_[i][0] = 0;
-            castling_path_[i][1] = 0;
         }
         side_to_move_ = WHITE;
         game_ply_ = 0;
-        dummy_state.key = 0;
-        dummy_state.checkers = 0;
-        dummy_state.pinned = 0;
-        dummy_state.block_checkers = 0;
-        dummy_state.ep_square = SQUARE_NONE;
-        dummy_state.castling_rights = 0;
-        dummy_state.ply = 0;
     }
 
     void set(const std::string& fen);
@@ -74,7 +59,6 @@ public:
     Color side_to_move() const;
 
     Bitboard checkers() const;
-    Bitboard pinned() const;
     // Pieces of either colour alone between the side to move's king and an
     // enemy slider aimed at it (set_check_info computes them)
     Bitboard king_blockers() const;
@@ -113,9 +97,9 @@ public:
     void undo_null_move();
 
     bool see_ge(Move m, Value threshold = VALUE_ZERO) const;
-    Value exchange(Square to, Color stm, Bitboard occ, PieceType captured) const;
 
-    bool legal(Move m, bool skip_pseudo = false) const;    bool pseudo_legal(const Move m) const;
+    bool legal(Move m, bool skip_pseudo = false) const;
+    bool pseudo_legal(const Move m) const;
     bool capture(Move m) const;
     bool capture_or_promotion(Move m) const;
 
@@ -130,11 +114,9 @@ public:
 
 private:
     void put_piece(Color c, PieceType pt, Square s);
-    void remove_piece(Square s);
-    void move_piece(Square from, Square to);
+    void move_rook(Square from, Square to);   // castling's
 
     void set_check_info(StateInfo* st);
-    bool validate_move(Move m, Square from, Square to, Piece moved_pc, PieceType captured) const;
 
     Bitboard pieces_by_type[ALL_PIECES] = {};
     Bitboard pieces_by_color[NO_COLOR] = {};
@@ -150,10 +132,6 @@ private:
     static constexpr int MAX_STATES = 2048;  // Must support long games (not just search depth)
     StateInfo state_stack[MAX_STATES] = {};
     StateInfo dummy_state;  // For default initialization
-
-    int castling_rights_[NO_COLOR] = {};
-    Square castling_rook_square_[NO_COLOR][2] = {};
-    Bitboard castling_path_[NO_COLOR][2] = {};
 
     // Keys for repetition detection, as deep as the state stack so every do_move
     // records its key and every undo_move removes one
@@ -171,16 +149,15 @@ inline Bitboard Position::pieces(Color c, PieceType pt1, PieceType pt2) const { 
 
 inline Piece Position::piece_on(Square s) const { return is_ok(s) ? board[s] : NO_PIECE; }
 inline PieceType Position::piece_type_on(Square s) const { return is_ok(s) ? piece_type_of(board[s]) : PT_NONE; }
-inline Color Position::color_of_piece(Piece p) const { return p == NO_PIECE ? NO_COLOR : static_cast<Color>(p / 6); }
+inline Color Position::color_of_piece(Piece p) const { return luminex::color_of_piece(p); }
 inline Color Position::side_to_move() const { return side_to_move_; }
 
 inline Bitboard Position::checkers() const { return st_->checkers; }
-inline Bitboard Position::pinned() const { return st_->pinned; }
 inline Bitboard Position::king_blockers() const { return st_->block_checkers; }
 
 inline Square Position::ep_square() const { return st_->ep_square; }
 inline Square Position::king_sq(Color c) const { return king_square[c]; }
-inline bool Position::castling_allowed(Color c, CastlingRight cr) const { return castling_rights_[c] & cr; }
+inline bool Position::castling_allowed([[maybe_unused]] Color c, CastlingRight cr) const { return st_->castling_rights & cr; }
 
 inline int Position::game_ply() const { return game_ply_; }
 
@@ -196,12 +173,22 @@ inline bool Position::is_check() const { return checkers() != 0; }
 
 // Zobrist hash keys
 namespace Zobrist {
-    extern Key psq[2][8][64];     // [color][pieceType][square]
+    extern Key psq[NO_PIECE + 1][64];   // [piece][square], zeros for no piece
     extern Key castling[4];
     extern Key en_passant[8];     // by file
     extern Key side;
 
     void init();
+}
+
+// The key m leads to, for prefetching the child's hash entry when the move is picked rather than when it is made:
+// the moved piece, a captured piece, the side to move and the parent's en passant square. Castling's rook, a
+// promotion, an en passant capture, a new en passant square and lost castling rights are left out: they are rare,
+// and for them the prefetch only loads a line the probe will not read.
+inline Key Position::key_after(Move m) const {
+    const Square from = m.from(), to = m.to();
+    const Key* const mover = Zobrist::psq[board[from]];
+    return st_->next_key ^ mover[from] ^ mover[to] ^ Zobrist::psq[board[to]][to];
 }
 
 void init_zobrist();

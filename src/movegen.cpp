@@ -6,251 +6,100 @@
 
 namespace luminex {
 
+// The moves of a set, by the piece that moves: pawns, knights, bishops, rooks, queens and the king, each kind from the
+// square a1 upwards, and a piece's captures before its quiet moves. The order is a part of the search, where moves of
+// equal scores keep it.
 template<MoveSet T>
-ScoredMove* generate_moves(const Position& pos, ScoredMove* moveList) {
-    Color us = pos.side_to_move();
-    Color them = Color(us ^ 1);
-    Square ksq = pos.king_sq(us);
+ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
+    constexpr bool CAPTURES = T != MOVES_QUIETS, QUIETS = T != MOVES_CAPTURES;
+    const Color us = pos.side_to_move(), them = Color(us ^ 1);
+    const Square ksq = pos.king_sq(us);
+    const Bitboard empty = ~pos.pieces(), prey = pos.pieces(them) & ~pos.pieces(KING);
 
-    [[maybe_unused]] const Bitboard pinned = pos.pinned();
-    const Bitboard checkers = pos.checkers();
+    // In check a piece other than the king must take the one checker or close its line
+    Bitboard reach = BB_ALL;
+    if constexpr (T == MOVES_EVASIONS)
+        reach = more_than_one(pos.checkers()) ? BB_EMPTY : between_bb(ksq, lsb(pos.checkers())) | pos.checkers();
 
-    // Pawns
-    Bitboard pawns = pos.pieces(us, PAWN);
-    Direction NORTH = us == WHITE ? 8 : -8;
+    const auto add = [&](Square from, Square to, uint16_t flags) { (list++)->move = Move(from, to, flags); };
+    const auto add_all = [&](Square from, Bitboard takes, Bitboard steps) {
+        if constexpr (CAPTURES) while (takes) add(from, pop_lsb(takes), MF_CAPTURE);
+        if constexpr (QUIETS) while (steps) add(from, pop_lsb(steps), MF_QUIET);
+    };
 
-    while (pawns) {
-        Square from = pop_lsb(pawns);
-        Square to = Square(from + NORTH);
-
-        // Single pawn push
-        if (!(pos.pieces() & square_bb(to))) {
-            if (relative_rank(us, to) == RANK_8) {
-                // A queen promotion gains material like a capture, so it is
-                // generated with the captures (main-search noisy stage and
-                // qsearch), while underpromotions stay with the quiet moves.
-                if constexpr (T != MOVES_QUIETS) {
-                    (moveList++)->move = Move(from, to, MF_PROMO_QUEEN);
-                }
-                if constexpr (T != MOVES_CAPTURES) {
-                    (moveList++)->move = Move(from, to, MF_PROMO_ROOK);
-                    (moveList++)->move = Move(from, to, MF_PROMO_BISHOP);
-                    (moveList++)->move = Move(from, to, MF_PROMO_KNIGHT);
-                }
-            } else {
-                if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-                    (moveList++)->move = Move(from, to, MF_QUIET);
-                }
-
-                // Double pawn push
-                if (relative_rank(us, from) == RANK_2) {
-                    Square to2 = Square(from + NORTH * 2);
-                    if (!(pos.pieces() & square_bb(to2))) {
-                        if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-                            (moveList++)->move = Move(from, to2, MF_DOUBLE_PAWN);
-                        }
+    // Pawns, those that can move at all. An en passant capture may answer a check from beside its destination, so it
+    // is left to legal()
+    const Bitboard pawns = pos.pieces(us, PAWN);
+    const Bitboard last = us == WHITE ? BB_RANK_8 : BB_RANK_1;
+    const Bitboard pawn_prey = (prey & reach) | square_bb(pos.ep_square());
+    const int up = us == WHITE ? 8 : -8;
+    const auto back = [&](Bitboard b) { return us == WHITE ? shift_s(b) : shift_n(b); };
+    Bitboard movers = back(QUIETS ? empty : empty & last);
+    if constexpr (CAPTURES) movers |= pawn_attacks_bb(them, pawn_prey);
+    for (Bitboard b = pawns & movers; b;) {
+        const Square from = pop_lsb(b), to = Square(from + up);
+        if (empty & square_bb(to)) {
+            if (last & square_bb(to)) {
+                if (reach & square_bb(to)) {
+                    // A queen promotion gains material like a capture, so it is
+                    // generated with the captures (main-search noisy stage and
+                    // qsearch), while underpromotions stay with the quiet moves.
+                    if constexpr (CAPTURES) add(from, to, MF_PROMO_QUEEN);
+                    if constexpr (QUIETS) {
+                        add(from, to, MF_PROMO_ROOK);
+                        add(from, to, MF_PROMO_BISHOP);
+                        add(from, to, MF_PROMO_KNIGHT);
                     }
                 }
+            } else if constexpr (QUIETS) {
+                if (reach & square_bb(to)) add(from, to, MF_QUIET);
+                const Square two = Square(to + up);
+                if (relative_rank(us, from) == RANK_2 && (empty & reach & square_bb(two))) add(from, two, MF_DOUBLE_PAWN);
             }
         }
-
-        // Pawn captures
-        Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
-        // square_bb(SQUARE_NONE) would shift by 64, which is undefined
-        Bitboard ep_bb = BB_EMPTY;
-        if (pos.ep_square() != SQUARE_NONE) {
-            ep_bb = square_bb(pos.ep_square());
-        }
-        Bitboard targets = their_pieces | ep_bb;
-        Bitboard attacks = pawn_attacks_bb(us, from) & targets;
-
-        while (attacks) {
-            Square cap_to = pop_lsb(attacks);
-
-            if (relative_rank(us, cap_to) == RANK_8) {
-                // Promotion capture
-                if constexpr (T == MOVES_CAPTURES || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-                    (moveList++)->move = Move(from, cap_to, MF_CAPTURE_PROMO_QUEEN);
-                    (moveList++)->move = Move(from, cap_to, MF_CAPTURE_PROMO_ROOK);
-                    (moveList++)->move = Move(from, cap_to, MF_CAPTURE_PROMO_BISHOP);
-                    (moveList++)->move = Move(from, cap_to, MF_CAPTURE_PROMO_KNIGHT);
-                }
-            } else if (cap_to == pos.ep_square()) {
-                // En passant
-                if constexpr (T == MOVES_CAPTURES || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-                    (moveList++)->move = Move(from, cap_to, MF_EN_PASSANT);
-                }
-            } else {
-                // Normal capture
-                if constexpr (T == MOVES_CAPTURES || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-                    (moveList++)->move = Move(from, cap_to, MF_CAPTURE);
+        if constexpr (CAPTURES) {
+            for (Bitboard takes = pawn_attacks_bb(us, from) & pawn_prey; takes;) {
+                const Square victim = pop_lsb(takes);
+                if (last & square_bb(victim)) {
+                    add(from, victim, MF_CAPTURE_PROMO_QUEEN);
+                    add(from, victim, MF_CAPTURE_PROMO_ROOK);
+                    add(from, victim, MF_CAPTURE_PROMO_BISHOP);
+                    add(from, victim, MF_CAPTURE_PROMO_KNIGHT);
+                } else {
+                    add(from, victim, victim == pos.ep_square() ? MF_EN_PASSANT : MF_CAPTURE);
                 }
             }
         }
     }
 
-    // Knights
-    Bitboard knights = pos.pieces(us, KNIGHT);
-    while (knights) {
-        Square from = pop_lsb(knights);
-        Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
-        Bitboard attacks = knight_attacks_bb(from) & their_pieces;
-        Bitboard quiets = knight_attacks_bb(from) & ~pos.pieces();
-
-        // Captures
-        if constexpr (T == MOVES_CAPTURES || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-            while (attacks) {
-                Square to = pop_lsb(attacks);
-                (moveList++)->move = Move(from, to, MF_CAPTURE);
-            }
+    // Pieces
+    const auto add_kind = [&](PieceType kind, auto attacks_from) {
+        for (Bitboard b = pos.pieces(us, kind); b;) {
+            const Square from = pop_lsb(b);
+            const Bitboard attacks = attacks_from(from) & reach;
+            add_all(from, attacks & prey, attacks & empty);
         }
+    };
+    add_kind(KNIGHT, [](Square s) { return knight_attacks_bb(s); });
+    add_kind(BISHOP, [&](Square s) { return bishop_attacks_bb(s, ~empty); });
+    add_kind(ROOK, [&](Square s) { return rook_attacks_bb(s, ~empty); });
+    add_kind(QUEEN, [&](Square s) { return queen_attacks_bb(s, ~empty); });
+    add_all(ksq, king_attacks_bb(ksq) & prey, king_attacks_bb(ksq) & empty);
 
-        // Quiets
-        if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-            quiets &= ~pos.pieces(us);
-            while (quiets) {
-                Square to = pop_lsb(quiets);
-                (moveList++)->move = Move(from, to, MF_QUIET);
-            }
-        }
-    }
-
-    // Bishops
-    Bitboard bishops = pos.pieces(us, BISHOP);
-    while (bishops) {
-        Square from = pop_lsb(bishops);
-        Bitboard all_attacks = bishop_attacks_bb(from, pos.pieces());
-        Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
-        Bitboard attacks = all_attacks & their_pieces;
-        Bitboard quiets = all_attacks & ~pos.pieces();
-
-        // Captures
-        if constexpr (T == MOVES_CAPTURES || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-            while (attacks) {
-                Square to = pop_lsb(attacks);
-                (moveList++)->move = Move(from, to, MF_CAPTURE);
-            }
-        }
-
-        // Quiets
-        if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-            quiets &= ~pos.pieces(us);
-            while (quiets) {
-                Square to = pop_lsb(quiets);
-                (moveList++)->move = Move(from, to, MF_QUIET);
-            }
+    // Castling, out of check, with the king and the rook on their first squares. legal() checks the path
+    if constexpr (QUIETS && T != MOVES_EVASIONS) {
+        if (pos.castling_rights() && !pos.checkers() && ksq == relative_square(us, E1)) {
+            const Piece rook = make_piece(us, ROOK);
+            if (pos.castling_allowed(us, us == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE)
+                && pos.piece_on(relative_square(us, H1)) == rook)
+                add(ksq, relative_square(us, G1), MF_CASTLING_KING);
+            if (pos.castling_allowed(us, us == WHITE ? WHITE_QUEENSIDE : BLACK_QUEENSIDE)
+                && pos.piece_on(relative_square(us, A1)) == rook)
+                add(ksq, relative_square(us, C1), MF_CASTLING_QUEEN);
         }
     }
 
-    // Rooks
-    Bitboard rooks = pos.pieces(us, ROOK);
-    while (rooks) {
-        Square from = pop_lsb(rooks);
-        Bitboard all_attacks = rook_attacks_bb(from, pos.pieces());
-        Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
-        Bitboard attacks = all_attacks & their_pieces;
-        Bitboard quiets = all_attacks & ~pos.pieces();
-
-        // Captures
-        if constexpr (T == MOVES_CAPTURES || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-            while (attacks) {
-                Square to = pop_lsb(attacks);
-                (moveList++)->move = Move(from, to, MF_CAPTURE);
-            }
-        }
-
-        // Quiets
-        if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-            quiets &= ~pos.pieces(us);
-            while (quiets) {
-                Square to = pop_lsb(quiets);
-                (moveList++)->move = Move(from, to, MF_QUIET);
-            }
-        }
-    }
-
-    // Queens
-    Bitboard queens = pos.pieces(us, QUEEN);
-    while (queens) {
-        Square from = pop_lsb(queens);
-        Bitboard all_attacks = queen_attacks_bb(from, pos.pieces());
-        Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
-        Bitboard attacks = all_attacks & their_pieces;
-        Bitboard quiets = all_attacks & ~pos.pieces();
-
-        // Captures
-        if constexpr (T == MOVES_CAPTURES || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-            while (attacks) {
-                Square to = pop_lsb(attacks);
-                (moveList++)->move = Move(from, to, MF_CAPTURE);
-            }
-        }
-
-        // Quiets
-        if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-            quiets &= ~pos.pieces(us);
-            while (quiets) {
-                Square to = pop_lsb(quiets);
-                (moveList++)->move = Move(from, to, MF_QUIET);
-            }
-        }
-    }
-
-    // King
-    Bitboard their_pieces = pos.pieces(them) & ~pos.pieces(them, KING);
-    Bitboard king_attacks = king_attacks_bb(ksq) & their_pieces;
-    Bitboard king_quiets = king_attacks_bb(ksq) & ~pos.pieces();
-
-    // King captures
-    if constexpr (T == MOVES_CAPTURES || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-        while (king_attacks) {
-            Square to = pop_lsb(king_attacks);
-            (moveList++)->move = Move(ksq, to, MF_CAPTURE);
-        }
-    }
-
-    // King quiets
-    if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_EVASIONS || T == MOVES_PSEUDO) {
-        king_quiets &= ~pos.pieces(us);
-        while (king_quiets) {
-            Square to = pop_lsb(king_quiets);
-            (moveList++)->move = Move(ksq, to, MF_QUIET);
-        }
-    }
-
-    // Castling (only when not in check and not generating evasions)
-    if constexpr (T == MOVES_QUIETS || T == MOVES_ALL || T == MOVES_LEGAL || T == MOVES_PSEUDO) {
-        if (!checkers) {
-            // Castling needs the king on e1 / e8
-            bool king_on_start = (us == WHITE && ksq == E1) || (us == BLACK && ksq == E8);
-            if (!king_on_start) {
-                // None, whatever the castling rights say
-            } else {
-                // Kingside
-                CastlingRight king_side = us == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE;
-                if (pos.castling_allowed(us, king_side)) {
-                    // and the rook on its square
-                    Square rook_sq = Square(us == WHITE ? H1 : H8);
-                    if (pos.piece_on(rook_sq) == make_piece(us, ROOK)) {
-                        Square to = Square(us == WHITE ? G1 : G8);
-                        (moveList++)->move = Move(ksq, to, MF_CASTLING_KING);
-                    }
-                }
-                // Queenside
-                CastlingRight queen_side = us == WHITE ? WHITE_QUEENSIDE : BLACK_QUEENSIDE;
-                if (pos.castling_allowed(us, queen_side)) {
-                    // and the rook on its square
-                    Square rook_sq = Square(us == WHITE ? A1 : A8);
-                    if (pos.piece_on(rook_sq) == make_piece(us, ROOK)) {
-                        Square to = Square(us == WHITE ? C1 : C8);
-                        (moveList++)->move = Move(ksq, to, MF_CASTLING_QUEEN);
-                    }
-                }
-            }
-        }
-    }
-
-    return moveList;
+    return list;
 }
 
 template<MoveSet T>
@@ -265,27 +114,16 @@ ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
             end = generate_moves<MOVES_PSEUDO>(pos, moveList);
         }
 
-        // Keep the legal ones, in generation order. Outside check a move of a
-        // piece that is not pinned is legal, unless the king makes it or it
-        // takes en passant. A pinned piece's move is legal exactly when it stays
-        // on the line through its king (towards the pinner or back towards the
-        // king). Kings, en passant and every move in check take the full test.
-        const bool in_check = pos.is_check();
-        const Color us = pos.side_to_move();
-        const Square ksq = pos.king_sq(us);
-        const Bitboard pinned = pos.king_blockers() & pos.pieces(us);
+        // Keep the legal ones, in generation order. A move is illegal only when
+        // the king makes it, a piece that shields the king does, or it takes en
+        // passant: the evasions answer the check already.
+        const Bitboard doubtful = pos.king_blockers() | square_bb(pos.king_sq(pos.side_to_move()));
         ScoredMove* legal_end = start;
         for (ScoredMove* it = start; it != end; ++it) {
             const Move m = it->move;
-            const Square from = m.from(), to = m.to();
-            bool keep;
-            if (in_check || from == ksq || m.is_en_passant())
-                keep = pos.legal(m, true);   // generate_moves emitted it pseudo-legal
-            else if (!(pinned & square_bb(from)))
-                keep = true;
-            else
-                keep = (between_bb(ksq, to) & square_bb(from)) || (between_bb(ksq, from) & square_bb(to));
-            if (keep) *(legal_end++) = *it;
+            if ((doubtful & square_bb(m.from())) || m.is_en_passant())
+                if (!pos.legal(m, true)) continue;   // generate_moves emitted it pseudo-legal
+            *(legal_end++) = *it;
         }
         return legal_end;
     } else {
@@ -297,7 +135,5 @@ ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
 template ScoredMove* generate<MOVES_LEGAL>(const Position& pos, ScoredMove* moveList);
 template ScoredMove* generate<MOVES_CAPTURES>(const Position& pos, ScoredMove* moveList);
 template ScoredMove* generate<MOVES_QUIETS>(const Position& pos, ScoredMove* moveList);
-template ScoredMove* generate<MOVES_EVASIONS>(const Position& pos, ScoredMove* moveList);
-template ScoredMove* generate<MOVES_ALL>(const Position& pos, ScoredMove* moveList);
 
 } // namespace luminex

@@ -192,6 +192,14 @@ constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their
 constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
+// The key's low bits choose the slot and its high half tells the position, as in
+// the TT, so an entry is 8 bytes and the cache half a megabyte.
+struct EvalCacheEntry {
+    uint32_t check;
+    int32_t value;
+};
+constexpr int EVAL_CACHE_SIZE = 65536;
+
 struct SearchWorker {
     Stack stack[MAX_PLY_PLUS_6];
     // 16 bits suffice (history_step). The main history is indexed by the side
@@ -214,6 +222,10 @@ struct SearchWorker {
     CorrHistTable corrhist_minor = {};
     CorrHistTable corrhist_major = {};
     CorrHistTable corrhist_kingpawns = {};   // King safety: pawn structure + king squares
+    // Per worker: shared, every miss write would bounce cache lines across
+    // threads, and the TT already shares evals between threads. It keeps its
+    // entries from one search to the next (clear_search_history clears it).
+    EvalCacheEntry eval_cache[EVAL_CACHE_SIZE] = {};
     // Ply below which null moves are banned while a null-move verification
     // search is running (0 = no ban)
     int nmp_disabled_ply = 0;
@@ -223,6 +235,11 @@ struct SearchWorker {
         pawn_history.reset(PAWN_ROWS);
     }
 };
+
+// A worker, kept until the program ends. Its own tables are a little under a megabyte, read at random by every node, so
+// they stand together on one large page and share its translation
+static_assert(sizeof(SearchWorker) <= LARGE_PAGE);
+static SearchWorker* new_worker() { return new (large_alloc(sizeof(SearchWorker))) SearchWorker(); }
 
 static thread_local SearchWorker* worker = nullptr;
 
@@ -242,32 +259,22 @@ static std::atomic<int> main_depth{0};
 
 
 
-// The key's low bits choose the slot and its high half tells the position, as in
-// the TT, so an entry is 8 bytes and the cache half a megabyte.
-struct EvalCacheEntry {
-    uint32_t check;
-    int32_t value;
-};
-constexpr int EVAL_CACHE_SIZE = 65536;
-// Thread-local: shared, every miss write would bounce cache lines across
-// threads, and the TT already shares evals between threads.
-static thread_local std::vector<EvalCacheEntry> eval_cache(EVAL_CACHE_SIZE);
-
 // Prefetches the child's eval-cache entry, called right after do_move: a node
 // whose hash entry holds no eval probes this cache next. (do_move cannot
 // call it: the tools link the position without the search.)
 inline void prefetch_eval_cache(uint64_t key) {
-    __builtin_prefetch(&eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)], 0, 3);
+    __builtin_prefetch(&worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)], 0, 3);
 }
 
 // The uncorrected eval from the thread's cache, or computed and kept there.
-// tactical is the HCE's qsearch mode. A loaded net gives both modes one value,
-// and without one their entries take different checks. Every check is odd, so
-// a slot never written, which holds 0, matches no position.
-inline Value cached_evaluate(const Position& pos, bool tactical, int64_t& hits, int64_t& misses) {
+// tactical is the HCE's qsearch mode. The network gives both modes one value,
+// and where the HCE evaluates (no network, or UseNNUE off) their entries take
+// different checks. Every check is odd, so a slot never written, which holds 0,
+// matches no position.
+inline Value cached_evaluate(const Position& pos, bool tactical, StatCount& hits, StatCount& misses) {
     const uint64_t key = pos.key();
-    EvalCacheEntry& e = eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
-    const uint32_t check = (uint32_t(key >> 32) ^ (tactical && !nnue::loaded() ? 0x9E3779B9u : 0u)) | 1u;
+    EvalCacheEntry& e = worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
+    const uint32_t check = (uint32_t(key >> 32) ^ (tactical && !nnue::enabled() ? 0x9E3779B9u : 0u)) | 1u;
     if (e.check == check) {
         hits++;
     } else {
@@ -323,16 +330,16 @@ inline void update_all_corrections(const Position& pos, int depth, int error) {
     corrhist_update(w->corrhist_kingpawns, stm, kingpawns_key(pos), weight, error);
 }
 
-// Correction size probe (NNUE_CORR_STATS=1): samples the correction applied at
-// qsearch stand-pat. Printed by the main worker, so main-thread samples only.
-static thread_local long long corr_samples = 0;
+// Correction size probe (a build with -DLUMINEX_STATS_BUILD, run with NNUE_CORR_STATS=1): samples the correction
+// applied at qsearch stand-pat. Printed by the main worker, so main-thread samples only.
 static thread_local long long corr_buckets[6] = {};
-static inline void corr_sample(int c) {
-    static const bool on = (std::getenv("NNUE_CORR_STATS") != nullptr);
-    ++corr_samples;
-    if (!on || (corr_samples & 63) != 0) return;
-    int a = c < 0 ? -c : c;
+static inline void corr_sample([[maybe_unused]] int c) {
+#ifdef LUMINEX_STATS_BUILD
+    static thread_local long long samples = 0;
+    if (++samples & 63) return;
+    const int a = c < 0 ? -c : c;
     corr_buckets[a < 16 ? 0 : a < 32 ? 1 : a < 64 ? 2 : a < 128 ? 3 : a < 200 ? 4 : 5]++;
+#endif
 }
 
 // Thread-local node counter to avoid atomic overhead on every node
@@ -1233,9 +1240,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return alpha;
     }
 
-    // Prevent stale PV data from being saved to TT on fail-low nodes
-    if (ss->ply < 64) ss->pv[ss->ply] = MOVE_NONE;
-
     if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
@@ -1958,16 +1962,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     && std::abs(int(value)) < VALUE_TB_WIN_IN_MAX_PLY)
                     depth -= RAISED_PLIES;
 
-                // Update PV (guard against array overflow)
-                if (ss->ply < 63) {
-                    ss->pv[ss->ply] = m;
-                    int i = 0;
-                    for (; (ss + 1)->pv[(ss + 1)->ply + i] != MOVE_NONE && ss->ply + 1 + i < 63; ++i) {
-                        ss->pv[ss->ply + 1 + i] = (ss + 1)->pv[(ss + 1)->ply + i];
-                    }
-                    ss->pv[ss->ply + 1 + i] = MOVE_NONE;
-                }
-
                 if (value >= beta) {
                 // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more
                 ss->cutoff_count += pv_node || ext_count < 2 ? 1 : 0;
@@ -2656,8 +2650,6 @@ static void helper_thread_func(Position pos_copy, int thread_id) {
         w->stack[i].current_move = MOVE_NONE;
         w->stack[i].moved_piece = NO_PIECE;
         w->stack[i].replies = &no_replies;
-        w->stack[i].previous = i > 0 ? &w->stack[i - 1] : nullptr;
-        w->stack[i].pv[0] = MOVE_NONE;
     }
     set_root_eval(pos_copy, &w->stack[0]);
 
@@ -2772,7 +2764,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
     // Reuse or create persistent main worker (history persists across searches)
     if (!main_search_worker) {
-        main_search_worker = new SearchWorker();
+        main_search_worker = new_worker();
     }
     worker = main_search_worker;
 
@@ -2783,8 +2775,6 @@ Move search(Position& pos, const SearchBudget& request) {
         worker->stack[i].current_move = MOVE_NONE;
         worker->stack[i].moved_piece = NO_PIECE;
         worker->stack[i].replies = &no_replies;
-        worker->stack[i].previous = i > 0 ? &worker->stack[i - 1] : nullptr;
-        worker->stack[i].pv[0] = MOVE_NONE;
     }
     set_root_eval(pos, &worker->stack[0]);
 
@@ -2877,7 +2867,7 @@ Move search(Position& pos, const SearchBudget& request) {
     main_depth.store(0, std::memory_order_relaxed);
     if (int(helper_workers.size()) < num_threads) helper_workers.resize(num_threads, nullptr);
     for (int i = 1; i < num_threads; ++i)
-        if (!helper_workers[i]) helper_workers[i] = new SearchWorker();
+        if (!helper_workers[i]) helper_workers[i] = new_worker();
     helpers_running = true;
     for (int i = 1; i < num_threads; ++i) {
         helper_threads.emplace_back([pos, i] { helper_thread_func(pos, i); });
@@ -3169,8 +3159,14 @@ Move search(Position& pos, const SearchBudget& request) {
     worker = nullptr;
 
     // Search statistics are opt-in (LUMINEX_SEARCH_STATS=1): STATS info strings
-    // plus one line per search appended to /tmp/luminex_game_stats.txt.
+    // plus one line per search appended to /tmp/luminex_game_stats.txt. Only a
+    // build that counts prints them (StatCount, search.h), another would print
+    // zeros.
+#ifdef LUMINEX_STATS_BUILD
     static const bool search_stats = std::getenv("LUMINEX_SEARCH_STATS") != nullptr;
+#else
+    constexpr bool search_stats = false;
+#endif
     {
         // Node distribution
         int64_t total_nodes = g_stats.main_nodes + g_stats.qs_nodes;
@@ -3498,6 +3494,8 @@ void clear_search_history() {
         std::memset(w->low_ply_history, 0, sizeof(w->low_ply_history));
         std::memset(w->replies.data(), 0, w->replies.size() * sizeof(ReplyRows));
         std::memset(w->pawn_history.data(), 0, w->pawn_history.size() * sizeof(PieceToHistory));
+        // Its evals may be another evaluator's: every change of the network comes here too
+        std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };
     if (main_search_worker) clear(main_search_worker);
     for (SearchWorker* w : helper_workers)
