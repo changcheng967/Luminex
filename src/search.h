@@ -16,9 +16,8 @@ namespace luminex {
 // How quiet moves did after one earlier move, by the type of the piece that moves and its destination. Each table is of
 // one side's moves, so it needs no colour
 struct ReplyRows {
-    int16_t one_ply[6][64];    // the other side's answers to it
-    int16_t two_ply[6][64];    // its own side's moves two, four and six plies after it
-    int16_t three_ply[6][64];  // the other side's moves three plies after it
+    int16_t one_ply[6][64];  // the other side's moves one and three plies after it
+    int16_t two_ply[6][64];  // its own side's moves two, four and six plies after it
 };
 
 constexpr int LINE_MOVES = 64;   // the moves a line has room for, with the MOVE_NONE that closes it
@@ -32,7 +31,7 @@ public:
     Piece moved_piece = NO_PIECE;
     ReplyRows* replies = nullptr;  // what is known of the moves after current_move, zeros after a pass and after none
     Value static_eval = VALUE_ZERO;
-    int move_count = 0;  // the place of current_move among the moves searched here
+    int move_count = 0;  // the place of current_move among the legal moves met here, pruned ones too
     int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)

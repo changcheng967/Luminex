@@ -212,7 +212,7 @@ struct SearchWorker {
     int16_t capture_history[12][64][7] = {};
     // Per worker, not shared: these are written on every beta cutoff. They
     // stand on large pages, since each node reads rows far apart in them.
-    LargeArray<ReplyRows> replies;            // 6.75 MiB
+    LargeArray<ReplyRows> replies;            // 4.5 MiB
     LargeArray<PieceToHistory> pawn_history;  // 12 MiB, its rows aged one by one (pawn_history_row)
     uint16_t pawn_row_search[PAWN_ROWS] = {};   // the search each of them was last aged for
     uint16_t searches = 0;                      // the searches begun, modulo 65536
@@ -477,18 +477,21 @@ inline void prefetch_row(const int16_t (*row)[64]) {
 }
 
 // The main history and the reply tables learn a quiet move by piece pc played at the node of ss, each by its own step.
-// The moves made three, four and six plies before it learn too, by their parts of the two-ply step, but not where the
-// node was in check. Known from Stockfish: loco-loco (four plies, 2016) and Michael Chaly (six in 2019 and three in
-// 2023)
+// The one-ply table adds a fixed part, whatever the step, so every quiet move that leads to a failing node gains a
+// little as a reply (known from Stockfish). The moves made three, four and six plies before it learn too, by their parts
+// of the two-ply step, but not where the node was in check. The move three plies back is the other side's, as the last
+// one is, so its rows are the one-ply ones. Known from Stockfish: loco-loco (four plies, 2016) and Michael Chaly (six in
+// 2019 and three in 2023)
 inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece pc, Move m, int main_step,
                         int one_ply_step, int two_ply_step) {
     const int pt = piece_type_of(pc), to = int(m.to());
     history_step(main_history(w, pc, m), main_step);
-    if (ReplyRows& r = replies_to(ss, 1); &r != &no_replies) history_step(r.one_ply[pt][to], one_ply_step);
+    if (ReplyRows& r = replies_to(ss, 1); &r != &no_replies)
+        history_step(r.one_ply[pt][to], one_ply_step + REPLY_FIXED);
     if (ReplyRows& r = replies_to(ss, 2); &r != &no_replies) history_step(r.two_ply[pt][to], two_ply_step);
     if (in_check) return;
     if (ReplyRows& r = replies_to(ss, 3); &r != &no_replies)
-        history_step(r.three_ply[pt][to], two_ply_step * REPLY_THREE_PLY / REPLY_PARTS);
+        history_step(r.one_ply[pt][to], two_ply_step * REPLY_THREE_PLY / REPLY_PARTS);
     if (ReplyRows& r = replies_to(ss, 4); &r != &no_replies)
         history_step(r.two_ply[pt][to], two_ply_step * REPLY_FOUR_PLY / REPLY_PARTS);
     if (ReplyRows& r = replies_to(ss, 6); &r != &no_replies)
@@ -1365,12 +1368,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         (tt_value >= beta ? (tt_bound_probed & BOUND_LOWER) : (tt_bound_probed & BOUND_UPPER))) {
         g_stats.tt_cutoffs++;
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
-        // are Stockfish's too), the reply tables a seventh as much as the main one
+        // are Stockfish's too), the one-ply reply table a seventh as much as the main one and the two-ply table two
+        // thirds of that
         if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion()) {
             const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
             const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
             teach_searched(worker, ss, pawn_history_row(worker, pos), pos.is_check(), pos.piece_on(tt_move.from()),
-                           tt_move, bonus, reply_bonus, reply_bonus);
+                           tt_move, bonus, reply_bonus, reply_bonus * HASH_CUT_TWO_PLY / HASH_CUT_PARTS);
         }
         return tt_value;
     }
@@ -1938,10 +1942,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        // The child reads the move, its piece, its place among the moves searched and its reduction (the hindsight
+        // The child reads the move, its piece, its place among the legal moves met and its reduction (the hindsight
         // rule), which leaves the extensions out and is below 0 for a move searched deeper
         note_move(worker, ss, pos.is_check(), m, mover);
-        ss->move_count = moves_played + 1;
+        ss->move_count = moves_met;
         ss->reduction = reduced ? full_depth - new_depth : 0;
 
         if (!pos.do_move(m)) {
@@ -2073,7 +2077,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (is_quiet) {
                     const bool in_check = pos.is_check();
                     teach_searched(worker, ss, pawn_row, in_check, mover, m, bonus * BONUS_MAIN / 100,
-                                   (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
+                                   bonus * BONUS_ONE_PLY / 100 * REPLY_STEP / 100,
                                    bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
                     // The quiet moves before it pay in their order. The last one searched is the cutoff move
                     int malus = -(penalty * PENALTY_MAIN / 100);
@@ -2235,7 +2239,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // the last, since Stockfish orders evasions without the others. Every row loads while the moves are generated
         const bool in_check = pos.is_check();
         const auto after = [&](int back) -> const ReplyRows& { return in_check ? no_replies : replies_to(ss, back); };
-        const int16_t (&three_ply)[6][64] = after(3).three_ply;
+        const int16_t (&three_ply)[6][64] = after(3).one_ply;
         const int16_t (&four_ply)[6][64] = after(4).two_ply;
         const int16_t (&six_ply)[6][64] = after(6).two_ply;
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
@@ -2408,9 +2412,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
         // capture earns a fixed step. A quiet move earns more with the depth and with how much better it did than
-        // expected: it came late among its node's searched moves, or the value here lies well below the static eval of
-        // this node or of its own. At shallow depth it takes one of those to earn any. The rule is Stockfish's
-        // (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe, 2025)
+        // expected: it came late among its node's legal moves, or the value here lies well below the static eval of
+        // this node or of its own. At shallow depth it takes one of those to earn more than the fixed part of a reply.
+        // The rule is Stockfish's (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe, 2025)
         const Move prev_move = (ss - 1)->current_move;
         const Piece prev_pc = (ss - 1)->moved_piece;
         if (bound == BOUND_UPPER && prev_move != MOVE_NONE && prev_pc != NO_PIECE) {
@@ -2434,6 +2438,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     // The pawn structure is the one it was played in, unless a pawn made it
                     if (piece_type_of(prev_pc) != PAWN)
                         history_step(pawn_row[int(prev_pc)][int(prev_move.to())], gain / 10 * HELD_PAWNS / 1000);
+                } else if (ReplyRows& r = replies_to(ss - 1, 1); &r != &no_replies) {
+                    // Most failing nodes are shallow and give the fixed part alone, so no other table is touched there
+                    history_step(r.one_ply[piece_type_of(prev_pc)][int(prev_move.to())], REPLY_FIXED);
                 }
             }
         }

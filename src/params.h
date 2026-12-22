@@ -111,7 +111,6 @@ inline constexpr int PENALTY_MAX = 2244;          // the most the two give, poin
 // What each table takes of the two
 inline constexpr int BONUS_MAIN = 201;            // main history, percent of the bonus
 inline constexpr int BONUS_ONE_PLY = 29;          // one-ply reply table, percent of the bonus
-inline constexpr int BONUS_ONE_PLY_OFFSET = 40;   // added there, points
 inline constexpr int BONUS_TWO_PLY = 20;          // two-ply reply table, percent of the bonus
 inline constexpr int BONUS_CAPTURE = 213;         // capture history, percent of the bonus
 inline constexpr int PENALTY_MAIN = 260;          // main history, percent of the penalty
@@ -122,6 +121,7 @@ inline constexpr int PENALTY_CAPTURE = 206;       // capture history, percent of
 inline constexpr int BONUS_PAWNS = 904;           // pawn history, thousandths of the main history's bonus
 inline constexpr int PENALTY_PAWNS = 362;         // pawn history, thousandths of the main history's penalty
 inline constexpr int REPLY_STEP = 100;            // weight of every step of the two reply tables here, percent
+inline constexpr int REPLY_FIXED = 40;            // added to every step of the one-ply reply table, points
 // The replies three, four and six plies after a move take these parts of every step of the two-ply reply table
 inline constexpr int REPLY_THREE_PLY = 151;       // of REPLY_PARTS
 inline constexpr int REPLY_FOUR_PLY = 257;        // of REPLY_PARTS
@@ -129,7 +129,9 @@ inline constexpr int REPLY_SIX_PLY = 203;         // of REPLY_PARTS
 inline constexpr int REPLY_PARTS = 345;           // the parts of the whole step
 // From a cutoff by the hash entry
 inline constexpr int HASH_CUT_BONUS = 324;        // main history, points a ply of depth
-inline constexpr int HASH_CUT_REPLY = 7;          // the reply tables take one part in this many of it
+inline constexpr int HASH_CUT_REPLY = 7;          // the one-ply reply table takes one part in this many of it
+inline constexpr int HASH_CUT_TWO_PLY = 2;        // and the two-ply reply table this many parts of that
+inline constexpr int HASH_CUT_PARTS = 3;          // of so many
 
 // From the change of the static eval a quiet move made
 inline constexpr int EVAL_CHANGE_CP = 29;         // for each centipawn of the change, points
@@ -142,7 +144,7 @@ inline constexpr int EVAL_CHANGE_MIN = -149, EVAL_CHANGE_MAX = 138;   // the cha
 inline constexpr int HELD_OFFSET = -235;          // to start with
 inline constexpr int HELD_PLY = 59;               // for each ply of depth
 inline constexpr int HELD_PLY_MAX = 431;          // the most that gives
-inline constexpr int HELD_LATE = 200;             // when it was its node's HELD_LATE_RANK-th searched move or later
+inline constexpr int HELD_LATE = 200;             // when it was its node's HELD_LATE_RANK-th legal move or later
 inline constexpr int HELD_LATE_RANK = 9;          // moves
 inline constexpr int HELD_BELOW_EVAL = 152;       // when the value lies HELD_EVAL_GAP below the node's eval
 inline constexpr int HELD_EVAL_GAP = 87;          // centipawns
