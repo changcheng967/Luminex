@@ -1673,7 +1673,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const bool improving = ss->improving || (!pos.is_check() && eval >= beta);
     const bool on_pv = pv_node || ttPv;
     const bool all_node = !pv_node && !cut_node;
-    const int gap_eval = pos.is_check() ? ss->static_eval : eval;   // in check the one carried from two plies back
+    // What the reduction of a quiet move sees below alpha: the static eval, or the hash value where its bound says that
+    // the eval is wrong in that direction, a lower bound above it or an upper bound below it (known from Stockfish). A
+    // singular verification keeps the static eval, as there, and in check it is the one carried from two plies back
+    const bool hash_corrects = !pos.is_check() && !ss->excluded_move
+                               && (tt_bound_probed & (tt_value > eval ? BOUND_LOWER : BOUND_UPPER));
+    const int gap_eval = pos.is_check() ? ss->static_eval : hash_corrects ? tt_value : eval;
     const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + (on_pv ? RANK_ON_PV : 0);
     const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100
                             - (on_pv ? LMR_ON_PV + (pv_node ? LMR_PV_NODE : 0) : 0)
@@ -1783,9 +1788,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         return false;
                     }
                 }
-                // And when it loses more by exchange than that depth allows
+                // And when it loses more by exchange than that depth allows. The squared plies stop ten short of a pawn
+                // at depth 3, so from there on it is a pawn at least, as in Stockfish
                 const int plies = std::max(left, 0);
-                if (!pos.see_ge(m, Value(-QUIET_EXCHANGE * plies * plies))) {
+                const int may_lose = std::max(QUIET_EXCHANGE * plies * plies,
+                                              plies >= QUIET_EXCHANGE_PAWN ? int(PAWN_VALUE) : 0);
+                if (!pos.see_ge(m, Value(-may_lose))) {
                     g_stats.futility_prunes++;
                     return false;
                 }
