@@ -1346,12 +1346,13 @@ static void rel_check(const Position& pos) {
 // neither a king's nor a null move and keeps the phase block, so each side's lanes are one step away. Does it and says so,
 // or leaves the ply to make_current. (Nets without relation lanes never have relc set.)
 static inline bool one_step(PlyDelta* ds, int ply) {
-    uint32_t before, special, computed;
-    if (ply == 0) return false;
-    std::memcpy(&before, ds[ply - 1].current, 4);
-    std::memcpy(&special, &ds[ply].rebuild, 4);
-    std::memcpy(&computed, ds[ply].current, 4);
-    if (before != 0x01010101 || (special | computed)) return false;
+    const auto flags = [ds](int i, size_t at) {      // four of a ply's flags as one word
+        uint32_t w;
+        std::memcpy(&w, reinterpret_cast<const char*>(ds + i) + at, 4);
+        return w;
+    };
+    constexpr size_t SPECIAL = offsetof(PlyDelta, rebuild), COMPUTED = offsetof(PlyDelta, current);
+    if (ply == 0 || flags(ply - 1, COMPUTED) != 0x01010101 || (flags(ply, SPECIAL) | flags(ply, COMPUTED))) return false;
     static constexpr bool BOTH[2] = {true, true};
     v5rel::RowLists rows;
     v5rel::find(rel_boards()[ply - 1], ds[ply].move, g_rel_ppm, BOTH, rows);
@@ -1359,7 +1360,7 @@ static inline bool one_step(PlyDelta* ds, int ply) {
     apply_delta(ds[ply], acc[ply - 1], acc[ply], 0, 2);
     int16_t* const R = rel_lane_stack();
     for (int p = 0; p < 2; ++p) rel_apply(rel_side(R, ply - 1, p), rel_side(R, ply, p), rows, p);
-    std::memcpy(ds[ply].current, &before, 4);
+    ds[ply].current[0] = ds[ply].current[1] = ds[ply].relc[0] = ds[ply].relc[1] = true;
     return true;
 }
 
