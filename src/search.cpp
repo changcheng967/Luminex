@@ -1313,6 +1313,60 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const bool on_pv = pv_node || ttPv;
     const bool all_node = !pv_node && !cut_node;
 
+    // The static eval, worked out once, where the node first needs it. tt_store_eval is the undamped value saved to
+    // the TT, while eval is draw-clock damped and drives pruning decisions.
+    Value eval = VALUE_ZERO;
+    Value tt_store_eval = VALUE_INFINITE;
+    // A known endgame (a bare king on one side) is scored as it is: no damping,
+    // no correction, and it teaches the correction history nothing
+    bool known_eg = false;
+    int correction = 0;   // what the correction history adds to the eval (0 in check and in a known endgame)
+    // When the root has a static eval (its entry is at ply -1), each test of an earlier node's eval reaches one ply
+    // nearer the root: the root's is read from ply 0 (hindsight, worsening) and 1 (improving, the in-check carry).
+    const int root_reach = root_eval_known ? 1 : 0;
+    bool evaluated = false;
+    auto evaluate_node = [&]() {
+        evaluated = true;
+        if (!pos.is_check()) {
+            Value known_value;
+            known_eg = known_endgame(pos, known_value);
+            // A stored TT eval skips the cache probe and the NNUE call
+            // (VALUE_INFINITE: none stored). It is uncorrected, and every read
+            // adds the current correction.
+            Value base_eval;   // the static eval before damping
+            if (known_eg) {
+                tt_store_eval = known_value;
+                base_eval = known_value;
+            } else {
+                tt_store_eval = (found && tt_entry.eval() != VALUE_INFINITE) ? tt_entry.eval() : eval_cached_raw(pos);
+                correction = std::clamp(get_total_correction(pos), -200, 200);
+                base_eval = Value(tt_store_eval + correction);
+            }
+            // Draw-clock damping: decisive evals count for less as the 50-move
+            // draw nears. Caches and the TT keep the undamped value.
+            eval = pos.halfmove_clock() > 0 && !known_eg
+                 ? Value(base_eval * (200 - pos.halfmove_clock()) / 200) : base_eval;
+        }
+        // A node in check has no static eval: eval stays 0 and nothing here
+        // prunes on it. It passes on the one from two plies back, so the tests
+        // of the nodes after it compare against an eval, not 0. Stockfish
+        // carries the eval through a check the same way.
+        ss->static_eval = pos.is_check() && ss->ply >= 2 - root_reach ? (ss - 2)->static_eval : eval;
+    };
+
+    // Hindsight: the static evals here and at the parent add up to what the move between them lost. Where the parent
+    // took three plies or more off this node and the move lost nothing, one comes back, and where it took two or more
+    // off and the move lost much, another one goes. The hash cutoff below reads the depth this leaves, and only a node
+    // reduced that far pays for its eval here. Known from Stockfish: Daniel Monroe (2025)
+    const int prior_reduction = (ss - 1)->reduction;
+    (ss - 1)->reduction = 0;   // read once: the searches this node runs at its own entry must not apply it again
+    if (prior_reduction >= HINDSIGHT_LESS && ss->ply >= (pos.is_check() ? 2 : 1) - root_reach) {
+        evaluate_node();
+        const int lost = ss->static_eval + (ss - 1)->static_eval;
+        if (prior_reduction >= HINDSIGHT_MORE && lost <= 0) depth++;
+        if (depth >= 2 && lost > HINDSIGHT_LOSS) depth--;
+    }
+
     // TT cutoff. Never in an excluded node: the singular search probes the
     // entry under test and would prove the bound with itself. Nor near the
     // 50-move draw: a bound proven with more clock left does not transfer.
@@ -1359,43 +1413,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
-    // Static evaluation. tt_store_eval is the undamped value saved to the TT,
-    // while eval is draw-clock damped and drives pruning decisions.
-    Value eval = VALUE_ZERO;
-    Value tt_store_eval = VALUE_INFINITE;
-    // A known endgame (a bare king on one side) is scored as it is: no damping,
-    // no correction, and it teaches the correction history nothing
-    bool known_eg = false;
-    int correction = 0;   // what the correction history adds to the eval (0 in check and in a known endgame)
-    if (!pos.is_check()) {
-        Value known_value;
-        known_eg = known_endgame(pos, known_value);
-        // A stored TT eval skips the cache probe and the NNUE call
-        // (VALUE_INFINITE: none stored). It is uncorrected, and every read adds
-        // the current correction.
-        Value base_eval;   // the static eval before damping
-        if (known_eg) {
-            tt_store_eval = known_value;
-            base_eval = known_value;
-        } else {
-            tt_store_eval = (found && tt_entry.eval() != VALUE_INFINITE) ? tt_entry.eval() : eval_cached_raw(pos);
-            correction = std::clamp(get_total_correction(pos), -200, 200);
-            base_eval = Value(tt_store_eval + correction);
-        }
-        // Draw-clock damping: decisive evals count for less as the 50-move
-        // draw nears. Caches and the TT keep the undamped value.
-        eval = pos.halfmove_clock() > 0 && !known_eg
-             ? Value(base_eval * (200 - pos.halfmove_clock()) / 200) : base_eval;
-    }
-    // A node in check has no static eval: eval stays 0 and nothing here prunes
-    // on it. It passes on the one from two plies back, so the tests of the
-    // nodes after it compare against an eval, not 0. Stockfish carries the
-    // eval through a check the same way. When the root has a static eval (its
-    // entry is at ply -1), each test below reaches one ply nearer the root: the
-    // root's eval is read from ply 0 (worsening) and 1 (improving, the in-check
-    // carry).
-    const int root_reach = root_eval_known ? 1 : 0;
-    ss->static_eval = pos.is_check() && ss->ply >= 2 - root_reach ? (ss - 2)->static_eval : eval;
+    if (!evaluated) evaluate_node();
 
     // A node in check is never improving (no eval of its own)
     ss->improving = (ss->ply >= 2 - root_reach && !pos.is_check() && eval > (ss - 2)->static_eval);
@@ -1430,23 +1448,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Counted over the checked side's nodes: the parent is the checking
         // side's, rarely in check itself
         ss->forced_ply_count = ss->ply >= 2 ? (ss - 2)->forced_ply_count + 1 : 1;
-    }
-
-    // Hindsight depth: a parent reduced 3 or more while the opponent is not
-    // worsening was likely reduced too far, so add a ply. Otherwise a high sum
-    // of both plies' evals takes one off, whether or not the parent was
-    // reduced, but not where it was searched deeper than its depth. From ply 1:
-    // the rule reads only the parent.
-    if (!pv_node && ss->ply >= 1 && !pos.is_check()) {
-        int prior_reduction = (ss - 1)->reduction;
-        // Read once: the null-move and singular verification searches run at
-        // this same stack entry and would apply the parent's reduction again
-        (ss - 1)->reduction = 0;
-        if (prior_reduction >= 3 && !opponent_worsening) {
-            depth++;
-        } else if (prior_reduction >= 0 && depth >= 2 && eval + (ss - 1)->static_eval > 195) {
-            depth--;
-        }
     }
 
     // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too

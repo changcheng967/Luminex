@@ -13,6 +13,11 @@ namespace luminex {
 // What a node runs on before it tries its moves, one constant a line, grouped by rule in the order the rules act. The
 // units are those of the move loop below.
 
+// Hindsight: whether the two static evals bear out the plies that the parent took off this node
+inline constexpr int HINDSIGHT_MORE = 3;          // a ply comes back from this many on, where the move here lost nothing
+inline constexpr int HINDSIGHT_LESS = 2;          // one more goes from this many on, where it lost more than
+inline constexpr int HINDSIGHT_LOSS = 130;        // this much by the two evals, centipawns
+
 // Reverse futility: a node ends when its eval beats beta by a margin
 inline constexpr int REVERSE_FUT_DEPTH = 18;      // it acts up to this depth, plies
 inline constexpr int REVERSE_FUT_PLY = 35;        // the margin for each ply of depth, centipawns
