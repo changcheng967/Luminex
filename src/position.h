@@ -134,8 +134,6 @@ private:
     void set_check_info(StateInfo* st);
     bool validate_move(Move m, Square from, Square to, Piece moved_pc, PieceType captured) const;
 
-    Bitboard xray_blockers(Bitboard& pinners) const;
-
     Bitboard pieces_by_type[ALL_PIECES] = {};
     Bitboard pieces_by_color[NO_COLOR] = {};
     Piece board[SQUARE_NONE];  // Initialized in constructor to NO_PIECE
