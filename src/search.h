@@ -36,7 +36,7 @@ public:
     int null_cuts = 0;  // null moves that have cut at this ply since the parent was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
-    bool on_line = false;  // whether every move from the root to this node is the last finished iteration's best line's
+    bool on_line = false;  // whether the moves from the root to here are the last finished iteration's best line
     // Set by the node only around the null move's verification, a search at this same entry, which must not teach the
     // opponent's move its eval change again
     bool revisit = false;

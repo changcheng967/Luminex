@@ -11,17 +11,17 @@ namespace luminex {
 // =====================================================================================================================
 
 // What a node runs on before it tries its moves, one constant a line, grouped by rule in the order the rules act. The
-// units are those of the move loop below.
+// units, and what being on the PV means, are those of the move loop's constants below.
 
-// Hindsight: whether the two static evals bear out the plies that the parent took off this node
-inline constexpr int HINDSIGHT_MORE = 3;          // a ply comes back from this many on, where the move here lost nothing
-inline constexpr int HINDSIGHT_LESS = 2;          // one more goes from this many on, where it lost more than
-inline constexpr int HINDSIGHT_LOSS = 130;        // this much by the two evals, centipawns
+// Hindsight: what a node that its parent reduced gains or loses, by what the move to it lost in static eval
+inline constexpr int HINDSIGHT_MORE = 3;          // a ply more from this reduction on if the move lost nothing, plies
+inline constexpr int HINDSIGHT_LESS = 2;          // a ply less from this reduction on if the move lost much, plies
+inline constexpr int HINDSIGHT_LOSS = 130;        // it lost much above this, centipawns
 
 // The hash cutoff
 inline constexpr int HASH_CUT_CLOCK = 96;         // none from this count of the 50-move rule on, plies
 inline constexpr int HASH_CUT_TYPE_DEPTH = 4;     // up to this depth it has to fit the node's type, plies
-inline constexpr int HASH_CUT_AGREE_DEPTH = 7;    // from this depth on the entry after the hash move has to agree, plies
+inline constexpr int HASH_CUT_AGREE_DEPTH = 7;    // from this depth on the entry after the hash move must agree, plies
 inline constexpr int HASH_AGE_DEPTH = 6;          // from this depth on a deep entry of the wrong bound ages, plies
 
 // Reverse futility: a node ends when its eval beats beta by a margin
@@ -46,7 +46,7 @@ inline constexpr int NULL_BAR_CUTS = 39;          // less of it for each null mo
 inline constexpr int NULL_BETA_MIN = -1584;       // no null move below this beta, centipawns
 inline constexpr int NULL_PLIES = 7;              // how much shallower the child is searched, plies
 inline constexpr int NULL_DEPTH_PART = 3;         // and one part in this many of the depth more
-inline constexpr int NULL_EVAL_PLY = 204;         // and a ply more for each of these the eval lies above beta, centipawns
+inline constexpr int NULL_EVAL_PLY = 204;         // and a ply more each time the eval beats beta by this, centipawns
 inline constexpr int NULL_VERIFY_DEPTH = 16;      // a search without null moves confirms it from this depth on, plies
 
 // Internal iterative reduction: a node without a hash move is searched a ply shallower
@@ -59,10 +59,29 @@ inline constexpr int PROBCUT_BAR = 189;           // how far above beta the bar 
 inline constexpr int PROBCUT_BAR_BETTER = 52;     // less of that for a node better off, centipawns
 inline constexpr int PROBCUT_PLIES = 3;           // how much shallower than the node the capture is searched, plies
 inline constexpr int PROBCUT_PLIES_BETTER = 5;    // the same for a node better off, plies
-inline constexpr int PROBCUT_EXCHANGE = 512;      // the part of the gap from eval to bar the exchange covers, thousandths
+inline constexpr int PROBCUT_EXCHANGE = 512;      // what its exchange covers of the gap from eval to bar, thousandths
 // The same by the hash entry alone
 inline constexpr int HASH_PROBCUT_PLIES = 4;      // how much shallower than the node the entry may be, plies
 inline constexpr int HASH_PROBCUT_BAR = 316;      // how far above beta its lower bound has to lie, centipawns
+
+// The singular test: a search of the node without its hash move, against a bound below the hash value
+inline constexpr int SINGULAR_DEPTH = 6;          // it runs from this depth on, a ply later on the PV, plies
+inline constexpr int SINGULAR_SLACK = 3;          // how much shallower than the node the hash entry may be, plies
+inline constexpr int SINGULAR_SHUFFLE_PLY = 19;   // no test of a piece that goes back and forth, from this ply on
+inline constexpr int SINGULAR_SHUFFLE_CLOCK = 10; // and from this count of the 50-move rule on, plies
+inline constexpr int SINGULAR_BOUND = 740;        // how far below the hash value for each ply, 1024ths of a centipawn
+inline constexpr int SINGULAR_BOUND_ON_PV = 758;  // more of that at a non-PV node on the PV, 1024ths of a centipawn
+inline constexpr int SINGULAR_VERIFY = 8;         // the depth of that search, sixteenths of the node's less one
+// How far the other moves have to miss that bound for a second and a third ply, centipawns
+inline constexpr int SINGULAR_TWO = -2;           // the second, for a hash move that captures
+inline constexpr int SINGULAR_THREE = 55;         // the third, for a hash move that captures
+inline constexpr int SINGULAR_PV_NODE = 149;      // added to both at a PV node
+inline constexpr int SINGULAR_THREE_PV_NODE = 60; // and that much more to the third
+inline constexpr int SINGULAR_TWO_QUIET = 126;    // taken off the second for a quiet hash move
+inline constexpr int SINGULAR_THREE_QUIET = 155;  // taken off the third for a quiet hash move
+inline constexpr int SINGULAR_THREE_ON_PV = 62;   // added to the third on the PV
+inline constexpr int SINGULAR_CORRECTION = 667;   // taken off both for each centipawn of the correction, thousandths
+inline constexpr int SINGULAR_NOT = -3;           // the extension of a hash move that is not singular, plies
 
 // =====================================================================================================================
 // The move loop's constants
@@ -237,12 +256,6 @@ inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
 struct SPSAParams {
     // Aspiration window initial half-size
     int aspiration_delta = 49;
-    // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
-    int _singular_margin = 255;
-
-    // Double singular extension when the verification fails by more than
-    // depth * dext_margin / 16
-    int dext_margin      = 16;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
     int qs_see_coeff     = 30;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
@@ -273,8 +286,6 @@ struct SPSAOption {
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
-    {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
-    {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
     {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},

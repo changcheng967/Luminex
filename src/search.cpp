@@ -1526,10 +1526,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // Null move pruning: where passing still beats beta, a move would beat it too. Only an expected cut node passes, at
-    // any depth, once its static eval clears a bar above beta. The bar falls with the depth, when improving and with each
-    // null move that has cut at this ply under the same parent. The child goes shallower the deeper the node is and the
-    // further its eval lies above beta, up to half the ply counted from the root, and at depth 0 or below it is a
-    // qsearch. No second null move in a row, and none without a piece, since with king and pawns alone passing is the
+    // any depth, once its static eval clears a bar above beta. The bar falls with the depth, when improving and with
+    // each null move that has cut at this ply under the same parent. The child goes shallower the deeper the node is
+    // and the further its eval lies above beta, up to half the ply counted from the root, and at depth 0 or below it is
+    // a qsearch. No second null move in a row, and none without a piece, since with king and pawns alone passing is the
     // move zugzwang forbids. Known from Stockfish: Shahin M. Shahin (2024), Joost VandeVondele (2026) and pull request
     // 7111 (2026)
     const Color stm = pos.side_to_move();
@@ -1581,11 +1581,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ProbCut: a capture that reaches a bar above beta in a shallower search ends the node, a PV node and a singular
     // verification too. The bar lies lower and that search goes shallower when the side to move is improving or its
     // static eval is at beta. Nothing is tried where the hash value lies below the bar. A capturing hash move comes
-    // first whatever it exchanges, then the captures and queen promotions by what they take and by their history, if
-    // their exchange covers the gap from the static eval to the bar. Each has to reach the bar in qsearch before it is
-    // searched. A success is stored at a ply more than its search had, and the node returns its value less the bar's
-    // distance from beta. A decisive one is stored but not returned, and the next capture is tried. Known from
-    // Stockfish: Michael Chaly (2020), Taras Vuk (2023), Daniel Monroe (2025) and FauziAkram (2026)
+    // first whatever it exchanges, then the captures and queen promotions by what they take and by their history. Their
+    // exchange has to cover about half the gap from the static eval to the bar, since the eval counts a piece for more
+    // than the exchange does. Each has to reach the bar in qsearch before it is searched. A success is stored at a ply
+    // more than its search had, and the node returns its value less the bar's distance from beta. A decisive one is
+    // stored but not returned, and the next capture is tried. Known from Stockfish: Michael Chaly (2020), Taras Vuk
+    // (2023), Daniel Monroe (2025) and FauziAkram (2026)
     if (!pos.is_check() && depth >= PROBCUT_DEPTH && std::abs(int(beta)) < VALUE_TB_WIN_IN_MAX_PLY) {
         const bool better = trend_improving || eval >= beta;
         const int margin = PROBCUT_BAR - (better ? PROBCUT_BAR_BETTER : 0);
@@ -1634,9 +1635,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
-    // ProbCut by the hash alone: an entry not much shallower than the node whose lower bound lies far above beta ends the
-    // node, in check and at PV nodes too, but for no decisive value. Not in a singular verification, where the hash move's
-    // own entry would prove that move not singular. Known from Stockfish (Michael Chaly, 2021)
+    // ProbCut by the hash alone: an entry not much shallower than the node whose lower bound lies far above beta ends
+    // the node, in check and at PV nodes too, but for no decisive value. Not in a singular verification, where the hash
+    // move's own entry would prove that move not singular. Known from Stockfish (Michael Chaly, 2021)
     if (!ss->excluded_move && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - HASH_PROBCUT_PLIES
         && tt_value >= beta + HASH_PROBCUT_BAR && std::abs(int(beta)) < VALUE_TB_WIN_IN_MAX_PLY
         && std::abs(int(tt_value)) < VALUE_TB_WIN_IN_MAX_PLY) {
@@ -1663,53 +1664,65 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     PieceType capturesSearched_cap[64];
     int capturesSearched_count = 0;
 
-    // Singular extension: check if TT move is significantly better than alternatives
+    // The most plies a move may gain, by its extensions and by a reduction below 0 together, so that no line extends
+    // faster than its depth shrinks. A path as long as ext_path_cap/4 of the iteration's depth gains none
+    int gain_max = 3;
+    const bool past_path_cap = sp.ext_path_cap && 4 * ss->ply >= sp.ext_path_cap * iter_depth;
+
+    // Singular extensions (Anantharaman, Campbell and Hsu, 1988): is the hash move the only good one here? The node is
+    // searched without it at half the depth, against a bound below the hash value, about twice as far below it at a
+    // non-PV node on the PV. When every other move misses the bound the hash move goes a ply deeper, and one more for
+    // each of two margins they miss too. At a non-PV node a quiet hash move always gets all three and a capture two or
+    // three, PV nodes have wider margins, and a large correction of the eval narrows them all. Known from Stockfish:
+    // the wider bound by Michael Chaly (2020), the third ply by Viren6 (2024), the second one at PV nodes by Michael
+    // Chaly (2024) and the guard against shuffling by pb00067 (2025)
     int singular_extension = 0;
-    // Don't extend shuffling moves. (ss - 4) is the root's entry at ply 3,
-    // which holds the root move
-    bool is_shuffling = false;
-    if (ss->ply >= 3 && !tt_move.is_capture() &&
-        (ss - 2)->moved_piece != NO_PIECE && (ss - 4)->moved_piece != NO_PIECE) {
-        is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
-                       (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
-    }
-    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 4 && depth >= 7 &&
-        (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN && !is_shuffling
-        // No singular test inside a verification search: the inner test's
-        // reset of excluded_move would wipe the outer exclusion
-        && !ss->excluded_move) {
-        // Where the hash value is above beta the bound comes from beta, so the
-        // test asks whether another move nearly reaches what the node needs (the
-        // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
-        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin / 320);
+    // A piece that goes back and forth late in a long quiet line would only make that line longer
+    const bool shuffling = ss->ply >= SINGULAR_SHUFFLE_PLY && pos.halfmove_clock() >= SINGULAR_SHUFFLE_CLOCK
+                           && !tt_move.is_capture()
+                           && (ss - 2)->moved_piece != NO_PIECE && (ss - 4)->moved_piece != NO_PIECE
+                           && tt_move.from() == (ss - 2)->current_move.to()
+                           && (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
+    // No singular test inside a verification search: the inner test's reset of excluded_move would wipe the outer
+    // exclusion
+    if (tt_move != MOVE_NONE && !ss->excluded_move && (tt_bound_probed & BOUND_LOWER)
+        && std::abs(int(tt_value)) < VALUE_KNOWN_WIN && depth >= SINGULAR_DEPTH + (on_pv ? 1 : 0)
+        && tt_depth >= depth - SINGULAR_SLACK && !shuffling) {
+        const Value bound = tt_value - depth * (SINGULAR_BOUND + (on_pv && !pv_node ? SINGULAR_BOUND_ON_PV : 0)) / 1024;
+        const Depth half_depth = (depth - 1) * SINGULAR_VERIFY / 16;
+        const int doubt = known_eg ? 0
+                        : std::min(std::abs(get_total_correction(pos)), 200) * SINGULAR_CORRECTION / 1000;
         ss->excluded_move = tt_move;
-        // The verification searches this same node without its hash move, so it keeps the node's own label. A
-        // flipped label ran most verifications, which happen at expected cut nodes, as all nodes with less reduction.
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
+        // The verification searches this same node without its hash move, so it keeps the node's own label
+        const Value others = search_worker(pos, ss, bound - 1, bound, half_depth, cut_node);
         ss->excluded_move = MOVE_NONE;
-        if (singular_value < sBeta) {
-            singular_extension = 1;
-            // Two plies when the rivals fail well below the singular bound
-            if (singular_value < sBeta - depth * sp.dext_margin / 16) {
-                singular_extension = 2;
-                // Three when they fail by more than three plies' worth (depth * 48 / 16)
-                if (singular_value < sBeta - depth * 48 / 16)
-                    singular_extension = 3;
+        if (others < bound) {
+            const bool quiet = !tt_move.is_capture() && !tt_move.is_promotion();
+            const int second = SINGULAR_TWO + (pv_node ? SINGULAR_PV_NODE : 0) - (quiet ? SINGULAR_TWO_QUIET : 0)
+                             - doubt;
+            const int third = SINGULAR_THREE + (pv_node ? SINGULAR_PV_NODE + SINGULAR_THREE_PV_NODE : 0)
+                            - (quiet ? SINGULAR_THREE_QUIET : 0) + (on_pv ? SINGULAR_THREE_ON_PV : 0) - doubt;
+            singular_extension = 1 + (others < bound - second ? 1 : 0) + (others < bound - third ? 1 : 0);
+            // The first of these plies goes to the whole node, whose other moves are searched deeper with the hash
+            // move. At PV nodes, where the plies add up down the principal variation, it counts among those a move may
+            // gain, and there is none past the path cap
+            if (!pv_node || !past_path_cap) {
+                depth++;
+                singular_extension--;
+                if (pv_node) gain_max--;
             }
-            // The node's other moves go a ply deeper too, and the TT move's
-            // extension drops by one so its depth stays, unless an extension
-            // cap clipped it or the forcing-line extension applies. Stockfish
-            // raises the node's depth here too.
-            depth++;
-            singular_extension--;
-        } else if (singular_value >= beta) {
-            // Multi-cut: other moves beat beta too
-            return singular_value;
-        } else if (tt_value >= beta) {
-            // Not singular but expected to beat beta: a negative extension
-            singular_extension = -2;
-        } else if (cut_node) {
-            singular_extension = -3;
+        } else if (others >= beta && std::abs(int(others)) < VALUE_TB_WIN_IN_MAX_PLY) {
+            // Multi-cut (Miguel Lahoz, 2019): other moves beat beta too. A value above the static eval also proves that
+            // eval too low here, which the correction history learns, known from Stockfish (mstembera, 2026) and
+            // PlentyChess
+            if (!stop.load(std::memory_order_relaxed) && !pos.is_check() && !known_eg && others > eval
+                && std::abs(int(others)) < VALUE_KNOWN_WIN && std::abs(int(eval)) < VALUE_KNOWN_WIN)
+                update_all_corrections(pos, half_depth, others - eval);
+            return others;
+        } else if (tt_value >= beta || cut_node) {
+            // Another move comes near the hash value, so where a cutoff is likely the hash move gives depth back
+            // (candirufish, 2022, Michael Chaly, 2023, and FauziAkram, 2026)
+            singular_extension = SINGULAR_NOT;
         }
     }
 
@@ -1766,8 +1779,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         ++moves_met;
         TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
 
-        // What the pruning rules and the reduction read of the move, once for all of them: its history, and in 1024ths of
-        // a ply what its rank and the node alone take off its depth
+        // What the pruning rules and the reduction read of the move, once for all of them: its history, and in 1024ths
+        // of a ply what its rank and the node alone take off its depth
         const Piece mover = pos.piece_on(m.from());
         const QuietHistory quiet_hist = is_quiet ? quiet_history(rows, piece_type_of(mover), m) : QuietHistory{};
         const int cap_hist = m.is_capture()
@@ -1835,23 +1848,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        // Extensions
-        int ext_count = 0;
-        if (m == tt_move) {
-            ext_count += singular_extension;
-            if (singular_extension > 0) g_stats.singular_extensions++;
-        }
-        // Forcing line extension, when nothing else extends: LMR would reduce a
-        // long run of checks as late moves
-        if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) {
-            ext_count++;
-        }
-        // At most three plies a node, so the triple extension survives but a
-        // line cannot extend faster than depth shrinks
-        if (ext_count > 3) ext_count = 3;
-        // No extension once the path is ext_path_cap/4 of the iteration's depth
-        const bool past_path_cap = sp.ext_path_cap && 4 * ss->ply >= sp.ext_path_cap * iter_depth;
-        if (past_path_cap && ext_count > 0) ext_count = 0;
+        // Extensions: what the singular test gave the hash move, and a ply where nothing else extends in a long run of
+        // checks, whose moves LMR would reduce as late ones
+        int ext_count = m == tt_move ? singular_extension : 0;
+        if (ext_count > 0) g_stats.singular_extensions++;
+        if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) ext_count++;
+        ext_count = std::min(ext_count, past_path_cap ? 0 : gain_max);
         // Every full-depth search keeps the extension
         const int full_depth = depth - 1 + ext_count;
 
@@ -1891,10 +1893,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
-                // The plies added share the three of the extensions and end at twice the iteration's depth and at the
+                // The plies added share gain_max with the extensions and end at twice the iteration's depth and at the
                 // path cap, so no line grows without end
                 const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
-                const int most = may_deepen ? std::clamp(3 - ext_count, 0, LMR_DEEPER) : 0;
+                const int most = may_deepen ? std::clamp(gain_max - ext_count, 0, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
                 g_stats.lmr_total++;
             } else {
