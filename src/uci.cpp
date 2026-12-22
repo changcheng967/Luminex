@@ -644,11 +644,8 @@ void handle_setoption(const std::string& cmd) {
         if (const std::optional<int> v = spin_value(o->min, o->max))
             o->apply(*v);
     } else if (const SPSAOption* o = find_spsa_option(name)) {
-        if (const std::optional<int> v = spin_value(o->min, o->max)) {
+        if (const std::optional<int> v = spin_value(o->min, o->max))
             SPSAParams::get().*o->field = *v;
-            if (o->field == &SPSAParams::lmr_scale_quiet)
-                init_search_params();  // the reduction table is derived from it
-        }
     } else if (name == "Ponder") {
         // The GUI's permission to ponder: it starts each ponder search (go ponder)
     } else if (name == "UCI_ShowWDL") {

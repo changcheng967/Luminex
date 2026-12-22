@@ -2,20 +2,162 @@
 
 #include "types.h"
 
+#include <cstdio>
+#include <string>
+
+namespace luminex {
+
+// =====================================================================================================================
+// The move loop's constants
+// =====================================================================================================================
+
+// What the move loop and the history tables run on, one constant a line, grouped by rule. Evals and exchanges are in
+// centipawns, histories in points (at most 16368 either way) and reductions in 1024ths of a ply. A node is on the PV
+// when it is a PV node or its hash entry came from one. search.cpp explains each rule where it acts.
+
+// The rank reduction: what a move's rank among the node's legal moves and the node itself ask for. Pruning judges a
+// move at the depth it leaves, and the whole reduction starts from it
+inline constexpr int RANK_LOG = 2244;             // factor of the logarithms of depth and rank, hundredths
+inline constexpr int RANK_OFFSET = 961;           // added for every move, 1024ths of a ply
+inline constexpr int RANK_NOT_IMPROVING = 193;    // part of the logarithms' product added when not improving, 512ths
+inline constexpr int RANK_PV_NODE = 532;          // taken off at a PV node, 1024ths of a ply
+inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of a ply
+
+// The late move count: no quiet move is searched once the node has met this many legal moves and the square of its
+// depth more, or half of that when it is not improving
+inline constexpr int LATE_COUNT = 3;              // moves
+
+// Pruning a quiet move by its history, by futility and by exchange
+inline constexpr int QUIET_ONE_PLY = 1761;        // weight of the one-ply reply table in its history, 1024ths
+inline constexpr int QUIET_TWO_PLY = 1692;        // weight of the two-ply reply table in its history, 1024ths
+inline constexpr int QUIET_MAIN = 969;            // weight of the main history on top of them, 1024ths
+inline constexpr int QUIET_HIST_FLOOR = 4346;     // how far below 0 the reply part may lie, points a ply of depth
+inline constexpr int QUIET_HIST_PLY = 2989;       // the history that moves the depth it is judged at by a ply, points
+inline constexpr int QUIET_HIST_CURVE = 6;        // more of that, times the depth's distances from 8 and from 9, points
+inline constexpr int QUIET_HIST_DEPTH_MAX = 16;   // it grows no further from this depth on, plies
+inline constexpr int QUIET_FUT_DEPTH = 12;        // futility acts below this depth, plies
+inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 0, centipawns
+inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
+inline constexpr int QUIET_FUT_ABOVE = 67;        // more of it where the eval beats alpha, centipawns
+inline constexpr int QUIET_EXCHANGE = 10;         // what it may lose by exchange, centipawns a squared ply
+
+// Pruning a capture by futility, and a capture or a quiet check by exchange
+inline constexpr int CAPTURE_FUT_DEPTH = 8;       // futility acts below this depth, plies
+inline constexpr int CAPTURE_FUT_BASE = 183;      // futility's margin at depth 0, centipawns
+inline constexpr int CAPTURE_FUT_PLY = 186;       // more of it for each ply, centipawns
+inline constexpr int CAPTURE_FUT_HIST = 60;       // more of it for 1024 points of capture history, centipawns
+inline constexpr int CAPTURE_FUT_VICTIM[6] = {163, 610, 645, 997, 1983, 0};   // and for the victim, centipawns of eval
+inline constexpr int CAPTURE_EXCHANGE = 69;       // what it may lose by exchange, centipawns a ply of depth
+inline constexpr int CAPTURE_EXCHANGE_HIST = 9;   // more of that for 1024 points of capture history, centipawns
+
+// The whole reduction, on top of the rank reduction, in 1024ths of a ply where the line gives no unit
+inline constexpr int LMR_OFFSET = 696;            // added for every move
+inline constexpr int LMR_RANK = 70;               // taken off for each legal move met, the move itself included
+inline constexpr int LMR_CORRECTION = 655;        // taken off for each centipawn of the eval's correction, hundredths
+inline constexpr int LMR_ON_PV = 3188;            // taken off on the PV
+inline constexpr int LMR_PV_NODE = 986;           // taken off there too at a PV node itself
+inline constexpr int LMR_HASH_ABOVE = 889;        // taken off there too where the hash value beats alpha
+inline constexpr int LMR_HASH_DEEP = 834;         // taken off there too where the entry is as deep as the node
+inline constexpr int LMR_HASH_DEEP_CUT = 933;     // and more of that at a cut node
+inline constexpr int LMR_CUT = 4267;              // added at a cut node
+inline constexpr int LMR_CUT_NO_HASH = 1031;      // added at a cut node without a hash move
+inline constexpr int LMR_HASH_CAPTURE = 1057;     // added when the hash move is a capture
+inline constexpr int LMR_CUTOFFS_2 = 257;         // added once two nodes at the child's ply have cut
+inline constexpr int LMR_CUTOFFS_3 = 1061;        // added there too once three have
+inline constexpr int LMR_CUTOFFS_ALL = 1154;      // added there too at an all node
+inline constexpr int LMR_HASH_MOVE = 1909;        // taken off for the hash move where fewer have
+inline constexpr int LMR_MAIN = 103;              // taken off for 1024 points of a quiet move's main history
+inline constexpr int LMR_ONE_PLY = 223;           // and of its one-ply reply history
+inline constexpr int LMR_TWO_PLY = 208;           // and of its two-ply reply history
+inline constexpr int LMR_CAPTURE_HIST = 68;       // taken off for 1024 points of a capture's history
+inline constexpr int LMR_HISTORY = 100;           // weight of those four, percent
+inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken off for the piece a capture takes
+inline constexpr int LMR_VICTIM_WEIGHT = 100;     // weight of that, percent
+inline constexpr int LMR_ALPHA_GAP = 384;         // added for each centipawn the eval lies below alpha, hundredths
+inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts between these, centipawns
+inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
+inline constexpr int LMR_ALL_PLY = 256;           // that divisor for each ply of depth
+inline constexpr int LMR_ALL_OFFSET = 286;        // and what is added to it
+inline constexpr int LMR_DEEPER = 2;              // the most a move is searched deeper, plies
+inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
+inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
+inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a hash move
+
+// The search again after a reduced move beat alpha
+inline constexpr int RESEARCH_DEEPER = 45;        // a ply deeper from this far above the best, centipawns
+inline constexpr int RESEARCH_SHALLOWER = 6;      // a ply shallower up to this far above it, centipawns
+
+// A PV node after a move raised alpha
+inline constexpr int RAISED_PLIES = 2;            // what its other moves lose, plies
+inline constexpr int RAISED_MIN_DEPTH = 4;        // from this depth on, plies
+inline constexpr int RAISED_MAX_DEPTH = 12;       // and below this one, plies
+
+// How the histories learn from a cutoff. The base of the bonus and of the penalty, before each table's own weight
+inline constexpr int BONUS_PLY = 133;             // bonus for each ply of depth, points
+inline constexpr int BONUS_OFFSET = 85;           // taken off it, points
+inline constexpr int BONUS_MAX = 1379;            // the most the two give, points
+inline constexpr int BONUS_HASH_MOVE = 378;       // added when the hash move cut, points
+inline constexpr int BONUS_FAILED = 256;          // one part in this many more for each move that failed before
+inline constexpr int PENALTY_PLY = 968;           // penalty for each ply of depth, points
+inline constexpr int PENALTY_OFFSET = 235;        // taken off it, points
+inline constexpr int PENALTY_MAX = 2244;          // the most the two give, points
+// What each table takes of the two
+inline constexpr int BONUS_MAIN = 201;            // main history, percent of the bonus
+inline constexpr int BONUS_ONE_PLY = 29;          // one-ply reply table, percent of the bonus
+inline constexpr int BONUS_ONE_PLY_OFFSET = 40;   // added there, points
+inline constexpr int BONUS_TWO_PLY = 20;          // two-ply reply table, percent of the bonus
+inline constexpr int BONUS_CAPTURE = 213;         // capture history, percent of the bonus
+inline constexpr int PENALTY_MAIN = 260;          // main history, percent of the penalty
+inline constexpr int PENALTY_FADE = 90;           // what each failed quiet move keeps of the last one's, percent
+inline constexpr int PENALTY_ONE_PLY = 145;       // one-ply reply table, thousandths of the main history's
+inline constexpr int PENALTY_TWO_PLY = 98;        // two-ply reply table, thousandths of the main history's
+inline constexpr int PENALTY_CAPTURE = 206;       // capture history, percent of the penalty
+inline constexpr int REPLY_STEP = 100;            // weight of every step of the two reply tables here, percent
+// From a cutoff by the hash entry
+inline constexpr int HASH_CUT_BONUS = 324;        // main history, points a ply of depth
+inline constexpr int HASH_CUT_REPLY = 7;          // the reply tables take one part in this many of it
+
+// From the change of the static eval a quiet move made
+inline constexpr int EVAL_CHANGE_CP = 29;         // for each centipawn of the change, points
+inline constexpr int EVAL_CHANGE_OFFSET = 1367;   // added to it, points
+inline constexpr int EVAL_CHANGE_WEIGHT = 512;    // weight of the two, 1024ths
+inline constexpr int EVAL_CHANGE_MIN = -149, EVAL_CHANGE_MAX = 138;   // the change counts between these, centipawns
+
+// For the opponent's move that led to a node where every move failed low. Its weight:
+inline constexpr int HELD_OFFSET = -235;          // to start with
+inline constexpr int HELD_PLY = 59;               // for each ply of depth
+inline constexpr int HELD_PLY_MAX = 431;          // the most that gives
+inline constexpr int HELD_LATE = 200;             // when it was its node's HELD_LATE_RANK-th searched move or later
+inline constexpr int HELD_LATE_RANK = 9;          // moves
+inline constexpr int HELD_BELOW_EVAL = 152;       // when the value lies HELD_EVAL_GAP below the node's eval
+inline constexpr int HELD_EVAL_GAP = 87;          // centipawns
+inline constexpr int HELD_BELOW_PARENT = 153;     // when it lies HELD_PARENT_GAP below the parent's, seen from here
+inline constexpr int HELD_PARENT_GAP = 50;        // centipawns
+// What the weight multiplies, and what each table takes of the product
+inline constexpr int HELD_BONUS_PLY = 148;        // for each ply of depth
+inline constexpr int HELD_BONUS_OFFSET = 83;      // taken off it
+inline constexpr int HELD_BONUS_MAX = 1217;       // the most the two give
+inline constexpr int HELD_MAIN = 147;             // main history, points for 10000 of the product
+inline constexpr int HELD_ONE_PLY = 71;           // one-ply reply table, points for 10000 of it
+inline constexpr int HELD_TWO_PLY = 49;           // two-ply reply table, points for 10000 of it
+inline constexpr int HELD_STEP = 100;             // weight of the three, percent
+inline constexpr int HELD_CAPTURE = 1300;         // capture history when that move was a capture, points
+
+// How the order of the quiet moves reads the histories, beside the main one
+inline constexpr int ORDER_ONE_PLY = 209;         // weight of the one-ply reply table, percent
+inline constexpr int ORDER_TWO_PLY = 209;         // weight of the two-ply reply table, percent
+
+} // namespace luminex
+
 // =====================================================================================================================
 // SPSA search constants
 // =====================================================================================================================
 
 // Runtime-tunable search constants. Each field is also a UCI spin option (see
 // uci.cpp), so OpenBench SPSA can tune it directly. A spsa_params.txt in the
-// working directory (the first 7 integers, one per line, in field order) is
+// working directory (the first 6 integers, one per line, in field order) is
 // read once at startup. UCI options set afterwards take precedence.
-#include <cstdio>
-#include <string>
-
 struct SPSAParams {
-    // LMR reduction scale (reduction = scale^2 * ln(depth) * ln(moves) / 1024)
-    int lmr_scale_quiet  = 32;
     // Null-move pruning reduction base: R = nmp_base + the depth and eval terms below
     int nmp_base         = 7;
     // Razoring: prune if eval + razor_base + depth^2 * razor_coeff < alpha
@@ -28,33 +170,19 @@ struct SPSAParams {
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
     int _singular_margin = 255;
 
-    static constexpr int COUNT = 7;  // fields read from and written to spsa_params.txt
+    static constexpr int COUNT = 6;  // fields read from and written to spsa_params.txt
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
-    // Late move pruning, in hundredths of a move: the count is
-    // (lmp_base + 100 if improving + depth^2 * lmp_coeff) / 100
-    int lmp_base         = 193;
-    int lmp_coeff        = 94;
     // ProbCut: rbeta = beta + probcut_margin
     int probcut_margin   = 173;
     // Null-move R: the depth term is depth * 100 / nmp_depth_div, the eval
     // term min((eval - beta) / nmp_eval_div, 3)
     int nmp_depth_div    = 239;
     int nmp_eval_div     = 214;
-    // LMR: history adjustment = clamp(history / lmr_hist_div, -3, 3). The
-    // cut-node and ttPv adjustments are in 1024ths of a ply
-    int lmr_hist_div     = 7894;
-    int lmr_cut_node     = 1533;
-    int lmr_ttpv         = 2101;
     // Double singular extension when the verification fails by more than
     // depth * dext_margin / 16
     int dext_margin      = 16;
-    // History bonus: min(quad * d^2 + lin * d - offset, 8192). The malus is
-    // its negative
-    int hist_bonus_quad  = 15;
-    int hist_bonus_lin   = 406;
-    int hist_bonus_offset = 58;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
     int qs_see_coeff     = 30;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
@@ -73,33 +201,15 @@ struct SPSAParams {
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
     int ext_path_cap = 10;
-    // Futility at the child's depth: a late quiet move is not made when alpha - (eval + the child's reverse-futility
-    // margin at its reduced depth) reaches this many centipawns, i.e. when the child would leave on entry anyway.
-    // Never below 0: the skipped move's bound, eval plus the child's margin, is then at most alpha. Below 0 it can
-    // exceed beta, and the node claims a cutoff that no searched move made.
-    int child_fut_margin = 75;
-    // Quiet SEE pruning at the child's depth: a late quiet move whose static exchange is below its child depth
-    // band's threshold, in centipawns, is not made (bands: child depth <= 1, 2, 3, 4-5, 6-8, while a deeper child
-    // is never pruned this way).
-    int quiet_see1 = -50, quiet_see2 = -50, quiet_see3 = -150, quiet_see4 = -250, quiet_see5 = -600;
-    // Capture SEE pruning at shallow depth: at a non-PV node of depth 1 / 2, a losing capture that gives no check is
-    // not made when its static exchange is below this many centipawns. Deeper nodes search every capture.
-    int capture_see1 = 0, capture_see2 = -200;
-    // The sibling margin: how far below alpha the moves searched so far failed, min(alpha - best, 512) / 64. A late
-    // quiet move's reduction moves by sib_lmr 1024ths of a ply per unit, and child futility judges a late quiet move
-    // by an eval moved sib_fut 1024ths of the way toward the best searched value when that lies below the eval (a
-    // negative sib_fut moves it away). Both negative: once the searched moves fail far below alpha, the later ones
-    // are reduced and pruned less.
-    int sib_lmr = -523, sib_fut = -176;
-    // With both queens on the board: reverse futility's margin in centipawns (negative: tighter), late move
-    // pruning's count in hundredths of a move and ProbCut's margin in centipawns (positive: more moves, a higher bar)
-    int queens_rfp = -24, queens_lmp = 133, queens_pc = 83;
+    // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
+    // positive: a higher bar)
+    int queens_rfp = -24, queens_pc = 83;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
         FILE* f = std::fopen(path.c_str(), "r");
         if (!f) return false;
-        int* p[COUNT] = {&lmr_scale_quiet, &nmp_base, &razor_base, &razor_coeff,
+        int* p[COUNT] = {&nmp_base, &razor_base, &razor_coeff,
                          &rev_fut_coeff, &aspiration_delta, &_singular_margin};
         int v[COUNT];
         for (int i = 0; i < COUNT; ++i)
@@ -113,8 +223,8 @@ struct SPSAParams {
     void save(const std::string& path) const {
         FILE* f = std::fopen(path.c_str(), "w");
         if (!f) return;
-        std::fprintf(f, "%d\n%d\n%d\n%d\n%d\n%d\n%d\n",
-                     lmr_scale_quiet, nmp_base, razor_base, razor_coeff,
+        std::fprintf(f, "%d\n%d\n%d\n%d\n%d\n%d\n",
+                     nmp_base, razor_base, razor_coeff,
                      rev_fut_coeff, aspiration_delta, _singular_margin);
         std::fclose(f);
     }
@@ -134,7 +244,6 @@ struct SPSAOption {
 };
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
-    {"LmrScale",        &SPSAParams::lmr_scale_quiet,    20,    70},
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
     {"RazorCoeff",      &SPSAParams::razor_coeff,        30,   120},
@@ -142,38 +251,17 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
-    {"LmpBase",         &SPSAParams::lmp_base,           50,   600},
-    {"LmpCoeff",        &SPSAParams::lmp_coeff,          25,   300},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
     {"NmpDepthDiv",     &SPSAParams::nmp_depth_div,     150,   800},
     {"NmpEvalDiv",      &SPSAParams::nmp_eval_div,       50,   600},
-    {"LmrHistDiv",      &SPSAParams::lmr_hist_div,     1024, 16384},
-    {"LmrCutNode",      &SPSAParams::lmr_cut_node,        0,  3072},
-    {"LmrTtPv",         &SPSAParams::lmr_ttpv,            0,  4096},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
-    {"HistBonusQuad",   &SPSAParams::hist_bonus_quad,     0,    64},
-    {"HistBonusLin",    &SPSAParams::hist_bonus_lin,      0,   800},
-    {"HistBonusOffset", &SPSAParams::hist_bonus_offset,   0,   400},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
     {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
-    {"ChildFutMargin",  &SPSAParams::child_fut_margin,    0,  1000},
-    // -1000 never prunes: a quiet move loses at most the queen
-    {"QuietSee1",       &SPSAParams::quiet_see1,      -1000,     0},
-    {"QuietSee2",       &SPSAParams::quiet_see2,      -1000,     0},
-    {"QuietSee3",       &SPSAParams::quiet_see3,      -1000,     0},
-    {"QuietSee4",       &SPSAParams::quiet_see4,      -1000,     0},
-    {"QuietSee5",       &SPSAParams::quiet_see5,      -1000,     0},
-    // -1000 never prunes: a capture loses at most the queen less what it takes
-    {"CaptureSee1",     &SPSAParams::capture_see1,    -1000,     0},
-    {"CaptureSee2",     &SPSAParams::capture_see2,    -1000,     0},
-    {"SibLmr",          &SPSAParams::sib_lmr,         -1024,  1024},
-    {"SibFut",          &SPSAParams::sib_fut,         -1024,  1024},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
-    {"QueensLmp",       &SPSAParams::queens_lmp,       -300,   300},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
 

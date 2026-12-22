@@ -103,8 +103,8 @@ every binary) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.
   [Stockfish](https://github.com/official-stockfish/Stockfish) (copyright the
   Stockfish developers), and some search and evaluation code from
   [Stash](https://github.com/mhouppin/stash-bot) by Morgan Houppin, namely the
-  correction history, the history-pruning rule, several search constants and
-  the hand-crafted evaluation's feature set. Both are GPL-3.0.
+  correction history, several search constants and the hand-crafted
+  evaluation's feature set. Both are GPL-3.0.
 - Ideas from other engines are credited where
   [docs/ENGINE.md](docs/ENGINE.md) describes them.
 - The networks contain information from Leela Chess Zero's training data,
