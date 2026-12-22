@@ -1451,8 +1451,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     if (!evaluated) evaluate_node();
 
-    // A node in check is never improving (no eval of its own)
+    // A node in check is never improving (no eval of its own). The rules before the move loop read the copy, since a
+    // verification at this same entry writes the flag again
     ss->improving = (ss->ply >= 2 - root_reach && !pos.is_check() && eval > (ss - 2)->static_eval);
+    const bool trend_improving = ss->improving;
 
     // Opponent worsening: their last move did not help them. A parent in check
     // holds the eval it carried.
@@ -1488,7 +1490,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
-    const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
 
     // What the two rules below take the node to be worth: the static eval, or the hash value where its bound says that
     // the static eval is wrong in that direction, a lower bound above it or an upper bound below it. Not in a singular
@@ -1508,7 +1509,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const int ply_cost = std::min(REVERSE_FUT_PLY + REVERSE_FUT_PLY_DEPTH * depth, REVERSE_FUT_PLY_MAX)
                            - (found ? 0 : REVERSE_FUT_NO_HASH);
         const int margin = ply_cost * depth
-                         - ply_cost * ((ss->improving ? REVERSE_FUT_IMPROVING : 0)
+                         - ply_cost * ((trend_improving ? REVERSE_FUT_IMPROVING : 0)
                                        + (opponent_worsening ? REVERSE_FUT_WORSENING : 0)) / 100
                          + std::abs(correction) * REVERSE_FUT_CORRECTION / 10;
         if (worth - margin >= beta) {
@@ -1536,7 +1537,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (cut_node && !pos.is_check() && !ss->excluded_move && own_pieces >= 1 && beta >= NULL_BETA_MIN
         && ss->ply >= worker->nmp_disabled_ply && (ss - 1)->current_move != MOVE_NULL
         && eval + NULL_BAR_CUTS * ss->null_cuts
-           >= beta + NULL_BAR - NULL_BAR_PLY * depth - (ss->improving ? NULL_BAR_IMPROVING : 0)) {
+           >= beta + NULL_BAR - NULL_BAR_PLY * depth - (trend_improving ? NULL_BAR_IMPROVING : 0)) {
         // The child reads this ply as its (ss-1): MOVE_NULL bans a second null,
         // a pass has no replies to learn or to read, and no LMR reduction was
         // applied to reach it.
@@ -1577,46 +1578,58 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         g_stats.iir_reductions++;
     }
 
-    // ProbCut. Not in excluded nodes: pruning would shortcut the singular
-    // verification's measurement. With both queens on the bar is queens_pc
-    // higher.
-    if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
-        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0), VALUE_INFINITE - 200);
-        int rdepth = depth - 5;
-
-        // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
-        Value see_threshold = Value(std::max(int(rbeta - eval), 0));
+    // ProbCut: a capture that reaches a bar above beta in a shallower search ends the node, a PV node and a singular
+    // verification too. The bar lies lower and that search goes shallower when the side to move is improving or its
+    // static eval is at beta. Nothing is tried where the hash value lies below the bar. A capturing hash move comes
+    // first whatever it exchanges, then the captures and queen promotions by what they take and by their history, if
+    // their exchange covers the gap from the static eval to the bar. Each has to reach the bar in qsearch before it is
+    // searched. A success is stored at a ply more than its search had, and the node returns its value less the bar's
+    // distance from beta. A decisive one is stored but not returned, and the next capture is tried. Known from
+    // Stockfish: Michael Chaly (2020), Taras Vuk (2023), Daniel Monroe (2025) and FauziAkram (2026)
+    if (!pos.is_check() && depth >= PROBCUT_DEPTH && std::abs(int(beta)) < VALUE_TB_WIN_IN_MAX_PLY) {
+        const bool better = trend_improving || eval >= beta;
+        const int margin = PROBCUT_BAR - (better ? PROBCUT_BAR_BETTER : 0);
+        const Value bar = beta + margin;
+        const Value gap = (bar - eval) * PROBCUT_EXCHANGE / 1000;
+        const Depth left = depth - (better ? PROBCUT_PLIES_BETTER : PROBCUT_PLIES);
 
         MoveStorage<MAX_MOVES> probcut_storage;
         ScoredMove* const probcut_moves = probcut_storage.data();
-        ScoredMove* probcut_end = generate<MOVES_CAPTURES>(pos, probcut_moves);
+        ScoredMove* const probcut_end = found && tt_value < bar ? probcut_moves
+                                                                : generate<MOVES_CAPTURES>(pos, probcut_moves);
+        for (ScoredMove* it = probcut_moves; it != probcut_end; ++it) {
+            const Move m = it->move;
+            if (m == tt_move) it->value = 4000000;
+            else if (!m.is_capture()) it->value = 0;
+            else {
+                const PieceType victim = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
+                it->value = ORDER_VICTIM[victim]
+                          + worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(victim)];
+            }
+        }
 
         for (ScoredMove* it = probcut_moves; it != probcut_end; ++it) {
             if (stop.load(std::memory_order_relaxed)) break;
-
-            Move m = it->move;
-
-            // Skip captures that can't reach rbeta
-            if (!pos.see_ge(m, see_threshold)) continue;
-
-            if (!pos.legal(m)) continue;
+            std::swap(*it, *best_scored(it, probcut_end));
+            const Move m = it->move;
+            if (m == ss->excluded_move || (m != tt_move && !pos.see_ge(m, gap)) || !pos.legal(m, true)) continue;
 
             // The child's (ss-1) must describe this capture, not a stale move
             note_move(worker, ss, false, m, pos.piece_on(m.from()));
             ss->reduction = 0;
             if (!pos.do_move(m)) continue;
-
-            // The capture must hold in qsearch first: one whose exchange does not
-            // reach ProbCut's beta there is not worth the reduced search
-            Value value = -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0);
-            if (value >= rbeta)
-                value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
-
+            Value value = -qsearch(pos, ss + 1, -bar, -bar + 1, 0);
+            if (value >= bar && left > 0) value = -search_worker(pos, ss + 1, -bar, -bar + 1, left, !cut_node);
             pos.undo_move(m);
 
-            if (value >= rbeta) {
-                g_stats.probcut_prunes++;
-                return value;
+            if (value >= bar) {
+                if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, left + 1 + sp.tt_store_slack))
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, left + 1, m, tt_store_eval,
+                              TT.generation());
+                if (std::abs(int(value)) < VALUE_TB_WIN_IN_MAX_PLY) {
+                    g_stats.probcut_prunes++;
+                    return value - margin;
+                }
             }
         }
     }

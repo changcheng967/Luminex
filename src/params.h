@@ -52,6 +52,15 @@ inline constexpr int NULL_VERIFY_DEPTH = 16;      // a search without null moves
 // Internal iterative reduction: a node without a hash move is searched a ply shallower
 inline constexpr int NO_HASH_DEPTH = 6;           // from this depth on, plies
 
+// ProbCut: a capture that reaches a bar above beta in a shallower search ends the node. A node is better off here when
+// the side to move is improving or its static eval is at beta
+inline constexpr int PROBCUT_DEPTH = 3;           // it acts from this depth on, plies
+inline constexpr int PROBCUT_BAR = 189;           // how far above beta the bar lies, centipawns
+inline constexpr int PROBCUT_BAR_BETTER = 52;     // less of that for a node better off, centipawns
+inline constexpr int PROBCUT_PLIES = 3;           // how much shallower than the node the capture is searched, plies
+inline constexpr int PROBCUT_PLIES_BETTER = 5;    // the same for a node better off, plies
+inline constexpr int PROBCUT_EXCHANGE = 512;      // the part of the gap from eval to bar the exchange covers, thousandths
+
 // =====================================================================================================================
 // The move loop's constants
 // =====================================================================================================================
@@ -201,6 +210,9 @@ inline constexpr int HELD_PAWNS = 802;            // pawn history, points for 10
 inline constexpr int HELD_STEP = 100;             // weight of the four, percent
 inline constexpr int HELD_CAPTURE = 1300;         // capture history when that move was a capture, points
 
+// The order of ProbCut's captures: the piece each takes, beside its history. A queen outweighs all that this can say
+inline constexpr int ORDER_VICTIM[6] = {2229, 8370, 8842, 13675, 27200, 0};   // pawn to king, points
+
 // The order of the quiet moves. How it reads the histories, beside the main one
 inline constexpr int ORDER_ONE_PLY = 209;         // weight of the one-ply reply table, percent
 inline constexpr int ORDER_TWO_PLY = 209;         // weight of the two-ply table and of the longer distances, percent
@@ -225,8 +237,6 @@ struct SPSAParams {
     // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
     int _singular_margin = 255;
 
-    // ProbCut: rbeta = beta + probcut_margin
-    int probcut_margin   = 173;
     // Double singular extension when the verification fails by more than
     // depth * dext_margin / 16
     int dext_margin      = 16;
@@ -243,8 +253,6 @@ struct SPSAParams {
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
     int ext_path_cap = 10;
-    // With both queens on the board ProbCut's bar lies this much higher, in centipawns
-    int queens_pc = 83;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -263,13 +271,11 @@ struct SPSAOption {
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
-    {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
     {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
-    {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
 
 // A default outside its own range makes the match runners refuse the engine
