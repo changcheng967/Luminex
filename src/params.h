@@ -60,6 +60,9 @@ inline constexpr int PROBCUT_BAR_BETTER = 52;     // less of that for a node bet
 inline constexpr int PROBCUT_PLIES = 3;           // how much shallower than the node the capture is searched, plies
 inline constexpr int PROBCUT_PLIES_BETTER = 5;    // the same for a node better off, plies
 inline constexpr int PROBCUT_EXCHANGE = 512;      // the part of the gap from eval to bar the exchange covers, thousandths
+// The same by the hash entry alone
+inline constexpr int HASH_PROBCUT_PLIES = 4;      // how much shallower than the node the entry may be, plies
+inline constexpr int HASH_PROBCUT_BAR = 316;      // how far above beta its lower bound has to lie, centipawns
 
 // =====================================================================================================================
 // The move loop's constants

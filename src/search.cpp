@@ -1634,6 +1634,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
+    // ProbCut by the hash alone: an entry not much shallower than the node whose lower bound lies far above beta ends the
+    // node, in check and at PV nodes too, but for no decisive value. Not in a singular verification, where the hash move's
+    // own entry would prove that move not singular. Known from Stockfish (Michael Chaly, 2021)
+    if (!ss->excluded_move && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - HASH_PROBCUT_PLIES
+        && tt_value >= beta + HASH_PROBCUT_BAR && std::abs(int(beta)) < VALUE_TB_WIN_IN_MAX_PLY
+        && std::abs(int(tt_value)) < VALUE_TB_WIN_IN_MAX_PLY) {
+        g_stats.probcut_prunes++;
+        return beta + HASH_PROBCUT_BAR;
+    }
+
     // ================================================================
     // Staged move generation: the TT move, then captures and promotions,
     // then quiets, each phase generated only if no cutoff came before.
