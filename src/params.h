@@ -11,7 +11,7 @@ namespace luminex {
 // The move loop's constants
 // =====================================================================================================================
 
-// What the move loop and the history tables run on, one constant a line, grouped by rule. Evals and exchanges are in
+// What the move loops and the history tables run on, one constant a line, grouped by rule. Evals and exchanges are in
 // centipawns, histories in points (at most 16368 either way) and reductions in 1024ths of a ply. A node is on the PV
 // when it is a PV node or its hash entry came from one. search.cpp explains each rule where it acts.
 
@@ -167,18 +167,19 @@ inline constexpr int ORDER_EVASION = 418;         // weight of the reply table t
 // A quiet move whose sum lies below this waits until after the bad captures
 inline constexpr int ORDER_LATE_QUIET = -16000;   // points
 
-// The order of the captures: by the piece taken and the capture history. One that loses more by exchange than its own
-// two allow waits until after the quiet moves
-inline constexpr int ORDER_VICTIM[6] = {2229, 8370, 8842, 13675, 27200, 0};   // the piece taken, pawn to king, points
-inline constexpr int GOOD_CAPTURE_VICTIM[6] = {32, 121, 128, 198, 395, 0};   // what it may lose for it, centipawns
-inline constexpr int GOOD_CAPTURE_HIST = 15;      // more of that for 1024 points of capture history, centipawns
+// The order of the captures, by the piece taken and the capture history, and what one may lose by exchange for the two.
+// One that loses more waits until after the quiet moves
+inline constexpr int ORDER_VICTIM[6] = {2229, 8370, 8842, 13675, 27200, 0};   // for the piece taken, points
+inline constexpr int GOOD_CAPTURE_VICTIM[6] = {32, 121, 128, 198, 395, 0};   // it may lose this for it, centipawns
+inline constexpr int GOOD_CAPTURE_HIST = 15;      // and this for 1024 points of capture history, centipawns
 
-// The captures search below the last ply, outside check
-inline constexpr int QS_CAPTURES = 2;             // the searched moves after which few captures still are, moves
-inline constexpr int QS_FUT_BASE = 247;           // futility's margin, centipawns. CAPTURE_FUT_VICTIM joins it
-inline constexpr int QS_FUT_EXCHANGE = 51;        // what an exchange must win of the rest to alpha, percent
-inline constexpr int QS_LOOSE_PLIES = 4;          // a capture may lose more by exchange down to here, below nothing, plies
-inline constexpr int QS_CAPTURE_STEP = 363;       // capture history of one that cuts, and taken off those before it, points
+// The captures search outside check. The count and futility spare a promotion, a recapture on the square of the
+// opponent's last move and a capture that gives check
+inline constexpr int QS_CAPTURES = 2;             // no other capture is searched after this many moves were, moves
+inline constexpr int QS_FUT_BASE = 247;           // futility's margin beside CAPTURE_FUT_VICTIM, centipawns
+inline constexpr int QS_FUT_EXCHANGE = 51;        // what the exchange must win of the gap left to alpha, percent
+inline constexpr int QS_LOOSE_PLIES = 4;          // the exchange test loosens down to here, then takes no loss, plies
+inline constexpr int QS_CAPTURE_STEP = 363;       // capture history for a cutoff, off for the captures before it, points
 
 } // namespace luminex
 
