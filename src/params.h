@@ -87,7 +87,7 @@ inline constexpr int SINGULAR_NOT = -3;           // the extension of a hash mov
 // The move loop's constants
 // =====================================================================================================================
 
-// What the move loop and the history tables run on, one constant a line, grouped by rule. Evals and exchanges are in
+// What the move loops and the history tables run on, one constant a line, grouped by rule. Evals and exchanges are in
 // centipawns, histories in points (at most 16368 either way) and reductions in 1024ths of a ply. A node is on the PV
 // when it is a PV node or its hash entry came from one. search.cpp explains each rule where it acts.
 
@@ -232,10 +232,6 @@ inline constexpr int HELD_PAWNS = 802;            // pawn history, points for 10
 inline constexpr int HELD_STEP = 100;             // weight of the four, percent
 inline constexpr int HELD_CAPTURE = 1300;         // capture history when that move was a capture, points
 
-// The order of ProbCut's captures: the piece each takes and its history, on a scale where a queen outweighs all that
-// the history can say. Known from Stockfish (VoyagerOne, 2022)
-inline constexpr int ORDER_VICTIM[6] = {2229, 8370, 8842, 13675, 27200, 0};   // pawn to king, points
-
 // The order of the quiet moves. How it reads the histories, beside the main one
 inline constexpr int ORDER_ONE_PLY = 209;         // weight of the one-ply reply table, percent
 inline constexpr int ORDER_TWO_PLY = 209;         // weight of the two-ply table and of the longer distances, percent
@@ -245,6 +241,25 @@ inline constexpr int ORDER_PAWNS = 114;           // weight of the pawn history,
 inline constexpr int ORDER_LESSER[6] = {0, 17800, 18800, 29070, 57830, 0};   // pawn to king
 inline constexpr int ORDER_CHECK = 18670;         // for one that loses at most ORDER_CHECK_LOSS by exchange
 inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
+// In check the main history and the one-ply reply table alone order the quiet moves, in qsearch too
+inline constexpr int ORDER_EVASION = 418;         // weight of the reply table there, percent
+// A quiet move whose sum lies below this waits until after the bad captures
+inline constexpr int ORDER_LATE_QUIET = -16000;   // points
+
+// The order of the captures, ProbCut's too, by the piece taken and the capture history, where a queen outweighs all that
+// the history can say (known from Stockfish: VoyagerOne, 2022), and what one may lose by exchange for the two. One that
+// loses more waits until after the quiet moves
+inline constexpr int ORDER_VICTIM[6] = {2229, 8370, 8842, 13675, 27200, 0};   // for the piece taken, points
+inline constexpr int GOOD_CAPTURE_VICTIM[6] = {32, 121, 128, 198, 395, 0};   // it may lose this for it, centipawns
+inline constexpr int GOOD_CAPTURE_HIST = 15;      // and this for 1024 points of capture history, centipawns
+
+// The captures search outside check. The count and futility spare a promotion, a recapture on the square of the
+// opponent's last move and a capture that gives check
+inline constexpr int QS_CAPTURES = 2;             // no other capture is searched after this many moves were, moves
+inline constexpr int QS_FUT_BASE = 247;           // futility's margin beside CAPTURE_FUT_VICTIM, centipawns
+inline constexpr int QS_FUT_EXCHANGE = 51;        // what the exchange must win of the gap left to alpha, percent
+inline constexpr int QS_LOOSE_PLIES = 4;          // the exchange test loosens down to here, then takes no loss, plies
+inline constexpr int QS_CAPTURE_STEP = 363;       // capture history for a cutoff, off for the captures before it, points
 
 } // namespace luminex
 
@@ -257,7 +272,8 @@ inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
 struct SPSAParams {
     // Aspiration window initial half-size
     int aspiration_delta = 49;
-    // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
+    // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0),
+    // and below 0 past QS_LOOSE_PLIES
     int qs_see_coeff     = 30;
     // Correction history update weight: min(corr_weight_max, depth + 1) / 256
     int corr_weight_max  = 15;

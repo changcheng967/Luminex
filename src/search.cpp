@@ -210,7 +210,7 @@ struct SearchWorker {
     // pawn history already index the moving piece and its destination, and
     // this table adds where the move starts.
     int16_t history[2][64][64] = {};
-    int16_t capture_history[12][64][7] = {};
+    int16_t capture_history[12][64][2][7] = {};   // CaptureEntries finds its entries
     // Per worker, not shared: these are written on every beta cutoff. They
     // stand on large pages, since each node reads rows far apart in them.
     LargeArray<ReplyRows> replies;            // 6.75 MiB
@@ -369,16 +369,40 @@ inline int16_t& main_history(SearchWorker* w, Piece pc, Move m) {
     return w->history[int(color_of_piece(pc))][int(m.from())][int(m.to())];
 }
 
+// The capture history entries of a node's captures, each told by the piece that takes, its destination, the piece it
+// takes and whether the opponent attacks that square, so that what takes there can be taken back. A square is looked at
+// when a capture on it is first asked for, and the position must be the node's own then. The split by the guarded
+// square is known from Stockfish (mstembera, 2026)
+struct CaptureEntries {
+    SearchWorker* const w;
+    const Position& pos;
+    Bitboard seen = 0, guarded = 0;   // the squares looked at, and those of them the opponent attacks
+
+    // The entry of m, null where it takes nothing
+    int16_t* operator()(Move m) {
+        if (!m.is_capture()) return nullptr;
+        const Bitboard to = square_bb(m.to());
+        if (!(seen & to)) {
+            seen |= to;
+            if (pos.attackers_to(m.to()) & pos.pieces(Color(pos.side_to_move() ^ 1))) guarded |= to;
+        }
+        const PieceType victim = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
+        return &w->capture_history[int(pos.piece_on(m.from()))][int(m.to())][(guarded & to) != 0][int(victim)];
+    }
+};
+
 // The reply rows of a stack entry that holds no move or a pass: zeros, read as any others are and never written
 alignas(64) static ReplyRows no_replies{};
 
 // Notes the move m by piece pc in the entry of the node about to make it, where the nodes below look for it. Its reply
 // rows are found here, once for all their readers. The replies to a move that answered a check, and to one that
-// captured or promoted, have rows apart from the others'. Known from Stockfish (VoyagerOne, 2019)
-inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece pc) {
+// captured or promoted, have rows apart from the others'. Known from Stockfish (VoyagerOne, 2019). capture_entry is the
+// move's in the capture history, null where it takes nothing
+inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece pc, int16_t* capture_entry) {
     const int kind = (in_check ? 2 : 0) + (m.is_capture() || m.is_promotion() ? 1 : 0);
     ss->current_move = m;
     ss->moved_piece = pc;
+    ss->capture_entry = capture_entry;
     ss->replies = &w->replies[(kind * 12 + int(pc)) * 64 + int(m.to())];
 }
 
@@ -439,6 +463,12 @@ inline QuietHistory quiet_history(const QuietRows& rows, PieceType pt, Move m) {
 // Their sum as the order of the quiet moves weighs it, the reply tables about twice (Stockfish's shape)
 inline int combined_history(const QuietHistory& h) {
     return h.main + h.one_ply * ORDER_ONE_PLY / 100 + h.two_ply * ORDER_TWO_PLY / 100;
+}
+
+// The order of a quiet move in check, in the main search and in qsearch alike: the main history and the replies to the
+// check alone. Known from Stockfish
+inline int evasion_history(const QuietRows& rows, PieceType pt, Move m) {
+    return rows.main[int(m.from())][int(m.to())] + rows.one_ply[pt][int(m.to())] * ORDER_EVASION / 100;
 }
 
 // Loads ahead what a node's quiet moves read of one row, two cache lines for each of the side to move's six pieces
@@ -873,61 +903,6 @@ static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
     return best;
 }
 
-// The quiet moves that give check, without promotions or castling, built from the enemy king's square instead of
-// testing every quiet move: the moves to an empty check square (CheckSquares), and those moves of a blocker for which
-// move_gives_check says so.
-static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
-    const Color us = pos.side_to_move();
-    const Bitboard occ = pos.pieces();
-    const Bitboard empty = ~occ;
-    const CheckSquares cs(pos);
-    const Bitboard blockers = cs.blockers;
-    const Bitboard to_knight = cs.from[KNIGHT] & empty;
-    const Bitboard to_bishop = cs.from[BISHOP] & empty;
-    const Bitboard to_rook = cs.from[ROOK] & empty;
-    const Bitboard to_pawn = cs.from[PAWN] & empty;
-    auto emit = [&](Square from, Bitboard targets, Bitboard checks) {
-        const bool blocker = blockers & square_bb(from);
-        Bitboard b = blocker ? targets : targets & checks;
-        while (b) {
-            const Move m(from, pop_lsb(b), MF_QUIET);
-            if (!blocker || move_gives_check(pos, m)) (list++)->move = m;
-        }
-    };
-    const int up = us == WHITE ? 8 : -8;
-    Bitboard pawns = pos.pieces(us, PAWN);
-    while (pawns) {
-        const Square from = pop_lsb(pawns);
-        const Square to = Square(from + up);
-        if ((occ & square_bb(to)) || relative_rank(us, to) == RANK_8) continue;
-        const bool blocker = blockers & square_bb(from);
-        const Move one(from, to, MF_QUIET);
-        if ((to_pawn & square_bb(to)) || (blocker && move_gives_check(pos, one))) (list++)->move = one;
-        if (relative_rank(us, from) == RANK_2) {
-            const Square to2 = Square(from + 2 * up);
-            const Move two(from, to2, MF_DOUBLE_PAWN);
-            if (!(occ & square_bb(to2))
-                && ((to_pawn & square_bb(to2)) || (blocker && move_gives_check(pos, two))))
-                (list++)->move = two;
-        }
-    }
-    Bitboard pieces = pos.pieces(us, KNIGHT);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, knight_attacks_bb(s) & empty, to_knight); }
-    pieces = pos.pieces(us, BISHOP);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, bishop_attacks_bb(s, occ) & empty, to_bishop); }
-    pieces = pos.pieces(us, ROOK);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, rook_attacks_bb(s, occ) & empty, to_rook); }
-    pieces = pos.pieces(us, QUEEN);
-    while (pieces) {
-        const Square s = pop_lsb(pieces);
-        emit(s, queen_attacks_bb(s, occ) & empty, to_bishop | to_rook);
-    }
-    // The king gives no direct check, but may uncover one
-    const Square own_king = pos.king_sq(us);
-    if (blockers & square_bb(own_king)) emit(own_king, king_attacks_bb(own_king) & empty, 0);
-    return list;
-}
-
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
@@ -936,9 +911,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
     if (ss->ply > sel_depth) sel_depth = ss->ply;
 
-    // Captures stop at depth -4. A side in check must not stand pat, so
-    // evasions go on to the hard cap at -12, where a side with no legal
-    // evasion must score as mated, not by its eval.
+    // Captures are followed until the exchanges end, as in the chessprogramming
+    // wiki's quiescence search, which has no depth limit, and evasions while
+    // the checks go on. A hard cap at -12 ends what is left. A side in check
+    // must not stand pat there: with no legal evasion it scores as mated, not
+    // by its eval.
     if (depth < -12) {
         if (pos.is_check()) {
             ScoredMove cap_moves[MAX_MOVES];
@@ -947,9 +924,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 return -VALUE_MATE + ss->ply;
             }
         }
-        return evaluate(pos, true);
-    }
-    if (depth < -4 && !pos.is_check()) {
         return evaluate(pos, true);
     }
 
@@ -983,8 +957,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (tt_found) {
         Move m = tt_entry.move();
         // A colliding entry's move may not fit here. Out of check only a
-        // capture or a promotion is taken: a quiet check in the entry is
-        // searched in its own stage at qsearch's first ply, and not deeper
+        // capture or a promotion is taken, since no quiet move is searched there
         if (m && pos.legal(m)
             && (in_check || m.is_capture() || m.is_promotion())) {
             tt_move = m;
@@ -1074,15 +1047,21 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     int moves_searched = 0;
+    CaptureEntries capture_entry{worker, pos};
 
-    // Captures by MVV-LVA, the TT move first
-    if (!in_check) {
+    // A move alone needs no order, and nothing reads its score then
+    const bool several = end - moves > 1;
+
+    // Captures by MVV-LVA and half their history, the TT move first. The history
+    // is known from Stockfish's move picker, and Reckless, Berserk and Integral
+    // teach it in qsearch too (at the cutoff below)
+    if (several && !in_check) {
         for (ScoredMove* it = moves; it != end; ++it) {
             static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
             if (it->move.is_capture()) {
                 PieceType captured = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
                 PieceType attacker = pos.piece_type_on(it->move.from());
-                it->value = pv[captured] * 10 - pv[attacker];
+                it->value = pv[captured] * 10 - pv[attacker] + *capture_entry(it->move) / 2;
                 if (it->move.is_promotion()) it->value += pv[it->move.promotion_type()];
             } else {
                 // Quiet queen promotion: ordered by its material gain (Q - P),
@@ -1091,7 +1070,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
             if (it->move == tt_move) it->value += 1000000;
         }
-    } else {
+    } else if (several) {
         // Evasions: the TT move, then captures by MVV-LVA, then the rest by
         // history
         static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
@@ -1106,9 +1085,26 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             } else if (m.is_promotion())
                 it->value = 1900000;
             else
-                it->value = combined_history(quiet_history(rows, pos.piece_type_on(m.from()), m));
+                it->value = evasion_history(rows, pos.piece_type_on(m.from()), m);
         }
     }
+
+    // The exchange a capture must reach outside check. It may lose more with
+    // every ply down to QS_LOOSE_PLIES, and nothing below them
+    const int exchange_bar = depth < -QS_LOOSE_PLIES ? 0 : SPSAParams::get().qs_see_coeff * depth;
+    // The square of the opponent's last move, none after a pass
+    const Square last_to = (ss - 1)->moved_piece != NO_PIECE ? (ss - 1)->current_move.to() : SQUARE_NONE;
+
+    // Whether a move gives check, the node's check squares worked out at the first question
+    std::optional<CheckSquares> check_squares;
+    auto gives_check = [&](Move m) -> bool {
+        if (!check_squares) check_squares.emplace(pos);
+        return check_squares->gives_check(pos, m);
+    };
+
+    // The captures searched without a cutoff, which pay where a later one cuts
+    Move captures_searched[32];
+    int capture_count = 0;
 
     for (ScoredMove* it = moves; it != end; ++it) {
         if (stop.load(std::memory_order_relaxed)) break;
@@ -1123,24 +1119,45 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             *it = *best;
             *best = tmp;
         }
+        const Move m = it->move;
 
         if (in_check) {
-            // For evasions, legal() check already done by MOVES_LEGAL
-        } else if (!pos.legal(it->move, true)) {
+            // The evasions are legal already. Once a move returned anything
+            // better than a mate or a table loss, no quiet one is searched. The
+            // hash move, the captures and the promotions come before every other
+            // quiet evasion, so only those are left and the loop ends. Known from
+            // Stockfish (Michael Chaly 2022, today's rule by Shawn Xu 2024),
+            // Obsidian, PlentyChess, Viridithas and Berserk
+            if (best_value > -VALUE_TB_WIN_IN_MAX_PLY && !m.is_capture() && !m.is_promotion()) break;
+        } else if (!pos.legal(m, true)) {
             continue;
+        } else if (!m.is_promotion() && m.to() != last_to) {
+            // Two rules leave captures out, but never a promotion, a recapture on the square of the opponent's last move
+            // or one that gives check. Once QS_CAPTURES moves were searched, all others go. Known from Stockfish
+            // (Michael Chaly's count in qsearch), Reckless, PlentyChess, Obsidian and Halogen. Before that a capture
+            // goes when the eval, a margin and its victim do not beat alpha, and that sum joins best_value. It goes too
+            // when its exchange falls short of about half of what the eval and the margin leave to alpha (the exchange
+            // counts a pawn as 100), and then the smaller of alpha and those two joins. Not on a known win's eval,
+            // which is no scale for the margin. Known from Stockfish (Michael Chaly, 2023)
+            const bool late = moves_searched >= QS_CAPTURES;
+            const bool eval_tells = std::abs(int(eval)) < VALUE_KNOWN_WIN;
+            const int base = int(eval) + QS_FUT_BASE;
+            const int sum = base + CAPTURE_FUT_VICTIM[m.is_en_passant() ? PAWN : pos.piece_type_on(m.to())];
+            const bool futile = eval_tells && sum <= alpha;
+            if ((late || futile || (eval_tells && !pos.see_ge(m, Value((alpha - base) * QS_FUT_EXCHANGE / 100))))
+                && !gives_check(m)) {
+                if (!late) best_value = std::max(best_value, Value(futile ? sum : std::min(int(alpha), base)));
+                continue;
+            }
         }
-        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
+        TT.prefetch(pos.key_after(m));   // loads during the exchange test below
 
-        // Skip captures that fail the SEE threshold (never promotions or
-        // evasions). The threshold falls with depth, tolerating worse captures.
-        if (!in_check && !it->move.is_promotion()
-            && !pos.see_ge(it->move, Value(SPSAParams::get().qs_see_coeff * depth))) {
-            continue;
-        }
+        // The exchange test takes no promotion and no evasion
+        if (!in_check && !m.is_promotion() && !pos.see_ge(m, Value(exchange_bar))) continue;
 
-        note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
+        note_move(worker, ss, in_check, m, pos.piece_on(m.from()), nullptr);   // no child here teaches a capture
 
-        if (!pos.do_move(it->move)) {
+        if (!pos.do_move(m)) {
             continue;   // refused, and the position is unchanged: nothing to undo
         }
         prefetch_eval_cache(pos.key());
@@ -1151,63 +1168,38 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // A stopped search's value is not used
         if (stop.load(std::memory_order_relaxed)) {
-            pos.undo_move(it->move);
+            pos.undo_move(m);
             return VALUE_ZERO;
         }
 
-        pos.undo_move(it->move);
+        pos.undo_move(m);
 
         if (value >= beta) {
             g_stats.qs_cap_cutoffs++;
+            // A capture that cuts gains in the capture history, and the ones before it lose as much
+            if (m.is_capture()) {
+                history_step(*capture_entry(m), QS_CAPTURE_STEP);
+                for (int i = 0; i < capture_count; ++i)
+                    history_step(*capture_entry(captures_searched[i]), -QS_CAPTURE_STEP);
+            }
+            // The node returns the value halfway to beta, as its stand pat does,
+            // and as it is near the known-win scores. Known from Stockfish
+            // (Michael Chaly, 2023)
+            if (std::abs(int(value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
+                value = (value + beta) / 2;
             // A cutoff proves a lower bound and names the move that proved
             // it: keep both, so the next visit cuts on the bound or tries that
             // move first.
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
                 tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
-                          it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
+                          m, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
             }
             return value;  // fail-soft
         }
+        if (m.is_capture() && capture_count < 32) captures_searched[capture_count++] = m;
         if (value > best_value) {
             best_value = value;
             if (value > alpha) alpha = value;
-        }
-    }
-
-    // Quiet checks at qsearch's first two plies, outside check: after the
-    // captures, a quiet move that gives check and loses nothing by exchange is
-    // searched (the chessprogramming wiki's checks in quiescence). Its child is
-    // in check and searches its evasions. The moves come straight from the enemy
-    // king's square, so finding them costs little. The capture list's storage
-    // is reused.
-    if (!in_check && (depth == 0 || depth == -1) && !stop.load(std::memory_order_relaxed)) {
-        end = gen_quiet_checks(pos, moves);
-        for (ScoredMove* it = moves; it != end; ++it) {
-            const Move m = it->move;
-            if (!pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
-                continue;
-            note_move(worker, ss, false, m, pos.piece_on(m.from()));
-            if (!pos.do_move(m)) {
-                continue;   // refused, and the position is unchanged: nothing to undo
-            }
-            prefetch_eval_cache(pos.key());
-            moves_searched++;
-            Value value = -qsearch(pos, ss + 1, -beta, -alpha, depth - 1);
-            if (stop.load(std::memory_order_relaxed)) {
-                pos.undo_move(m);
-                return VALUE_ZERO;
-            }
-            pos.undo_move(m);
-            if (value >= beta) {
-                if (TT.should_store(tte, tt_found, 0))
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
-                              TT.generation());
-                return value;  // fail-soft
-            }
-            if (value > best_value) {
-                best_value = value;
-                if (value > alpha) alpha = value;
-            }
         }
     }
 
@@ -1232,6 +1224,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 [[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
     Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
+    CaptureEntries capture_entry{worker, pos};
 
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
@@ -1605,8 +1598,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             else if (!m.is_capture()) it->value = 0;
             else {
                 const PieceType victim = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
-                it->value = ORDER_VICTIM[victim]
-                          + worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(victim)];
+                it->value = ORDER_VICTIM[victim] + *capture_entry(m);
             }
         }
 
@@ -1617,7 +1609,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (m == ss->excluded_move || (m != tt_move && !pos.see_ge(m, gap)) || !pos.legal(m, true)) continue;
 
             // The child's (ss-1) must describe this capture, not a stale move
-            note_move(worker, ss, false, m, pos.piece_on(m.from()));
+            note_move(worker, ss, false, m, pos.piece_on(m.from()), capture_entry(m));
             ss->reduction = 0;
             if (!pos.do_move(m)) continue;
             Value value = -qsearch(pos, ss + 1, -bar, -bar + 1, 0);
@@ -1661,8 +1653,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Track captures for capture history malus (penalizing fail-low captures)
     Move capturesSearched[64];
-    Piece capturesSearched_piece[64];
-    PieceType capturesSearched_cap[64];
     int capturesSearched_count = 0;
 
     // The most plies a move may gain, by its extensions and by a reduction below 0 together, so that no line extends
@@ -1784,8 +1774,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // of a ply what its rank and the node alone take off its depth
         const Piece mover = pos.piece_on(m.from());
         const QuietHistory quiet_hist = is_quiet ? quiet_history(rows, piece_type_of(mover), m) : QuietHistory{};
-        const int cap_hist = m.is_capture()
-                           ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
+        int16_t* const cap_entry = capture_entry(m);
+        const int cap_hist = cap_entry ? *cap_entry : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[std::min(moves_met, 255)];
         const int rank_reduction = log_product + (improving ? 0 : log_product * RANK_NOT_IMPROVING / 512)
                                  + rank_node_part;
@@ -1909,7 +1899,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // The child reads the move, its piece, its place among the moves searched and its reduction (the hindsight
         // rule), which leaves the extensions out and is below 0 for a move searched deeper
-        note_move(worker, ss, pos.is_check(), m, mover);
+        note_move(worker, ss, pos.is_check(), m, mover, cap_entry);
         ss->move_count = moves_played + 1;
         ss->reduction = reduced ? full_depth - new_depth : 0;
 
@@ -1995,8 +1985,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Track captures for capture history malus
         if (!is_quiet && captured_pt != PT_NONE && capturesSearched_count < 64) {
             capturesSearched[capturesSearched_count] = m;
-            capturesSearched_piece[capturesSearched_count] = pos.piece_on(m.from());
-            capturesSearched_cap[capturesSearched_count] = captured_pt;
             capturesSearched_count++;
         }
 
@@ -2044,9 +2032,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                        malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100,
                                        malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
                     }
-                } else if (captured_pt != PT_NONE)
-                    history_step(worker->capture_history[int(mover)][int(m.to())][int(captured_pt)],
-                                 bonus * BONUS_CAPTURE / 100);
+                } else if (cap_entry)
+                    history_step(*cap_entry, bonus * BONUS_CAPTURE / 100);
 
                 // Every capture searched is penalized except the cutoff move, when
                 // it is the last capture searched (a non-capture promotion is not
@@ -2055,8 +2042,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                   ? capturesSearched_count - 1 : capturesSearched_count;
                 const int cap_malus = -(penalty * PENALTY_CAPTURE / 100);
                 for (int i = 0; i < cap_malus_end; ++i)
-                    history_step(worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())]
-                                                        [int(capturesSearched_cap[i])], cap_malus);
+                    history_step(*capture_entry(capturesSearched[i]), cap_malus);
 
                 // An excluded (singular verification) node searched a different
                 // move set than its key describes: it must not write the entry.
@@ -2095,14 +2081,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // ========================================
-    // PHASE 2: Good captures + promotions (SEE >= -70)
-    // Bad captures (SEE < -70) deferred to Phase 4 (after quiets)
+    // PHASE 2: Good captures + promotions
+    // Bad captures, which lose too much by exchange, deferred to Phase 4 (after quiets)
     // ========================================
     MoveStorage<64> bad_storage;
     ScoredMove* const bad_captures = bad_storage.data();
     int bad_cap_count = 0;
-    // The depth that decides how the quiet moves are ordered: a capture that raises alpha does not lower it
-    const Depth order_depth = depth;
     {
         MoveStorage<MAX_MOVES> capture_storage;
         ScoredMove* const captures = capture_storage.data();
@@ -2112,9 +2096,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // For the capture check bonus
         Square cap_opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
 
-        // Score captures: MVV-LVA + SEE classification + check bonus
-        // Separate good (SEE >= -70) from bad (SEE < -70)
-        static constexpr int piece_value[] = {100, 320, 330, 500, 900, 20000, 0};
+        // A capture is ordered by the piece it takes and its history alone. It is a good one when it loses no more by
+        // exchange than those two allow, so a sacrifice that has worked goes early and an even trade that never does
+        // waits. Both are known from Stockfish (VoyagerOne, 2022), and the bar from Viridithas too. A good one that
+        // gives check gets a bonus
         for (ScoredMove* it = captures; it != cap_end; ++it) {
             Move m = it->move;
             int score = 0;
@@ -2124,19 +2109,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             } else if (m.is_promotion()) {
                 score = 1800000 + m.promotion_type() * 10000;
             } else {
-                // EP target square is empty. Treat the victim as a pawn so
-                // the 7-entry value/history tables stay in bounds.
+                // EP target square is empty, the victim is a pawn
                 PieceType captured = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
                 PieceType attacker = pos.piece_type_on(m.from());
-                int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
-                int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, Value(-70))) {
-                    score = 1500000 + mvv_lva + cap_hist;
+                const int cap_hist = *capture_entry(m);
+                const int order = ORDER_VICTIM[captured] + cap_hist;
+                const int may_lose = GOOD_CAPTURE_VICTIM[captured] + GOOD_CAPTURE_HIST * cap_hist / 1024;
+                if (pos.see_ge(m, Value(-may_lose))) {
+                    score = 1500000 + order;
                 } else {
                     // Bad capture: defer to Phase 4 (after quiets)
                     if (bad_cap_count < 64) {
                         bad_captures[bad_cap_count].move = m;
-                        bad_captures[bad_cap_count].value = mvv_lva + cap_hist / 2;
+                        bad_captures[bad_cap_count].value = order;
                         bad_cap_count++;
                     }
                     score = -2;  // Skip in this phase
@@ -2184,21 +2169,32 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
+    // Phase 4's loop, the best bad capture first. Phase 3 may run it early, and phase 4 then finds none left. Returns
+    // true on a beta cutoff
+    auto search_bad_captures = [&]() -> bool {
+        const int count = std::exchange(bad_cap_count, 0);
+        for (int i = 0; i < count; ++i) {
+            if (stop.load(std::memory_order_relaxed)) return false;
+            std::swap(bad_captures[i], *best_scored(bad_captures + i, bad_captures + count));
+            if (search_move(bad_captures[i].move, false) && !stop.load(std::memory_order_relaxed)) return true;
+        }
+        return false;
+    };
+
     // PHASE 3: Quiet moves (only if no cutoff from good captures, and not once
     // late move pruning's count is reached)
     // ========================================
     if (!quiet_moves_done()) {
         g_stats.pmg_quiet_generated++;
-        // The rows that the order alone reads: what is known of the moves after those three, four and six plies back,
-        // the side to move's half of the pawn structure's row, and the low-ply history's at plies 1 to 3. In check only
-        // the last, since Stockfish orders evasions without the others. Every row loads while the moves are generated
+        // The rows that the order alone reads, and none of them in check: what is known of the moves after those three,
+        // four and six plies back, the side to move's half of the pawn structure's row, and the low-ply history's at
+        // plies 1 to 3. Every row loads while the moves are generated
         const bool in_check = pos.is_check();
-        const auto after = [&](int back) -> const ReplyRows& { return in_check ? no_replies : replies_to(ss, back); };
-        const int16_t (&three_ply)[6][64] = after(3).three_ply;
-        const int16_t (&four_ply)[6][64] = after(4).two_ply;
-        const int16_t (&six_ply)[6][64] = after(6).two_ply;
+        const int16_t (&three_ply)[6][64] = replies_to(ss, 3).three_ply;
+        const int16_t (&four_ply)[6][64] = replies_to(ss, 4).two_ply;
+        const int16_t (&six_ply)[6][64] = replies_to(ss, 6).two_ply;
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
-        const int16_t (*const pawns)[64] = in_check ? no_replies.two_ply : &pawn_row[our_pawn];
+        const int16_t (*const pawns)[64] = &pawn_row[our_pawn];
         const int16_t (*const low_ply)[64] = ss->ply >= 1 && ss->ply <= 3 ? &worker->low_ply_history[ss->ply][our_pawn]
                                                                           : no_replies.two_ply;
         prefetch_row(rows.one_ply);
@@ -2218,38 +2214,26 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // A quiet move's score sums its histories, its worth where it leaves a square that a lesser piece attacks, the
         // same taken off where it enters one, and a fixed amount for a direct check that loses little by exchange.
         // Known from Stockfish: Michael Chaly (leaving, 2022), rn5f107s2 (entering, 2023) and mstembera (checks, 2022).
-        // The squares a lesser piece attacks, by the type of the piece that moves:
+        // In check it is evasion_history alone. The squares a lesser piece attacks, by the type of the piece that moves:
         const Color them = Color(stm ^ 1);
         const Bitboard occ = pos.pieces();
         Bitboard lesser[6] = {};
-        lesser[KNIGHT] = lesser[BISHOP] = lesser[ROOK] = pawn_attacks_bb(them, pos.pieces(them, PAWN));
-        for (Bitboard b = pos.pieces(them, KNIGHT); b;) lesser[ROOK] |= knight_attacks_bb(pop_lsb(b));
-        for (Bitboard b = pos.pieces(them, BISHOP); b;) lesser[ROOK] |= bishop_attacks_bb(pop_lsb(b), occ);
-        lesser[QUEEN] = lesser[ROOK];
-        for (Bitboard b = pos.pieces(them, ROOK); b;) lesser[QUEEN] |= rook_attacks_bb(pop_lsb(b), occ);
-        if (!check_squares) check_squares.emplace(pos);
-        // Eval-change ordering: a quiet move's change of the raw static eval
-        // (the child's, from our side, less the node's) joins its score, 225 a
-        // cp, clamped to 300 cp, up to 64 moves a node. From depth 10 every
-        // child takes part (its hash entry, or a fresh eval). At depths 7 to
-        // 9, with the network, only children found in the table: a fresh eval
-        // costs more there than the order gains. key_after misses a new en
-        // passant square, lost castling rights and castling, and a child in
-        // check keeps no eval, so those children give none.
-        const bool eval_order = order_depth >= 10 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
-        const bool eo_hash_only = !eval_order && order_depth >= 7 && nnue::enabled() && !pos.is_check() && !known_eg
-                                  && tt_store_eval != VALUE_INFINITE;
-        const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
-        if (eo_peek)
-            for (ScoredMove* it = quiets; it != quiet_end; ++it)
-                if (it->move != tt_move && !it->move.is_castling()) TT.prefetch(pos.key_after(it->move));
-        int eval_ordered = 0;
+        if (!in_check) {
+            lesser[KNIGHT] = lesser[BISHOP] = lesser[ROOK] = pawn_attacks_bb(them, pos.pieces(them, PAWN));
+            for (Bitboard b = pos.pieces(them, KNIGHT); b;) lesser[ROOK] |= knight_attacks_bb(pop_lsb(b));
+            for (Bitboard b = pos.pieces(them, BISHOP); b;) lesser[ROOK] |= bishop_attacks_bb(pop_lsb(b), occ);
+            lesser[QUEEN] = lesser[ROOK];
+            for (Bitboard b = pos.pieces(them, ROOK); b;) lesser[QUEEN] |= rook_attacks_bb(pop_lsb(b), occ);
+            if (!check_squares) check_squares.emplace(pos);
+        }
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             const Move m = it->move;
             int score = 0;
 
             if (m == tt_move) {
                 score = -1;  // Already searched
+            } else if (in_check) {
+                score = evasion_history(rows, pos.piece_type_on(m.from()), m);
             } else {
                 const PieceType pt = pos.piece_type_on(m.from());
                 const int to = int(m.to());
@@ -2260,21 +2244,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (lesser[pt] & square_bb(m.to())) score -= ORDER_LESSER[pt];
                 if ((check_squares->from[pt] & square_bb(m.to())) && pos.see_ge(m, Value(-ORDER_CHECK_LOSS)))
                     score += ORDER_CHECK;
-
-                if ((eval_order || eo_hash_only) && eval_ordered < 64 && pos.legal(m, true)) {
-                    Value child = VALUE_INFINITE;
-                    if (eo_peek && !m.is_castling())
-                        if (const TTEntry* ce = TT.peek(pos.key_after(m)); ce && ce->eval() != VALUE_INFINITE)
-                            child = ce->eval();
-                    if (child == VALUE_INFINITE && eval_order && pos.do_move(m)) {
-                        child = eval_cached_raw(pos);
-                        pos.undo_move(m);
-                    }
-                    if (child != VALUE_INFINITE) {
-                        ++eval_ordered;
-                        score += 225 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
-                    }
-                }
             }
             it->value = score;
         }
@@ -2294,6 +2263,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
 
+            // The worst quiet moves come after the bad captures, which count among the moves met. Known from Stockfish
+            // (mstembera, 2024)
+            if (bad_cap_count > 0 && it->value < ORDER_LATE_QUIET) {
+                if (search_bad_captures()) return best_value;
+                if (quiet_moves_done()) {
+                    g_stats.lmp_prunes += quiet_end - it;
+                    break;
+                }
+            }
+
             if (search_move(it->move, true)) {
                 if (!stop.load(std::memory_order_relaxed)) {
                     g_stats.pmg_quiet_cutoffs++;
@@ -2304,31 +2283,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     // ========================================
-    // PHASE 4: Bad captures (SEE < -70), deferred from Phase 2
+    // PHASE 4: Bad captures, deferred from Phase 2
     // Search after quiets: many will be pruned by cutoffs from earlier phases
     // ========================================
-    for (int i = 0; i < bad_cap_count; ++i) {
-        if (stop.load(std::memory_order_relaxed)) break;
-
-        // Pick best remaining bad capture
-        {
-            int best_idx = i;
-            for (int j = i + 1; j < bad_cap_count; ++j) {
-                if (bad_captures[j].value > bad_captures[best_idx].value) best_idx = j;
-            }
-            if (best_idx != i) {
-                ScoredMove tmp = bad_captures[i];
-                bad_captures[i] = bad_captures[best_idx];
-                bad_captures[best_idx] = tmp;
-            }
-        }
-
-        if (search_move(bad_captures[i].move, false)) {
-            if (!stop.load(std::memory_order_relaxed)) {
-                return best_value;
-            }
-        }
-    }
+    if (search_bad_captures()) return best_value;
 
     // Checkmate/stalemate detection: only when NO legal moves exist
     if (moves_met == 0 && !stop.load(std::memory_order_relaxed)) {
@@ -2368,9 +2326,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const Piece prev_pc = (ss - 1)->moved_piece;
         if (bound == BOUND_UPPER && prev_move != MOVE_NONE && prev_pc != NO_PIECE) {
             if (prev_move.is_capture()) {
-                const PieceType victim = prev_move.is_en_passant() ? PAWN : pos.captured_type();
-                if (victim != PT_NONE)
-                    history_step(worker->capture_history[int(prev_pc)][int(prev_move.to())][int(victim)], HELD_CAPTURE);
+                history_step(*(ss - 1)->capture_entry, HELD_CAPTURE);
             } else if (!prev_move.is_promotion()) {
                 // The parent's own static eval counts unless it was in check, or is a root's that is not known
                 const bool parent_eval_known = ss->ply >= 1 - root_reach && (ss - 1)->forced_ply_count == 0;
@@ -2547,7 +2503,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
             // The root's stack entry holds the move it searches, as every
             // node's entry holds its move, for the replies' histories
-            note_move(worker, &worker->stack[0], pos.is_check(), it->move, pos.piece_on(it->move.from()));
+            note_move(worker, &worker->stack[0], pos.is_check(), it->move, pos.piece_on(it->move.from()),
+                      CaptureEntries{worker, pos}(it->move));
             worker->stack[0].move_count = root_moves_searched + 1;
             if (!pos.do_move(it->move)) continue;
             uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
@@ -2665,8 +2622,9 @@ static void begin_worker_search(SearchWorker* w) {
                 w->history[c][f][t] /= 2;
     for (int p = 0; p < 12; ++p)
         for (int s = 0; s < 64; ++s)
-            for (int c = 0; c < 7; ++c)
-                w->capture_history[p][s][c] /= 2;
+            for (int g = 0; g < 2; ++g)
+                for (int c = 0; c < 7; ++c)
+                    w->capture_history[p][s][g][c] /= 2;
 }
 
 // The last iteration the search may start: "go depth", else MAX_PLY. "go mate
