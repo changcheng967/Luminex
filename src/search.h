@@ -20,8 +20,6 @@ struct ReplyRows {
     int16_t two_ply[6][64];  // its own side's moves two, four and six plies after it
 };
 
-constexpr int LINE_MOVES = 64;   // the moves a line has room for, with the MOVE_NONE that closes it
-
 // Search stack
 class Stack {
 public:
@@ -35,21 +33,19 @@ public:
     // What the histories say of current_move and what it takes, in 1024ths of a ply as the reduction counts it. 0 for a
     // pass, in ProbCut and at the root. The child teaches more by refuting a move of good record
     int record = 0;
-    bool hash_move = false;  // whether this node has one, which is then its first move
     int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
+    bool hash_move = false;  // whether this node has one, which is then its first move
     bool on_pv = false;  // whether this is a PV node or its position was one before. True at the root's entry
+    bool on_line = false;  // whether every move from the root to this node is the last finished iteration's best line's
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
     // iterative reduction
     bool re_search = false;
     // Set by the node only around the searches it runs at this same entry, the null move's verification and internal
     // iterative deepening, which must not teach the opponent's move its eval change again
     bool revisit = false;
-    // Whether this node lies on the last finished iteration's best line. True at the root's entry
-    bool on_followed_line = false;
-    Move line[LINE_MOVES] = {};  // the best line this node has found, closed by MOVE_NONE
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the

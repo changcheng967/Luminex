@@ -134,10 +134,13 @@ inline constexpr int HASH_CUT_BONUS = 324;        // main history, points a ply 
 inline constexpr int HASH_CUT_REPLY = 7;          // the one-ply reply table takes one part in this many of it
 inline constexpr int HASH_CUT_TWO_PLY = 2;        // and the two-ply reply table this many parts of that
 inline constexpr int HASH_CUT_PARTS = 3;          // of so many
-// What a quiet move that is refuted early loses in the two reply tables, REPLY_FIXED included, points
-inline constexpr int EARLY_RANK = 4;              // by a hash cutoff, up to this place in its node, moves
-inline constexpr int EARLY_ONE_PLY = 865, EARLY_TWO_PLY = 611;
-inline constexpr int FIRST_ONE_PLY = 584, FIRST_TWO_PLY = 421;   // by a search, as its node's first, at PENALTY_MAX
+// What a quiet move that is refuted early loses in the two reply tables, REPLY_FIXED included. By a hash cutoff:
+inline constexpr int EARLY_RANK = 4;              // up to this place in its node, moves
+inline constexpr int EARLY_ONE_PLY = 865;         // one-ply reply table, points
+inline constexpr int EARLY_TWO_PLY = 611;         // two-ply reply table, points
+// And by a search when it was its node's first beside a hash move, where the penalty stands at its most:
+inline constexpr int FIRST_ONE_PLY = 584;         // one-ply reply table, points
+inline constexpr int FIRST_TWO_PLY = 421;         // two-ply reply table, points
 
 // From the change of the static eval a quiet move made
 inline constexpr int EVAL_CHANGE_CP = 29;         // for each centipawn of the change, points
@@ -167,6 +170,15 @@ inline constexpr int HELD_TWO_PLY = 49;           // two-ply reply table, points
 inline constexpr int HELD_PAWNS = 802;            // pawn history, points for 10000 of it
 inline constexpr int HELD_STEP = 100;             // weight of the four, percent
 inline constexpr int HELD_CAPTURE = 1300;         // capture history when that move was a capture, points
+
+// What the main history keeps of itself from one search to the next
+inline constexpr int HISTORY_KEEP = 720;          // 1024ths
+// What the histories of a new game start from, and the low-ply history every search
+inline constexpr int START_MAIN = -11;            // main history, points
+inline constexpr int START_CAPTURE = -1119;       // capture history, points
+inline constexpr int START_REPLY = -302;          // the two reply tables, points
+inline constexpr int START_PAWNS = -2581;         // pawn history, points
+inline constexpr int START_LOW_PLY = 239;         // low-ply history, points
 
 // The order of the quiet moves. How it reads the histories, beside the main one
 inline constexpr int ORDER_ONE_PLY = 209;         // weight of the one-ply reply table, percent

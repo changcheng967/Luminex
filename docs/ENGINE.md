@@ -77,6 +77,7 @@ A node can end before it searches a move. These rules are tried in this order:
 | Rule | The node ends when |
 |---|---|
 | Mate distance | A mate already found is shorter than any from here |
+| Repetition | The side to move can repeat a position, and a draw reaches beta |
 | Hash table | It holds a deep enough bound |
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
@@ -84,8 +85,9 @@ A node can end before it searches a move. These rules are tried in this order:
 | Null move | Passing still beats beta, and the side to move has a piece besides pawns |
 | ProbCut | A capture beats beta by a margin in a shallower search |
 
-On the principal variation only mate distance and the endgame tables apply. The
-last four rules need a static eval, so a node in check skips them.
+On the principal variation only mate distance, the repetition and the endgame
+tables apply. A repetition that does not end the node still raises alpha to the
+draw. The last four rules need a static eval, so a node in check skips them.
 
 ### Skipping a move
 
@@ -101,13 +103,18 @@ moves are reduced by. Promotions are never skipped.
   reach alpha.
 - A move is skipped when it loses too much material by exchange.
 
+Every iteration follows the best line of the one before it. On that line a quiet
+move without check is skipped by the count alone.
+
 ### Reductions
 
 Late moves are searched to a smaller depth first, and again deeper when they
 beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
 cut, the move's history and how far the eval lies below alpha. The sum can also
-search a move deeper.
+search a move deeper. A position that was once on the principal variation is
+reduced less for as long as the hash table remembers it. Late quiet moves at the
+root are reduced too, by their rank and the depth alone.
 
 A node without a hash move is searched a ply shallower. On the principal
 variation a shallower search finds a hash move first, and once a move has raised
@@ -154,22 +161,26 @@ The histories remember how moves did before. Quiet moves have four kinds:
 
 Replies to a move that answered a check, or that captured, are kept apart.
 Captures have a history of their own, by piece, square and what they take. The
-tables take about 19 MB a thread.
+tables take about 17 MB a thread. A new game starts them below zero, so that a
+move nobody has tried ranks below one that proved average.
 
 They learn from three events:
 
 - At a cutoff the move that cut gains and the moves tried before it lose, the
-  quiet ones only where a quiet move cut.
+  quiet ones only where a quiet move cut. A node on the principal variation that
+  ends inside its window teaches the same way. Refuting a move of good record
+  teaches more, and a quiet move that is refuted early in its node pays for it.
 - A quiet move learns from the change it made to the static eval.
 - Where every move failed low, the opponent's move that led there gains.
 
 ### Correction history
 
 The correction history shifts the static eval by what similar positions taught
-about its error. Its tables look at the pawns, the other pieces, the minor
-pieces, the major pieces, and the kings with the pawns, each for the side to
-move. They learn by least squares on their sum, so each table moves by its share
-of the error that is left.
+about its error. Its tables look at the pawns with and without queens on the
+board, the other pieces, the minor pieces, the major pieces, and the kings with
+the pawns, each for the side to move. One more looks at the opponent's last move
+together with our moves before it. They learn by least squares on their sum, so
+each table moves by its share of the error that is left.
 
 ### Quiescence search
 
@@ -445,6 +456,11 @@ other engines. This section lists the ideas.
 - The HalfKAv2_hm features, and a tail chosen by the number of men
 - How moves are skipped and reduced
 - The histories and the order of quiet moves
+- The corrections by the last moves and by the queens on the board
+- The PV flag that the hash table keeps, the followed line of the last iteration
+  and the reduction of late root moves
+- The draw that counts where a repetition is at hand, found by a table of moves
+  after an idea of Marcel van Kervinck
 - The singular test, null move verification, ProbCut and razoring
 - The choice of the hash entry that a new one replaces
 - The value returned between beta and the eval

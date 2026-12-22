@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace luminex {
@@ -193,6 +194,15 @@ constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by 
 constexpr int PAIR_ROWS = 12 * 64;        // the first moves of a pair told apart, by their piece and destination
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
+// Sets every entry of a history table
+template <class Table>
+inline void fill_history(Table& table, int value) {
+    if constexpr (std::is_array_v<Table>)
+        for (auto& part : table) fill_history(part, value);
+    else
+        table = int16_t(value);
+}
+
 // The key's low bits choose the slot and its high half tells the position, as in
 // the TT, so an entry is 8 bytes and the cache half a megabyte.
 struct EvalCacheEntry {
@@ -201,9 +211,10 @@ struct EvalCacheEntry {
 };
 constexpr int EVAL_CACHE_SIZE = 65536;
 
+constexpr int LINE_MOVES = 63;   // the most moves of a best line, from the root's on
+
 struct SearchWorker {
     Stack stack[MAX_PLY_PLUS_6];
-    Move followed_line[LINE_MOVES] = {};   // the last finished iteration's best line, the root move first (join_line)
     // 16 bits suffice (history_step). The main history is indexed by the side
     // to move and the move's from and to squares: the reply tables and the
     // pawn history already index the moving piece and its destination, and
@@ -213,9 +224,7 @@ struct SearchWorker {
     // Per worker, not shared: these are written on every beta cutoff. They
     // stand on large pages, since each node reads rows far apart in them.
     LargeArray<ReplyRows> replies;            // 4.5 MiB
-    LargeArray<PieceToHistory> pawn_history;  // 12 MiB, its rows aged one by one (pawn_history_row)
-    uint16_t pawn_row_search[PAWN_ROWS] = {};   // the search each of them was last aged for
-    uint16_t searches = 0;                      // the searches begun, modulo 65536
+    LargeArray<PieceToHistory> pawn_history;  // 12 MiB
     int16_t low_ply_history[4][12][64] = {};  // Plies 1-3 history (index 0 unused)
     // Per worker: shared, these 384 KiB (six 64 KiB tables) would be written six
     // times per node by every thread.
@@ -234,11 +243,28 @@ struct SearchWorker {
     // Ply below which null moves are banned while a null-move verification
     // search is running (0 = no ban)
     int nmp_disabled_ply = 0;
+    // The best line from the root on and from the node of each ply on (keep_line), and the root's of the last finished
+    // iteration, which the next one follows (Stack::on_line). MOVE_NONE ends a line
+    Move best_line[LINE_MOVES][LINE_MOVES + 1] = {};
+    Move followed_line[LINE_MOVES + 1] = {};
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
         pawn_history.reset(PAWN_ROWS);
         corrhist_pairs.reset(PAIR_ROWS);
+        start_histories();
+    }
+
+    // The histories of a new game. They start below 0, so that a move nobody has tried stands below one that proved
+    // average. Known from Stockfish. The low-ply history starts again at every search (begin_worker_search)
+    void start_histories() {
+        fill_history(history, START_MAIN);
+        fill_history(capture_history, START_CAPTURE);
+        for (int i = 0; i < REPLY_ROWS; ++i) {
+            fill_history(replies[i].one_ply, START_REPLY);
+            fill_history(replies[i].two_ply, START_REPLY);
+        }
+        for (int i = 0; i < PAWN_ROWS; ++i) fill_history(pawn_history[i], START_PAWNS);
     }
 };
 
@@ -409,17 +435,16 @@ inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece p
     ss->replies = &w->replies[(kind * 12 + int(pc)) * 64 + int(m.to())];
 }
 
-// The followed line. Every node keeps in its entry the best line it has found, its own move first and then what the
-// search after that move left there, and a finished iteration's whole line, the root move first, goes to the worker. A
-// node of the next iteration lies on that line when its parent does and the move between them is the line's there
-inline void join_line(Move* line, Move m, const Move* rest) {
-    line[0] = m;
-    int n = 1;
-    for (; n < LINE_MOVES - 1 && rest[n - 1] != MOVE_NONE; ++n) line[n] = rest[n - 1];
-    line[n] = MOVE_NONE;
-}
-inline bool lies_on_followed_line(const SearchWorker* w, const Stack* ss) {
-    return (ss - 1)->on_followed_line && ss->ply < LINE_MOVES && (ss - 1)->current_move == w->followed_line[ss->ply];
+// The move m has beaten alpha at the node of ss, so the best line from there on is m and the best line of the node it
+// led to. The root's entry stands at ply -1, so its line is the first row, and each row holds a move less than the last
+inline void keep_line(SearchWorker* w, const Stack* ss, Move m) {
+    const int row = ss->ply + 1;
+    if (row >= LINE_MOVES) return;
+    Move* line = w->best_line[row];
+    *line++ = m;
+    if (row + 1 < LINE_MOVES)
+        for (const Move* below = w->best_line[row + 1]; *below != MOVE_NONE; ++below) *line++ = *below;
+    *line = MOVE_NONE;
 }
 
 // What is known of the moves after the one made `back` plies before the node of ss, zeros where there was none
@@ -427,22 +452,9 @@ inline ReplyRows& replies_to(const Stack* ss, int back) {
     return ss->ply >= back - 1 ? *(ss - back)->replies : no_replies;   // the root's entry stands at ply -1
 }
 
-// The pawn history's row for the pawn structure on the board. The main history is halved before every search, and a
-// row takes the halvings it missed when a search first asks for it: a pass over the whole table before every search
-// would cost milliseconds. Known from Stockfish (Michael Chaly, 2023)
+// The pawn history's row for the pawn structure on the board. Known from Stockfish (Michael Chaly, 2023)
 inline PieceToHistory& pawn_history_row(SearchWorker* w, const Position& pos) {
-    const uint32_t r = uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1);
-    PieceToHistory& row = w->pawn_history[r];
-    if (const int missed = uint16_t(w->searches - w->pawn_row_search[r])) {
-        if (missed >= 14)
-            std::memset(row, 0, sizeof(row));   // which is what so many leave of HISTORY_MAX
-        else
-            for (int n = 0; n < missed; ++n)
-                for (auto& by_piece : row)
-                    for (int16_t& entry : by_piece) entry /= 2;
-        w->pawn_row_search[r] = w->searches;
-    }
-    return row;
+    return w->pawn_history[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
 }
 
 // The rows that say what is known of a node's quiet moves, found once for all of them: the main history's by the
@@ -1319,11 +1331,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return alpha;
     }
 
-    ss->line[0] = MOVE_NONE;   // nothing found yet
-
     if (stop.load(std::memory_order_relaxed)) {
         return VALUE_ZERO;
     }
+
+    // The best line from here on is empty until a move beats alpha (keep_line)
+    if (ss->ply + 1 < LINE_MOVES) worker->best_line[ss->ply + 1][0] = MOVE_NONE;
 
     // Quiescence search at depth 0
     if (depth <= 0) {
@@ -1332,10 +1345,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // The cutoffs two plies down are counted from this node's entry (the stack has six entries to spare)
     (ss + 2)->cutoff_count = 0;
-    ss->on_followed_line = lies_on_followed_line(worker, ss);
+
+    // The node lies on the last finished iteration's best line when its parent does and the parent's move is the line's
+    // move there. At ply 0 the parent is the root
+    ss->on_line = (ss - 1)->on_line && ss->ply < LINE_MOVES && worker->followed_line[ss->ply] == (ss - 1)->current_move;
 
     // A side to move that can repeat a position now has the draw at least, so alpha rises to it, and a node whose beta
-    // it reaches ends here. Not in a singular verification, whose excluded move may be the one that repeats
+    // it reaches ends here (Position::can_repeat names whom the rule is known from). Not in a singular verification,
+    // whose excluded move may be the one that repeats
     if (!ss->excluded_move) {
         const Value draw = repetition_draw(pos, alpha);
         if (draw >= beta) return draw;
@@ -1677,8 +1694,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Track captures for capture history malus (penalizing fail-low captures)
     Move capturesSearched[64];
-    Piece capturesSearched_piece[64];
-    PieceType capturesSearched_cap[64];
     int capturesSearched_count = 0;
 
     // Internal iterative deepening: a PV node without a TT move finds one
@@ -1785,6 +1800,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return !pos.is_check() && may_prune() && moves_met >= (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
     };
 
+    // The capture history's entry of a move here, null where it takes nothing. The position has to be the node's own
+    auto capture_entry = [&](Move m) -> int16_t* {
+        if (!m.is_capture()) return nullptr;
+        const PieceType victim = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
+        return &worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(victim)];
+    };
+
     // The histories learn from a node that a move decided, by a cutoff or as the last to raise alpha in a PV node's
     // window: that move gains and the moves that failed pay. The bonus rests on a depth one higher where the static
     // eval did not foresee the value, is larger for the hash move and against a move of good record, and grows with the
@@ -1794,7 +1816,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // beside a hash move. The shape and the rates are Stockfish's, in these tables' units: the rates apart by Shawn Xu
     // (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda
     // (2026)
-    auto teach_node = [&](Move best, Piece pc, bool is_quiet, PieceType victim, Value value) {
+    auto teach_node = [&](Move best, bool is_quiet, Value value) {
         const bool cut = value >= beta, in_check = pos.is_check();
         const int learn_depth = depth + (!in_check && eval <= value ? 1 : 0);
         int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX)
@@ -1807,7 +1829,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             teach_refuted(ss, FIRST_ONE_PLY * share / PENALTY_MAX, FIRST_TWO_PLY * share / PENALTY_MAX);
         }
         if (is_quiet) {
-            teach_searched(worker, ss, pawn_row, in_check, pc, best, bonus * BONUS_MAIN / 100,
+            teach_searched(worker, ss, pawn_row, in_check, pos.piece_on(best.from()), best, bonus * BONUS_MAIN / 100,
                            bonus * BONUS_ONE_PLY / 100 * REPLY_STEP / 100,
                            bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
             // The failed quiet moves pay in their order. A cutoff move stands last in the list
@@ -1819,15 +1841,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100,
                                malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
             }
-        } else if (victim != PT_NONE)
-            history_step(worker->capture_history[int(pc)][int(best.to())][int(victim)], bonus * BONUS_CAPTURE / 100);
+        } else if (int16_t* const entry = capture_entry(best))
+            history_step(*entry, bonus * BONUS_CAPTURE / 100);
 
         // Every capture that failed pays, whatever move was right. A capture that cut stands last in the list
         const bool last_is_best = capturesSearched_count > 0 && capturesSearched[capturesSearched_count - 1] == best;
         const int cap_malus = -(penalty * PENALTY_CAPTURE / 100);
         for (int i = 0; i < capturesSearched_count - (last_is_best ? 1 : 0); ++i)
-            history_step(worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())]
-                                                [int(capturesSearched_cap[i])], cap_malus);
+            history_step(*capture_entry(capturesSearched[i]), cap_malus);
     };
 
     // Searches one move. Returns true on a beta cutoff
@@ -1856,8 +1877,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const Piece mover = pos.piece_on(m.from());
         const bool gives_chk = gives_check(m);
         const QuietHistory quiet_hist = is_quiet ? quiet_history(rows, piece_type_of(mover), m) : QuietHistory{};
-        const int cap_hist = m.is_capture()
-                           ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
+        const int16_t* const cap_entry = capture_entry(m);
+        const int cap_hist = cap_entry ? *cap_entry : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[std::min(moves_met, 255)];
         const int rank_reduction = log_product + (improving ? 0 : log_product * RANK_NOT_IMPROVING / 512)
                                  + rank_node_part;
@@ -1888,7 +1909,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     g_stats.futility_prunes++;
                     return false;
                 }
-            } else if (!(pv_node && ss->on_followed_line)) {
+            } else if (!(pv_node && ss->on_line)) {
                 // Any other quiet move goes when what the replies and the pawn structure say of it is too bad for the
                 // depth. A PV node on the last finished iteration's line prunes none, so it cannot lose the reply that
                 // iteration rested on. Known from Stockfish (ZlomenyMesic, 2026)
@@ -2104,8 +2125,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Track captures for capture history malus
         if (!is_quiet && captured_pt != PT_NONE && capturesSearched_count < 64 && !raised) {
             capturesSearched[capturesSearched_count] = m;
-            capturesSearched_piece[capturesSearched_count] = pos.piece_on(m.from());
-            capturesSearched_cap[capturesSearched_count] = captured_pt;
             capturesSearched_count++;
         }
 
@@ -2115,12 +2134,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
             if (value > alpha) {
                 alpha = value;
+                keep_line(worker, ss, m);
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
                 if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
                     && std::abs(int(value)) < VALUE_TB_WIN_IN_MAX_PLY)
                     depth -= RAISED_PLIES;
-                join_line(ss->line, m, (ss + 1)->line);
 
                 if (value >= beta) {
                 // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more
@@ -2131,7 +2150,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (std::abs(int(value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
                     best_value = value = (value * depth + beta) / (depth + 1);
 
-                teach_node(m, mover, is_quiet, captured_pt, value);
+                teach_node(m, is_quiet, value);
 
                 // An excluded (singular verification) node searched a different
                 // move set than its key describes: it must not write the entry.
@@ -2441,13 +2460,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             tte->save(pos.key(), value_to_tt(best_value, ss->ply), ss->on_pv, bound, depth,
                       bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
 
-        // A PV node that ends in its window was decided too, by the last move that raised alpha (Stockfish's rule)
-        if (bound == BOUND_EXACT && best_move_found != MOVE_NONE) {
-            const Move best = best_move_found;
-            const PieceType victim = best.is_en_passant() ? PAWN
-                                   : best.is_capture() ? pos.piece_type_on(best.to()) : PT_NONE;
-            teach_node(best, pos.piece_on(best.from()), !best.is_capture() && !best.is_promotion(), victim, best_value);
-        }
+        // A PV node that ends in its window was decided too, by the last move that raised alpha (Stockfish's rule). An
+        // underpromotion, which is generated among the quiet moves and learns as one from a cutoff, does not here
+        if (bound == BOUND_EXACT && best_move_found != MOVE_NONE)
+            teach_node(best_move_found, !best_move_found.is_capture() && !best_move_found.is_promotion(), best_value);
 
         // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
         // capture earns a fixed step. A quiet move earns more with the depth and with how much better it did than
@@ -2598,9 +2614,6 @@ struct RootIteration {
     Value proven_value = -VALUE_INFINITE;
     int aspiration_attempts = 0;
     uint64_t nodes_on_best = 0;           // node effort of the best move's subtree
-    // The last move that beat alpha and the line after it. In a finished
-    // iteration that is the best line
-    Move line[LINE_MOVES] = {};
 };
 
 // The plies a late quiet root move without check loses in its first search, after `rank` others were searched
@@ -2712,7 +2725,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             }
             if (value > running_alpha) {
                 running_alpha = value;
-                join_line(r.line, it->move, worker->stack[1].line);
+                keep_line(worker, &worker->stack[0], it->move);
             }
             if (value >= beta) break;  // Beta cutoff
         }
@@ -2765,20 +2778,15 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     return r;
 }
 
-// Ages a worker that persists across searches: half of the history and capture
-// history goes (the gravity formula decays them within a search, while across
-// searches they only age gently), and the pawn history's rows see from the
-// count that they are a halving behind.
+// Ages a worker that persists across searches: the main history keeps
+// HISTORY_KEEP of itself and the low-ply history starts again. The other
+// histories keep all they know, since the gravity formula decays them within
+// each search. Known from Stockfish
 static void begin_worker_search(SearchWorker* w) {
-    ++w->searches;
-    for (int c = 0; c < 2; ++c)
-        for (int f = 0; f < 64; ++f)
-            for (int t = 0; t < 64; ++t)
-                w->history[c][f][t] /= 2;
-    for (int p = 0; p < 12; ++p)
-        for (int s = 0; s < 64; ++s)
-            for (int c = 0; c < 7; ++c)
-                w->capture_history[p][s][c] /= 2;
+    for (auto& by_from : w->history)
+        for (auto& by_to : by_from)
+            for (int16_t& entry : by_to) entry = int16_t(entry * HISTORY_KEEP / 1024);
+    fill_history(w->low_ply_history, START_LOW_PLY);
 }
 
 // The search stack of a new search: stack[0] is the root's entry at ply -1 (it
@@ -2791,7 +2799,7 @@ static void init_stack(SearchWorker* w, const Position& pos) {
         w->stack[i].moved_piece = NO_PIECE;
         w->stack[i].replies = &no_replies;
     }
-    w->stack[0].on_pv = w->stack[0].on_followed_line = true;
+    w->stack[0].on_pv = w->stack[0].on_line = true;
     w->followed_line[0] = MOVE_NONE;   // no iteration has finished yet
     set_root_eval(pos, &w->stack[0]);
 }
@@ -2854,7 +2862,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
         if (r.best_move != MOVE_NONE) {
             prev_best = r.best_move;
             prev_value = r.best_value;
-            std::copy(std::begin(r.line), std::end(r.line), w->followed_line);
+            std::ranges::copy(w->best_line[0], w->followed_line);
         }
 
         d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1));
@@ -3044,9 +3052,6 @@ Move search(Position& pos, const SearchBudget& request) {
 
     begin_worker_search(worker);
 
-    // Counter-move and continuation histories are not aged: the gravity update
-    // decays them within each search.
-
     // Iterative deepening, to the requested depth or MAX_PLY
     int effective_depth = depth_limit();
     int start_depth = 1;
@@ -3201,9 +3206,8 @@ Move search(Position& pos, const SearchBudget& request) {
             last_aspiration_attempts = aspiration_attempts;
             best_value = depth_best_value;
             best_move = depth_best_move;
-            // The next iteration follows this one's line, and so do the other
-            // lines of MultiPV below
-            std::copy(std::begin(iter.line), std::end(iter.line), worker->followed_line);
+            // The next iteration follows this one's best line. With MultiPV that is the first line, for the others too
+            std::ranges::copy(worker->best_line[0], worker->followed_line);
             depth1_done.store(true, std::memory_order_relaxed);
         }
 
@@ -3659,11 +3663,7 @@ void clear_correction_history() {
 
 void clear_search_history() {
     auto clear = [](SearchWorker* w) {
-        std::memset(w->history, 0, sizeof(w->history));
-        std::memset(w->capture_history, 0, sizeof(w->capture_history));
-        std::memset(w->low_ply_history, 0, sizeof(w->low_ply_history));
-        std::memset(w->replies.data(), 0, w->replies.size() * sizeof(ReplyRows));
-        std::memset(w->pawn_history.data(), 0, w->pawn_history.size() * sizeof(PieceToHistory));
+        w->start_histories();
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };
