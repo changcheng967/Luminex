@@ -398,14 +398,16 @@ struct PlyDelta {
     Piece moved = NO_PIECE;        // the moving piece before the move (a pawn for promotions)
     PieceType captured = PT_NONE;
     uint8_t ksq[2] = {0, 0};       // both kings' squares after the move
+    uint8_t block = 0;             // the phase block after the move (PB3, 0 for every other net)
+    // What is special about the ply, then what of it is computed (eight bytes, which one_step reads as two words)
     uint8_t rebuild = 0;           // bit p: side p is rebuilt here, not updated (its own king moved, or a
                                    // capture changed the phase block: both sides)
-    uint8_t block = 0;             // the phase block after the move (PB3, 0 for every other net)
     bool null_move = false;
+    bool relflip[2] = {false, false};   // gen768t: this side's own king crossed the d/e files here
     bool current[2] = {false, false};
     bool relc[2] = {false, false};      // gen768t: this ply's relation lanes are computed, per side
-    bool relflip[2] = {false, false};   // gen768t: this side's own king crossed the d/e files here
 };
+static_assert(offsetof(PlyDelta, relc) == offsetof(PlyDelta, rebuild) + 6);
 // The board after a king move, which the deferred rebuild of the mover's side reads.
 struct KingBoard { Bitboard pieces[2][6]; };
 
@@ -1333,6 +1335,28 @@ static void rel_check(const Position& pos) {
     }
 }
 
+// The most frequent catch-up, about four in five: the ply before is computed whole, this one not at all, and its move is
+// neither a king's nor a null move and keeps the phase block, so each side's lanes are one step away. Does it and says so,
+// or leaves the ply to make_current. (Nets without relation lanes never have relc set.)
+static inline bool one_step(PlyDelta* ds, int ply) {
+    uint32_t before, special, computed;
+    if (ply == 0) return false;
+    std::memcpy(&before, ds[ply - 1].current, 4);
+    std::memcpy(&special, &ds[ply].rebuild, 4);
+    std::memcpy(&computed, ds[ply].current, 4);
+    if (before != 0x01010101 || (special | computed)) return false;
+    static constexpr bool BOTH[2] = {true, true};
+    v5rel::RowLists rows;
+    v5rel::find(rel_boards()[ply - 1], ds[ply].move, g_rel_ppm, BOTH, rows);
+    Accumulator* const acc = nnue_acc_stack();
+    apply_delta(ds[ply], acc[ply - 1], acc[ply], 0, 2);
+    int16_t* const R = rel_lane_stack();
+    for (int p = 0; p < 2; ++p)
+        rel_apply(rel_side(R, ply - 1, p), rel_side(R, ply, p), rows.add[p], rows.na[p], rows.sub[p], rows.ns[p]);
+    std::memcpy(ds[ply].current, &before, 4);
+    return true;
+}
+
 // Bring both sides of the accumulator at pos's ply up to date. Each side walks
 // back to the latest ply that is computed or rebuilds that side (its own king
 // moved there) and rebuilds that one from its board snapshot if needed. Then
@@ -1343,6 +1367,7 @@ static void make_current(const Position& pos) {
     PlyDelta* const ds = nnue_deltas();
     if (ds[ply].current[0] && ds[ply].current[1] && (!g_rel_T || (ds[ply].relc[0] && ds[ply].relc[1]))) return;
     const bool pr = profile_on();
+    if (!pr && one_step(ds, ply)) return;
     const long long t0 = pr ? rdtsc() : 0;
     Accumulator* const acc_stack = nnue_acc_stack();
     RelPlan relp;
