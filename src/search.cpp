@@ -268,13 +268,14 @@ inline void prefetch_eval_cache(uint64_t key) {
 }
 
 // The uncorrected eval from the thread's cache, or computed and kept there.
-// tactical is the HCE's qsearch mode. A loaded net gives both modes one value,
-// and without one their entries take different checks. Every check is odd, so
-// a slot never written, which holds 0, matches no position.
+// tactical is the HCE's qsearch mode. The network gives both modes one value,
+// and where the HCE evaluates (no network, or UseNNUE off) their entries take
+// different checks. Every check is odd, so a slot never written, which holds 0,
+// matches no position.
 inline Value cached_evaluate(const Position& pos, bool tactical, StatCount& hits, StatCount& misses) {
     const uint64_t key = pos.key();
     EvalCacheEntry& e = worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
-    const uint32_t check = (uint32_t(key >> 32) ^ (tactical && !nnue::loaded() ? 0x9E3779B9u : 0u)) | 1u;
+    const uint32_t check = (uint32_t(key >> 32) ^ (tactical && !nnue::enabled() ? 0x9E3779B9u : 0u)) | 1u;
     if (e.check == check) {
         hits++;
     } else {
