@@ -251,11 +251,12 @@ inline void prefetch_eval_cache(uint64_t key) {
 
 // The uncorrected eval from the thread's cache, or computed and kept there.
 // tactical is the HCE's qsearch mode. A loaded net gives both modes one value,
-// and without one their entries take different checks.
+// and without one their entries take different checks. Every check is odd, so
+// a slot never written, which holds 0, matches no position.
 inline Value cached_evaluate(const Position& pos, bool tactical, int64_t& hits, int64_t& misses) {
     const uint64_t key = pos.key();
     EvalCacheEntry& e = eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
-    const uint32_t check = uint32_t(key >> 32) ^ (tactical && !nnue::loaded() ? 0x9E3779B9u : 0u);
+    const uint32_t check = (uint32_t(key >> 32) ^ (tactical && !nnue::loaded() ? 0x9E3779B9u : 0u)) | 1u;
     if (e.check == check) {
         hits++;
     } else {
@@ -426,11 +427,6 @@ static void set_root_eval(const Position& pos, Stack* root) {
     const Value base = Value(eval_cached_raw(pos) + std::clamp(get_total_correction(pos), -200, 200));
     root->static_eval = pos.halfmove_clock() > 0 ? Value(base * (200 - pos.halfmove_clock()) / 200) : base;
 }
-
-[[maybe_unused]] inline void clear_eval_cache() {
-    std::memset(eval_cache.data(), 0, EVAL_CACHE_SIZE * sizeof(EvalCacheEntry));
-}
-
 
 // When the search began (go, or go ponder): thinking time on the move counts
 // from here, pondering included.
