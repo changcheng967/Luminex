@@ -321,6 +321,10 @@ static std::string g_report;
 static int g_rel_T = 0, g_rel_rs = 0, g_rel_ppm = 0;
 static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
 static int g_rel_block = 0;          // the form its rows are in now (Kernels::rel_block, 0 as the file has them)
+// gen768w (LNT8 nets of LAYOUT 2): the passed pawns' rows stand in the same table after v5rel's. This is the first of
+// them, 0 for a net without them. passed_rows() finds a position's, and an evaluation adds them to its lanes.
+static int g_pass_base = 0;
+constexpr int PASS_ROWS = 2 * 3 * 4 * 4 * 2 * 6 * 3 * 3;   // 10,368: the parts are passed_rows()'s
 // LUMINEX_REL_CHECK (read at load): 1 = every evaluation rebuilds the relation lanes from the board and
 // aborts on a difference. 2 = also compares every piece-square lane with its exact int32 sum and counts the
 // differences (print_stats). 3 = also evaluates through the spec's formula for the relation term in plain
@@ -803,7 +807,11 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // grid is x 2^FS), RS (a relation step is 2^RS units of it), PPM (pawn
     // pairs: 0 in contact, 1 all), LAYOUT (1: the v5rel index). int16
     // psq[NI][L1] (feature-major, x 2^FS). int32 psq_bias[L1]. int8 rel[NR][T],
-    // then the NB tails and any tagged sections exactly as in LNR8.
+    // then the NB tails and any tagged sections exactly as in LNR8. LAYOUT 2
+    // (gen768w) has more rows in rel after the 55,960 and says what they are
+    // between rel and the tails: int32 families, then for each its four-letter
+    // tag, int32 rows, int32 keys and int64 key[keys]. This engine knows PASS,
+    // the passed pawns' 10,368 rows, which have no keys.
     const bool lnt8 = (mg == "LNT8");
     if (mg != "LNN1" && mg != "LNI8" && mg != "LNB8" && mg != "LNR8" && !lnt8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
     const bool rows = (mg == "LNR8" || lnt8);
@@ -826,8 +834,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
             std::fprintf(stderr, "nnue: LNT8 feature grid x2^%d, this engine's is x%d\n", rh[2], int(NNUE_FT_SCALE));
             return false;
         }
-        if (rh[5] != 1 || rh[1] != v5rel::n_rows()) {
-            std::fprintf(stderr, "nnue: LNT8 layout %d with %d rows; this engine knows layout 1 with %d rows\n", rh[5], rh[1], v5rel::n_rows());
+        if (!(rh[5] == 1 && rh[1] == v5rel::n_rows()) && !(rh[5] == 2 && rh[1] == v5rel::n_rows() + PASS_ROWS)) {
+            std::fprintf(stderr, "nnue: LNT8 layout %d with %d rows; this engine knows layout 1 with %d rows and layout 2 with %d\n",
+                         rh[5], rh[1], v5rel::n_rows(), v5rel::n_rows() + PASS_ROWS);
             return false;
         }
         if (rh[3] < 0 || rh[3] > 6 || rh[4] < 0 || rh[4] > 1) {
@@ -857,7 +866,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_buckets = NB;
     g_L1 = L1; g_L2 = L2; g_L3 = L3;
     g_blocks = blocks;
-    g_rel_T = 0;   // an LNT8 net sets it again once it has loaded whole
+    g_rel_T = g_pass_base = 0;   // an LNT8 net sets them again once it has loaded whole
     long long clamped = 0;
     if (lnt8) {
         // The feature layer as the engine holds it: int16 rows, feature-major, on the grid, and the bias in int32.
@@ -879,6 +888,18 @@ static bool load_stream(std::istream& f, const std::string& name) {
         g_rel_block = 0;
         f.read(reinterpret_cast<char*>(g_rel_w.data()), std::streamsize(size_t(rh[1]) * size_t(rh[0])));
         if (!f) { std::fprintf(stderr, "nnue: truncated LNT8 tables\n"); return false; }
+        if (rh[5] == 2) {
+            char tag[5] = {};
+            int32_t families = 0, fam[2] = {0, 0};   // rows, keys
+            f.read(reinterpret_cast<char*>(&families), 4);
+            f.read(tag, 4);
+            f.read(reinterpret_cast<char*>(fam), sizeof(fam));
+            if (!f || families != 1 || std::strcmp(tag, "PASS") != 0 || fam[0] != PASS_ROWS || fam[1] != 0) {
+                std::fprintf(stderr, "nnue: LNT8 layout 2 with %d row families, the first %s with %d rows and %d keys; "
+                                     "this engine knows PASS with %d rows\n", families, tag, fam[0], fam[1], PASS_ROWS);
+                return false;
+            }
+        }
     } else {
     std::vector<float> ft_w_raw;
     if (!read_tensor(f, ft_w_raw, L1 * NUM_INPUTS)) return false;
@@ -965,6 +986,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         g_rel_T = rh[0];
         g_rel_rs = rh[3];
         g_rel_ppm = rh[4];
+        g_pass_base = rh[5] == 2 ? v5rel::n_rows() : 0;
         const char* chk = std::getenv("LUMINEX_REL_CHECK");
         g_rel_check = chk ? std::atoi(chk) : 0;
     }
@@ -974,11 +996,12 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // The report: an info string (stdout carries UCI traffic) ending with the
     // kernels' instruction-set level (SimdLevel), then any warning. It is kept
     // for take_report(), not printed here.
-    // An LNT8 net is gen768t with one block and gen768u with phase blocks (docs/NNUE.md).
+    // An LNT8 net is gen768t with one block, gen768u with phase blocks and gen768w with the passed pawns' rows too
+    // (docs/NNUE.md).
     if (lnt8)
         g_report = std::format("info string NNUE evaluation using {} ({}: int8 L1={} L2={} L3={}{}, {} output buckets, "
                                "a scale per row, relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
-                               name, g_blocks > 1 ? "gen768u" : "gen768t", L1, L2, L3,
+                               name, g_pass_base ? "gen768w" : g_blocks > 1 ? "gen768u" : "gen768t", L1, L2, L3,
                                g_blocks > 1 ? std::format(", {} phase blocks", g_blocks) : std::string(), NB,
                                g_rel_T, rh[1], g_rel_rs, g_rel_ppm ? "all" : "in contact",
                                g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
@@ -1194,6 +1217,82 @@ static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes) {
     uint16_t rows[v5rel::MAX_ACTIVE];
     const int n = v5rel::enumerate(b, p, g_rel_ppm, rows);
     rel_apply(zero, lanes, rows, n, nullptr, 0);
+}
+
+// gen768w: one table row for each passed pawn on its fifth rank or further, counted from g_pass_base. A row binds what
+// decides whether the pawn queens, all of it seen from the pawn's side: its rank and its file by the distance from the
+// edge, its stop square (0 free, 1 free but attacked by the enemy, 2 an own piece on it, 3 an enemy piece on it),
+// whether the enemy attacks the queening square, the enemy king's distance to that square, the own king's to the stop
+// square, and the enemy's force (0 pawns only, 1 a minor piece, 2 a rook or queen). Attacks are those on the board as
+// it stands. A view's own pawns have the first half of the rows, the other side's the second. rows[p] gets the rows of
+// side p's view, in one order for both. Returns how many there are.
+constexpr int PASS_MAX = 16;
+constexpr Bitboard FAR_RANKS[2] = {0x00FFFFFF00000000ULL, 0x00000000FFFFFF00ULL};   // the fifth to seventh of each side
+
+// Every square's diagonals on an empty board
+constexpr auto DIAGONALS = [] {
+    std::array<Bitboard, 64> t{};
+    for (int s = 0; s < 64; ++s)
+        for (int q = 0; q < 64; ++q) {
+            const int df = (s & 7) - (q & 7), dr = (s >> 3) - (q >> 3);
+            if (s != q && (df == dr || df == -dr)) t[size_t(s)] |= 1ULL << q;
+        }
+    return t;
+}();
+
+// Does side c attack square s? The sliders' tables, which cost a cache miss, are read only where a slider stands on a
+// line through s.
+static bool attacked_by(const Position& pos, Color c, Square s, Bitboard occ) {
+    if ((pawn_attacks_bb(Color(c ^ 1), s) & pos.pieces(c, PAWN)) | (knight_attacks_bb(s) & pos.pieces(c, KNIGHT))
+        | (king_attacks_bb(s) & square_bb(pos.king_sq(c)))) return true;
+    const Bitboard straight = rook_attacks_bb(s) & pos.pieces(c, ROOK, QUEEN), diagonal = DIAGONALS[size_t(s)] & pos.pieces(c, BISHOP, QUEEN);
+    return (straight && (rook_attacks_bb(s, occ) & straight)) || (diagonal && (bishop_attacks_bb(s, occ) & diagonal));
+}
+
+static int passed_rows(const Position& pos, uint16_t (&rows)[2][PASS_MAX]) {
+    int n = 0;
+    for (const Color us : {WHITE, BLACK}) {
+        Bitboard passed = pos.pieces(us, PAWN) & FAR_RANKS[us];
+        if (!passed) continue;
+        const Color them = Color(us ^ 1);
+        // Where an enemy pawn is ahead on the file or a file beside it: one or two ranks behind their pawns, which is
+        // all that can matter from the fifth rank on
+        const Bitboard theirs = pos.pieces(them, PAWN), behind = us == WHITE ? theirs >> 8 | theirs >> 16 : theirs << 8 | theirs << 16;
+        passed &= ~(behind | shift_e(behind) | shift_w(behind));
+        if (!passed) continue;
+        const Bitboard occ = pos.pieces();
+        const int force = pos.pieces(them, ROOK, QUEEN) ? 2 : pos.pieces(them, KNIGHT, BISHOP) ? 1 : 0;
+        do {
+            const int s = int(pop_lsb(passed)), file = s & 7, rank = us == WHITE ? s >> 3 : 7 - (s >> 3);
+            const Square stop = Square(us == WHITE ? s + 8 : s - 8), last = Square(us == WHITE ? 56 + file : file);
+            const int held = attacked_by(pos, them, last, occ);
+            const int state = pos.pieces(them) & square_bb(stop) ? 3 : pos.pieces(us) & square_bb(stop) ? 2 : stop == last ? held : attacked_by(pos, them, stop, occ);
+            const int their_king = std::clamp(distance(pos.king_sq(them), last) - 1, 0, 5);
+            const int our_king = std::clamp(distance(pos.king_sq(us), stop) - 1, 0, 2);
+            const int row = ((((((rank - 4) * 4 + std::min(file, 7 - file)) * 4 + state) * 2 + held) * 6 + their_king) * 3 + our_king) * 3 + force;
+            rows[us][n] = uint16_t(row);
+            rows[them][n] = uint16_t(row + PASS_ROWS / 2);
+            ++n;
+        } while (passed);
+    }
+    return n;
+}
+
+// Both sides' relation lanes as an evaluation reads them: the lanes kept move by move, or, where the net has the passed
+// pawns' rows and the position has such pawns, those rows added to them in buf (nothing of it is kept, so a move costs
+// these rows nothing).
+static void relation_lanes(const Position& pos, const int16_t* (&lanes)[2], int16_t (&buf)[2][NNUE_L1_MAX]) {
+    int16_t* const R = rel_lane_stack();
+    for (int p = 0; p < 2; ++p) lanes[p] = rel_side(R, pos.state_ply(), p);
+    if (!g_pass_base) return;
+    uint16_t rows[2][PASS_MAX];
+    const int n = passed_rows(pos, rows);
+    if (!n) return;
+    const int8_t* const table = g_rel_w.data() + size_t(g_pass_base) * size_t(g_rel_T);
+    for (int p = 0; p < 2; ++p) {
+        NNUE_K(rel_rows)(lanes[p], buf[p], table, rows[p], n, nullptr, 0, g_rel_T);
+        lanes[p] = buf[p];
+    }
 }
 
 struct RelPlan {
@@ -1520,10 +1619,12 @@ Value evaluate(const Position& pos) {
     const int16_t* acc_nstm = stm_white ? a.v[1] : a.v[0];
     RelLanes rel{};
     const RelLanes* relp = nullptr;
+    alignas(64) int16_t with_passed[2][NNUE_L1_MAX];   // relation_lanes()'s, written only where a position needs it
     if (g_rel_T) {
-        int16_t* const R = rel_lane_stack();
-        rel.stm  = rel_side(R, pos.state_ply(), stm_white ? 0 : 1);
-        rel.nstm = rel_side(R, pos.state_ply(), stm_white ? 1 : 0);
+        const int16_t* lanes[2];
+        relation_lanes(pos, lanes, with_passed);
+        rel.stm  = lanes[stm_white ? 0 : 1];
+        rel.nstm = lanes[stm_white ? 1 : 0];
         rel.T = g_rel_T;
         rel.rs = g_rel_rs;
         relp = &rel;
@@ -1572,20 +1673,22 @@ std::string lane_dump(const Position& pos) {
     if (!g_loaded) return "lanes: no network loaded\n";
     make_current(pos);
     const Accumulator& a = nnue_acc_stack()[pos.state_ply()];
-    int16_t* const R = g_rel_T ? rel_lane_stack() : nullptr;
+    alignas(64) int16_t buf[2][NNUE_L1_MAX];
+    const int16_t* rel[2] = {nullptr, nullptr};
+    if (g_rel_T) relation_lanes(pos, rel, buf);
     std::string out;
     for (int p = 0; p < 2; ++p) {
         out += "lanes " + std::to_string(p);
         for (int l = 0; l < g_L1; ++l) {
             int v = a.v[p][l];
             if (l < g_rel_T)
-                v = std::clamp(v + std::clamp<int>(rel_side(R, pos.state_ply(), p)[l], -NNUE_REL_L, NNUE_REL_L) * (1 << g_rel_rs), -32768, 32767);
+                v = std::clamp(v + std::clamp<int>(rel[p][l], -NNUE_REL_L, NNUE_REL_L) * (1 << g_rel_rs), -32768, 32767);
             out += " " + std::to_string(v);
         }
         out += "\n";
         if (g_rel_T) {
             out += "rel " + std::to_string(p);
-            for (int l = 0; l < g_rel_T; ++l) out += " " + std::to_string(rel_side(R, pos.state_ply(), p)[l]);
+            for (int l = 0; l < g_rel_T; ++l) out += " " + std::to_string(rel[p][l]);
             out += "\n";
         }
     }
