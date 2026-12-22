@@ -2051,8 +2051,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     MoveStorage<64> bad_storage;
     ScoredMove* const bad_captures = bad_storage.data();
     int bad_cap_count = 0;
-    // The depth that decides how the quiet moves are ordered: a capture that raises alpha does not lower it
-    const Depth order_depth = depth;
     {
         MoveStorage<MAX_MOVES> capture_storage;
         ScoredMove* const captures = capture_storage.data();
@@ -2178,22 +2176,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         lesser[QUEEN] = lesser[ROOK];
         for (Bitboard b = pos.pieces(them, ROOK); b;) lesser[QUEEN] |= rook_attacks_bb(pop_lsb(b), occ);
         if (!check_squares) check_squares.emplace(pos);
-        // Eval-change ordering: a quiet move's change of the raw static eval
-        // (the child's, from our side, less the node's) joins its score, 225 a
-        // cp, clamped to 300 cp, up to 64 moves a node. From depth 10 every
-        // child takes part (its hash entry, or a fresh eval). At depths 7 to
-        // 9, with the network, only children found in the table: a fresh eval
-        // costs more there than the order gains. key_after misses a new en
-        // passant square, lost castling rights and castling, and a child in
-        // check keeps no eval, so those children give none.
-        const bool eval_order = order_depth >= 10 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
-        const bool eo_hash_only = !eval_order && order_depth >= 7 && nnue::enabled() && !pos.is_check() && !known_eg
-                                  && tt_store_eval != VALUE_INFINITE;
-        const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
-        if (eo_peek)
-            for (ScoredMove* it = quiets; it != quiet_end; ++it)
-                if (it->move != tt_move && !it->move.is_castling()) TT.prefetch(pos.key_after(it->move));
-        int eval_ordered = 0;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             const Move m = it->move;
             int score = 0;
@@ -2210,21 +2192,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (lesser[pt] & square_bb(m.to())) score -= ORDER_LESSER[pt];
                 if ((check_squares->from[pt] & square_bb(m.to())) && pos.see_ge(m, Value(-ORDER_CHECK_LOSS)))
                     score += ORDER_CHECK;
-
-                if ((eval_order || eo_hash_only) && eval_ordered < 64 && pos.legal(m, true)) {
-                    Value child = VALUE_INFINITE;
-                    if (eo_peek && !m.is_castling())
-                        if (const TTEntry* ce = TT.peek(pos.key_after(m)); ce && ce->eval() != VALUE_INFINITE)
-                            child = ce->eval();
-                    if (child == VALUE_INFINITE && eval_order && pos.do_move(m)) {
-                        child = eval_cached_raw(pos);
-                        pos.undo_move(m);
-                    }
-                    if (child != VALUE_INFINITE) {
-                        ++eval_ordered;
-                        score += 225 * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
-                    }
-                }
             }
             it->value = score;
         }
