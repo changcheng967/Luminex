@@ -1778,6 +1778,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return !pos.is_check() && may_prune() && moves_met >= (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
     };
 
+    // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
+    // those after it stand hardly better, and the list ends there. Ethereal ends its quiet moves so (Andrew Grant)
+    bool list_ends = false;
+
     // Searches one move. Returns true on a beta cutoff
     auto search_move = [&](Move m, bool is_quiet) -> bool {
         if (stop.load(std::memory_order_relaxed)) return false;
@@ -1844,6 +1848,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // Any other quiet move goes when its log odds are too bad for the depth
                 if (odds < -(QUIET_ODDS_FLOOR + QUIET_ODDS_FLOOR_PLY * depth) * ODDS / 1000) {
                     g_stats.history_prunes++;
+                    list_ends = true;
                     return false;
                 }
                 // They then move the depth it is judged at, most at depths 8 and 9
@@ -1857,6 +1862,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     if (sum <= alpha) {
                         g_stats.futility_prunes++;
                         best_value = std::max(best_value, Value(sum));
+                        list_ends = true;
                         return false;
                     }
                 }
@@ -2352,6 +2358,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     return best_value;
                 }
             }
+            if (list_ends) break;
         }
     }
 
