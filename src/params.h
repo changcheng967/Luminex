@@ -29,10 +29,10 @@ inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of
 inline constexpr int LATE_COUNT = 4;              // moves
 
 // Pruning a quiet move by its log odds, by futility and by exchange
-inline constexpr int QUIET_ODDS_FLOOR = 100;      // how far below 0 they may lie at depth 0, thousandths of a unit
-inline constexpr int QUIET_ODDS_FLOOR_PLY = 650;  // more of it for each ply of depth, thousandths of a unit
-inline constexpr int QUIET_ODDS = 125;            // weight of them in the depth it is judged at, percent
-inline constexpr int QUIET_ODDS_OFFSET = -7500;   // added to that, points of the tables
+inline constexpr int QUIET_ODDS_FLOOR = 1000;     // how far below 0 they may lie at depth 0, thousandths of a unit
+inline constexpr int QUIET_ODDS_FLOOR_PLY = 1000; // more of it for each ply of depth, thousandths of a unit
+inline constexpr int QUIET_ODDS = 166;            // weight of them in the depth it is judged at, percent
+inline constexpr int QUIET_ODDS_OFFSET = 3500;    // added to that, points of the tables
 inline constexpr int QUIET_ODDS_PLY = 3399;       // the points that move that depth by a ply
 inline constexpr int QUIET_ODDS_CURVE = 6;        // more of them, times the depth's distances from 8 and from 9
 inline constexpr int QUIET_ODDS_DEPTH_MAX = 16;   // they grow no further from this depth on, plies
