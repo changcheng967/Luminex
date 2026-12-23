@@ -18,27 +18,31 @@ download and play, start with the [README](../README.md).
 
 ## Evaluation
 
-A neural network (NNUE) scores each position. The current one is gen768u, and
-[NNUE.md](NNUE.md#v6-gen768u) specifies it in full.
+A neural network (NNUE) scores each position. The current one is gen1024w, and
+[NNUE.md](NNUE.md#v8-gen1024w) specifies it in full.
 
 ### What the network reads
 
-Each side has 768 numbers, called lanes, that describe the board as that side
-sees it. Two kinds of features fill them:
+Each side has 1,024 numbers, called lanes, that describe the board as that side
+sees it. Five kinds of features fill them:
 
 | Features | Rows | What one row stands for |
 |---|---|---|
 | Piece squares | 3 x 24,576 | A piece on a square, for one of 32 king squares |
 | Relations | 55,960 | A piece that attacks another, or two pawns in contact |
+| Pawn shapes | 39,117 | Every pawn on three neighbouring files, exactly as they stand |
+| Balance | 16,279 | The pieces both sides have left and how their pawns are spread |
+| Passed pawns | 10,368 | A passed pawn near the end of its way, with what decides whether it queens |
 
 The piece squares (HalfKAv2_hm, mirrored horizontally) have three tables: one
-for 26 men or more, one for 13 to 25 and one for 12 or fewer. The relations add
-to 256 of the 768 lanes.
+for 26 men or more, one for 13 to 25 and one for 12 or fewer. The other four
+kinds add to 256 of the 1,024 lanes. Shapes and balances that training met
+often have a row of their own, and the rest share coarser ones.
 
 ### From lanes to a score
 
 The lanes of both sides go through SCReLU and then through one of eight small
-int8 networks, chosen by the number of men. Each has layers of 1,536, 16, 32
+int8 networks, chosen by the number of men. Each has layers of 2,048, 8, 32
 and 1.
 
 ### How it stays fast
@@ -47,6 +51,9 @@ and 1.
   evaluated, since many nodes end at the hash table before that.
 - A king move, or a capture that leads to another of the three tables, rebuilds
   the lanes from a cache.
+- A thread keeps the shapes and balances it has looked up, since a search meets
+  the same pawns again and again. Passed pawns are looked at only when a
+  position is evaluated.
 - The kernels are written once and compiled for AVX-512 VNNI, AVX-512,
   AVX-VNNI, AVX2, SSE and NEON. Every level gives the same evaluation.
 
@@ -501,6 +508,8 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and
   Triumviratus.
 - Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio.
+- One row for a whole local pattern is Michael Buro's idea, from his Othello
+  program Logistello.
 - Above beta the singular test follows the fail-high singular moves of
   Anantharaman, Campbell and Hsu (1988).
 - Quiet checks at the end of a line, recapture extensions, the exchange test
@@ -524,6 +533,7 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 ### Made for Luminex
 
 - The set of relations and how 256 lanes carry them
+- The network's rows for pawn shapes, the balance and passed pawns
 - The correction table of kings and pawns
 - The chance of a quiet move from the move's tables and the node's together, and
   how fast each of them learns
