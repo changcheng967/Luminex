@@ -20,7 +20,7 @@
 # ----- the network pin
 # The network the release binaries carry. fetch-net downloads it and checks
 # its sha256, so every build embeds exactly the shipped file. The pin is
-# gen768u_01q (luminex_gen768u_01q_i8.nnue on the engine-archives
+# gen768u_14q (luminex_gen768u_14q_i8.nnue on the engine-archives
 # pre-release). Shipping a new network means attaching it to a release and
 # moving pin_url, pin_sha256 and pin_about here. The url's file name is the
 # network's real name and its only source: fetch-net saves the file under it,
@@ -29,9 +29,9 @@
 # the file under it (net fails a build that names another network).
 # pin_about, the network's name and a line on how it was made, goes into the
 # development build's notes (dev-release).
-pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen768u_01q_i8.nnue
-pin_sha256=842bc7d242fe470bdae7d47bbad938594321160ae061880210a7c12bc17825c4
-pin_about="gen768u_01q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine). The file is LNT8 with 73,728 piece-square rows. It is gen768t_06's float network trained on for 1,900,000 more steps with its table in three blocks, on Leela data relabelled by BT4: eleven months of test91 games, test91's Chess960 games and six corpus files (test80 games of October 2022, November 2023 and February, March, May and June 2024), then 30K steps of QAT with int8 relation rows and one int8 scale per tail row"
+pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen768u_14q_i8.nnue
+pin_sha256=d97725504f7133450009d67da56e9713699c13129390e2731c443c260058b587
+pin_about="gen768u_14q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine). The file is LNT8 with 73,728 piece-square rows. It is gen768u_01's float network trained on for 50,000 more steps on Leela data relabelled by BT4 (eleven months of test91 games, and test80 games of July 2023 to February 2024), with 3 percent of every batch from positions sampled inside Stockfish's search during its self-play and valued by BT4 (the set sf-searchtree-bt4 by xushawn, at the share of Stockfish's own recipe), then 30K steps of QAT on the same mix. Its output is scaled by 0.97 to keep the scale of the network before it"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
@@ -761,7 +761,7 @@ fi
   echo
   echo "Every binary carries $net_line$net_since The same file is attached on its own as \`$net_name\`, for builds without a network inside: load it with the \`NNUEFile\` option."
   echo
-  echo "The network is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), the engine under GPL-3.0. It was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0)."
+  echo "The network is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), the engine under GPL-3.0. It was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0), and on [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) by xushawn, positions from inside Stockfish's search valued by Leela's BT4 network, under the same license."
   echo
   echo "## Changes since $stable"
   echo
@@ -930,7 +930,7 @@ done
 #
 # Training data, testing and attribution, then the license line. It names
 # both licenses and carries the notice the Open Database License asks of
-# anything made from Leela's data:
+# anything made from Leela's data and from the set of searched positions:
 #
 # > Luminex is licensed under GPL-3.0, and its networks under
 # > [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The
@@ -938,7 +938,10 @@ done
 # > project ([training data](https://storage.lczero.org/files/training_data/)),
 # > which is made available under the
 # > [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/)
-# > (ODbL 1.0).
+# > (ODbL 1.0), and on
+# > [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
+# > by xushawn, positions from inside Stockfish's search valued by Leela's BT4
+# > network, under the same license.
 
 # ----- bench-line
 # The commit's last "Bench: N" line must be BENCH, the node count every build
