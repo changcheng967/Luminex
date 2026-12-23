@@ -189,9 +189,10 @@ about its error. Its tables look at the pawns, the other pieces, the minor
 pieces, the major pieces, and the kings with the pawns, each for the side to
 move. Every entry also knows how unsure it is, and the tables share an error by
 that: a new entry learns at once, one that has seen much hardly moves. A cut
-teaches more than a node that failed low. And since the searched values an entry
-learns from carry corrections themselves, each lesson takes a part of the entry
-back, so that nothing grows by listening to itself.
+teaches more than a node that failed low, and a cut by a capture the least. And
+since the searched values an entry learns from carry corrections themselves, each
+lesson takes a part of the entry back, so that nothing grows by listening to
+itself.
 
 ### Quiescence search
 
@@ -489,14 +490,15 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 
 ### From Stash
 
-- The correction history and how it learns. Stash moves each table toward the
-  newest error, here each adds its share of the error that is left
+- The correction history, its tables and what they look at
 - Stopping by the stability of the best move
 - The features of the hand-crafted evaluation
 
 ### From elsewhere
 
 - NNUE is Yu Nasu's, made for computer shogi.
+- The correction history learns by a Kalman filter (1960), simplified. That each
+  lesson takes a part of an entry back is known from Stockfish's histories.
 - Piece-square tables by the number of men were published by the Triumviratus
   engine. Stockfish's K32H3 and nettest #531's K32Q2P4 are related work.
 - Relations between pieces are threat inputs, which other engines had first:
