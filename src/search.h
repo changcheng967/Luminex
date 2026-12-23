@@ -16,9 +16,26 @@ namespace luminex {
 // How quiet moves did after one earlier move, by the type of the piece that moves and its destination. Each table is of
 // one side's moves, so it needs no colour
 struct ReplyRows {
-    int16_t one_ply[6][64];    // the other side's answers to it
-    int16_t two_ply[6][64];    // its own side's moves two, four and six plies after it
-    int16_t three_ply[6][64];  // the other side's moves three plies after it
+    // In points, for the reduction
+    int16_t one_ply[6][64];       // the other side's answers to it
+    int16_t two_ply[6][64];       // its own side's moves two, four and six plies after it
+    // In log odds, for the order and for pruning
+    int16_t one_ply_odds[6][64];  // the other side's moves one and three plies after it
+    int16_t two_ply_odds[6][64];  // its own side's moves two, four and six plies after it
+};
+
+// What speaks for a quiet move: its entry in each of the tables that hold log odds, null where the line has no such move
+struct Voices {
+    static constexpr int COUNT = 8;   // main, the replies one, two, three, four and six plies back, pawns, low-ply
+    int16_t* entry[COUNT] = {};
+    bool speaks = false;   // whether they are current_move's and the next node's static eval may teach them
+
+    int sum() const {
+        int s = 0;
+        for (const int16_t* e : entry)
+            if (e) s += *e;
+        return s;
+    }
 };
 
 // Search stack
@@ -41,6 +58,7 @@ public:
     // Set by the node only around the searches it runs at this same entry, the null move's verification and internal
     // iterative deepening, which must not teach the opponent's move its eval change again
     bool revisit = false;
+    Voices voices;   // of the quiet move that the node looks at
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the
