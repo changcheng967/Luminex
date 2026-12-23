@@ -2158,11 +2158,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 }
                 // A cutoff proves the node is worth at least `value`. Above the
                 // static eval, that says the eval was too low here, so cut nodes
-                // teach the correction history too, not only fail-low ends.
+                // teach the correction history too, not only fail-low ends. What
+                // a capture wins says little about the eval, so it teaches little.
                 if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move
-                    && !pos.is_check() && !m.is_capture() && value > eval && !known_eg
+                    && !pos.is_check() && value > eval && !known_eg
                     && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN) {
-                    teach_correction(pos, value - eval, pv_node ? CORRECTION_NOISE_LOW : CORRECTION_NOISE_CUT);
+                    teach_correction(pos, value - eval, pv_node          ? CORRECTION_NOISE_LOW
+                                                      : m.is_capture() ? CORRECTION_NOISE_TAKE
+                                                                       : CORRECTION_NOISE_CUT);
                 }
                 if (moves_played_before == 0) g_stats.first_move_cutoffs++;
                 return true;  // beta cutoff
