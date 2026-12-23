@@ -1083,6 +1083,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         eval = pos.halfmove_clock() > 0 && !known_eg
              ? Value(raw_eval * (200 - pos.halfmove_clock()) / 200) : raw_eval;
 
+        // The node stands pat on the hash value where its bound says more than
+        // the static eval. Known from Stockfish (Lucas Braesch, 2013)
+        if (tt_found && std::abs(tt_value) < VALUE_KNOWN_WIN
+            && (tt_entry.bound() & (tt_value > eval ? BOUND_LOWER : BOUND_UPPER)))
+            eval = tt_value;
+
         // Stand pat returns halfway from beta to the eval (beta itself near
         // known-win scores). The shape is Stockfish's (sf_18)
         if (eval >= beta) {

@@ -195,7 +195,8 @@ of the error that is left.
 At the end of a line only captures are searched, filtered by exchange. The first
 two plies then add the quiet checks that lose nothing by exchange. In check,
 every evasion is searched. When the static eval already reaches beta, the node
-returns the value halfway between the two.
+returns the value halfway between the two. The value of the hash table takes the
+place of the static eval here where its bound says more.
 
 ### Endgame tables
 
