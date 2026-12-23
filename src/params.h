@@ -52,20 +52,20 @@ inline constexpr int CAPTURE_EXCHANGE = 79;       // what it may lose by exchang
 inline constexpr int CAPTURE_EXCHANGE_HIST = 9;   // more of that for 1024 points of capture history, centipawns
 
 // The whole reduction, on top of the rank reduction, in 1024ths of a ply where the line gives no unit
-inline constexpr int LMR_OFFSET = 548;            // added for every move
-inline constexpr int LMR_RANK = 70;               // taken off for each legal move met, the move itself included
-inline constexpr int LMR_CORRECTION = 655;        // taken off for each centipawn of the eval's correction, hundredths
-inline constexpr int LMR_ON_PV = 2727;            // taken off on the PV
-inline constexpr int LMR_PV_NODE = 986;           // taken off there too at a PV node itself
+inline constexpr int LMR_OFFSET = 47;             // added for every move
+inline constexpr int LMR_RANK = 32;               // taken off for each legal move met, the move itself included
+inline constexpr int LMR_CORRECTION = 195;        // taken off for each centipawn of the eval's correction, hundredths
+inline constexpr int LMR_ON_PV = 1968;            // taken off on the PV
+inline constexpr int LMR_PV_NODE = 0;             // taken off there too at a PV node itself
 inline constexpr int LMR_HASH_ABOVE = 889;        // taken off there too where the hash value beats alpha
 inline constexpr int LMR_HASH_DEEP = 834;         // taken off there too where the entry is as deep as the node
 inline constexpr int LMR_HASH_DEEP_CUT = 1077;    // and more of that at a cut node
-inline constexpr int LMR_CUT = 3345;              // added at a cut node
+inline constexpr int LMR_CUT = 2712;              // added at a cut node
 inline constexpr int LMR_CUT_NO_HASH = 877;       // added at a cut node without a hash move
 inline constexpr int LMR_HASH_CAPTURE = 1057;     // added when the hash move is a capture
 inline constexpr int LMR_CUTOFFS_2 = 257;         // added once two nodes at the child's ply have cut
-inline constexpr int LMR_CUTOFFS_3 = 1061;        // added there too once three have
-inline constexpr int LMR_CUTOFFS_ALL = 1154;      // added there too at an all node
+inline constexpr int LMR_CUTOFFS_3 = 408;         // added there too once three have
+inline constexpr int LMR_CUTOFFS_ALL = 368;       // added there too at an all node
 inline constexpr int LMR_HASH_MOVE = 1909;        // taken off for the hash move where fewer have
 inline constexpr int LMR_MAIN = 103;              // taken off for 1024 points of a quiet move's main history
 inline constexpr int LMR_ONE_PLY = 223;           // and of its one-ply reply history
@@ -74,7 +74,7 @@ inline constexpr int LMR_CAPTURE_HIST = 68;       // taken off for 1024 points o
 inline constexpr int LMR_HISTORY = 100;           // weight of those four, percent
 inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken off for the piece a capture takes
 inline constexpr int LMR_VICTIM_WEIGHT = 100;     // weight of that, percent
-inline constexpr int LMR_ALPHA_GAP = 384;         // added for each centipawn the eval lies below alpha, hundredths
+inline constexpr int LMR_ALPHA_GAP = 984;         // added for each centipawn the eval lies below alpha, hundredths
 inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts between these, centipawns
 inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
 inline constexpr int LMR_ALL_PLY = 256;           // that divisor for each ply of depth
