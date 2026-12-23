@@ -183,10 +183,10 @@ inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its six tab
 inline constexpr int CORRECTION_LESSON_MAX = 200; // the most of a miss that a lesson takes, centipawns
 inline constexpr int CORRECTION_NEW = 350;        // the variance of an entry never taught, square centipawns
 inline constexpr int CORRECTION_NOISE_CUT = 600;  // the variance of what a cut says, square centipawns
-inline constexpr int CORRECTION_NOISE_LOW = 1500; // of what a node that failed low or a PV node says
-inline constexpr int CORRECTION_NOISE_TAKE = 6000; // of what a cut by a capture says
-inline constexpr int CORRECTION_DRIFT = 10;       // what a lesson adds to an entry's variance, 16ths of a square centipawn
-inline constexpr int CORRECTION_LEAK = 200;       // what an entry gives back of its value beside a lesson's miss, percent
+inline constexpr int CORRECTION_NOISE_LOW = 850;  // of what a node that failed low says
+inline constexpr int CORRECTION_NOISE_TAKE = 12000; // of what a cut by a capture says
+inline constexpr int CORRECTION_DRIFT = 5;        // what a lesson adds to an entry's variance, 16ths of a square centipawn
+inline constexpr int CORRECTION_LEAK = 150;       // what an entry gives back of its value beside a lesson's miss, percent
 
 } // namespace luminex
 

@@ -180,14 +180,13 @@ constexpr int MAX_PLY_PLUS_6 = MAX_PLY + 6;
 // part of the position each, and their sum corrects the eval (teach_correction
 // says how they learn). The errors are side-to-move relative, so each table keeps
 // one half per side to move, or opposite errors would cancel in one entry.
+// An entry is one word, read and written whole: its value in 1/256 centipawns in
+// the upper half, then a byte that says how unsure the value is (variance_of, 0 for
+// an entry never taught), then a byte of the key, which tells the entry's own
+// positions from the others that share it. For those it counts as empty.
 constexpr int CORRECTION_BITS = 12;   // of the key find the entry, and the next 8 are kept in it
-struct CorrectionEntry {
-    int16_t value;    // 1/256 centipawns
-    uint8_t spread;   // how unsure the value is: variance_of, 0 for an entry never taught
-    uint8_t tag;      // tells the entry's own positions from the others that share it, for which it counts as empty
-};
 struct CorrectionTable {
-    CorrectionEntry data[2][1 << CORRECTION_BITS] = {};  // [side to move][key]
+    uint32_t data[2][1 << CORRECTION_BITS] = {};  // [side to move][key]
 };
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
@@ -313,17 +312,19 @@ inline std::array<uint64_t, 6> correction_keys(const Position& pos) {
             pos.pawn_key() ^ kings};
 }
 
-inline CorrectionEntry& correction_entry(int table, Color stm, uint64_t key) {
-    return worker->corrections[table].data[stm][uint32_t(key) & ((1 << CORRECTION_BITS) - 1)];
+inline uint32_t& correction_entry(CorrectionTable& table, Color stm, uint64_t key) {
+    return table.data[stm][uint32_t(key) & ((1 << CORRECTION_BITS) - 1)];
 }
 inline uint8_t correction_tag(uint64_t key) { return uint8_t(key >> CORRECTION_BITS); }
 
 inline int get_total_correction(const Position& pos) {
     const std::array<uint64_t, 6> keys = correction_keys(pos);
+    CorrectionTable* const tables = worker->corrections;
+    const Color stm = pos.side_to_move();
     int sum = 0;
     for (int i = 0; i < 6; ++i) {
-        const CorrectionEntry& entry = correction_entry(i, pos.side_to_move(), keys[i]);
-        sum += entry.tag == correction_tag(keys[i]) ? entry.value : 0;
+        const uint32_t entry = correction_entry(tables[i], stm, keys[i]);
+        sum += uint8_t(entry) == correction_tag(keys[i]) ? int32_t(entry) >> 16 : 0;
     }
     return sum / 256;
 }
@@ -356,26 +357,30 @@ static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 1
 // failed low, which says too high, and the other numbers were solved on 38,000
 // positions of our own searches with Stockfish 19 as the judge of their worth.
 inline void teach_correction(const Position& pos, int error, int noise) {
+    constexpr int NEW = variance_of(spread_of(CORRECTION_NEW * 16));
+    constexpr int MOST = CORRECTION_TABLE_MAX * 256;
     error = std::clamp(error, -CORRECTION_LESSON_MAX, CORRECTION_LESSON_MAX);
     const std::array<uint64_t, 6> keys = correction_keys(pos);
-    CorrectionEntry* entries[6];
-    int variances[6];
+    CorrectionTable* const tables = worker->corrections;
+    const Color stm = pos.side_to_move();
+    uint32_t* entries[6];
+    int values[6], variances[6];
     int total = noise * 16;
     for (int i = 0; i < 6; ++i) {
-        CorrectionEntry& entry = correction_entry(i, pos.side_to_move(), keys[i]);
-        const uint8_t tag = correction_tag(keys[i]);
-        if (entry.tag != tag || entry.spread == 0) entry = {0, spread_of(CORRECTION_NEW * 16), tag};
-        entries[i] = &entry;
-        variances[i] = variance_of(entry.spread);
+        entries[i] = &correction_entry(tables[i], stm, keys[i]);
+        const uint32_t entry = *entries[i];
+        const bool known = uint8_t(entry) == correction_tag(keys[i]) && uint8_t(entry >> 8) != 0;
+        values[i] = known ? int32_t(entry) >> 16 : 0;
+        variances[i] = known ? variance_of(uint8_t(entry >> 8)) : NEW;
         total += variances[i];
     }
     const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all six shares
     for (int i = 0; i < 6; ++i) {
         const int64_t share = (variances[i] * per_variance) >> 16;   // of the miss, in 65536ths
-        const int value = entries[i]->value;
-        const int step = int((share * (error * 256 - value * CORRECTION_LEAK / 100) + 32768) >> 16);
-        entries[i]->value = int16_t(std::clamp(value + step, -CORRECTION_TABLE_MAX * 256, CORRECTION_TABLE_MAX * 256));
-        entries[i]->spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + CORRECTION_DRIFT);
+        const int step = int((share * (error * 256 - values[i] * CORRECTION_LEAK / 100) + 32768) >> 16);
+        const int value = std::clamp(values[i] + step, -MOST, MOST);
+        const uint8_t spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + CORRECTION_DRIFT);
+        *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | correction_tag(keys[i]);
     }
 }
 
@@ -2160,12 +2165,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // static eval, that says the eval was too low here, so cut nodes
                 // teach the correction history too, not only fail-low ends. What
                 // a capture wins says little about the eval, so it teaches little.
-                if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move
+                if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move && !pv_node
                     && !pos.is_check() && value > eval && !known_eg
-                    && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN) {
-                    teach_correction(pos, value - eval, pv_node          ? CORRECTION_NOISE_LOW
-                                                      : m.is_capture() ? CORRECTION_NOISE_TAKE
-                                                                       : CORRECTION_NOISE_CUT);
+                    && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN
+                    && depth >= 2) {
+                    teach_correction(pos, value - eval, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
                 }
                 if (moves_played_before == 0) g_stats.first_move_cutoffs++;
                 return true;  // beta cutoff
@@ -2472,13 +2476,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        // Where every move failed low, best_value is only an upper bound: it
+        // Every move failed low here, so best_value is only an upper bound: it
         // proves the eval too high when below it and nothing when above. The
         // best move is only the least bad, so whether it captures says nothing.
-        // A PV node that raised alpha without a cutoff knows its value exactly.
-        if (!pos.is_check() && (bound == BOUND_EXACT || best_value < eval) && !known_eg
+        if (!pv_node && !pos.is_check() && best_value < eval && !known_eg
             && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
-            && moves_played > 0) {
+            && moves_played > 0 && depth >= 2) {
             teach_correction(pos, best_value - eval, CORRECTION_NOISE_LOW);
         }
     }
