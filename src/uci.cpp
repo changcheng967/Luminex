@@ -679,6 +679,8 @@ void handle_setoption(const std::string& cmd) {
         g_use_nnue = on;
         nnue::set_enabled(g_use_nnue);
     } else if (name == "NNUEFile") {
+        // The load writes over the network, so no search may be reading it.
+        end_search();
         // Every value loads now, the empty one too: it selects the default
         // network, which must replace a file loaded under an earlier value.
         g_net_option = (value == "<empty>") ? std::string() : value;
