@@ -12,30 +12,30 @@ namespace luminex {
 // =====================================================================================================================
 
 // What the move loop and the history tables run on, one constant a line, grouped by rule. Evals and exchanges are in
-// centipawns, histories in points (at most 16368 either way) and reductions in 1024ths of a ply. A node is on the PV
-// when it is a PV node or its hash entry came from one. search.cpp explains each rule where it acts.
+// centipawns, histories in points (at most 16368 either way), the tables that order and prune the quiet moves in log
+// odds, and reductions in 1024ths of a ply. A node is on the PV when it is a PV node or its hash entry came from one.
+// search.cpp explains each rule where it acts.
 
 // The rank reduction: what a move's rank among the node's legal moves and the node itself ask for. Pruning judges a
 // move at the depth it leaves, and the whole reduction starts from it
 inline constexpr int RANK_LOG = 2244;             // factor of the logarithms of depth and rank, hundredths
-inline constexpr int RANK_OFFSET = 961;           // added for every move, 1024ths of a ply
+inline constexpr int RANK_OFFSET = 897;           // added for every move, 1024ths of a ply
 inline constexpr int RANK_NOT_IMPROVING = 193;    // part of the logarithms' product added when not improving, 512ths
 inline constexpr int RANK_PV_NODE = 532;          // taken off at a PV node, 1024ths of a ply
 inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of a ply
 
 // The late move count: no quiet move is searched once the node has met this many legal moves and the square of its
 // depth more, or half of that when it is not improving
-inline constexpr int LATE_COUNT = 3;              // moves
+inline constexpr int LATE_COUNT = 4;              // moves
 
-// Pruning a quiet move by its history, by futility and by exchange
-inline constexpr int QUIET_ONE_PLY = 1761;        // weight of the one-ply reply table in its history, 1024ths
-inline constexpr int QUIET_TWO_PLY = 1692;        // weight of the two-ply reply table in its history, 1024ths
-inline constexpr int QUIET_PAWNS = 506;           // weight of the pawn history in its history, 1024ths
-inline constexpr int QUIET_MAIN = 969;            // weight of the main history on top of them, 1024ths
-inline constexpr int QUIET_HIST_FLOOR = 4346;     // how far below 0 the first three may lie, points a ply of depth
-inline constexpr int QUIET_HIST_PLY = 2989;       // the history that moves the depth it is judged at by a ply, points
-inline constexpr int QUIET_HIST_CURVE = 6;        // more of that, times the depth's distances from 8 and from 9, points
-inline constexpr int QUIET_HIST_DEPTH_MAX = 16;   // it grows no further from this depth on, plies
+// Pruning a quiet move by its log odds, by futility and by exchange
+inline constexpr int QUIET_ODDS_FLOOR = 1000;     // how far below 0 they may lie at depth 0, thousandths of a unit
+inline constexpr int QUIET_ODDS_FLOOR_PLY = 1000; // more of it for each ply of depth, thousandths of a unit
+inline constexpr int QUIET_ODDS = 166;            // weight of them in the depth it is judged at, percent
+inline constexpr int QUIET_ODDS_OFFSET = 3500;    // added to that, points of the tables
+inline constexpr int QUIET_ODDS_PLY = 3399;       // the points that move that depth by a ply
+inline constexpr int QUIET_ODDS_CURVE = 6;        // more of them, times the depth's distances from 8 and from 9
+inline constexpr int QUIET_ODDS_DEPTH_MAX = 16;   // they grow no further from this depth on, plies
 inline constexpr int QUIET_FUT_DEPTH = 12;        // futility acts below this depth, plies
 inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 0, centipawns
 inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
@@ -48,24 +48,24 @@ inline constexpr int CAPTURE_FUT_BASE = 183;      // futility's margin at depth 
 inline constexpr int CAPTURE_FUT_PLY = 186;       // more of it for each ply, centipawns
 inline constexpr int CAPTURE_FUT_HIST = 60;       // more of it for 1024 points of capture history, centipawns
 inline constexpr int CAPTURE_FUT_VICTIM[6] = {163, 610, 645, 997, 1983, 0};   // and for the victim, centipawns of eval
-inline constexpr int CAPTURE_EXCHANGE = 69;       // what it may lose by exchange, centipawns a ply of depth
+inline constexpr int CAPTURE_EXCHANGE = 79;       // what it may lose by exchange, centipawns a ply of depth
 inline constexpr int CAPTURE_EXCHANGE_HIST = 9;   // more of that for 1024 points of capture history, centipawns
 
 // The whole reduction, on top of the rank reduction, in 1024ths of a ply where the line gives no unit
-inline constexpr int LMR_OFFSET = 696;            // added for every move
-inline constexpr int LMR_RANK = 70;               // taken off for each legal move met, the move itself included
-inline constexpr int LMR_CORRECTION = 655;        // taken off for each centipawn of the eval's correction, hundredths
-inline constexpr int LMR_ON_PV = 3188;            // taken off on the PV
-inline constexpr int LMR_PV_NODE = 986;           // taken off there too at a PV node itself
+inline constexpr int LMR_OFFSET = 47;             // added for every move
+inline constexpr int LMR_RANK = 32;               // taken off for each legal move met, the move itself included
+inline constexpr int LMR_CORRECTION = 195;        // taken off for each centipawn of the eval's correction, hundredths
+inline constexpr int LMR_ON_PV = 1968;            // taken off on the PV
+inline constexpr int LMR_PV_NODE = 0;             // taken off there too at a PV node itself
 inline constexpr int LMR_HASH_ABOVE = 889;        // taken off there too where the hash value beats alpha
 inline constexpr int LMR_HASH_DEEP = 834;         // taken off there too where the entry is as deep as the node
-inline constexpr int LMR_HASH_DEEP_CUT = 933;     // and more of that at a cut node
-inline constexpr int LMR_CUT = 4267;              // added at a cut node
-inline constexpr int LMR_CUT_NO_HASH = 1031;      // added at a cut node without a hash move
+inline constexpr int LMR_HASH_DEEP_CUT = 1077;    // and more of that at a cut node
+inline constexpr int LMR_CUT = 2712;              // added at a cut node
+inline constexpr int LMR_CUT_NO_HASH = 877;       // added at a cut node without a hash move
 inline constexpr int LMR_HASH_CAPTURE = 1057;     // added when the hash move is a capture
 inline constexpr int LMR_CUTOFFS_2 = 257;         // added once two nodes at the child's ply have cut
-inline constexpr int LMR_CUTOFFS_3 = 1061;        // added there too once three have
-inline constexpr int LMR_CUTOFFS_ALL = 1154;      // added there too at an all node
+inline constexpr int LMR_CUTOFFS_3 = 408;         // added there too once three have
+inline constexpr int LMR_CUTOFFS_ALL = 368;       // added there too at an all node
 inline constexpr int LMR_HASH_MOVE = 1909;        // taken off for the hash move where fewer have
 inline constexpr int LMR_MAIN = 103;              // taken off for 1024 points of a quiet move's main history
 inline constexpr int LMR_ONE_PLY = 223;           // and of its one-ply reply history
@@ -74,7 +74,7 @@ inline constexpr int LMR_CAPTURE_HIST = 68;       // taken off for 1024 points o
 inline constexpr int LMR_HISTORY = 100;           // weight of those four, percent
 inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken off for the piece a capture takes
 inline constexpr int LMR_VICTIM_WEIGHT = 100;     // weight of that, percent
-inline constexpr int LMR_ALPHA_GAP = 384;         // added for each centipawn the eval lies below alpha, hundredths
+inline constexpr int LMR_ALPHA_GAP = 984;         // added for each centipawn the eval lies below alpha, hundredths
 inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts between these, centipawns
 inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
 inline constexpr int LMR_ALL_PLY = 256;           // that divisor for each ply of depth
@@ -86,7 +86,7 @@ inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a
 
 // The search again after a reduced move beat alpha
 inline constexpr int RESEARCH_DEEPER = 45;        // a ply deeper from this far above the best, centipawns
-inline constexpr int RESEARCH_SHALLOWER = 6;      // a ply shallower up to this far above it, centipawns
+inline constexpr int RESEARCH_SHALLOWER = 7;      // a ply shallower up to this far above it, centipawns
 
 // A PV node after a move raised alpha
 inline constexpr int RAISED_PLIES = 2;            // what its other moves lose, plies
@@ -108,16 +108,13 @@ inline constexpr int BONUS_ONE_PLY = 29;          // one-ply reply table, percen
 inline constexpr int BONUS_ONE_PLY_OFFSET = 40;   // added there, points
 inline constexpr int BONUS_TWO_PLY = 20;          // two-ply reply table, percent of the bonus
 inline constexpr int BONUS_CAPTURE = 213;         // capture history, percent of the bonus
-inline constexpr int PENALTY_MAIN = 260;          // main history, percent of the penalty
+inline constexpr int PENALTY_MAIN = 277;          // main history, percent of the penalty
 inline constexpr int PENALTY_FADE = 90;           // what each failed quiet move keeps of the last one's, percent
 inline constexpr int PENALTY_ONE_PLY = 145;       // one-ply reply table, thousandths of the main history's
 inline constexpr int PENALTY_TWO_PLY = 98;        // two-ply reply table, thousandths of the main history's
 inline constexpr int PENALTY_CAPTURE = 206;       // capture history, percent of the penalty
-inline constexpr int BONUS_PAWNS = 904;           // pawn history, thousandths of the main history's bonus
-inline constexpr int PENALTY_PAWNS = 362;         // pawn history, thousandths of the main history's penalty
-inline constexpr int REPLY_STEP = 100;            // weight of every step of the two reply tables here, percent
-// The replies three, four and six plies after a move take these parts of every step of the two-ply reply table
-inline constexpr int REPLY_THREE_PLY = 151;       // of REPLY_PARTS
+inline constexpr int REPLY_STEP = 123;            // weight of every step of the two reply tables here, percent
+// The replies four and six plies after a move take these parts of every step of the two-ply reply table
 inline constexpr int REPLY_FOUR_PLY = 257;        // of REPLY_PARTS
 inline constexpr int REPLY_SIX_PLY = 203;         // of REPLY_PARTS
 inline constexpr int REPLY_PARTS = 345;           // the parts of the whole step
@@ -129,7 +126,6 @@ inline constexpr int HASH_CUT_REPLY = 7;          // the reply tables take one p
 inline constexpr int EVAL_CHANGE_CP = 29;         // for each centipawn of the change, points
 inline constexpr int EVAL_CHANGE_OFFSET = 1367;   // added to it, points
 inline constexpr int EVAL_CHANGE_WEIGHT = 512;    // weight of the two, 1024ths
-inline constexpr int EVAL_CHANGE_PAWNS = 1228;    // pawn history, thousandths of the main history's step
 inline constexpr int EVAL_CHANGE_MIN = -149, EVAL_CHANGE_MAX = 138;   // the change counts between these, centipawns
 
 // For the opponent's move that led to a node where every move failed low. Its weight:
@@ -149,19 +145,39 @@ inline constexpr int HELD_BONUS_MAX = 1217;       // the most the two give
 inline constexpr int HELD_MAIN = 147;             // main history, points for 10000 of the product
 inline constexpr int HELD_ONE_PLY = 71;           // one-ply reply table, points for 10000 of it
 inline constexpr int HELD_TWO_PLY = 49;           // two-ply reply table, points for 10000 of it
-inline constexpr int HELD_PAWNS = 802;            // pawn history, points for 10000 of it
-inline constexpr int HELD_STEP = 100;             // weight of the four, percent
+inline constexpr int HELD_STEP = 100;             // weight of the three, percent
 inline constexpr int HELD_CAPTURE = 1300;         // capture history when that move was a capture, points
 
-// The order of the quiet moves. How it reads the histories, beside the main one
-inline constexpr int ORDER_ONE_PLY = 209;         // weight of the one-ply reply table, percent
-inline constexpr int ORDER_TWO_PLY = 209;         // weight of the two-ply table and of the longer distances, percent
-inline constexpr int ORDER_PAWNS = 114;           // weight of the pawn history, percent
-// And what it adds for the move itself, in the histories' points: the worth of a piece that leaves the attack of a
-// lesser one, taken off for one that enters it, and a fixed amount for a direct check
-inline constexpr int ORDER_LESSER[6] = {0, 17800, 18800, 29070, 57830, 0};   // pawn to king
-inline constexpr int ORDER_CHECK = 18670;         // for one that loses at most ORDER_CHECK_LOSS by exchange
-inline constexpr int ORDER_CHECK_LOSS = 30;       // centipawns
+// The tables that order and prune the quiet moves: what they hold and how they learn, all by one rule (search.cpp explains
+// it at teach_voices). The numbers are fitted on 61 million quiet moves of our own search and scored on games that the
+// fit had not seen
+inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
+inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
+// How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
+// and six plies back, pawns, low-ply
+inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 40, 70, 70};
+inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
+inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
+inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
+inline constexpr int LESSON_PLY_MAX = 40;         // up to so many, plies
+inline constexpr int LESSON_SUCCESS = 120;        // weight of a move that beat alpha, percent
+inline constexpr int LESSON_LEAST = 100;          // an error below this teaches the moves' tables nothing, thousandths
+inline constexpr int LESSON_NODE = 25;            // how far the node's small tables move, thousandths of a unit
+inline constexpr int NODE_START = -1500;          // what the first of them starts from, thousandths of a unit
+// The lesson of the static eval: by its change a move is as good as one with this chance
+inline constexpr int LESSON_EVAL = 90;            // weight of the lesson, percent
+inline constexpr int LESSON_EVAL_UNIT = 60;       // change of the eval for one unit of the log odds, centipawns
+inline constexpr int LESSON_EVAL_OFFSET = 88;     // added to it, centipawns
+
+// The order of the quiet moves. What it adds to their log odds for the move itself: the worth of a piece that leaves the
+// attack of a lesser one, taken off for one that enters it, a fixed amount for a direct check, and the static eval
+inline constexpr int ORDER_LESSER[6] = {0, 790, 830, 1290, 2560, 0};   // thousandths of a unit, pawn to king
+inline constexpr int ORDER_CHECK = 1010;          // for one that loses at most ORDER_CHECK_LOSS, thousandths of a unit
+inline constexpr int ORDER_CHECK_LOSS = 30;       // by exchange, centipawns
+inline constexpr int ORDER_EVAL_CP = 70;          // for a centipawn that the move adds to the eval, points of an entry
+// In check, where qsearch orders its evasions, the main history and beside it
+inline constexpr int EVASION_ONE_PLY = 209;       // weight of the one-ply reply table, percent
+inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply table, percent
 
 } // namespace luminex
 
