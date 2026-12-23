@@ -95,11 +95,14 @@ moves are reduced by. Promotions are never skipped.
 
 - No further quiet move is searched after a number of legal moves that grows
   with the depth.
-- A quiet move is skipped when its record after the last two moves and in this
-  pawn structure is bad.
+- A quiet move is skipped when its tables give it too small a chance to beat
+  alpha for the depth.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
   reach alpha.
 - A move is skipped when it loses too much material by exchange.
+
+The quiet moves come in the order of that chance. So the first one that is
+skipped for its chance or for the static eval ends them.
 
 ### Reductions
 
@@ -108,6 +111,10 @@ beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
 cut, the move's history and how far the eval lies below alpha. The sum can also
 search a move deeper.
+
+A reduced search can miss a move that would have beaten alpha. We measured that
+by searching reduced moves again in full, and weighed the terms so that every
+kind of move costs about the same number of misses for the nodes it saves.
 
 A node without a hash move is searched a ply shallower. On the principal
 variation a shallower search finds a hash move first, and once a move has raised
@@ -136,32 +143,44 @@ brought no cutoff.
 3. Quiet moves
 4. Captures that lose material
 
-A quiet move's score adds up its histories, whether it leaves or enters the
-attack of a lesser piece, and whether it gives check. Away from the leaves it
-also counts how much the move changes the static eval. The child's eval comes
-from its hash entry, and at greater depth a child without one is evaluated.
+A quiet move's score is its chance to beat alpha, as the tables below see it.
+Leaving the attack of a lesser piece and giving check add to it, and entering
+such an attack takes the same off. Away from the leaves it also counts how much
+the move changes the static eval. The child's eval comes from its hash entry,
+and at greater depth a child without one is evaluated.
 
-### Histories
+### What the search remembers of moves
 
-The histories remember how moves did before. Quiet moves have four kinds:
+Eight tables tell how likely a quiet move is to beat alpha. They set the order
+of the quiet moves and which of them are skipped.
 
-| History | Told apart by |
+| Tables | Told apart by |
 |---|---|
-| Main | The squares the move leaves and enters |
+| Squares | The squares the move leaves and enters |
+| Replies, five tables | The moves played one, two, three, four and six plies before |
 | Pawn structure | The pawns on the board |
-| Replies | The moves played one, two, three, four and six plies before |
 | Low ply | The first three plies of the search |
 
-Replies to a move that answered a check, or that captured, are kept apart.
-Captures have a history of their own, by piece, square and what they take. The
-tables take about 19 MB a thread.
+Their entries are log odds and add up. Five small tables add what the node
+itself says: its type and depth, the moves already searched, the static eval
+against beta, the hash entry, the last move and the piece that moves. The sum
+stands for a chance, and all of them learn from one error:
 
-They learn from three events:
+- After a move's search each entry moves by its share of the outcome less that
+  chance. A surprise teaches a lot, and what was expected teaches next to
+  nothing.
+- The change a move makes to the static eval teaches the eight tables in the
+  same way, before the search does.
 
-- At a cutoff the move that cut gains and the moves tried before it lose, the
-  quiet ones only where a quiet move cut.
-- A quiet move learns from the change it made to the static eval.
-- Where every move failed low, the opponent's move that led there gains.
+The reductions read older histories, by the squares and by the replies one and
+two plies before. The quiescence search orders its quiet evasions by the same
+three, and the root its quiet moves by the first. In these histories the move
+that cut gains, the moves tried before it lose, and where every move failed low
+the opponent's move that led there gains. Captures have a history of their own,
+by piece, square and what they take.
+
+Replies to a move that answered a check, or that captured, are kept apart. The
+tables take about 22 MB a thread.
 
 ### Correction history
 
@@ -450,7 +469,7 @@ other engines. This section lists the ideas.
 
 - The HalfKAv2_hm features, and a tail chosen by the number of men
 - How moves are skipped and reduced
-- The histories and the order of quiet moves
+- What the histories are told apart by, and what is added to order quiet moves
 - The singular test, null move verification, ProbCut and razoring
 - The choice of the hash entry that a new one replaces
 - The value returned between beta and the eval
@@ -488,11 +507,24 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   from Niklas Fiekas' python-chess.
 - Stockfish 2.0 kept the eval changes of quiet moves by piece and square. Here
   each move's own change counts.
+- Tables that add up and learn from the error of their sum predict branches in
+  processors (Daniel Jimenez and Calvin Lin, Andre Seznec, Pierre Michaud).
+  Learning a move's chance inside a search is known from Go (Christopher Rosin,
+  Tobias Graf and Marco Platzner, Tristan Cazenave).
+- Realization probability search (Yoshimasa Tsuruoka, Daisaku Yokoyama and
+  Takashi Chikayama, 2002) also sets a move's depth from what earlier searches
+  showed, by how likely the move is to be played. Here the misses are weighed
+  against the nodes.
+- The first quiet move that is skipped ends the quiet moves, as in Ethereal
+  (Andrew Grant).
 
 ### Made for Luminex
 
 - The set of relations and how 256 lanes carry them
 - The correction table of kings and pawns
+- The chance of a quiet move from the move's tables and the node's together, and
+  how fast each of them learns
+- The weights of the reductions, set by the moves they miss
 - The clock's schedule, its closed form and the stop rule's values
 - The budget that counts pondering as thinking time
 - The Syzygy reader
