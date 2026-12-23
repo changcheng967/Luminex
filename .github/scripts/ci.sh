@@ -2,11 +2,13 @@
 # Luminex's CI tools, one subcommand each (the workflows call them as
 # bash .github/scripts/ci.sh SUBCOMMAND ARGS):
 #   clang install | clang check DIR   clang 23 for this runner, and fail unless CMake found it
+#   musl start | musl COMMAND ARGS    clang 23 with musl in an Alpine container, and a command run there
 #   fetch-net [DIR]                   the pinned network, downloaded into DIR (net) and its sha256 checked
 #   isa BINARY LEVEL                  the binary's own code needs no more than LEVEL
 #   name BINARY NAME                  the binary reports itself as Luminex NAME (a build's id, or a version)
 #   net [--no-embed] BINARY           the built-in network loads and is the pinned one
-#   simd BINARY [--net FILE] [CHIP "LEVELS"]   every kernel level evaluates alike
+#   simd BINARY [--net FILE] [CPU "LEVELS"]   every kernel level evaluates alike
+#   android BINARY                    the static ARM64 binary runs from the start Android's emulators give it
 #   sde                               fetch Intel SDE, print the launcher's path
 #   pgo-train BINARY OUTFILE          an instrumented build's training runs, merged into OUTFILE (.profdata)
 #   dev-release DIST                  publish the rolling luminex-dev pre-release
@@ -199,18 +201,60 @@ cmd_clang() {
     esac
 }
 
+# ----- musl
+# The container the static ARM64 Linux build compiles in: Alpine, whose C
+# library is musl. A program linked statically with musl needs nothing from the
+# system, so one binary runs on every 64-bit ARM Linux and on Android, which has
+# no glibc. clang 23, lld 23, LLVM's tools, compiler-rt, libunwind and a static
+# libc++ are Alpine's own packages, all of one LLVM release. GitHub runs no
+# actions inside an Alpine container on ARM, so the job runs on the runner and
+# only its build commands go through here.
+#
+#   ci.sh musl start          start the container with this folder in it, the toolchain installed
+#   ci.sh musl COMMAND ARGS   run a command there, in this folder, as the runner's user
+#
+# Alpine's edge has the newest clang 23 as long as LLVM 23 is Alpine's own
+# LLVM. Once edge has moved on, its compiler-rt and libc++ are the next
+# LLVM's, and 3.25, which stays on LLVM 23, takes its place.
+cmd_musl() {
+set -euo pipefail
+if [ "${1:-}" != start ]; then
+  docker exec -u "$(id -u):$(id -g)" musl "$@"
+  return
+fi
+for image in alpine:edge alpine:3.25; do
+  docker rm -f musl > /dev/null 2>&1 || true
+  docker run -d --name musl -v "$PWD:$PWD" -w "$PWD" -e HOME=/tmp "$image" sleep infinity > /dev/null
+  for i in 1 2 3; do
+    docker exec musl apk add --no-cache bash cmake samurai python3 "clang$V" "lld$V" "llvm$V" compiler-rt \
+      libc++-dev libc++-static llvm-libunwind-static && break
+    [ "$i" -lt 3 ] && sleep $((i * 20))
+  done
+  if docker exec musl sh -c "clang++-$V --version && ld.lld --version && ls /usr/lib/llvm$V/bin/llvm-profdata \
+       /usr/lib/llvm$V/lib/clang/$V/lib/*/libclang_rt.profile-*.a" | tee /tmp/musl.txt \
+     && grep -qE "clang version $V\." /tmp/musl.txt; then
+    echo "the build container is $image"
+    return 0
+  fi
+  echo "::warning::$image has no complete LLVM $V"
+done
+echo "::error::no Alpine image with clang $V and its runtimes"
+exit 1
+}
+
 # ----- isa
 # Check that an engine binary has the network kernels for the instruction set
 # its name promises, so a mislabelled build fails CI instead of shipping. In
 # v6.3.0 the Windows modern build had no AVX2 kernels, both compatibility
 # builds needed AVX2, and the macOS build had no NEON dot-product kernels.
 #
-#   ci.sh isa BINARY universal|avx2|baseline|dotprod
+#   ci.sh isa BINARY universal|universal-arm|avx2|baseline|dotprod
 #
 # universal is the x86-64 release build (CMake LUMINEX_DISPATCH), which must
-# carry every level's kernels. avx2 and baseline are single-level x86 builds,
-# and dotprod is the Apple silicon one. The markers come only from the network
-# kernels, each level's own instructions:
+# carry every level's kernels, and universal-arm the ARM64 Linux one, which
+# must carry both of ARM's. avx2 and baseline are single-level x86 builds, and
+# dotprod is the Apple silicon one. The markers come from the network kernels,
+# each level's own instructions:
 #   avx512vnni  vpdpbusd on zmm registers (the dense layers)
 #   avx512      vpaddw or vpsubw on zmm (the accumulator's wrapping adds)
 #   avxvnni     vpdpbusd in its VEX form, which objdump prints as {vex}
@@ -219,7 +263,7 @@ cmd_clang() {
 # The accumulator wraps instead of saturating since PR #106. In the universal
 # build (gcc 16) every zmm vpaddw/vpsubw comes from the two AVX-512 kernel
 # files and every legacy paddw/psubw from nnue_k_base.
-#   dotprod     sdot (NEON)
+#   dotprod     sdot (NEON), and ARM's base level adds its products by sadalp
 # Counting all ymm use would not work on Windows, where the C++ runtime links
 # in its own CPU-dispatched AVX2 string routines.
 cmd_isa() {
@@ -241,6 +285,9 @@ case $want in
     check 'AVX-VNNI kernel instructions' '\{vex\}[[:space:]]*vpdpbusd' present
     check 'AVX2 kernel instructions' 'vpmaddubsw.*ymm' present
     check 'SSE2 kernel instructions' '[[:space:]]p(add|sub)w[[:space:]]' present ;;
+  universal-arm)
+    check 'NEON dot-product instructions' 'sdot' present
+    check 'NEON instructions of the base level' 'sadalp' present ;;
   avx2) check 'AVX2 network instructions' 'vpmaddubsw.*ymm' present ;;
   baseline) check 'AVX2 network instructions' 'vpmaddubsw.*ymm' absent ;;
   dotprod) check 'NEON dot-product instructions' 'sdot' present ;;
@@ -320,18 +367,20 @@ fi
 # Check that every SIMD kernel level of an engine binary evaluates alike. The
 # binary's nnuecheck (luminex nnuecheck [NETFILE]) plays a fixed set of games
 # under every level the CPU supports, fails on any difference, and prints a
-# digest of the evaluations, which every x86-64 build of the same network
-# must share (build.yml compares the release builds' with OpenBench's).
+# digest of the evaluations, which every universal build and OpenBench's build
+# of the same network must share (build.yml compares them).
 #
-#   ci.sh simd BINARY [--net FILE] [CHIP "LEVELS"]
+#   ci.sh simd BINARY [--net FILE] [CPU "LEVELS"]
 #
-# Without CHIP it runs on this CPU. With CHIP it runs under Intel SDE (the
-# launcher's path in $SDE, from ci.sh sde) as the CPU of that SDE chip
-# option (spr, icx, skx, arl, hsw, snb, nhm, ...): LEVELS must be exactly the
-# levels the binary finds there, best first, and SDE's chip check stops the
-# binary if it executes an instruction that CPU lacks. $DIGEST, if set, is the
-# digest the run must print (another run's). With $GITHUB_OUTPUT set, the
-# digest is also written there as digest=...
+# Without CPU it runs on this one. With CPU it runs as another: under Intel SDE
+# (the launcher's path in $SDE, from ci.sh sde) as the CPU of that SDE chip
+# option (spr, icx, skx, arl, hsw, snb, nhm, ...), or under QEMU's user mode
+# ($QEMU, an ARM binary) as that CPU of QEMU's (cortex-a53, cortex-a76, ...).
+# LEVELS must be exactly the levels the binary finds there, best first, and
+# SDE's chip check, or QEMU itself, stops the binary if it executes an
+# instruction that CPU lacks. $DIGEST, if set, is the digest the run must print
+# (another run's). With $GITHUB_OUTPUT set, the digest is also written there as
+# digest=...
 cmd_simd() {
 set -euo pipefail
 bin=$1
@@ -340,8 +389,11 @@ net=
 if [ "${1:-}" = --net ]; then net=$2; shift 2; fi
 chip=${1:-}
 want=${2:-}
-if [ -n "$chip" ]; then
-  : "${SDE:?SDE must name the sde launcher (ci.sh sde)}"
+if [ -n "$chip" ] && [ -n "${QEMU:-}" ]; then
+  run=("$QEMU" -cpu "$chip" "$bin" nnuecheck)
+  where="on $chip (QEMU)"
+elif [ -n "$chip" ]; then
+  : "${SDE:?SDE must name the sde launcher (ci.sh sde), or QEMU the user-mode emulator}"
   run=("$SDE" "-$chip" -chip-check-exe-only -- "$bin" nnuecheck)
   where="on $chip (SDE)"
 else
@@ -372,6 +424,59 @@ if [ -n "${DIGEST:-}" ] && [ "$digest" != "$DIGEST" ]; then
 fi
 echo "$bin $where: levels $levels agree, digest $digest"
 [ -z "${GITHUB_OUTPUT:-}" ] || echo "digest=$digest" >> "$GITHUB_OUTPUT"
+}
+
+# ----- android
+# Run the static ARM64 binary's nnuecheck from the start that the ARM
+# translator in Android's emulators gives a program: without AT_PHENT, the size
+# of a program header, among the facts on its stack. Every real kernel gives it,
+# and luminex_start (src/main.cpp) fills it in where it is missing. Here the
+# entry is struck out under ptrace before the program's first instruction.
+#
+#   ci.sh android BINARY
+cmd_android() {
+python3 - "$1" <<'PY'
+import ctypes
+import os
+import struct
+import sys
+
+PTRACE_TRACEME, PTRACE_DETACH, PTRACE_GETREGSET, NT_PRSTATUS = 0, 17, 0x4204, 1
+AT_IGNORE, AT_PHENT = 1, 4
+ptrace = ctypes.CDLL(None, use_errno=True).ptrace
+ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+ptrace.restype = ctypes.c_long
+
+pid = os.fork()
+if pid == 0:
+    ptrace(PTRACE_TRACEME, 0, None, None)
+    os.execv(sys.argv[1], [sys.argv[1], "nnuecheck"])
+os.waitpid(pid, 0)   # stopped before its first instruction
+regs = (ctypes.c_uint64 * 34)()   # x0 to x30, sp, pc, pstate
+iov = (ctypes.c_uint64 * 2)(ctypes.addressof(regs), ctypes.sizeof(regs))
+if ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, iov) != 0:
+    sys.exit("ptrace: " + os.strerror(ctypes.get_errno()))
+struck = 0
+with open("/proc/%d/mem" % pid, "r+b", buffering=0) as mem:
+    def word(at):
+        mem.seek(at)
+        return struct.unpack("<Q", mem.read(8))[0]
+
+    at = regs[31] + 8 * (word(regs[31]) + 2)   # past argc, argv and its null
+    while word(at):   # the environment
+        at += 8
+    at += 8
+    while word(at):
+        if word(at) == AT_PHENT:
+            mem.seek(at)
+            mem.write(struct.pack("<Q", AT_IGNORE))
+            struck += 1
+        at += 16
+ptrace(PTRACE_DETACH, pid, None, None)
+status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+print("started without %d AT_PHENT entry: exit status %d" % (struck, status), flush=True)
+sys.exit(0 if struck == 1 and status == 0 else 1)
+PY
 }
 
 # ----- sde
@@ -429,7 +534,8 @@ echo "$dir/$pkg/$exe"
 # the level, whatever CPU the runner has. Trained natively, a level the runner
 # lacks would have no counts and be compiled as cold code for the CPUs that
 # run it. Trained to 30,000 nodes, four levels' kernels compiled to other
-# code. A build with one level (Apple silicon) searches natively.
+# code. The ARM builds search natively: Apple silicon's has one level, and
+# GitHub's ARM Linux runners have both of the ARM64 Linux build's.
 #
 #   ci.sh pgo-train BINARY OUTFILE
 cmd_pgo_train() {
@@ -441,6 +547,7 @@ profdata=llvm-profdata-$V
 case "${RUNNER_OS:-}" in
   Windows) py=python; profdata=/c/LLVM23/bin/llvm-profdata.exe ;;
   macOS) profdata=$(dirname "$CXX")/llvm-profdata ;;
+  "") profdata=/usr/lib/llvm$V/bin/llvm-profdata ;;   # inside the build container (ci.sh musl)
 esac
 # Every run writes its own profile: a pid in the name (%p) can repeat
 raw=$(mktemp -d)
@@ -452,7 +559,10 @@ levels=$(printf 'uci\nquit\n' | LLVM_PROFILE_FILE="$raw/uci.profraw" "$bin" | tr
          | sed -n 's/^option name SimdLevel type combo default auto var auto//p')
 levels=${levels// var / }
 sde=
-[ -z "$levels" ] || sde=$(cmd_sde)
+case "$(uname -m)" in
+  aarch64|arm64) ;;
+  *) [ -z "$levels" ] || sde=$(cmd_sde) ;;
+esac
 pgo_search "$bin" "$raw" "$sde" $levels
 "$profdata" merge -o "$out" "$raw"/*.profraw
 rm -rf "$raw"
@@ -462,7 +572,7 @@ echo "$out:"
 
 # The positions OpenBench's fork trains on (its Client/utils.py), from
 # Luminex's own games, middlegame to endgame, each searched by one engine
-# process as described above.
+# process as described above, under SDE or, where SDE is empty, natively.
 #   pgo_search BINARY RAW_DIR SDE [LEVEL...]
 pgo_search() {
 "$py" - "$@" <<'PY'
@@ -540,13 +650,14 @@ else:
     # Each level's positions in two processes (every other one), so that the runner's CPUs share the levels SDE
     # emulates, which take longest (a runner without AVX-512 took 7.5 minutes with a process a level). The best levels,
     # those a runner lacks, start first
+    where, emulator = ("sde", [sde, "-spr", "--"]) if sde else ("native", [])
     work = [(level, part) for level in levels for part in (0, 1)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
-        runs = [pool.submit(search, "sde-%s-%d" % (level, part), [sde, "-spr", "--", binary], level, 300000,
+        runs = [pool.submit(search, "%s-%s-%d" % (where, level, part), emulator + [binary], level, 300000,
                             FENS[part::2]) for level, part in work]
         for (level, part), run in zip(work, runs):
             if run.result() != level:
-                sys.exit("SDE as Sapphire Rapids did not run the %s kernels" % level)
+                sys.exit("%s did not run the %s kernels" % ("SDE as Sapphire Rapids" if sde else "this CPU", level))
 PY
 }
 
@@ -589,7 +700,7 @@ else
 fi
 
 # Every build job's binary, and the network on its own
-assets=(luminex-linux-x86-64 luminex-windows-x86-64.exe luminex-macos-arm64 "$net_name")
+assets=(luminex-linux-x86-64 luminex-windows-x86-64.exe luminex-macos-arm64 luminex-linux-arm64 "$net_name")
 files=()
 for a in "${assets[@]}"; do
   [ -f "$dir/$a" ] || { echo "missing $dir/$a" >&2; exit 1; }
@@ -597,6 +708,7 @@ for a in "${assets[@]}"; do
 done
 chmod +x "$dir/luminex-linux-x86-64"
 bash "$here/ci.sh" name "$dir/luminex-linux-x86-64" "$BUILD_ID"
+size=$(( ($(stat -c %s "$dir/luminex-linux-x86-64") + 500000) / 1000000 ))   # MB, the network nearly all of it
 
 # The notes cover everything since the latest stable release, since each push
 # to main replaces the previous development build. Commits are split into
@@ -674,8 +786,9 @@ fi
   echo "| Linux | \`luminex-linux-x86-64\` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | Ubuntu 22.04 or newer (glibc 2.35) |"
   echo "| Windows | \`luminex-windows-x86-64.exe\` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | nothing to install |"
   echo "| macOS | \`luminex-macos-arm64\` | Apple silicon | macOS 13.3 or newer |"
+  echo "| Linux on ARM, Android | \`luminex-linux-arm64\` | any 64-bit ARM (Armv8-A) | nothing to install |"
   echo
-  echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline) and run the best one the CPU supports. The \`info string\` that reports the network names it. Each binary is about 76 MB, the network included."
+  echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline), the Linux ARM one those for CPUs with and without the dot product, and each runs the best the CPU supports. The \`info string\` that reports the network names it. Each binary is about $size MB, the network included."
   echo
   echo "The binaries are profile-guided: compiled with a profile of their own search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7 and i9 X-series 7000 and 9000 models), a build of your own may be faster: [Download]($url#download) in the README has the three commands."
   echo
@@ -766,10 +879,12 @@ done
 # | Linux | `luminex-linux-x86-64` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | Ubuntu 22.04 or newer (glibc 2.35) |
 # | Windows | `luminex-windows-x86-64.exe` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | nothing to install |
 # | macOS | `luminex-macos-arm64` | Apple silicon | macOS 13.3 or newer |
+# | Linux on ARM, Android | `luminex-linux-arm64` | any 64-bit ARM (Armv8-A) | nothing to install |
 #
 # One binary per platform: the x86-64 ones carry the network kernels of every
 # instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2, a
-# baseline), use the best the CPU supports, and name it at the end of the
+# baseline) and the Linux ARM one those for CPUs with and without the dot
+# product. Each uses the best the CPU supports and names it at the end of the
 # `info string` that reports the network. Every level evaluates alike
 # (nnuecheck in CI).
 #
@@ -793,8 +908,9 @@ done
 # > AVX2 or AVX-512 kernels `-modern` had by itself, and AVX-VNNI on CPUs
 # > such as Arrow Lake.
 #
-# Needs is what the binary needs from the system: glibc and libstdc++ on Linux,
-# any runtime to install on Windows, the oldest macOS. ci.sh deps reads it
+# Needs is what the binary needs from the system: glibc and libstdc++ on Linux
+# (nothing on ARM, where it is static), any runtime to install on Windows, the
+# oldest macOS. ci.sh deps reads it
 # from every binary's headers in CI and fails a build that needs more than its
 # row says, so a changed limit changes the row.
 #
@@ -859,7 +975,7 @@ cmd_deps() {
 #
 #   ci.sh deps BINARY ASSET
 #
-# ASSET is the binary's release name: luminex-linux-x86-64,
+# ASSET is the binary's release name: luminex-linux-x86-64, luminex-linux-arm64,
 # luminex-windows-x86-64.exe or luminex-macos-arm64. A binary that needs more
 # than its row says fails the build. v6.6.0's first binaries needed macOS 26,
 # as clang builds for the runner's macOS without a deployment target, and on
@@ -874,6 +990,10 @@ import sys
 # the C++ runtime libraries (libstdc++ too, for a build that took it).
 LINUX = {"GLIBC": (2, 35)}
 LINUX_NO_LIBS = ("libstdc++.so.6", "libgcc_s.so.1", "libc++.so.1", "libc++abi.so.1", "libunwind.so.1")
+# Linux on ARM: static, so no loader and no library, and it runs on Android
+# too. A kernel refuses a program whose segments are aligned to less than its
+# memory page, which is 16 KB on newer Android phones and 64 KB on some servers.
+ARM_ALIGN = 65536
 # macOS 13.3, CMakeLists.txt's deployment target: the first with std::to_chars
 # for floating point, which std::format needs.
 MACOS_MIN = (13, 3, 0)
@@ -986,6 +1106,29 @@ def check_linux(b):
     return f"libraries {', '.join(libs)}; newest versions {summary}", errors
 
 
+def check_linux_arm(b):
+    h = b.read(0, 64)
+    if h[4] != 2 or h[5] != 1:
+        raise ValueError("not a 64-bit little-endian ELF")
+    machine, = struct.unpack_from("<H", h, 18)
+    phoff, = struct.unpack_from("<Q", h, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", h, 0x36)
+    errors, aligns = [], []
+    if machine != 183:   # EM_AARCH64
+        errors.append(f"is built for ELF machine {machine}, not for 64-bit ARM")
+    for i in range(phnum):
+        ptype, _, _, _, _, _, _, align = struct.unpack("<IIQQQQQQ", b.read(phoff + i * phentsize, 56))
+        if ptype == 1:
+            aligns.append(align)
+        elif ptype == 2:
+            errors.append("has a dynamic section, so it is not static")
+        elif ptype == 3:
+            errors.append("asks for a program loader, so it is not static")
+    if not aligns or min(aligns) < ARM_ALIGN:
+        errors.append(f"has segments aligned to {min(aligns, default=0)} bytes, less than {ARM_ALIGN}")
+    return f"static, segments aligned to {min(aligns, default=0)} bytes", errors
+
+
 def check_macos(b):
     magic, = struct.unpack("<I", b.read(0, 4))
     if magic != 0xFEEDFACF:
@@ -1057,7 +1200,9 @@ def main():
         sys.exit("usage: ci.sh deps BINARY ASSET")
     path, asset = sys.argv[1], sys.argv[2]
     b = Binary(path)
-    if asset.startswith("luminex-linux-"):
+    if asset == "luminex-linux-arm64":
+        summary, errors = check_linux_arm(b)
+    elif asset.startswith("luminex-linux-"):
         summary, errors = check_linux(b)
     elif asset.startswith("luminex-macos-"):
         summary, errors = check_macos(b)
@@ -1080,6 +1225,6 @@ PY
 cmd=${1:-}
 shift || true
 case "$cmd" in
-    clang|fetch-net|pgo-train|isa|name|net|simd|sde|dev-release|deps|bench-line) "cmd_${cmd//-/_}" "$@" ;;
-    *) sed -n '2,16p' "$0" >&2; exit 2 ;;
+    clang|musl|fetch-net|pgo-train|isa|name|net|simd|android|sde|dev-release|deps|bench-line) "cmd_${cmd//-/_}" "$@" ;;
+    *) sed -n '2,18p' "$0" >&2; exit 2 ;;
 esac

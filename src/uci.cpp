@@ -362,7 +362,7 @@ void handle_uci() {
     // NNUE evaluation. Without a loadable net the engine uses the HCE and says so.
     safe_output("option name UseNNUE type check default true\n");
     safe_output(std::string("option name NNUEFile type string default ") + nnue::DEFAULT_NET + "\n");
-    // The universal x86-64 build picks its network kernels for the CPU. This
+    // The universal builds pick their network kernels for the CPU. This
     // forces a lower level, for testing (one the CPU lacks gives the best below it).
     if (nnue::simd_dispatch()) {
         std::string opt = "option name SimdLevel type combo default auto var auto";

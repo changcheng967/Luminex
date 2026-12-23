@@ -22,18 +22,19 @@ on:
 # version, the binaries name themselves after the version and release uploads
 # them to that release.
 #
-# The x86-64 binaries are universal (CMake LUMINEX_DISPATCH): one per OS,
-# carrying the network kernels of every instruction-set level and running the
-# best one the CPU supports. ci.sh simd runs their nnuecheck, which fails
-# unless every level evaluates a fixed set of games alike, on the runner's CPU
-# and, under Intel SDE (ci.sh sde), as the CPUs that have the levels the
-# runner lacks. simd-digests then checks that both binaries and the build
-# OpenBench runs (the makefile job) evaluate those games alike too.
+# The x86-64 binaries and the Linux ARM one are universal (CMake
+# LUMINEX_DISPATCH): each carries the network kernels of every instruction-set
+# level of its architecture and runs the best one the CPU supports. ci.sh simd
+# runs their nnuecheck, which fails unless every level evaluates a fixed set of
+# games alike, on the runner's CPU and, under Intel SDE (ci.sh sde) or QEMU, as
+# CPUs that have other levels than the runner. simd-digests then checks that
+# these binaries and the build OpenBench runs (the makefile job) evaluate those
+# games alike too.
 #
 # The binaries are profile-guided (CMake LUMINEX_PGO). Each job configures its
 # build once, builds it instrumented, trains it (ci.sh pgo-train: the bench
-# and OpenBench's training positions, the x86-64 builds at every kernel level
-# under SDE), then configures the same build with the profile and builds it
+# and OpenBench's training positions, at every kernel level, which takes SDE on
+# x86-64), then configures the same build with the profile and builds it
 # again, so the two share every other setting. Every check runs on the
 # profile-guided binary.
 
@@ -295,6 +296,82 @@ jobs:
         path: luminex-macos-arm64
         retention-days: 14
 
+  # One static binary for every 64-bit ARM Linux and for Android: clang 23, musl
+  # and LLVM's libc++, compiler-rt and libunwind, all from Alpine, in a
+  # container that only the build commands run in (ci.sh musl). The binary runs on
+  # the runner itself, an Ubuntu, and under QEMU as CPUs with and without the dot
+  # product: Cortex-A53 (phones up to about 2017), Cortex-A72 (the Raspberry Pi
+  # 4) and Cortex-A76 (the Raspberry Pi 5). On each it must find exactly those
+  # kernel levels, run nothing the CPU lacks and print the digest of the native
+  # run.
+  linux-arm64:
+    needs: meta
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      digest: ${{ steps.simd.outputs.digest }}
+      bench: ${{ steps.bench.outputs.bench }}
+    steps:
+    - uses: actions/checkout@v5
+    - name: Install dependencies
+      run: |
+        bash .github/scripts/ci.sh musl start
+        sudo apt-get update -q && sudo apt-get install -y -q qemu-user
+    - name: Fetch the network
+      run: bash .github/scripts/ci.sh fetch-net
+    - name: Configure
+      run: bash .github/scripts/ci.sh musl cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCI=ON -DCMAKE_CXX_COMPILER=clang++-23 -DLUMINEX_DISPATCH=ON -DLUMINEX_STATIC=ON -DCMAKE_CXX_FLAGS="-stdlib=libc++ --rtlib=compiler-rt" -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld -stdlib=libc++ --rtlib=compiler-rt --unwindlib=libunwind" -DLUMINEX_EMBED_PINNED=ON -DLUMINEX_BUILD_ID=${{ needs.meta.outputs.build_id }} -DLUMINEX_PGO=generate
+    - name: Check the compiler is clang 23
+      run: bash .github/scripts/ci.sh clang check build
+    - name: Build the instrumented binary
+      run: bash .github/scripts/ci.sh musl cmake --build build
+    - name: Train the profile
+      timeout-minutes: 30
+      run: bash .github/scripts/ci.sh musl bash .github/scripts/ci.sh pgo-train build/luminex luminex.profdata
+    - name: Configure with the profile
+      run: bash .github/scripts/ci.sh musl cmake -B build -DLUMINEX_PGO=luminex.profdata
+    - name: Build
+      run: bash .github/scripts/ci.sh musl cmake --build build --clean-first
+    - name: Check instruction set
+      run: bash .github/scripts/ci.sh isa build/luminex universal-arm
+    - name: Run Bench
+      id: bench
+      shell: bash
+      run: |
+        out=$(./build/luminex bench) || { printf '%s\n' "$out"; exit 1; }
+        printf '%s\n' "$out" | grep -v '^info ' | tail -n 9
+        echo "bench=$(printf '%s\n' "$out" | sed -n 's/^Nodes searched //p' | tail -n 1)" >> "$GITHUB_OUTPUT"
+    - name: Check the built-in network
+      run: bash .github/scripts/ci.sh net build/luminex
+    - name: Check the engine name
+      run: bash .github/scripts/ci.sh name build/luminex ${{ needs.meta.outputs.name }}
+    - name: Check the kernel levels agree
+      id: simd
+      run: bash .github/scripts/ci.sh simd build/luminex
+    - name: Check the kernel levels on other CPUs (QEMU)
+      env:
+        DIGEST: ${{ steps.simd.outputs.digest }}
+        QEMU: qemu-aarch64
+      run: |
+        check() { bash .github/scripts/ci.sh simd build/luminex "$@"; }
+        check cortex-a53 "base"
+        check cortex-a72 "base"
+        check cortex-a76 "dotprod base"
+    - name: Check the start that Android's emulators give a program
+      run: bash .github/scripts/ci.sh android build/luminex
+    - name: Package
+      run: |
+        strip build/luminex
+        mv build/luminex luminex-linux-arm64
+    - name: Check what it needs from the system
+      shell: bash
+      run: |
+        bash .github/scripts/ci.sh deps luminex-linux-arm64 luminex-linux-arm64
+    - uses: actions/upload-artifact@v7
+      with:
+        name: luminex-linux-arm64
+        path: luminex-linux-arm64
+        retention-days: 14
+
   # The build OpenBench's workers run: the Makefile, which runs CMake with no
   # network inside, its kernels compiled for the worker's CPU, and leaves
   # NNUEFile to the client. The other jobs build through CMake directly, so
@@ -353,17 +430,18 @@ jobs:
   # The universal binaries and OpenBench's build compute the same evaluations:
   # one digest, whatever compiler, OS and instruction-set level.
   simd-digests:
-    needs: [linux, windows, macos-arm64, makefile]
+    needs: [linux, windows, macos-arm64, linux-arm64, makefile]
     runs-on: ubuntu-latest
     steps:
     - name: Compare the nnuecheck digests
       env:
         LINUX: ${{ needs.linux.outputs.digest }}
         WINDOWS: ${{ needs.windows.outputs.digest }}
+        ARM: ${{ needs.linux-arm64.outputs.digest }}
         MAKEFILE: ${{ needs.makefile.outputs.digest }}
       run: |
-        echo "linux $LINUX, windows $WINDOWS, makefile (OpenBench's build) $MAKEFILE"
-        [ -n "$LINUX" ] && [ "$LINUX" = "$WINDOWS" ] && [ "$LINUX" = "$MAKEFILE" ]
+        echo "linux $LINUX, windows $WINDOWS, linux-arm64 $ARM, makefile (OpenBench's build) $MAKEFILE"
+        [ -n "$LINUX" ] && [ "$LINUX" = "$WINDOWS" ] && [ "$LINUX" = "$ARM" ] && [ "$LINUX" = "$MAKEFILE" ]
     # The bench fingerprints the search (its node count changes with any search
     # change), and OpenBench's workers must all count the same: one number on
     # every OS, compiler and CPU
@@ -372,10 +450,11 @@ jobs:
         LINUX: ${{ needs.linux.outputs.bench }}
         WINDOWS: ${{ needs.windows.outputs.bench }}
         MACOS: ${{ needs.macos-arm64.outputs.bench }}
+        ARM: ${{ needs.linux-arm64.outputs.bench }}
         MAKEFILE: ${{ needs.makefile.outputs.bench }}
       run: |
-        echo "bench: linux $LINUX, windows $WINDOWS, macos-arm64 $MACOS, makefile (OpenBench's build) $MAKEFILE"
-        [ -n "$LINUX" ] && [ "$LINUX" = "$WINDOWS" ] && [ "$LINUX" = "$MACOS" ] && [ "$LINUX" = "$MAKEFILE" ]
+        echo "bench: linux $LINUX, windows $WINDOWS, macos-arm64 $MACOS, linux-arm64 $ARM, makefile (OpenBench's build) $MAKEFILE"
+        [ -n "$LINUX" ] && [ "$LINUX" = "$WINDOWS" ] && [ "$LINUX" = "$MACOS" ] && [ "$LINUX" = "$ARM" ] && [ "$LINUX" = "$MAKEFILE" ]
     # OpenBench takes a test's bench from the commit's "Bench: N" line, and
     # its workers refuse a test whose builds count another number, so the line
     # must be the count above (ci.sh bench-line, and a commit without one warns)
@@ -399,7 +478,7 @@ jobs:
   # script runs dry and only prints what it would do. A release build has its
   # own job, release, below.
   dev-release:
-    needs: [meta, linux, windows, macos-arm64, makefile, simd-digests]
+    needs: [meta, linux, windows, macos-arm64, linux-arm64, makefile, simd-digests]
     if: needs.meta.outputs.release == ''
     runs-on: ubuntu-latest
     permissions:
@@ -433,7 +512,7 @@ jobs:
   # yet. It runs from a tag or a dispatch on main, and a dispatch from another
   # branch runs dry and only prints what it would upload.
   release:
-    needs: [meta, linux, windows, macos-arm64, makefile, simd-digests]
+    needs: [meta, linux, windows, macos-arm64, linux-arm64, makefile, simd-digests]
     if: needs.meta.outputs.release != ''
     runs-on: ubuntu-latest
     permissions:
@@ -454,7 +533,7 @@ jobs:
         DRY_RUN: ${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && '0' || '1' }}
       run: |
         net_name=$(sed -n 's#^pin_url=.*/##p' .github/scripts/ci.sh)
-        assets=(dist/luminex-linux-x86-64 dist/luminex-windows-x86-64.exe dist/luminex-macos-arm64 "dist/$net_name")
+        assets=(dist/luminex-linux-x86-64 dist/luminex-windows-x86-64.exe dist/luminex-macos-arm64 dist/luminex-linux-arm64 "dist/$net_name")
         for a in "${assets[@]}"; do [ -f "$a" ] || { echo "missing $a" >&2; exit 1; }; done
         if [ "$DRY_RUN" != 0 ]; then
           echo "DRY RUN: would upload to the release $TAG (commit $GITHUB_SHA):"

@@ -12,6 +12,9 @@
 #include <stacktrace>
 #include <string>
 #endif
+#if defined(LUMINEX_STATIC)
+#include <elf.h>
+#endif
 
 namespace luminex {
 
@@ -128,6 +131,37 @@ static const char* const BENCH_FENS[] = {
     "4r3/8/8/8/2K3k1/6b1/7p/8 b - - 1 94",
 };
 static constexpr int BENCH_DEPTH = 10;
+
+#if defined(LUMINEX_STATIC)
+// The static ARM build starts at luminex_start, ahead of musl's own start. musl
+// sizes the thread-local memory by the program headers, which the kernel
+// describes on the stack: where they are, how many, and the size of one. The ARM
+// translator in Android's emulators leaves out the size, and the thread-local
+// variables then share their memory with others. So it is filled in here, over
+// the entry for the loader's address (AT_BASE), which a static program has no
+// use for. A real kernel gives the size, and then nothing changes.
+extern "C" [[gnu::used]] void luminex_complete_auxv(unsigned long* sp) {
+    char** env = reinterpret_cast<char**>(sp) + 1 + sp[0] + 1;   // past argc, argv and its null
+    while (*env) ++env;
+    unsigned long* base = nullptr;
+    for (unsigned long* entry = reinterpret_cast<unsigned long*>(env + 1); entry[0] != AT_NULL; entry += 2) {
+        if (entry[0] == AT_PHENT) return;
+        if (entry[0] == AT_BASE) base = entry;
+    }
+    if (base) {
+        base[0] = AT_PHENT;
+        base[1] = sizeof(Elf64_Phdr);
+    }
+}
+__asm__(".text\n"
+        ".globl luminex_start\n"
+        ".type luminex_start, %function\n"
+        "luminex_start:\n"
+        "    mov x0, sp\n"
+        "    bl luminex_complete_auxv\n"
+        "    b _start\n"
+        ".size luminex_start, . - luminex_start\n");
+#endif
 
 int main(int argc, char* argv[]) {
     using namespace luminex;

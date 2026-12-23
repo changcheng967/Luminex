@@ -45,11 +45,13 @@ release, v6.7.0, and a development build of every change to `main`.
 | Linux | `luminex-linux-x86-64` | x86-64-v2 (SSE4.2, POPCNT) | glibc 2.35 or newer (Ubuntu 22.04) |
 | Windows | `luminex-windows-x86-64.exe` | x86-64-v2 (SSE4.2, POPCNT) | nothing to install |
 | macOS | `luminex-macos-arm64` | Apple silicon | macOS 13.3 or newer |
+| Linux on ARM, Android | `luminex-linux-arm64` | any 64-bit ARM (Armv8-A) | nothing to install |
 
-The network is built in, and the x86-64 binaries use the fastest kernels the
-CPU supports. Development builds are profile-guided, which may make them slower
-on Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI), where a
-[build of your own](docs/ENGINE.md#build) may be faster.
+The network is built in, and the x86-64 and Linux ARM binaries use the fastest
+kernels the CPU supports. The Linux ARM binary comes with the development builds
+and with every release after v6.7.0. Development builds are profile-guided,
+which may make them slower on Skylake-SP and Skylake-X CPUs (AVX-512 without
+VNNI), where a [build of your own](docs/ENGINE.md#build) may be faster.
 
 ## UCI options
 
