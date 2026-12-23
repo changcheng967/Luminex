@@ -354,8 +354,10 @@ static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 1
 // part of the miss would never shrink and an entry would climb to its limit. So
 // each entry also gives back CORRECTION_LEAK of its own value with the same share.
 // How far to trust a cut, which says the eval was too low, against a node that
-// failed low, which says too high, and the other numbers were solved on 38,000
+// failed low, which says too high, and the other numbers were solved on 87,000
 // positions of our own searches with Stockfish 19 as the judge of their worth.
+// Nodes of depth 1 and PV nodes do not teach: they were most of the lessons and
+// gave next to nothing.
 inline void teach_correction(const Position& pos, int error, int noise) {
     constexpr int NEW = variance_of(spread_of(CORRECTION_NEW * 16));
     constexpr int MOST = CORRECTION_TABLE_MAX * 256;
