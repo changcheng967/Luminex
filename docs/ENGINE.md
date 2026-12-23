@@ -221,13 +221,16 @@ trainer, quantization-aware training, the data converters, network forensics and
 a [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs/DEVLOG.md)
 of every run.
 
-The current network learned only from Leela Chess Zero data: test91's games
-(standard and Chess960) and test80 games from the BT4 training corpus. Every
-position was relabelled by Leela's BT4 network.
+The current network learned from Leela Chess Zero data: test91's games (standard
+and Chess960) and test80 games from the BT4 training corpus. In its last run 3
+percent of the positions came from inside Stockfish's search, sampled during its
+self-play ([sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
+by xushawn, at the share of Stockfish's own recipe). Every position carries the
+value of Leela's BT4 network.
 
 A network's name gives its architecture and run. In
-`luminex_gen768u_01q_i8.nnue`, `gen768u` is the architecture, `01` the first run,
-`q` quantization-aware training and `i8` the int8 format. The built-in network is
+`luminex_gen768u_14q_i8.nnue`, `gen768u` is the architecture, `14` the run, `q`
+quantization-aware training and `i8` the int8 format. The built-in network is
 pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 `pin_sha256`), and CMake reads its name there.
 
@@ -308,8 +311,8 @@ The first two run from the command line and the others inside the engine.
 A score of +1.00 means that the side to move wins half of its games. Stockfish
 prints its scores by the same convention, from a model of its own.
 
-Our model is an ordered logit fitted to 747,998 scored moves of our own games at
-40+0.4 (OpenBench test 554, network gen768u_01q). For an internal score $x$ the
+Our model is an ordered logit fitted to 472,020 scored moves of our own games at
+40+0.4 (OpenBench test 621, network gen768u_14q). For an internal score $x$ the
 side to move wins and loses with these chances:
 
 ```math
@@ -322,13 +325,13 @@ Here $a$ and $b$ depend on the men on the board through $u = \ln(\text{men} / 32
 
 ```math
 \begin{aligned}
-a &= 232.26 - 227.36\,u - 229.04\,u^2 - 141.59\,u^3 \\
-b &= 100.95 + 91.09\,u + 70.73\,u^2 + 12.02\,u^3
+a &= 228.85 - 229.25\,u - 246.07\,u^2 - 145.74\,u^3 \\
+b &= 90.56 + 63.87\,u + 42.02\,u^2 + 3.54\,u^3
 \end{aligned}
 ```
 
 The score prints as $100 x / a$. That is about $x / 2.3$ with every man on the
-board and $x / 4.1$ with ten.
+board and $x / 3.9$ with ten.
 
 - Known wins and sure results from the endgame tables print in internal units.
 - A table result that the 50-move rule may still turn counts as half a pawn
@@ -347,7 +350,7 @@ cmake --build build --config Release -j
 
 This builds for your own CPU with the network inside. Without the first line and
 `-DLUMINEX_EMBED_PINNED=ON` the binary has no network and loads
-`luminex_gen768u_01q_i8.nnue` from the working directory or its own.
+`luminex_gen768u_14q_i8.nnue` from the working directory or its own.
 
 Clang 23 builds main, every release from v6.7.0 and every OpenBench worker, and
 CI checks it. With lld and without PIE, which `CMakeLists.txt` sets on Linux, it

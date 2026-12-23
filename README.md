@@ -20,8 +20,8 @@ A UCI chess engine in C++23 with an NNUE evaluation.
 </p>
 
 Luminex runs in any UCI chess GUI, such as Cute Chess, En Croissant, Nibbler
-or Arena. Parts of its code come from Stockfish and Stash, and its networks are
-trained on Leela Chess Zero data, as [Credits and license](#credits-and-license)
+or Arena. Parts of its code come from Stockfish and Stash, and its networks learn
+the values of Leela Chess Zero, as [Credits and license](#credits-and-license)
 details.
 
 ## Strength
@@ -114,6 +114,11 @@ every binary) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.
   ([license](https://storage.lczero.org/files/training_data/LICENSE.txt)) under
   the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/),
   its contents under the Database Contents License.
+- The networks also learn from
+  [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
+  by xushawn: positions from inside Stockfish's search, valued by Leela's BT4
+  network and made available under the Open Database License. The share of 3
+  percent is that of Stockfish's own training recipe.
 - The endgame tables are Ronald de Man's
   [Syzygy](https://github.com/syzygy1/tb) tables. We learned their format from
   the reader in [python-chess](https://github.com/niklasf/python-chess) by
