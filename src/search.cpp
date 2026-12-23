@@ -70,6 +70,18 @@ inline Value value_from_tt(Value v, int ply) {
     return v;
 }
 
+// Whether a value the hash holds (as stored) may be taken whatever the depth of its entry. A win of the endgame tables may
+// not: it counts on a fresh 50-move counter. A mate may where it stands on this path too, and by the laws only two things
+// can break it. The 50-move counter, so the mate must come before it ends (Stockfish's test, by Joost VandeVondele, 2019).
+// And a third occurrence of a position, so none since the last pawn move or capture may have stood twice: every position of
+// the mating line has a shorter mate than the one before it, so none comes twice in the line, and one that stood once
+// before comes twice at the most
+inline bool hash_value_stands(const Position& pos, Value stored) {
+    const int size = std::abs(int(stored));
+    return size < VALUE_TB_WIN_IN_MAX_PLY
+        || (size >= VALUE_MATE_IN_MAX_PLY && VALUE_MATE - size + pos.halfmove_clock() <= 100 && !pos.repeated_since_zeroing());
+}
+
 // The search's endgame tables: nodes with up to tb_cardinality men probe the
 // WDL tables (0: none), and a root in the tables keeps only the moves that keep
 // its best outcome (tb_root_count of them in tb_root_moves, -1: every move)
@@ -1443,6 +1455,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         eval = pos.halfmove_clock() > 0 && !known_eg
              ? Value(base_eval * (200 - pos.halfmove_clock()) / 200) : base_eval;
     }
+    // What reverse futility and razoring read: the static eval, or the hash
+    // value where its bound says more. So a position that a search found lost is
+    // not taken for a good one by its static eval at the next visit. Known from
+    // Stockfish (Marco Costalba, 2010)
+    Value refined_eval = eval;
+    if (!pos.is_check() && (tt_bound_probed & (tt_value > eval ? BOUND_LOWER : BOUND_UPPER))
+        && hash_value_stands(pos, tt_entry.value()))
+        refined_eval = tt_value;
     // A node in check has no static eval: eval stays 0 and nothing here prunes
     // on it. It passes on the one from two plies back, so the tests of the
     // nodes after it compare against an eval, not 0. Stockfish carries the
@@ -1525,16 +1545,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                                            + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0));
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
-        if (!pv_node && !pos.is_check() && depth <= 11 && eval - rev_margin >= beta && !ss->excluded_move) {
+        if (!pv_node && !pos.is_check() && depth <= 11 && refined_eval - rev_margin >= beta && !ss->excluded_move) {
             g_stats.rev_futility_prunes++;
-            return eval;
+            return refined_eval;
         }
     }
 
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
     if (!pv_node && !pos.is_check() && depth <= 4) {
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
-        if (eval + razor_margin < alpha) {
+        if (refined_eval + razor_margin < alpha) {
             // qsearch fail-high against the (alpha-1, alpha) window returns
             // exactly alpha, which is an upper bound, not a confirmed fail-low
             Value qsearch_value = qsearch(pos, ss, alpha - 1, alpha, 0);
