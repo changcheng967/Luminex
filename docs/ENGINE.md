@@ -85,7 +85,9 @@ A node can end before it searches a move. These rules are tried in this order:
 | ProbCut | A capture beats beta by a margin in a shallower search |
 
 On the principal variation only mate distance and the endgame tables apply. The
-last four rules need a static eval, so a node in check skips them.
+last four rules need a static eval, so a node in check skips them. Reverse
+futility and razoring read the value of the hash table in its place where the
+bound says more than the static eval.
 
 ### Skipping a move
 
@@ -199,7 +201,8 @@ itself.
 At the end of a line only captures are searched, filtered by exchange. The first
 two plies then add the quiet checks that lose nothing by exchange. In check,
 every evasion is searched. When the static eval already reaches beta, the node
-returns the value halfway between the two.
+returns the value halfway between the two. The value of the hash table takes the
+place of the static eval here where its bound says more.
 
 ### Endgame tables
 
