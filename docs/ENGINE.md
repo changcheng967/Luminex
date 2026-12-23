@@ -187,8 +187,11 @@ tables take about 22 MB a thread.
 The correction history shifts the static eval by what similar positions taught
 about its error. Its tables look at the pawns, the other pieces, the minor
 pieces, the major pieces, and the kings with the pawns, each for the side to
-move. They learn by least squares on their sum, so each table moves by its share
-of the error that is left.
+move. Every entry also knows how unsure it is, and the tables share an error by
+that: a new entry learns at once, one that has seen much hardly moves. A cut
+teaches more than a node that failed low. And since the searched values an entry
+learns from carry corrections themselves, each lesson takes a part of the entry
+back, so that nothing grows by listening to itself.
 
 ### Quiescence search
 

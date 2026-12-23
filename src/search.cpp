@@ -343,17 +343,24 @@ static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 1
 // Teaches the six entries of a position from `error`, the search value less the
 // corrected eval. An entry knows how unsure its value is, as the variance of its
 // error, and the miss is shared by that: each entry takes P / (the six P together
-// + CORRECTION_NOISE) of it, P being its variance. So a new entry learns at once,
+// + the lesson's noise) of it, P being its variance. So a new entry learns at once,
 // one that has seen much hardly moves, and the part of the position known least
 // takes the most. The lesson makes the entry surer by the same share, and a little
 // less sure again, since what it stands for changes (CORRECTION_DRIFT). This is a
 // Kalman filter (1960) on the tables' sum that leaves out how their errors go
-// together. Its four numbers were fitted on logged searches.
-inline void teach_correction(const Position& pos, int error) {
+// together.
+// A search value is made of evals that carry corrections themselves, so a constant
+// part of the miss would never shrink and an entry would climb to its limit. So
+// each entry also gives back CORRECTION_LEAK of its own value with the same share.
+// How far to trust a cut, which says the eval was too low, against a node that
+// failed low, which says too high, and the other numbers were solved on 38,000
+// positions of our own searches with Stockfish 19 as the judge of their worth.
+inline void teach_correction(const Position& pos, int error, int noise) {
+    error = std::clamp(error, -CORRECTION_LESSON_MAX, CORRECTION_LESSON_MAX);
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionEntry* entries[6];
     int variances[6];
-    int total = CORRECTION_NOISE * 16;
+    int total = noise * 16;
     for (int i = 0; i < 6; ++i) {
         CorrectionEntry& entry = correction_entry(i, pos.side_to_move(), keys[i]);
         const uint8_t tag = correction_tag(keys[i]);
@@ -364,7 +371,8 @@ inline void teach_correction(const Position& pos, int error) {
     }
     const int64_t share = int64_t(error) * (256 << 16) / total;   // the step for a variance of 1, in 1/65536 of value's unit
     for (int i = 0; i < 6; ++i) {
-        const int value = entries[i]->value + int(share * variances[i] / 65536);
+        const int leak = int(int64_t(entries[i]->value) * CORRECTION_LEAK / 100 * variances[i] / total);
+        const int value = entries[i]->value + int(share * variances[i] / 65536) - leak;
         entries[i]->value = int16_t(std::clamp(value, -CORRECTION_TABLE_MAX * 256, CORRECTION_TABLE_MAX * 256));
         entries[i]->spread = spread_of(variances[i] - variances[i] * variances[i] / total + CORRECTION_DRIFT);
     }
@@ -2153,7 +2161,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move
                     && !pos.is_check() && !m.is_capture() && value > eval && !known_eg
                     && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN) {
-                    teach_correction(pos, value - eval);
+                    teach_correction(pos, value - eval, pv_node ? CORRECTION_NOISE_LOW : CORRECTION_NOISE_CUT);
                 }
                 if (moves_played_before == 0) g_stats.first_move_cutoffs++;
                 return true;  // beta cutoff
@@ -2467,7 +2475,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!pos.is_check() && (bound == BOUND_EXACT || best_value < eval) && !known_eg
             && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
             && moves_played > 0) {
-            teach_correction(pos, best_value - eval);
+            teach_correction(pos, best_value - eval, CORRECTION_NOISE_LOW);
         }
     }
 

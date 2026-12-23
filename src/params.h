@@ -179,10 +179,13 @@ inline constexpr int EVASION_ONE_PLY = 209;       // weight of the one-ply reply
 inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply table, percent
 
 // The correction history (search.cpp explains it above teach_correction)
-inline constexpr int CORRECTION_TABLE_MAX = 52;   // the most one of its six tables adds to an eval, centipawns
-inline constexpr int CORRECTION_NEW = 400;        // the variance of an entry never taught, square centipawns
-inline constexpr int CORRECTION_NOISE = 250;      // the variance of what one lesson says, square centipawns
-inline constexpr int CORRECTION_DRIFT = 5;        // what a lesson adds to an entry's variance, 16ths of a square centipawn
+inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its six tables adds to an eval, centipawns
+inline constexpr int CORRECTION_LESSON_MAX = 200; // the most of a miss that a lesson takes, centipawns
+inline constexpr int CORRECTION_NEW = 350;        // the variance of an entry never taught, square centipawns
+inline constexpr int CORRECTION_NOISE_CUT = 600;  // the variance of what a cut says, square centipawns
+inline constexpr int CORRECTION_NOISE_LOW = 1500; // of what a node that failed low or a PV node says
+inline constexpr int CORRECTION_DRIFT = 10;       // what a lesson adds to an entry's variance, 16ths of a square centipawn
+inline constexpr int CORRECTION_LEAK = 100;       // what an entry gives back of its value beside a lesson's miss, percent
 
 } // namespace luminex
 
