@@ -328,7 +328,8 @@ static std::string g_report;
 static int g_rel_T = 0, g_rel_rs = 0, g_rel_ppm = 0;
 static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
 static int g_rel_block = 0;          // the form its rows are in now (Kernels::rel_block, 0 as the file has them)
-// gen768w (LNT8 nets of LAYOUT 2): more families of rows stand in the same table after v5rel's.
+// gen768w and gen1024w (LNT8 nets of LAYOUT 2, called gen768w below): more families of rows stand in the same table
+// after v5rel's.
 // The passed pawns' (passed_rows), found at an evaluation and added to its lanes there: the first row, 0 for a net
 // without them.
 static int g_pass_base = 0;
@@ -1090,12 +1091,12 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // The report: an info string (stdout carries UCI traffic) ending with the
     // kernels' instruction-set level (SimdLevel), then any warning. It is kept
     // for take_report(), not printed here.
-    // An LNT8 net is gen768t with one block, gen768u with phase blocks and gen768w with the passed pawns' rows too
-    // (docs/NNUE.md).
+    // An LNT8 net's architecture is gen, its lanes and a letter: t with one block, u with phase blocks, w with the
+    // rows of LAYOUT 2 (docs/NNUE.md).
     if (lnt8)
-        g_report = std::format("info string NNUE evaluation using {} ({}: int8 L1={} L2={} L3={}{}, {} output buckets, "
+        g_report = std::format("info string NNUE evaluation using {} (gen{}{}: int8 L1={} L2={} L3={}{}, {} output buckets, "
                                "a scale per row, relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
-                               name, rh[5] == 2 ? "gen768w" : g_blocks > 1 ? "gen768u" : "gen768t", L1, L2, L3,
+                               name, L1, rh[5] == 2 ? 'w' : g_blocks > 1 ? 'u' : 't', L1, L2, L3,
                                g_blocks > 1 ? std::format(", {} phase blocks", g_blocks) : std::string(), NB,
                                g_rel_T, rh[1], g_rel_rs, g_rel_ppm ? "all" : "in contact",
                                g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
@@ -1528,7 +1529,8 @@ static int passed_rows(const Position& pos, Bitboard both, uint32_t (&rows)[2][M
 
 // Both sides' relation lanes as an evaluation reads them: the lanes kept move by move, or, where the net has the passed
 // pawns' rows and the position has such pawns, those rows added to them in buf (nothing of it is kept, so a move costs
-// these rows nothing).
+// these rows nothing). Sixteen of them on top of the 255 rows a lane can hold (Kernels::rel_rows) would pass int16 on
+// paper. No position has both: so many relations need promoted queens, and a pawn that still stands is a queen less.
 static void relation_lanes(const Position& pos, const int16_t* (&lanes)[2], int16_t (&buf)[2][NNUE_L1_MAX]) {
     int16_t* const R = rel_lane_stack();
     for (int p = 0; p < 2; ++p) lanes[p] = rel_side(R, pos.state_ply(), p);
