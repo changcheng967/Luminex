@@ -178,6 +178,12 @@ inline constexpr int ORDER_EVAL_CP = 70;          // for a centipawn that the mo
 inline constexpr int EVASION_ONE_PLY = 209;       // weight of the one-ply reply table, percent
 inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply table, percent
 
+// The correction history (search.cpp explains it above teach_correction)
+inline constexpr int CORRECTION_TABLE_MAX = 52;   // the most one of its six tables adds to an eval, centipawns
+inline constexpr int CORRECTION_NEW = 400;        // the variance of an entry never taught, square centipawns
+inline constexpr int CORRECTION_NOISE = 250;      // the variance of what one lesson says, square centipawns
+inline constexpr int CORRECTION_DRIFT = 5;        // what a lesson adds to an entry's variance, 16ths of a square centipawn
+
 } // namespace luminex
 
 // =====================================================================================================================
@@ -216,8 +222,6 @@ struct SPSAParams {
     int dext_margin      = 16;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
     int qs_see_coeff     = 30;
-    // Correction history update weight: min(corr_weight_max, depth + 1) / 256
-    int corr_weight_max  = 15;
 
     // Null-move pruning at depth <= nmp_shallow_depth needs the static eval
     // at least nmp_shallow_margin above beta (deeper: at beta)
@@ -287,7 +291,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpEvalDiv",      &SPSAParams::nmp_eval_div,       50,   600},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
-    {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},

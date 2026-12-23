@@ -176,16 +176,18 @@ inline void history_step(int16_t& entry, int step) {
 // Per-thread search state for lazy SMP
 constexpr int MAX_PLY_PLUS_6 = MAX_PLY + 6;
 
-// Correction history (from Stash): each table learns the eval errors tied to one
-// aspect of the position. The errors are side-to-move relative, so each table
-// keeps one half per side to move, or opposite errors would cancel in one entry.
-constexpr int CORRHIST_SIZE = 16384;
-constexpr int CORRHIST_GRAIN = 256;       // Internal scaling: stored = actual * GRAIN
-constexpr int CORRHIST_MAX = 256 * 32;    // +-32 cp per table after dividing by GRAIN
-constexpr int CORRHIST_WEIGHT_SCALE = 256;
-
-struct CorrHistTable {
-    int16_t data[2][CORRHIST_SIZE];  // [side to move][key]
+// The correction history (from Stash): six tables learn the eval errors tied to one
+// part of the position each, and their sum corrects the eval (teach_correction
+// says how they learn). The errors are side-to-move relative, so each table keeps
+// one half per side to move, or opposite errors would cancel in one entry.
+constexpr int CORRECTION_BITS = 12;   // of the key find the entry, and the next 8 are kept in it
+struct CorrectionEntry {
+    int16_t value;    // 1/256 centipawns
+    uint8_t spread;   // how unsure the value is: variance_of, 0 for an entry never taught
+    uint8_t tag;      // tells the entry's own positions from the others that share it, for which it counts as empty
+};
+struct CorrectionTable {
+    CorrectionEntry data[2][1 << CORRECTION_BITS] = {};  // [side to move][key]
 };
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
@@ -234,13 +236,9 @@ struct SearchWorker {
     int16_t move_odds[2][64][64] = {};
     int16_t low_ply_odds[4][12][64] = {};
     NodeOdds node_odds;
-    // Per worker: shared, these 384 KiB (six 64 KiB tables) would be written six
-    // times per node by every thread.
-    CorrHistTable corrhist_pawn = {};
-    CorrHistTable corrhist_nonpawn[2] = {};  // Per color
-    CorrHistTable corrhist_minor = {};
-    CorrHistTable corrhist_major = {};
-    CorrHistTable corrhist_kingpawns = {};   // King safety: pawn structure + king squares
+    // In correction_keys' order, 32 KiB each. Per worker: shared, every thread
+    // would write six of their lines a node.
+    CorrectionTable corrections[6];
     // Per worker: shared, every miss write would bounce cache lines across
     // threads, and the TT already shares evals between threads. It keeps its
     // entries from one search to the next (clear_search_history clears it).
@@ -305,49 +303,71 @@ inline Value cached_evaluate(const Position& pos, bool tactical, StatCount& hits
     return Value(e.value);
 }
 
-inline int16_t corrhist_score(const CorrHistTable& table, Color stm, uint64_t key) {
-    return table.data[stm][uint32_t(key) & (CORRHIST_SIZE - 1)] / CORRHIST_GRAIN;
+// The parts of a position the correction history looks at: the pawns, White's
+// pieces, Black's pieces, the minor pieces, the major pieces, and the kings with
+// the pawns.
+inline std::array<uint64_t, 6> correction_keys(const Position& pos) {
+    const uint64_t kings = (uint64_t(pos.king_sq(WHITE)) * 0x9E3779B97F4A7C15ULL)
+                         ^ (uint64_t(pos.king_sq(BLACK)) * 0x58DEDDC021B79D2AULL);
+    return {pos.pawn_key(), pos.nonpawn_key(WHITE), pos.nonpawn_key(BLACK), pos.minor_key(), pos.major_key(),
+            pos.pawn_key() ^ kings};
 }
 
-inline uint64_t kingpawns_key(const Position& pos) {
-    return pos.pawn_key()
-         ^ (uint64_t(pos.king_sq(WHITE)) * 0x9E3779B97F4A7C15ULL)
-         ^ (uint64_t(pos.king_sq(BLACK)) * 0x58DEDDC021B79D2AULL);
+inline CorrectionEntry& correction_entry(int table, Color stm, uint64_t key) {
+    return worker->corrections[table].data[stm][uint32_t(key) & ((1 << CORRECTION_BITS) - 1)];
 }
+inline uint8_t correction_tag(uint64_t key) { return uint8_t(key >> CORRECTION_BITS); }
 
 inline int get_total_correction(const Position& pos) {
-    const SearchWorker* w = worker;
-    const Color stm = pos.side_to_move();
-    return corrhist_score(w->corrhist_pawn, stm, pos.pawn_key())
-         + corrhist_score(w->corrhist_nonpawn[0], stm, pos.nonpawn_key(WHITE))
-         + corrhist_score(w->corrhist_nonpawn[1], stm, pos.nonpawn_key(BLACK))
-         + corrhist_score(w->corrhist_minor, stm, pos.minor_key())
-         + corrhist_score(w->corrhist_major, stm, pos.major_key())
-         + corrhist_score(w->corrhist_kingpawns, stm, kingpawns_key(pos));
+    const std::array<uint64_t, 6> keys = correction_keys(pos);
+    int sum = 0;
+    for (int i = 0; i < 6; ++i) {
+        const CorrectionEntry& entry = correction_entry(i, pos.side_to_move(), keys[i]);
+        sum += entry.tag == correction_tag(keys[i]) ? entry.value : 0;
+    }
+    return sum / 256;
 }
 
-// `error` is the search value less the corrected eval. Each table moves by
-// weight/256 of it (stochastic least squares on the six tables' sum). Together
-// they move 6 x weight/256 of the miss a step, which must stay below the whole
-// miss: a CorrWeightMax past about 42 overshoots. Each table is clamped to 32 cp.
-static_assert(CORRHIST_GRAIN == CORRHIST_WEIGHT_SCALE,
-              "the step below is error x weight in grain units only when the two scales are equal");
-inline void corrhist_update(CorrHistTable& table, Color stm, uint64_t key, int16_t weight, int32_t error) {
-    int16_t& entry = table.data[stm][uint32_t(key) & (CORRHIST_SIZE - 1)];
-    const int32_t step = error * (int32_t)weight;   // error x GRAIN x weight / WEIGHT_SCALE, in grain units
-    entry = (int16_t)std::clamp((int32_t)entry + step, -CORRHIST_MAX, CORRHIST_MAX);
+// An entry keeps its variance in a byte, 32 steps to a doubling, from 4 square
+// centipawns to 1008. Both functions count in sixteenths of one, and 0 is left to
+// entries never taught. spread_of rounds to the nearest step.
+constexpr int variance_of(uint8_t spread) { return (32 + (spread & 31)) << ((spread >> 5) + 1); }
+constexpr uint8_t spread_of(int variance) {
+    uint32_t v = uint32_t(std::clamp(variance, 66, 16128));
+    v += 1u << (std::bit_width(v) - 7);
+    const int octave = std::bit_width(v) - 7;
+    return uint8_t(std::min(255, octave * 32 + int((v >> (octave + 1)) & 31)));
 }
+static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 100 && spread_of(variance_of(255)) == 255);
 
-inline void update_all_corrections(const Position& pos, int depth, int error) {
-    SearchWorker* w = worker;
-    const Color stm = pos.side_to_move();
-    int16_t weight = (int16_t)std::min(SPSAParams::get().corr_weight_max, depth + 1);
-    corrhist_update(w->corrhist_pawn, stm, pos.pawn_key(), weight, error);
-    corrhist_update(w->corrhist_nonpawn[0], stm, pos.nonpawn_key(WHITE), weight, error);
-    corrhist_update(w->corrhist_nonpawn[1], stm, pos.nonpawn_key(BLACK), weight, error);
-    corrhist_update(w->corrhist_minor, stm, pos.minor_key(), weight, error);
-    corrhist_update(w->corrhist_major, stm, pos.major_key(), weight, error);
-    corrhist_update(w->corrhist_kingpawns, stm, kingpawns_key(pos), weight, error);
+// Teaches the six entries of a position from `error`, the search value less the
+// corrected eval. An entry knows how unsure its value is, as the variance of its
+// error, and the miss is shared by that: each entry takes P / (the six P together
+// + CORRECTION_NOISE) of it, P being its variance. So a new entry learns at once,
+// one that has seen much hardly moves, and the part of the position known least
+// takes the most. The lesson makes the entry surer by the same share, and a little
+// less sure again, since what it stands for changes (CORRECTION_DRIFT). This is a
+// Kalman filter (1960) on the tables' sum that leaves out how their errors go
+// together. Its four numbers were fitted on logged searches.
+inline void teach_correction(const Position& pos, int error) {
+    const std::array<uint64_t, 6> keys = correction_keys(pos);
+    CorrectionEntry* entries[6];
+    int variances[6];
+    int total = CORRECTION_NOISE * 16;
+    for (int i = 0; i < 6; ++i) {
+        CorrectionEntry& entry = correction_entry(i, pos.side_to_move(), keys[i]);
+        const uint8_t tag = correction_tag(keys[i]);
+        if (entry.tag != tag || entry.spread == 0) entry = {0, spread_of(CORRECTION_NEW * 16), tag};
+        entries[i] = &entry;
+        variances[i] = variance_of(entry.spread);
+        total += variances[i];
+    }
+    const int64_t share = int64_t(error) * (256 << 16) / total;   // the step for a variance of 1, in 1/65536 of value's unit
+    for (int i = 0; i < 6; ++i) {
+        const int value = entries[i]->value + int(share * variances[i] / 65536);
+        entries[i]->value = int16_t(std::clamp(value, -CORRECTION_TABLE_MAX * 256, CORRECTION_TABLE_MAX * 256));
+        entries[i]->spread = spread_of(variances[i] - variances[i] * variances[i] / total + CORRECTION_DRIFT);
+    }
 }
 
 // Correction size probe (a build with -DLUMINEX_STATS_BUILD, run with NNUE_CORR_STATS=1): samples the correction
@@ -2130,11 +2150,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // A cutoff proves the node is worth at least `value`. Above the
                 // static eval, that says the eval was too low here, so cut nodes
                 // teach the correction history too, not only fail-low ends.
-                if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move && !pv_node
+                if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move
                     && !pos.is_check() && !m.is_capture() && value > eval && !known_eg
-                    && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN
-                    && depth >= 2) {
-                    update_all_corrections(pos, depth, value - eval);
+                    && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN) {
+                    teach_correction(pos, value - eval);
                 }
                 if (moves_played_before == 0) g_stats.first_move_cutoffs++;
                 return true;  // beta cutoff
@@ -2441,13 +2460,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        // Every move failed low here, so best_value is only an upper bound: it
+        // Where every move failed low, best_value is only an upper bound: it
         // proves the eval too high when below it and nothing when above. The
         // best move is only the least bad, so whether it captures says nothing.
-        if (!pv_node && !pos.is_check() && best_value < eval && !known_eg
+        // A PV node that raised alpha without a cutoff knows its value exactly.
+        if (!pos.is_check() && (bound == BOUND_EXACT || best_value < eval) && !known_eg
             && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
-            && moves_played > 0 && depth >= 2) {
-            update_all_corrections(pos, depth, best_value - eval);
+            && moves_played > 0) {
+            teach_correction(pos, best_value - eval);
         }
     }
 
@@ -3578,11 +3598,7 @@ void clear_correction_history() {
     // Tables live per-worker, and every worker persists across searches (the
     // main one and the helpers'), so all of them are cleared between games.
     auto clear = [](SearchWorker* w) {
-        std::memset(&w->corrhist_pawn, 0, sizeof(CorrHistTable));
-        std::memset(w->corrhist_nonpawn, 0, sizeof(CorrHistTable) * 2);
-        std::memset(&w->corrhist_minor, 0, sizeof(CorrHistTable));
-        std::memset(&w->corrhist_major, 0, sizeof(CorrHistTable));
-        std::memset(&w->corrhist_kingpawns, 0, sizeof(CorrHistTable));
+        std::memset(w->corrections, 0, sizeof(w->corrections));
     };
     if (main_search_worker) clear(main_search_worker);
     for (SearchWorker* w : helper_workers)
