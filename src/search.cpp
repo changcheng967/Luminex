@@ -369,12 +369,13 @@ inline void teach_correction(const Position& pos, int error, int noise) {
         variances[i] = variance_of(entry.spread);
         total += variances[i];
     }
-    const int64_t share = int64_t(error) * (256 << 16) / total;   // the step for a variance of 1, in 1/65536 of value's unit
+    const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all six shares
     for (int i = 0; i < 6; ++i) {
-        const int leak = int(int64_t(entries[i]->value) * CORRECTION_LEAK / 100 * variances[i] / total);
-        const int value = entries[i]->value + int(share * variances[i] / 65536) - leak;
-        entries[i]->value = int16_t(std::clamp(value, -CORRECTION_TABLE_MAX * 256, CORRECTION_TABLE_MAX * 256));
-        entries[i]->spread = spread_of(variances[i] - variances[i] * variances[i] / total + CORRECTION_DRIFT);
+        const int64_t share = (variances[i] * per_variance) >> 16;   // of the miss, in 65536ths
+        const int value = entries[i]->value;
+        const int step = int((share * (error * 256 - value * CORRECTION_LEAK / 100) + 32768) >> 16);
+        entries[i]->value = int16_t(std::clamp(value + step, -CORRECTION_TABLE_MAX * 256, CORRECTION_TABLE_MAX * 256));
+        entries[i]->spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + CORRECTION_DRIFT);
     }
 }
 
