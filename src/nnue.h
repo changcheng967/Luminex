@@ -86,8 +86,8 @@ void update(Position& pos, Move m, Piece moved, PieceType captured);
 void copy_for_null(Position& pos);
 
 // ---- SIMD kernel levels ----
-// Whether the binary picks its kernels at run time (the universal x86-64
-// build, CMake LUMINEX_DISPATCH). Only then do the levels below offer a choice.
+// Whether the binary picks its kernels at run time (the universal builds,
+// CMake LUMINEX_DISPATCH). Only then do the levels below offer a choice.
 bool simd_dispatch();
 
 // The kernels' instruction-set level in use: avx512vnni, avx512, avxvnni,

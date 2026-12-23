@@ -23,22 +23,36 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# One x86-64 binary for every CPU, as the releases ship: the engine compiled
-# for x86-64-v2 (x86-64 with POPCNT under clang-cl), and the network kernels
-# (src/nnue_kernels.h) compiled once per instruction-set level, each with its
-# level's flags; at run time nnue.cpp uses the best level the CPU and its OS
-# support (cpuid and xgetbv), or a lower one the SimdLevel option asks for.
-# LUMINEX_MARCH and LUMINEX_MSVC_ARCH do not apply. Off, the default and
-# OpenBench's build, the kernels are compiled into nnue.cpp for LUMINEX_MARCH
-# and called directly.
-option(LUMINEX_DISPATCH "One x86-64 binary that picks its network kernels for the CPU at run time" OFF)
+# One binary for every CPU of its architecture, as the releases ship for x86-64
+# and for 64-bit ARM Linux: the engine compiled for the oldest CPU it runs on
+# (x86-64-v2, or x86-64 with POPCNT under clang-cl, and Armv8-A on ARM), and the
+# network kernels (src/nnue_kernels.h) compiled once per instruction-set level,
+# each with its level's flags. At run time nnue.cpp uses the best level the CPU
+# and its OS support (cpuid and xgetbv, or Linux's AT_HWCAP on ARM), or a lower
+# one the SimdLevel option asks for. LUMINEX_MARCH and LUMINEX_MSVC_ARCH do not
+# apply. Off, the default and OpenBench's build, the kernels are compiled into
+# nnue.cpp for LUMINEX_MARCH and called directly.
+option(LUMINEX_DISPATCH "One binary that picks its network kernels for the CPU at run time (x86-64, 64-bit ARM Linux)" OFF)
 if(LUMINEX_DISPATCH)
-    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
-        message(FATAL_ERROR "LUMINEX_DISPATCH builds for x86-64, not ${CMAKE_SYSTEM_PROCESSOR}")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        set(_lux_arm ON)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|x64)$")
+        set(_lux_arm OFF)
+    else()
+        message(FATAL_ERROR "LUMINEX_DISPATCH builds for x86-64 and for 64-bit ARM Linux, not ${CMAKE_SYSTEM_NAME} on ${CMAKE_SYSTEM_PROCESSOR}")
     endif()
     if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         message(FATAL_ERROR "LUMINEX_DISPATCH needs GCC, Clang or clang-cl (-T ClangCL): the kernel files take GCC-style instruction-set flags")
     endif()
+endif()
+
+# One static file that needs nothing from the system, as the releases ship for
+# 64-bit ARM Linux. Built with clang and LLVM's libc++ against musl, as on
+# Alpine, it runs on every such Linux and on Android. It starts at
+# luminex_start (src/main.cpp).
+option(LUMINEX_STATIC "Link statically (64-bit ARM Linux with musl and libc++, as on Alpine)" OFF)
+if(LUMINEX_STATIC AND NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"))
+    message(FATAL_ERROR "LUMINEX_STATIC builds for 64-bit ARM Linux, not ${CMAKE_SYSTEM_NAME} on ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 
 # Detect CPU features
@@ -112,13 +126,13 @@ else()
         # CI to x86-64-v3 (AVX2 + BMI2); LUMINEX_MARCH overrides both for
         # portable binaries: a binary built on one machine and run on others
         # SIGILLs there if it was built native (a Hygon Zen-1 pod lacks AVX2).
-        # The release builds are LUMINEX_DISPATCH: x86-64-v2 here.
+        # The release builds are LUMINEX_DISPATCH: x86-64-v2 here, Armv8-A on ARM.
         # A -march in CMAKE_CXX_FLAGS cannot do this: the options added here
         # come later on the command line and win, which is how the v6.3.0
         # "SSE4.2" Linux binary came out byte-identical to the AVX2 one.
         # Apple silicon gets armv8.4-a: Apple clang accepts -march=native there
         # but builds without the dot-product extension, and every Apple silicon
-        # Mac has Armv8.4 with it, which the NEON network kernels need.
+        # Mac has Armv8.4 with it, which makes the network kernels faster.
         if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
             set(_lux_march_default "armv8.4-a")
         elseif(CI)
@@ -127,9 +141,11 @@ else()
             set(_lux_march_default "native")
         endif()
         set(LUMINEX_MARCH "${_lux_march_default}" CACHE STRING "-march level (native, x86-64-v2, x86-64-v3, ...)")
-        # The universal build's engine runs on any x86-64-v2 CPU; its kernel
-        # files carry the higher levels (below).
-        if(LUMINEX_DISPATCH)
+        # The universal builds' engine runs on any x86-64-v2 CPU, or on any 64-bit
+        # ARM one (Armv8-A), and their kernel files carry the higher levels (below).
+        if(LUMINEX_DISPATCH AND _lux_arm)
+            set(_lux_march "armv8-a")
+        elseif(LUMINEX_DISPATCH)
             set(_lux_march "x86-64-v2")
         else()
             set(_lux_march "${LUMINEX_MARCH}")
@@ -163,7 +179,9 @@ else()
         # through position-independent addressing. lld also links clang's LTO.
         if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             try_add_flag(-fno-pie)
-            add_link_options(-no-pie)
+            if(NOT LUMINEX_STATIC)   # -static alone links no PIE
+                add_link_options(-no-pie)
+            endif()
             include(CheckLinkerFlag)
             check_linker_flag(CXX "-fuse-ld=lld" HAS_LLD)
             if(HAS_LLD)
@@ -237,6 +255,7 @@ if(LUMINEX_DISPATCH)
     set(_lux_k_avx512 -march=x86-64-v4)
     set(_lux_k_avxvnni -march=x86-64-v3 -mavxvnni)
     set(_lux_k_avx2 -march=x86-64-v3)
+    set(_lux_k_dotprod -march=armv8-a+dotprod)
     set(_lux_k_base "")   # the engine's own level
     if(MSVC)   # clang-cl
         # MSBuild passes /fp:precise, clang's -ffp-model=precise, which
@@ -247,17 +266,24 @@ if(LUMINEX_DISPATCH)
     else()
         set(_lux_k_common -ffp-contract=off -fno-lto)
     endif()
-    set(_lux_id 0)
-    foreach(_lux_level IN ITEMS avx512vnni avx512 avxvnni avx2 base)
+    # Every level in the order of its index
+    set(_lux_all_levels avx512vnni avx512 avxvnni avx2 base dotprod)
+    if(_lux_arm)
+        set(_lux_levels dotprod base)
+    else()
+        set(_lux_levels avx512vnni avx512 avxvnni avx2 base)
+    endif()
+    foreach(_lux_level IN LISTS _lux_levels)
+        list(FIND _lux_all_levels ${_lux_level} _lux_id)
         set(_lux_src "${CMAKE_CURRENT_BINARY_DIR}/nnue_k_${_lux_level}.cpp")
         file(CONFIGURE OUTPUT "${_lux_src}" CONTENT
              "#define LK_NAMESPACE k_${_lux_level}\n#define LK_EXPECT ${_lux_id}\n#include \"nnue_kernels.h\"\n")
         set(_lux_opts ${_lux_k_${_lux_level}} ${_lux_k_common})
         list(APPEND LUMINEX_NNUE_SOURCES ${_lux_src})
         set_source_files_properties(${_lux_src} PROPERTIES COMPILE_OPTIONS "${_lux_opts}")
-        math(EXPR _lux_id "${_lux_id} + 1")
     endforeach()
-    message(STATUS "Universal x86-64 build: the engine for x86-64-v2, network kernels for avx512vnni, avx512, avxvnni, avx2 and base")
+    list(JOIN _lux_levels ", " _lux_level_names)
+    message(STATUS "Universal build: network kernels for ${_lux_level_names}, chosen at run time")
 endif()
 
 # Source files: UCI, the opening book, main, the threads, the search, the
@@ -362,7 +388,7 @@ endif()
 # with the right -march level; measured +12% nps on Xeon 2.6GHz (688K -> 770K).
 option(LUMINEX_NATIVE "Optimize for the build machine (-march=native)" OFF)
 if(LUMINEX_NATIVE AND LUMINEX_DISPATCH)
-    message(FATAL_ERROR "LUMINEX_NATIVE builds for this machine, LUMINEX_DISPATCH for every x86-64 CPU: choose one")
+    message(FATAL_ERROR "LUMINEX_NATIVE builds for this machine, LUMINEX_DISPATCH for every CPU of its architecture: choose one")
 elseif(LUMINEX_NATIVE)
     target_compile_options(luminex PRIVATE -march=native)
 endif()
@@ -377,6 +403,13 @@ endif()
 # 2.28) keep it separate and std::thread fails at link time without this.
 find_package(Threads REQUIRED)
 target_link_libraries(luminex PRIVATE Threads::Threads)
+
+# LUMINEX_STATIC, above. A static libc++ does not name libc++abi itself.
+if(LUMINEX_STATIC)
+    target_compile_definitions(luminex PRIVATE LUMINEX_STATIC)
+    target_link_options(luminex PRIVATE -static "LINKER:-e,luminex_start")
+    target_link_libraries(luminex PRIVATE c++abi)
+endif()
 
 # A crash prints the crashing thread's stack (std::stacktrace). Off in every
 # release. libstdc++ keeps <stacktrace> in libstdc++exp (GCC 14 and later),

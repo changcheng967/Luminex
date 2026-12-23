@@ -261,10 +261,10 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 |---|---|---|---|
 | `UseNNUE` | true | true, false | Evaluates with the network, or without it by hand-crafted rules |
 | `NNUEFile` | the built-in network | a file | Loads another network |
-| `SimdLevel` | auto | a kernel level | Forces `avx512vnni`, `avx512`, `avxvnni`, `avx2` or `base` |
+| `SimdLevel` | auto | a kernel level | Forces `avx512vnni`, `avx512`, `avxvnni`, `avx2` or `base`, or on ARM `dotprod` or `base` |
 
 - A network file is looked for as given, then next to the binary.
-- Only the x86-64 release binaries have `SimdLevel`, for testing.
+- Only the x86-64 and Linux ARM release binaries have `SimdLevel`, for testing.
 
 ### For testing
 
@@ -360,14 +360,20 @@ is the fastest build we have measured.
 | `LUMINEX_EMBED_PINNED=ON` | Builds the pinned network in |
 | `LUMINEX_EMBED_NET=<file>` | Builds another network in |
 | `LUMINEX_MARCH=x86-64-v3` | Builds for one fixed CPU level instead of your own CPU |
-| `LUMINEX_DISPATCH=ON` | Builds one binary for every x86-64 CPU |
+| `LUMINEX_DISPATCH=ON` | Builds one binary for every x86-64 CPU, or on ARM Linux for every 64-bit ARM CPU |
+| `LUMINEX_STATIC=ON` | Links a static binary, on ARM Linux with musl and libc++ |
 | `LUMINEX_PGO=generate` | Builds an instrumented binary, the first step of a profile-guided build |
 | `LUMINEX_PGO=<file>.profdata` | Builds from that profile, the second step |
 
 ### Release builds
 
-The x86-64 releases use `LUMINEX_DISPATCH`. The engine is built for x86-64-v2 and
-the network's kernels once per level, and the best level is chosen at startup.
+The x86-64 and Linux ARM releases use `LUMINEX_DISPATCH`. The engine is built for
+x86-64-v2, or for Armv8-A on ARM, and the network's kernels once per level, and
+the best level is chosen at startup.
+
+The Linux ARM release uses `LUMINEX_STATIC` too. It needs nothing from the
+system, so it also runs on Android. CI builds it in an Alpine container
+(`ci.sh musl`).
 
 Development builds, and every release after v6.7.0, are profile-guided. The
 instrumented binary is trained by `ci.sh pgo-train` on `bench` and 14 positions
