@@ -11,9 +11,9 @@
 // The loops over lanes and the forward pass are the kernels of
 // nnue_kernels.h. Built as usual they are compiled into this file for the
 // instruction-set level the compiler targets and called directly. The
-// universal x86-64 build (CMake LUMINEX_DISPATCH) carries one set per level,
-// each compiled on its own, and this file calls the best set the CPU supports
-// (see "Kernel levels" below).
+// universal builds (CMake LUMINEX_DISPATCH) carry one set per level, each
+// compiled on its own, and this file calls the best set the CPU supports (see
+// "Kernel levels" below).
 #include "luminex.h"
 #include "nnue_kernels.h"
 #include <algorithm>
@@ -33,6 +33,9 @@
 #include <vector>
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <immintrin.h>   // _mm_prefetch needs xmmintrin even without AVX2 (Debug builds)
+#endif
+#if defined(LUMINEX_NNUE_DISPATCH) && defined(__aarch64__)
+#include <sys/auxv.h>    // getauxval and HWCAP_ASIMDDP, the CPU's features (Kernel levels)
 #endif
 
 // =====================================================================================================================
@@ -488,17 +491,21 @@ int l1() { return g_L1; }
 
 // ---- Kernel levels ----
 // The kernel set in use (g_k). A build without LUMINEX_DISPATCH has one, for
-// the level its compiler targets, and calls it directly. The universal x86-64
-// build has every level's, best first, and uses the best one the CPU and its
-// OS support, or the best at or below the one the SimdLevel option asks for.
-// The choice is made once, before the first network is arranged for it, and
-// again only when SimdLevel changes.
+// the level its compiler targets, and calls it directly. The universal builds
+// (x86-64, and 64-bit ARM Linux) have every level's, best first, and use the
+// best one the CPU and its OS support, or the best at or below the one the
+// SimdLevel option asks for. The choice is made once, before the first network
+// is arranged for it, and again only when SimdLevel changes.
 #if defined(LUMINEX_NNUE_DISPATCH)
 #if !defined(__GNUC__) && !defined(__clang__)
 #error "LUMINEX_DISPATCH needs GCC or Clang (clang-cl included): cpuid and xgetbv below are GNU inline assembly"
 #endif
 static const Kernels* const LEVELS[] = {
+#if defined(__aarch64__)
+    &k_dotprod::kernels, &k_base::kernels,
+#else
     &k_avx512vnni::kernels, &k_avx512::kernels, &k_avxvnni::kernels, &k_avx2::kernels, &k_base::kernels,
+#endif
 };
 static const Kernels* g_k = &k_base::kernels;
 static bool g_k_chosen = false;
@@ -513,6 +520,15 @@ constexpr int NUM_LEVELS = int(sizeof(LEVELS) / sizeof(LEVELS[0]));
 #if defined(LUMINEX_NNUE_DISPATCH)
 static int g_request = -1;   // SimdLevel: an index into LEVELS, -1 for auto
 namespace {
+#if defined(__aarch64__)
+// Which LEVELS this CPU can run, as Linux tells every program (AT_HWCAP, on a
+// phone what all its cores have). dotprod's file is compiled for Armv8-A and
+// the dot product, so it needs that alone.
+void detect_levels(bool (&ok)[NUM_LEVELS]) {
+    ok[0] = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;   // dotprod
+    ok[1] = true;                                         // base: no more than the rest of the engine needs
+}
+#else
 // cpuid(leaf, subleaf) gives eax, ebx, ecx, edx
 void cpuid(uint32_t leaf, uint32_t sub, uint32_t r[4]) {
     __asm__ __volatile__("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub));
@@ -562,6 +578,7 @@ void detect_levels(bool (&ok)[NUM_LEVELS]) {
     ok[3] = v3;                      // avx2
     ok[4] = true;                    // base: no more than the rest of the engine needs
 }
+#endif
 } // namespace
 #endif
 
@@ -1994,8 +2011,8 @@ std::string lane_dump(const Position& pos) {
 // move tried and taken back, after a null move. Every level the CPU supports
 // plays the same games, each in a fresh thread (its own accumulators and
 // refresh cache), and their evaluations must agree exactly. The digest of the
-// evaluations compares builds: x86-64 builds of the same network print the
-// same one.
+// evaluations compares builds: the universal builds and OpenBench's print the
+// same one for the same network.
 namespace {
 
 const char* const CHECK_FENS[] = {
@@ -2184,7 +2201,7 @@ bool check_simd(std::string& report) {
             failure = std::string(LEVELS[levels[k]]->name) + " made a different number of evaluations";
     }
 #if defined(LUMINEX_NNUE_DISPATCH)
-    // The base level's bias add is software. Test it against hardware FMA
+    // x86-64's base level adds the bias in software. Test it against hardware FMA
     // where the CPU has one (every level above base).
     if (failure.empty() && levels.size() > 1) {
         const Kernels& soft = *LEVELS[NUM_LEVELS - 1];

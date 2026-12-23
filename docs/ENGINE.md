@@ -95,11 +95,14 @@ moves are reduced by. Promotions are never skipped.
 
 - No further quiet move is searched after a number of legal moves that grows
   with the depth.
-- A quiet move is skipped when its record after the last two moves and in this
-  pawn structure is bad.
+- A quiet move is skipped when its tables give it too small a chance to beat
+  alpha for the depth.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
   reach alpha.
 - A move is skipped when it loses too much material by exchange.
+
+The quiet moves come in the order of that chance. So the first one that is
+skipped for its chance or for the static eval ends them.
 
 ### Reductions
 
@@ -108,6 +111,10 @@ beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
 cut, the move's history and how far the eval lies below alpha. The sum can also
 search a move deeper.
+
+A reduced search can miss a move that would have beaten alpha. We measured that
+by searching reduced moves again in full, and weighed the terms so that every
+kind of move costs about the same number of misses for the nodes it saves.
 
 A node without a hash move is searched a ply shallower. On the principal
 variation a shallower search finds a hash move first, and once a move has raised
@@ -136,32 +143,44 @@ brought no cutoff.
 3. Quiet moves
 4. Captures that lose material
 
-A quiet move's score adds up its histories, whether it leaves or enters the
-attack of a lesser piece, and whether it gives check. Away from the leaves it
-also counts how much the move changes the static eval. The child's eval comes
-from its hash entry, and at greater depth a child without one is evaluated.
+A quiet move's score is its chance to beat alpha, as the tables below see it.
+Leaving the attack of a lesser piece and giving check add to it, and entering
+such an attack takes the same off. Away from the leaves it also counts how much
+the move changes the static eval. The child's eval comes from its hash entry,
+and at greater depth a child without one is evaluated.
 
-### Histories
+### What the search remembers of moves
 
-The histories remember how moves did before. Quiet moves have four kinds:
+Eight tables tell how likely a quiet move is to beat alpha. They set the order
+of the quiet moves and which of them are skipped.
 
-| History | Told apart by |
+| Tables | Told apart by |
 |---|---|
-| Main | The squares the move leaves and enters |
+| Squares | The squares the move leaves and enters |
+| Replies, five tables | The moves played one, two, three, four and six plies before |
 | Pawn structure | The pawns on the board |
-| Replies | The moves played one, two, three, four and six plies before |
 | Low ply | The first three plies of the search |
 
-Replies to a move that answered a check, or that captured, are kept apart.
-Captures have a history of their own, by piece, square and what they take. The
-tables take about 19 MB a thread.
+Their entries are log odds and add up. Five small tables add what the node
+itself says: its type and depth, the moves already searched, the static eval
+against beta, the hash entry, the last move and the piece that moves. The sum
+stands for a chance, and all of them learn from one error:
 
-They learn from three events:
+- After a move's search each entry moves by its share of the outcome less that
+  chance. A surprise teaches a lot, and what was expected teaches next to
+  nothing.
+- The change a move makes to the static eval teaches the eight tables in the
+  same way, before the search does.
 
-- At a cutoff the move that cut gains and the moves tried before it lose, the
-  quiet ones only where a quiet move cut.
-- A quiet move learns from the change it made to the static eval.
-- Where every move failed low, the opponent's move that led there gains.
+The reductions read older histories, by the squares and by the replies one and
+two plies before. The quiescence search orders its quiet evasions by the same
+three, and the root its quiet moves by the first. In these histories the move
+that cut gains, the moves tried before it lose, and where every move failed low
+the opponent's move that led there gains. Captures have a history of their own,
+by piece, square and what they take.
+
+Replies to a move that answered a check, or that captured, are kept apart. The
+tables take about 22 MB a thread.
 
 ### Correction history
 
@@ -221,13 +240,16 @@ trainer, quantization-aware training, the data converters, network forensics and
 a [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs/DEVLOG.md)
 of every run.
 
-The current network learned only from Leela Chess Zero data: test91's games
-(standard and Chess960) and test80 games from the BT4 training corpus. Every
-position was relabelled by Leela's BT4 network.
+The current network learned from Leela Chess Zero data: test91's games (standard
+and Chess960) and test80 games from the BT4 training corpus. In its last run 3
+percent of the positions came from inside Stockfish's search, sampled during its
+self-play ([sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
+by xushawn, at the share of Stockfish's own recipe). Every position carries the
+value of Leela's BT4 network.
 
 A network's name gives its architecture and run. In
-`luminex_gen768u_01q_i8.nnue`, `gen768u` is the architecture, `01` the first run,
-`q` quantization-aware training and `i8` the int8 format. The built-in network is
+`luminex_gen768u_14q_i8.nnue`, `gen768u` is the architecture, `14` the run, `q`
+quantization-aware training and `i8` the int8 format. The built-in network is
 pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 `pin_sha256`), and CMake reads its name there.
 
@@ -261,10 +283,10 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 |---|---|---|---|
 | `UseNNUE` | true | true, false | Evaluates with the network, or without it by hand-crafted rules |
 | `NNUEFile` | the built-in network | a file | Loads another network |
-| `SimdLevel` | auto | a kernel level | Forces `avx512vnni`, `avx512`, `avxvnni`, `avx2` or `base` |
+| `SimdLevel` | auto | a kernel level | Forces `avx512vnni`, `avx512`, `avxvnni`, `avx2` or `base`, or on ARM `dotprod` or `base` |
 
 - A network file is looked for as given, then next to the binary.
-- Only the x86-64 release binaries have `SimdLevel`, for testing.
+- Only the x86-64 and Linux ARM release binaries have `SimdLevel`, for testing.
 
 ### For testing
 
@@ -308,8 +330,8 @@ The first two run from the command line and the others inside the engine.
 A score of +1.00 means that the side to move wins half of its games. Stockfish
 prints its scores by the same convention, from a model of its own.
 
-Our model is an ordered logit fitted to 747,998 scored moves of our own games at
-40+0.4 (OpenBench test 554, network gen768u_01q). For an internal score $x$ the
+Our model is an ordered logit fitted to 472,020 scored moves of our own games at
+40+0.4 (OpenBench test 621, network gen768u_14q). For an internal score $x$ the
 side to move wins and loses with these chances:
 
 ```math
@@ -322,13 +344,13 @@ Here $a$ and $b$ depend on the men on the board through $u = \ln(\text{men} / 32
 
 ```math
 \begin{aligned}
-a &= 232.26 - 227.36\,u - 229.04\,u^2 - 141.59\,u^3 \\
-b &= 100.95 + 91.09\,u + 70.73\,u^2 + 12.02\,u^3
+a &= 228.85 - 229.25\,u - 246.07\,u^2 - 145.74\,u^3 \\
+b &= 90.56 + 63.87\,u + 42.02\,u^2 + 3.54\,u^3
 \end{aligned}
 ```
 
 The score prints as $100 x / a$. That is about $x / 2.3$ with every man on the
-board and $x / 4.1$ with ten.
+board and $x / 3.9$ with ten.
 
 - Known wins and sure results from the endgame tables print in internal units.
 - A table result that the 50-move rule may still turn counts as half a pawn
@@ -347,7 +369,7 @@ cmake --build build --config Release -j
 
 This builds for your own CPU with the network inside. Without the first line and
 `-DLUMINEX_EMBED_PINNED=ON` the binary has no network and loads
-`luminex_gen768u_01q_i8.nnue` from the working directory or its own.
+`luminex_gen768u_14q_i8.nnue` from the working directory or its own.
 
 Clang 23 builds main, every release from v6.7.0 and every OpenBench worker, and
 CI checks it. With lld and without PIE, which `CMakeLists.txt` sets on Linux, it
@@ -360,14 +382,20 @@ is the fastest build we have measured.
 | `LUMINEX_EMBED_PINNED=ON` | Builds the pinned network in |
 | `LUMINEX_EMBED_NET=<file>` | Builds another network in |
 | `LUMINEX_MARCH=x86-64-v3` | Builds for one fixed CPU level instead of your own CPU |
-| `LUMINEX_DISPATCH=ON` | Builds one binary for every x86-64 CPU |
+| `LUMINEX_DISPATCH=ON` | Builds one binary for every x86-64 CPU, or on ARM Linux for every 64-bit ARM CPU |
+| `LUMINEX_STATIC=ON` | Links a static binary, on ARM Linux with musl and libc++ |
 | `LUMINEX_PGO=generate` | Builds an instrumented binary, the first step of a profile-guided build |
 | `LUMINEX_PGO=<file>.profdata` | Builds from that profile, the second step |
 
 ### Release builds
 
-The x86-64 releases use `LUMINEX_DISPATCH`. The engine is built for x86-64-v2 and
-the network's kernels once per level, and the best level is chosen at startup.
+The x86-64 and Linux ARM releases use `LUMINEX_DISPATCH`. The engine is built for
+x86-64-v2, or for Armv8-A on ARM, and the network's kernels once per level, and
+the best level is chosen at startup.
+
+The Linux ARM release uses `LUMINEX_STATIC` too. It needs nothing from the
+system, so it also runs on Android. CI builds it in an Alpine container
+(`ci.sh musl`).
 
 Development builds, and every release after v6.7.0, are profile-guided. The
 instrumented binary is trained by `ci.sh pgo-train` on `bench` and 14 positions
@@ -444,7 +472,7 @@ other engines. This section lists the ideas.
 
 - The HalfKAv2_hm features, and a tail chosen by the number of men
 - How moves are skipped and reduced
-- The histories and the order of quiet moves
+- What the histories are told apart by, and what is added to order quiet moves
 - The singular test, null move verification, ProbCut and razoring
 - The choice of the hash entry that a new one replaces
 - The value returned between beta and the eval
@@ -482,11 +510,24 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   from Niklas Fiekas' python-chess.
 - Stockfish 2.0 kept the eval changes of quiet moves by piece and square. Here
   each move's own change counts.
+- Tables that add up and learn from the error of their sum predict branches in
+  processors (Daniel Jimenez and Calvin Lin, Andre Seznec, Pierre Michaud).
+  Learning a move's chance inside a search is known from Go (Christopher Rosin,
+  Tobias Graf and Marco Platzner, Tristan Cazenave).
+- Realization probability search (Yoshimasa Tsuruoka, Daisaku Yokoyama and
+  Takashi Chikayama, 2002) also sets a move's depth from what earlier searches
+  showed, by how likely the move is to be played. Here the misses are weighed
+  against the nodes.
+- The first quiet move that is skipped ends the quiet moves, as in Ethereal
+  (Andrew Grant).
 
 ### Made for Luminex
 
 - The set of relations and how 256 lanes carry them
 - The correction table of kings and pawns
+- The chance of a quiet move from the move's tables and the node's together, and
+  how fast each of them learns
+- The weights of the reductions, set by the moves they miss
 - The clock's schedule, its closed form and the stop rule's values
 - The budget that counts pondering as thinking time
 - The Syzygy reader

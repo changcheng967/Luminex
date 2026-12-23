@@ -149,8 +149,7 @@ inline constexpr int HELD_STEP = 100;             // weight of the three, percen
 inline constexpr int HELD_CAPTURE = 1300;         // capture history when that move was a capture, points
 
 // The tables that order and prune the quiet moves: what they hold and how they learn, all by one rule (search.cpp explains
-// it at teach_voices). The numbers are fitted on 61 million quiet moves of our own search and scored on games that the
-// fit had not seen
+// it above teach_voices)
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four

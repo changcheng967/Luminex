@@ -20,8 +20,8 @@ A UCI chess engine in C++23 with an NNUE evaluation.
 </p>
 
 Luminex runs in any UCI chess GUI, such as Cute Chess, En Croissant, Nibbler
-or Arena. Parts of its code come from Stockfish and Stash, and its networks are
-trained on Leela Chess Zero data, as [Credits and license](#credits-and-license)
+or Arena. Parts of its code come from Stockfish and Stash, and its networks learn
+the values of Leela Chess Zero, as [Credits and license](#credits-and-license)
 details.
 
 ## Strength
@@ -29,7 +29,7 @@ details.
 | Build | Measured by | Result | When |
 |---|---|---|---|
 | v6.7.0 | [CCRL 40/15](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=Luminex%206.7.0%2064-bit#Luminex_6_7_0_64-bit), 78 games so far | 3575 +- 47 | list of 18 Dec 2026 |
-| v6.7.0 | [CCI](https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.json): STC / LTC / VLTC | 3235 / 3460 / 3563 | list of 10 Dec 2026 |
+| v6.7.0 | [CCI](https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.json): STC / LTC / VLTC | 3221 / 3441 / 3542 | list of 23 Dec 2026 |
 | `main` at 304be3c | Our [gauntlet 12](https://bench.luminexchess.com/gauntlet/12/) of 11 CCRL-rated engines and Stockfish 19, 9,692 games | 3719 +- 5, fitted to their CCRL Blitz ratings | 19 Dec 2026 |
 
 A gauntlet is our own measurement on OpenBench at 10+0.1, not a rating list's,
@@ -45,11 +45,13 @@ release, v6.7.0, and a development build of every change to `main`.
 | Linux | `luminex-linux-x86-64` | x86-64-v2 (SSE4.2, POPCNT) | glibc 2.35 or newer (Ubuntu 22.04) |
 | Windows | `luminex-windows-x86-64.exe` | x86-64-v2 (SSE4.2, POPCNT) | nothing to install |
 | macOS | `luminex-macos-arm64` | Apple silicon | macOS 13.3 or newer |
+| Linux on ARM, Android | `luminex-linux-arm64` | any 64-bit ARM (Armv8-A) | nothing to install |
 
-The network is built in, and the x86-64 binaries use the fastest kernels the
-CPU supports. Development builds are profile-guided, which may make them slower
-on Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI), where a
-[build of your own](docs/ENGINE.md#build) may be faster.
+The network is built in, and the x86-64 and Linux ARM binaries use the fastest
+kernels the CPU supports. The Linux ARM binary comes with the development builds
+and with every release after v6.7.0. Development builds are profile-guided,
+which may make them slower on Skylake-SP and Skylake-X CPUs (AVX-512 without
+VNNI), where a [build of your own](docs/ENGINE.md#build) may be faster.
 
 ## UCI options
 
@@ -112,6 +114,11 @@ every binary) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.
   ([license](https://storage.lczero.org/files/training_data/LICENSE.txt)) under
   the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/),
   its contents under the Database Contents License.
+- The networks also learn from
+  [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
+  by xushawn: positions from inside Stockfish's search, valued by Leela's BT4
+  network and made available under the Open Database License. The share of 3
+  percent is that of Stockfish's own training recipe.
 - The endgame tables are Ronald de Man's
   [Syzygy](https://github.com/syzygy1/tb) tables. We learned their format from
   the reader in [python-chess](https://github.com/niklasf/python-chess) by

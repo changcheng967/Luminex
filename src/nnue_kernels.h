@@ -10,8 +10,9 @@
 // once per level with that level's instruction-set flags (through the
 // nnue_k_<level>.cpp it writes into the build folder: LK_NAMESPACE and
 // LK_EXPECT, then this file). Each exports its table, and nnue.cpp, compiled
-// for x86-64-v2, picks the best table the CPU supports at run time, so one
-// x86-64 binary runs every CPU at its own speed.
+// for the oldest CPU the binary runs on (x86-64-v2, or Armv8-A on ARM), picks
+// the best table the CPU supports at run time, so one binary runs every CPU of
+// its architecture at its own speed.
 //
 // The per-level compilations include none of the engine's code, and the
 // declarations are plain data: nothing with a constructor, no inline function.
@@ -41,7 +42,7 @@ inline constexpr float NNUE_FT_SCALE = 2048.0f;
 // arranged. The file stores them output-major.
 enum class L2Layout : uint8_t {
     OutputMajor,   // as stored: row o holds output o's 2*L1 weights
-    Chunk32,       // AVX2 with AVX-512 or AVX-VNNI: per 32-input chunk, the L2 outputs' 32 weights each
+    Chunk32,       // AVX2 with AVX-512 or AVX-VNNI, and NEON: per 32-input chunk, the L2 outputs' 32 weights each
     Pairs,         // AVX2 alone: 32-input chunks in pairs (TailView::l2_slot), in vpackuswb's order, four outputs a pass
     ByInput4,      // AVX-512 VNNI with L2 = 16: per 4 inputs, the 16 outputs' 4 weights each
 };
@@ -141,8 +142,10 @@ struct Kernels {
 };
 
 #if defined(LUMINEX_NNUE_DISPATCH)
-// The universal x86-64 build's kernel sets, best first. Each is defined by
-// this file's code compiled for its level.
+// The universal builds' kernel sets, best first: x86-64's from avx512vnni to
+// base, 64-bit ARM's dotprod and base. Each is defined by this file's code
+// compiled for its level.
+namespace k_dotprod    { extern const Kernels kernels; }   // Armv8-A + the dot product
 namespace k_avx512vnni { extern const Kernels kernels; }   // x86-64-v4 + AVX512-VNNI
 namespace k_avx512     { extern const Kernels kernels; }   // x86-64-v4 (AVX-512 F/BW/CD/DQ/VL)
 namespace k_avxvnni    { extern const Kernels kernels; }   // x86-64-v3 + AVX-VNNI
@@ -181,8 +184,9 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 //   b + d * s: GCC and Clang contract it into one FMA (one rounding) wherever
 //   the target has FMA, so builds without FMA rounded it twice. The dispatch
 //   build makes it explicit at every level, one rounding (bias_add below):
-//   hardware FMA from AVX2 up, an exact software version at the base level,
-//   which matches the contracted builds (OpenBench's included).
+//   hardware FMA from AVX2 up and on 64-bit ARM, which always has it, an exact
+//   software version at x86-64's base level. It matches the contracted builds
+//   (OpenBench's included).
 // - The accumulator lanes add and subtract rows with wrapping int16 arithmetic
 //   at every level, the SIMD ones and the portable scalar loops (ARM, and x86
 //   builds without AVX2 when LUMINEX_DISPATCH is off) alike, so the lanes are
@@ -199,8 +203,9 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 #include <immintrin.h>
 #define LK_X86 1
 #endif
-#if defined(__ARM_FEATURE_DOTPROD)
+#if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
+#define LK_NEON 1              // 64-bit ARM: NEON relation lanes and dense layers, on every such CPU
 #endif
 
 // ---- the level, from what the compiler targets ----
@@ -216,8 +221,8 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 #if defined(LK_AVX2) && defined(__AVXVNNI__) && !defined(LK_AVX512VNNI)
 #define LK_AVXVNNI 1           // AVX2 dense layers with VEX VPDPBUSD
 #endif
-#if defined(__ARM_FEATURE_DOTPROD)
-#define LK_DOTPROD 1
+#if defined(LK_NEON) && defined(__ARM_FEATURE_DOTPROD)
+#define LK_DOTPROD 1           // the NEON kernels' dots with SDOT
 #endif
 #if defined(LK_AVX512VNNI)
 #define LK_NAME "avx512vnni"
@@ -308,6 +313,40 @@ inline __m512i screlu_i16_512(__m512i x) {
     return _mm512_mask_add_epi16(y, _mm512_cmpeq_epi16_mask(c, _mm512_set1_epi16(340)), y, _mm512_set1_epi16(1));
 }
 #endif
+#if defined(LK_NEON)
+// The same byte in NEON's steps, whose high half of a 16-bit product is the
+// signed doubling one, 2ab / 2^16. From a = 16c, v = c^2 / 128 is the rounded
+// high half of its square, and v * 127 / 2^15 is (v * 32255 / 2^15 + v / 128)
+// / 256, rounded in the narrowing add. Checked for every c, as above, and for
+// the a of 32767 that a saturating shift gives from c = 2048 up.
+constexpr int screlu_neon(int a) {
+    const int v = (2 * a * a + 32768) >> 16;
+    return (((2 * v * 32255 + 32768) >> 16) + (v >> 7) + 128) >> 8;
+}
+constexpr bool screlu_neon_exact() {
+    for (int c = 0; c < int(NNUE_FT_SCALE); ++c)
+        if (screlu_neon(16 * c) != screlu_i16(c)) return false;
+    return screlu_neon(32767) == ACT_MAX;
+}
+static_assert(screlu_neon_exact(), "NEON's SCReLU must equal round(c^2 * 127 / 2^22) for every c");
+// 16 times 8 lanes clamped to the window. The saturating shift is the shorter
+// way, but the base level is also what Android's emulators run, and their ARM
+// translators take many times a plain instruction's time for it.
+inline int16x8_t window16(int16x8_t x) {
+#if defined(LK_DOTPROD)
+    return vmaxq_s16(vqshlq_n_s16(x, 4), vdupq_n_s16(0));
+#else
+    return vshlq_n_s16(vminq_s16(vmaxq_s16(x, vdupq_n_s16(0)), vdupq_n_s16(2047)), 4);
+#endif
+}
+// screlu_neon on 16 lanes
+inline uint8x16_t screlu_neon_16(int16x8_t x0, int16x8_t x1) {
+    const int16x8_t a0 = window16(x0), a1 = window16(x1);
+    const int16x8_t v0 = vqrdmulhq_s16(a0, a0), v1 = vqrdmulhq_s16(a1, a1);
+    const int8x8_t y0 = vraddhn_s16(vqrdmulhq_n_s16(v0, 32255), vshrq_n_s16(v0, 7));
+    return vreinterpretq_u8_s8(vraddhn_high_s16(y0, vqrdmulhq_n_s16(v1, 32255), vshrq_n_s16(v1, 7)));
+}
+#endif
 
 // A quantized activation: x in [0, 127] rounded to the nearest integer, ties
 // to even (the default rounding mode), as cvtps rounds on the SIMD levels.
@@ -320,8 +359,8 @@ inline uint8_t round_u8(float x) {
 }
 
 // ---- the bias add: b + d * s ----
-#if defined(LK_DISPATCH) && defined(LK_AVX2)
-// One rounding, by the FMA every level from AVX2 up has.
+#if defined(LK_DISPATCH) && (defined(LK_AVX2) || defined(LK_NEON))
+// One rounding, by the FMA every level from AVX2 up and every 64-bit ARM CPU has.
 inline float bias_add(float b, int32_t d, float s) { return __builtin_fmaf(float(d), s, b); }
 #elif defined(LK_DISPATCH)
 // One rounding without FMA hardware, the same as an FMA's. The product of the
@@ -480,6 +519,45 @@ inline int32_t dot_i8_128(const int8_t* w, const uint8_t* a, int n) {
     int32_t sum = hsum128(acc);
     for (; i < n; ++i) sum += (int32_t)w[i] * (int32_t)a[i];
     return sum;
+}
+#endif
+
+#if defined(LK_NEON)
+// 16 int8 x uint8 products, added to acc's four int32 lanes. An activation is at most ACT_MAX, so int8 holds it.
+// Without SDOT two products share an int16 lane, exact as in dpbusd256 (see ACT_MAX).
+inline int32x4_t dot16(int32x4_t acc, int8x16_t w, uint8x16_t a) {
+    const int8x16_t s = vreinterpretq_s8_u8(a);
+#if defined(LK_DOTPROD)
+    return vdotq_s32(acc, w, s);
+#else
+    return vpadalq_s16(acc, vmlal_high_s8(vmull_s8(vget_low_s8(w), vget_low_s8(s)), w, s));
+#endif
+}
+// The dots of N outputs with n inputs a (a multiple of 8), added to s, four lanes an output. Output k's weights
+// start at w + k * row. Each output adds in a register of its own, so no dot waits on another output's.
+template <int N>
+inline void dot_rows(int32x4_t (&s)[N], const int8_t* w, int row, const uint8_t* a, int n) {
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t x = vld1q_u8(a + i);
+        for (int k = 0; k < N; ++k) s[k] = dot16(s[k], vld1q_s8(w + k * row + i), x);
+    }
+    if (i < n) {   // the last eight
+        const uint8x16_t x = vcombine_u8(vld1_u8(a + i), vdup_n_u8(0));
+        for (int k = 0; k < N; ++k) s[k] = dot16(s[k], vcombine_s8(vld1_s8(w + k * row + i), vdup_n_s8(0)), x);
+    }
+}
+// Four outputs' float steps after their dots (s, four lanes an output): clip01(bias_add(b, d, f)) x 127 to the
+// nearest integer, ties to even, the scalar path's steps lane by lane (the FMA is bias_add's one rounding).
+inline int32x4_t tail4(const int32x4_t* s, const float* b, const float* f) {
+    const int32x4_t d = vpaddq_s32(vpaddq_s32(s[0], s[1]), vpaddq_s32(s[2], s[3]));
+    const float32x4_t x = vfmaq_f32(vld1q_f32(b), vcvtq_f32_s32(d), vld1q_f32(f));
+    const float32x4_t c = vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
+    return vcvtnq_s32_f32(vmulq_n_f32(vmulq_f32(c, c), 127.0f));
+}
+// Eight outputs' bytes for the next layer
+inline void tail8(uint8_t* out, const int32x4_t* s, const float* b, const float* f) {
+    vst1_u8(out, vqmovun_s16(vcombine_s16(vmovn_s32(tail4(s, b, f)), vmovn_s32(tail4(s + 4, b + 4, f + 4)))));
 }
 #endif
 
@@ -647,7 +725,7 @@ void update_lanes(const DeltaRows* jobs, int njobs, int n) {
     }
 }
 
-#if defined(LK_AVX512) || defined(LK_AVX2)
+#if defined(LK_AVX512) || defined(LK_AVX2) || defined(LK_NEON)
 // R vectors of an entry's int32 lanes from lane l, held in registers through every row of the refresh, so the
 // entry is read and written once rather than once a row. Then the int16 lanes, saturated as store_saturated does.
 template <int R>
@@ -665,6 +743,27 @@ inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
     for (int k = 0; k < R; ++k) {
         _mm512_storeu_si512((void*)(entry + l + 16 * k), a[k]);
         _mm256_storeu_si256((__m256i*)(lanes + l + 16 * k), _mm512_cvtsepi32_epi16(a[k]));
+    }
+#elif defined(LK_NEON)
+    static_assert(R % 2 == 0, "a load of a row's int16 weights serves two vectors");
+    int32x4_t a[R];
+    for (int k = 0; k < R; ++k) a[k] = vld1q_s32(entry + l + 4 * k);
+    for (int i = 0; i < nsub; ++i)
+        for (int k = 0; k < R; k += 2) {
+            const int16x8_t w = vld1q_s16(sub[i] + l + 4 * k);
+            a[k] = vsubw_s16(a[k], vget_low_s16(w));
+            a[k + 1] = vsubw_high_s16(a[k + 1], w);
+        }
+    for (int i = 0; i < nadd; ++i)
+        for (int k = 0; k < R; k += 2) {
+            const int16x8_t w = vld1q_s16(add[i] + l + 4 * k);
+            a[k] = vaddw_s16(a[k], vget_low_s16(w));
+            a[k + 1] = vaddw_high_s16(a[k + 1], w);
+        }
+    for (int k = 0; k < R; k += 2) {
+        vst1q_s32(entry + l + 4 * k, a[k]);
+        vst1q_s32(entry + l + 4 * k + 4, a[k + 1]);
+        vst1q_s16(lanes + l + 4 * k, vqmovn_high_s32(vqmovn_s32(a[k]), a[k + 1]));
     }
 #else
     static_assert(R % 2 == 0, "the int16 lanes are packed from pairs of vectors");
@@ -689,14 +788,16 @@ inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
 // The int32 sums are exact, so the order of the rows does not matter.
 void refresh_cached(int32_t* entry, const int16_t* const* sub, int nsub,
                     const int16_t* const* add, int nadd, int16_t* lanes, int n) {
-#if defined(LK_AVX512) || defined(LK_AVX2)
+#if defined(LK_AVX512) || defined(LK_AVX2) || defined(LK_NEON)
 #if defined(LK_AVX512)
-    constexpr int VW = 16;   // int32 lanes a vector
+    constexpr int VW = 16, R = 8;   // int32 lanes a vector, vectors a tile
+#elif defined(LK_AVX2)
+    constexpr int VW = 8, R = 8;
 #else
-    constexpr int VW = 8;
+    constexpr int VW = 4, R = 16;
 #endif
     int l = 0;
-    for (; l + 8 * VW <= n; l += 8 * VW) refresh_tile<8>(entry, sub, nsub, add, nadd, lanes, l);
+    for (; l + R * VW <= n; l += R * VW) refresh_tile<R>(entry, sub, nsub, add, nadd, lanes, l);
     for (; l < n; l += 32) refresh_tile<32 / VW>(entry, sub, nsub, add, nadd, lanes, l);   // L1 is a multiple of 32
 #else
     for (int i = 0; i < nsub; ++i) sub_row_i32(entry, sub[i], n);
@@ -736,16 +837,6 @@ inline RelV relv_add(RelV a, RelV b) { return _mm_add_epi16(a, b); }
 inline RelV relv_sub(RelV a, RelV b) { return _mm_sub_epi16(a, b); }
 inline RelV relv_high(RelV a) { return _mm_srli_epi16(a, 8); }
 inline RelV relv_to_high(RelV a) { return _mm_slli_epi16(a, 8); }
-#elif defined(LK_DOTPROD)
-#define RELV_BLOCK 16
-using RelV = uint16x8_t;
-inline RelV relv_load(const void* p) { return vreinterpretq_u16_u8(vld1q_u8((const uint8_t*)p)); }
-inline void relv_store(void* p, RelV v) { vst1q_u8((uint8_t*)p, vreinterpretq_u8_u16(v)); }
-inline RelV relv_set1(int x) { return vdupq_n_u16(uint16_t(x)); }
-inline RelV relv_add(RelV a, RelV b) { return vaddq_u16(a, b); }
-inline RelV relv_sub(RelV a, RelV b) { return vsubq_u16(a, b); }
-inline RelV relv_high(RelV a) { return vshrq_n_u16(a, 8); }
-inline RelV relv_to_high(RelV a) { return vshlq_n_u16(a, 8); }
 #else
 #define RELV_BLOCK 0
 #endif
@@ -787,6 +878,32 @@ inline void rel_tile(const int16_t* parent, int16_t* child, const int8_t* table,
         relv_store(child + l + B * k + B / 2, relv_add(second, h[k]));
     }
 }
+#elif defined(LK_NEON)
+// R times 16 relation lanes from lane l, held in registers through every row. NEON adds bytes to 16-bit lanes in one
+// step, so its rows stay as the file has them.
+template <int R>
+inline void rel_tile(const int16_t* parent, int16_t* child, const int8_t* table, const uint32_t* add, int na,
+                     const uint32_t* sub, int ns, int T, int l) {
+    int16x8_t v[2 * R];
+    for (int k = 0; k < 2 * R; ++k) v[k] = vld1q_s16(parent + l + 8 * k);
+    for (int i = 0; i < na; ++i) {
+        const int8_t* row = table + size_t(add[i]) * size_t(T) + l;
+        for (int k = 0; k < R; ++k) {
+            const int8x16_t x = vld1q_s8(row + 16 * k);
+            v[2 * k] = vaddw_s8(v[2 * k], vget_low_s8(x));
+            v[2 * k + 1] = vaddw_high_s8(v[2 * k + 1], x);
+        }
+    }
+    for (int i = 0; i < ns; ++i) {
+        const int8_t* row = table + size_t(sub[i]) * size_t(T) + l;
+        for (int k = 0; k < R; ++k) {
+            const int8x16_t x = vld1q_s8(row + 16 * k);
+            v[2 * k] = vsubw_s8(v[2 * k], vget_low_s8(x));
+            v[2 * k + 1] = vsubw_high_s8(v[2 * k + 1], x);
+        }
+    }
+    for (int k = 0; k < 2 * R; ++k) vst1q_s16(child + l + 8 * k, v[k]);
+}
 #endif
 
 // gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, in int16. At most 255
@@ -799,6 +916,10 @@ void rel_rows(const int16_t* parent, int16_t* child, const int8_t* table, const 
     int l = 0;
     for (; l + R * RELV_BLOCK <= T; l += R * RELV_BLOCK) rel_tile<R>(parent, child, table, add, na, sub, ns, T, bias, l);
     for (; l < T; l += 64) rel_tile<64 / RELV_BLOCK>(parent, child, table, add, na, sub, ns, T, bias, l);
+#elif defined(LK_NEON)
+    int l = 0;
+    for (; l + 128 <= T; l += 128) rel_tile<8>(parent, child, table, add, na, sub, ns, T, l);
+    for (; l < T; l += 64) rel_tile<4>(parent, child, table, add, na, sub, ns, T, l);
 #else
     for (int l = 0; l < T; ++l) {
         int v = parent[l];
@@ -826,6 +947,14 @@ inline __m256i with_rel_256(const int16_t* psq, const int16_t* rel, __m128i sh) 
 }
 #endif
 
+#if defined(LK_NEON)
+// combine_rel's steps on 8 lanes, sh the shift rs
+inline int16x8_t with_rel_128(const int16_t* psq, const int16_t* rel, int16x8_t sh) {
+    const int16x8_t lo = vdupq_n_s16(int16_t(-NNUE_REL_L)), hi = vdupq_n_s16(int16_t(NNUE_REL_L));
+    return vqaddq_s16(vld1q_s16(psq), vshlq_s16(vminq_s16(vmaxq_s16(vld1q_s16(rel), lo), hi), sh));
+}
+#endif
+
 // gen768t (LNT8 nets): out = the saturating int16 sum psq + clamp(rel, -L, L) * 2^rs, lane by lane, for
 // lanes 0..T-1 (RelLanes). Integer steps only, so every level computes the same lanes, and rs <= 6 keeps the
 // shifted term inside int16.
@@ -840,13 +969,6 @@ void combine_rel(int16_t* out, const int16_t* psq, const int16_t* rel, int T, in
         const __m128i r = _mm_sll_epi16(_mm_min_epi16(_mm_max_epi16(_mm_loadu_si128((const __m128i*)(rel + l)), lo), hi), sh);
         _mm_storeu_si128((__m128i*)(out + l), _mm_adds_epi16(_mm_loadu_si128((const __m128i*)(psq + l)), r));
     }
-#elif defined(LK_DOTPROD)
-    const int16x8_t lo = vdupq_n_s16(int16_t(-NNUE_REL_L)), hi = vdupq_n_s16(int16_t(NNUE_REL_L));
-    const int16x8_t sh = vdupq_n_s16(int16_t(rs));
-    for (int l = 0; l < T; l += 8) {
-        const int16x8_t r = vshlq_s16(vminq_s16(vmaxq_s16(vld1q_s16(rel + l), lo), hi), sh);
-        vst1q_s16(out + l, vqaddq_s16(vld1q_s16(psq + l), r));
-    }
 #else
     for (int l = 0; l < T; ++l) {
         const int r = std::clamp<int>(rel[l], -NNUE_REL_L, NNUE_REL_L) * (1 << rs);
@@ -856,8 +978,8 @@ void combine_rel(int16_t* out, const int16_t* psq, const int16_t* rel, int T, in
 }
 
 // REL (an LNT8 net): lanes 0..T-1 with the relation term, read from rel_comb instead of the accumulator. T is
-// a multiple of 64, so every block of lanes each path below reads lies on one side of it. The AVX2 and AVX-512
-// activation passes add the term in registers instead (in_pass). Without REL the lanes are read where they are.
+// a multiple of 64, so every block of lanes each path below reads lies on one side of it. The AVX2, AVX-512 and
+// NEON activation passes add the term in registers instead (in_pass). Without REL the lanes are read where they are.
 template <bool REL>
 float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const RelLanes* rel, const TailView& t,
                         int L1, int L2, int L3, long long* act_nonzero) {
@@ -867,6 +989,8 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     [[maybe_unused]] const bool in_pass = L1 % 64 == 0;
 #elif defined(LK_AVX2)
     [[maybe_unused]] const bool in_pass = L1 % 32 == 0;
+#elif defined(LK_NEON)
+    [[maybe_unused]] constexpr bool in_pass = true;
 #else
     [[maybe_unused]] constexpr bool in_pass = false;
 #endif
@@ -1216,99 +1340,45 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     uint8_t h3_i8[NNUE_DENSE_MAX];
     for (int o = 0; o < L3; ++o) h3_i8[o] = round_u8(h3[o] * 127.0f);
     return bias_add(t.out_b, dot_i8_128(t.out_w, h3_i8, L3), t.icso);
-#elif defined(LK_DOTPROD)
-    uint8_t h_i8[2 * NNUE_L1_MAX];
-    // SCReLU and quantization, 8 lanes a pass in NEON
-    for (int l = 0; l < L1; l += 8) {
-        // stm half
-        int16x8_t v = vld1q_s16(src(0, l));
-        int32x4_t lo = vmovl_s16(vget_low_s16(v));
-        int32x4_t hi = vmovl_s16(vget_high_s16(v));
-        float32x4_t flo = vcvtq_f32_s32(lo);
-        float32x4_t fhi = vcvtq_f32_s32(hi);
-        flo = vmulq_n_f32(flo, FT_WINV);
-        fhi = vmulq_n_f32(fhi, FT_WINV);
-        flo = vminq_f32(vmaxq_f32(flo, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
-        fhi = vminq_f32(vmaxq_f32(fhi, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
-        flo = vmulq_f32(flo, flo);
-        fhi = vmulq_f32(fhi, fhi);
-        flo = vmulq_n_f32(flo, 127.0f);
-        fhi = vmulq_n_f32(fhi, 127.0f);
-        // vcvtnq rounds to nearest even, as _mm*_cvtps_epi32 does on x86
-        // (vcvtq would truncate).
-        int32x4_t ilo = vcvtnq_s32_f32(flo);
-        int32x4_t ihi = vcvtnq_s32_f32(fhi);
-        int16x8_t i16 = vcombine_s16(vqmovn_s32(ilo), vqmovn_s32(ihi));
-        uint8x8_t u8 = vqmovun_s16(i16);
-        vst1_u8(h_i8 + l, u8);
-        // nstm half
-        v = vld1q_s16(src(1, l));
-        lo = vmovl_s16(vget_low_s16(v));
-        hi = vmovl_s16(vget_high_s16(v));
-        flo = vcvtq_f32_s32(lo);
-        fhi = vcvtq_f32_s32(hi);
-        flo = vmulq_n_f32(flo, FT_WINV);
-        fhi = vmulq_n_f32(fhi, FT_WINV);
-        flo = vminq_f32(vmaxq_f32(flo, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
-        fhi = vminq_f32(vmaxq_f32(fhi, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
-        flo = vmulq_f32(flo, flo);
-        fhi = vmulq_f32(fhi, fhi);
-        flo = vmulq_n_f32(flo, 127.0f);
-        fhi = vmulq_n_f32(fhi, 127.0f);
-        ilo = vcvtnq_s32_f32(flo);
-        ihi = vcvtnq_s32_f32(fhi);
-        i16 = vcombine_s16(vqmovn_s32(ilo), vqmovn_s32(ihi));
-        u8 = vqmovun_s16(i16);
-        vst1_u8(h_i8 + L1 + l, u8);
+#elif defined(LK_NEON)
+    // SCReLU and quantization, 16 lanes a pass in 16-bit integer steps (screlu_neon)
+    alignas(64) uint8_t h_i8[2 * NNUE_L1_MAX];
+    for (int side = 0; side < 2; ++side) {
+        const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
+        uint8_t* out = h_i8 + side * L1;
+        int l = 0;
+        if constexpr (REL) {
+            const int16_t* r = side == 0 ? rel->stm : rel->nstm;
+            const int16x8_t sh = vdupq_n_s16(int16_t(rel->rs));
+            for (; l < relT; l += 16)
+                vst1q_u8(out + l, screlu_neon_16(with_rel_128(acc + l, r + l, sh), with_rel_128(acc + l + 8, r + l + 8, sh)));
+        }
+        for (; l < L1; l += 16) vst1q_u8(out + l, screlu_neon_16(vld1q_s16(acc + l), vld1q_s16(acc + l + 8)));
     }
     if (act_nonzero) { long long nz = 0; for (int i = 0; i < 2 * L1; ++i) nz += (h_i8[i] != 0); *act_nonzero += nz; }
-    const int total_in = 2 * L1;
-    float h2[NNUE_DENSE_MAX];
-    // L2: output-major dots via SDOT (int8 weights x uint8 activations)
-    for (int o = 0; o < L2; ++o) {
-        int32x4_t acc = vdupq_n_s32(0);
-        const int8_t* w = &t.l2_w[static_cast<size_t>(o) * total_in];
-        for (int i = 0; i < total_in; i += 16) {
-            int8x16_t wv = vld1q_s8(w + i);
-            uint8x16_t hv = vld1q_u8(h_i8 + i);
-            acc = vdotq_s32(acc, wv, hv);
-        }
-        int32_t dot = vaddvq_s32(acc);
-        float s = bias_add(t.l2_b[o], dot, t.ics2[o]);
-        float c = s < 0 ? 0 : (s > 1 ? 1 : s);
-        h2[o] = c * c;
-    }
+    // L2, N outputs a pass (L2Layout::Chunk32: the N of a chunk of 32 inputs lie side by side)
     uint8_t h2_i8[NNUE_DENSE_MAX];
-    for (int o = 0; o < L2; ++o) h2_i8[o] = round_u8(h2[o] * 127.0f);
-    float h3[NNUE_DENSE_MAX];
-    // L3: same SDOT pattern over L2 inputs
-    for (int o = 0; o < L3; ++o) {
-        int32x4_t acc = vdupq_n_s32(0);
-        const int8_t* w = &t.l3_w[static_cast<size_t>(o) * L2];
-        int i = 0;
-        for (; i + 16 <= L2; i += 16) {
-            int8x16_t wv = vld1q_s8(w + i);
-            uint8x16_t hv = vld1q_u8(h2_i8 + i);
-            acc = vdotq_s32(acc, wv, hv);
-        }
-        if (i < L2)   // L2 is a multiple of 8
-            acc = vdotq_s32(acc, vcombine_s8(vld1_s8(w + i), vdup_n_s8(0)), vcombine_u8(vld1_u8(h2_i8 + i), vdup_n_u8(0)));
-        int32_t dot = vaddvq_s32(acc);
-        float s = bias_add(t.l3_b[o], dot, t.ics3[o]);
-        float c = s < 0 ? 0 : (s > 1 ? 1 : s);
-        h3[o] = c * c;
-    }
+    const auto l2 = [&]<int N>(int o) {
+        int32x4_t s[N] = {};
+        const int8_t* w = t.l2_w + 32 * o;
+        for (int i = 0; i < 2 * L1; i += 32, w += 32 * L2) dot_rows(s, w, 32, h_i8 + i, 32);
+        for (int k = 0; k < N; k += 8) tail8(h2_i8 + o + k, s + k, t.l2_b + o + k, t.ics2 + o + k);
+    };
+    int o = 0;
+    for (; o + 16 <= L2; o += 16) l2.template operator()<16>(o);
+    for (; o < L2; o += 8) l2.template operator()<8>(o);
     uint8_t h3_i8[NNUE_DENSE_MAX];
-    for (int o = 0; o < L3; ++o) h3_i8[o] = round_u8(h3[o] * 127.0f);
-    // output layer: L3=32 is a multiple of 16, no tail handling needed
-    int32x4_t acc = vdupq_n_s32(0);
-    for (int i = 0; i < L3; i += 16)
-        acc = vdotq_s32(acc, vld1q_s8(t.out_w + i), vld1q_u8(h3_i8 + i));
-    int32_t dot = vaddvq_s32(acc);
-    return bias_add(t.out_b, dot, t.icso);
+    for (o = 0; o < L3; o += 8) {
+        int32x4_t s[8] = {};
+        dot_rows(s, t.l3_w + o * L2, L2, h2_i8, L2);
+        tail8(h3_i8 + o, s, t.l3_b + o, t.ics3 + o);
+    }
+    int32x4_t s[1] = {};
+    dot_rows(s, t.out_w, L3, h3_i8, L3);
+    return bias_add(t.out_b, vaddvq_s32(s[0]), t.icso);
 #else
-    // Portable int8 path: the universal x86-64 build's base level, ARM without
-    // the dot product, any other CPU.
+    // Portable int8 path: a build for x86-64 without AVX2 when LUMINEX_DISPATCH
+    // is off, any other CPU.
     uint8_t h_i8[2 * NNUE_L1_MAX];
     for (int l = 0; l < L1; ++l) {
         float s  = *src(0, l)  * FT_WINV; float c  = s  < 0 ? 0 : (s  > 1 ? 1 : s);
@@ -1412,7 +1482,7 @@ float forward_float(const int16_t* acc_stm, const int16_t* acc_nstm, const TailV
 #elif defined(LK_L2_PAIRS)
 #define LK_L2_LAYOUT L2Layout::Pairs
 #define LK_L3_BATCHED false
-#elif defined(LK_AVX2)
+#elif defined(LK_AVX2) || defined(LK_NEON)
 #define LK_L2_LAYOUT L2Layout::Chunk32
 #define LK_L3_BATCHED false
 #else
@@ -1438,6 +1508,7 @@ constexpr Kernels kernels = {
 #undef LK_AVX512VNNI
 #undef LK_AVX2
 #undef LK_AVXVNNI
+#undef LK_NEON
 #undef LK_DOTPROD
 #undef LK_NAME
 #undef LK_ID
