@@ -450,23 +450,18 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
 // ---------------------------------------------------------------------------------------------------------------------
 // The tables that order and prune the quiet moves
 // ---------------------------------------------------------------------------------------------------------------------
-// They hold log odds and learn by one rule. What the entries of a quiet move say together, beside what its node says,
-// is the chance that the move beats alpha. When its search has returned, every table that spoke moves by its rate times
-// the outcome less that chance. So a surprise teaches a lot and what everyone expected next to nothing, and a failure
-// at an all node, where all moves fail, leaves the move's record alone. The static eval after a move gives the same
-// lesson before the search does, by the chance it sees in its own change. What the node says is the sum of five small
-// tables that learn from the same error. The reduction keeps the histories above: it lost games when it read the log
-// odds.
+// They hold log odds and learn by one rule. A move's entries and what its node says (NodeOdds) add up to the chance that
+// it beats alpha. After its search each of them moves by its rate times the outcome less that chance. An error below
+// LEAST_ERROR teaches the moves' tables nothing, so where the node expects every move to fail, a failure hardly touches
+// the move's record. The change a move makes to the static eval teaches them the same way before the search does. The
+// reduction reads the histories above instead: with the log odds in it the engine lost games.
 //
-// Counters found by histories of different length, whose sum predicts and whose error teaches them all, and no lesson
-// where the sum was sure enough, are how processors predict branches: the perceptron predictor (Daniel Jimenez and
-// Calvin Lin, 2001), O-GEHL (Andre Seznec, 2005) and TAGE (Andre Seznec and Pierre Michaud, 2006). A policy that learns
-// inside a search by the gradient of its own chance is known from playouts in Go (Christopher Rosin, 2011, Tobias Graf
-// and Marco Platzner, 2015, and Tristan Cazenave, 2020). In chess PlentyChess, Viridithas, Stormphrax and other engines
-// draw a continuation history's step toward the sum of all of them. That a move learns from its change of the static
-// eval is known from Stockfish (Guenther Demetz, 2020), and so is what the tables are read by: the replies two plies
-// back, four (loco-loco, 2016), six and three (Michael Chaly, 2019 and 2023), and the pawn structure (Michael Chaly,
-// 2023)
+// Credits. Tables of several histories that add up and learn from the error of their sum are how processors predict
+// branches: Jimenez and Lin's perceptron (2001), Seznec's O-GEHL (2005), Seznec and Michaud's TAGE (2006). A policy
+// that learns inside a search from its own chance is known from Go: Rosin (2011), Graf and Platzner (2015), Cazenave
+// (2020). PlentyChess, Viridithas and Stormphrax draw a history's step toward the sum of all. The lesson of the static
+// eval (Guenther Demetz, 2020), the replies two to six plies back (loco-loco, 2016, Michael Chaly, 2019 and 2023) and
+// the pawn structure (Michael Chaly, 2023) are Stockfish's
 
 // The chance that goes with log odds in 65536ths of a unit, in 4096ths
 static const std::array<int16_t, 1024> chance_table = [] {

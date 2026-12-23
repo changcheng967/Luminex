@@ -29,7 +29,7 @@ details.
 | Build | Measured by | Result | When |
 |---|---|---|---|
 | v6.7.0 | [CCRL 40/15](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=Luminex%206.7.0%2064-bit#Luminex_6_7_0_64-bit), 78 games so far | 3575 +- 47 | list of 18 Dec 2026 |
-| v6.7.0 | [CCI](https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.json): STC / LTC / VLTC | 3235 / 3460 / 3563 | list of 10 Dec 2026 |
+| v6.7.0 | [CCI](https://github.com/computer-chess-index/cci/blob/main/engines/Luminex.json): STC / LTC / VLTC | 3221 / 3441 / 3542 | list of 23 Dec 2026 |
 | `main` at 304be3c | Our [gauntlet 12](https://bench.luminexchess.com/gauntlet/12/) of 11 CCRL-rated engines and Stockfish 19, 9,692 games | 3719 +- 5, fitted to their CCRL Blitz ratings | 19 Dec 2026 |
 
 A gauntlet is our own measurement on OpenBench at 10+0.1, not a rating list's,
