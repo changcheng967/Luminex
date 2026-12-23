@@ -59,7 +59,7 @@ jobs:
       name: ${{ steps.id.outputs.name }}
       release: ${{ steps.id.outputs.release }}
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     - id: id
       env:
         VERSION: ${{ github.event.inputs.version }}
@@ -86,7 +86,7 @@ jobs:
       digest: ${{ steps.simd.outputs.digest }}
       bench: ${{ steps.bench.outputs.bench }}
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     - name: Install dependencies
       run: bash .github/scripts/ci.sh clang install
     - name: Fetch the network
@@ -167,7 +167,7 @@ jobs:
       run:
         shell: cmd
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     # clang++ 23 builds for the MSVC ABI through Ninja in Visual Studio's x64
     # environment (ci.sh clang sets both), linked by lld-link: the engine for
     # x86-64-v2 with link-time optimization, which clang-cl under MSBuild
@@ -246,7 +246,7 @@ jobs:
     outputs:
       bench: ${{ steps.bench.outputs.bench }}
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     # Homebrew's LLVM 23 (clang, and lld for its LTO) in place of Apple clang,
     # compiled against the SDK's own libc++, the one the system runs, so the
     # deployment target (macOS 13.3) still holds (ci.sh clang)
@@ -311,7 +311,7 @@ jobs:
       digest: ${{ steps.simd.outputs.digest }}
       bench: ${{ steps.bench.outputs.bench }}
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     - name: Install dependencies
       run: |
         bash .github/scripts/ci.sh musl start
@@ -384,7 +384,7 @@ jobs:
       digest: ${{ steps.simd.outputs.digest }}
       bench: ${{ steps.bench.outputs.bench }}
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     - name: Install clang 23
       run: bash .github/scripts/ci.sh clang install
     - name: Build as OpenBench does
@@ -458,7 +458,7 @@ jobs:
     # OpenBench takes a test's bench from the commit's "Bench: N" line, and
     # its workers refuse a test whose builds count another number, so the line
     # must be the count above (ci.sh bench-line, and a commit without one warns)
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
       with:
         sparse-checkout: .github/scripts
     - name: Check the commit's Bench line
@@ -488,7 +488,7 @@ jobs:
       group: dev-release-${{ github.ref }}
       cancel-in-progress: false
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
       with:
         fetch-depth: 0
     - uses: actions/download-artifact@v8
@@ -518,7 +518,7 @@ jobs:
     permissions:
       contents: write
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
     - uses: actions/download-artifact@v8
       with:
         path: dist
