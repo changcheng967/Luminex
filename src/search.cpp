@@ -1047,9 +1047,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && (in_check || m.is_capture() || m.is_promotion())) {
             tt_move = m;
         }
-        // Mate-range values need repetition context qsearch cannot verify,
-        // so cutoffs are restricted to bounded non-mate scores
-        if (tt_entry.depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
+        // Known wins and mates count too: what the search has proven is not
+        // scored by the static eval again at the horizon, so the next
+        // iteration need not prove it anew
+        if (tt_entry.depth() >= 0 && hash_value_stands(pos, tt_entry.value())) {
             if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
             if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
         }
