@@ -174,10 +174,10 @@ stands for a chance, and all of them learn from one error:
 
 The reductions read older histories, by the squares and by the replies one and
 two plies before. The quiescence search orders its quiet evasions by the same
-three, and the root its quiet moves by the first. There the move that cut gains,
-the moves tried before it lose, and where every move failed low the opponent's
-move that led there gains. Captures have a history of their own, by piece,
-square and what they take.
+three, and the root its quiet moves by the first. In these histories the move
+that cut gains, the moves tried before it lose, and where every move failed low
+the opponent's move that led there gains. Captures have a history of their own,
+by piece, square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
 tables take about 22 MB a thread.
