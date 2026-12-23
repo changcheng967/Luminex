@@ -173,9 +173,11 @@ stands for a chance, and all of them learn from one error:
   same way, before the search does.
 
 The reductions read older histories, by the squares and by the replies one and
-two plies before. There the move that cut gains, the moves tried before it lose,
-and where every move failed low the opponent's move that led there gains.
-Captures have a history of their own, by piece, square and what they take.
+two plies before. The quiescence search orders its quiet evasions by the same
+three, and the root its quiet moves by the first. There the move that cut gains,
+the moves tried before it lose, and where every move failed low the opponent's
+move that led there gains. Captures have a history of their own, by piece,
+square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
 tables take about 22 MB a thread.
@@ -503,6 +505,10 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   processors (Daniel Jimenez and Calvin Lin, Andre Seznec, Pierre Michaud).
   Learning a move's chance inside a search is known from Go (Christopher Rosin,
   Tobias Graf and Marco Platzner, Tristan Cazenave).
+- Realization probability search (Yoshimasa Tsuruoka, Daisaku Yokoyama and
+  Takashi Chikayama, 2002) also sets a move's depth from what earlier searches
+  showed, by how likely the move is to be played. Here the misses are weighed
+  against the nodes.
 - The first quiet move that is skipped ends the quiet moves, as in Ethereal
   (Andrew Grant).
 
