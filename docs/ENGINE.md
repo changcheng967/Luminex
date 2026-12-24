@@ -18,27 +18,31 @@ download and play, start with the [README](../README.md).
 
 ## Evaluation
 
-A neural network (NNUE) scores each position. The current one is gen768u, and
-[NNUE.md](NNUE.md#v6-gen768u) specifies it in full.
+A neural network (NNUE) scores each position. The current one is gen1024w, and
+[NNUE.md](NNUE.md#v8-gen1024w) specifies it in full.
 
 ### What the network reads
 
-Each side has 768 numbers, called lanes, that describe the board as that side
-sees it. Two kinds of features fill them:
+Each side has 1,024 numbers, called lanes, that describe the board as that side
+sees it. Five kinds of features fill them:
 
 | Features | Rows | What one row stands for |
 |---|---|---|
 | Piece squares | 3 x 24,576 | A piece on a square, for one of 32 king squares |
 | Relations | 55,960 | A piece that attacks another, or two pawns in contact |
+| Pawn shapes | 39,117 | Every pawn on three neighbouring files, exactly as they stand |
+| Balance | 16,279 | The pieces both sides have left and how their pawns are spread |
+| Passed pawns | 10,368 | A passed pawn near the end of its way, with what decides whether it queens |
 
 The piece squares (HalfKAv2_hm, mirrored horizontally) have three tables: one
-for 26 men or more, one for 13 to 25 and one for 12 or fewer. The relations add
-to 256 of the 768 lanes.
+for 26 men or more, one for 13 to 25 and one for 12 or fewer. The other four
+kinds add to 256 of the 1,024 lanes. Shapes and balances that training met
+often have a row of their own, and the rest share coarser ones.
 
 ### From lanes to a score
 
 The lanes of both sides go through SCReLU and then through one of eight small
-int8 networks, chosen by the number of men. Each has layers of 1,536, 16, 32
+int8 networks, chosen by the number of men. Each has layers of 2,048, 8, 32
 and 1.
 
 ### How it stays fast
@@ -47,6 +51,9 @@ and 1.
   evaluated, since many nodes end at the hash table before that.
 - A king move, or a capture that leads to another of the three tables, rebuilds
   the lanes from a cache.
+- A thread keeps the shapes and balances it has looked up, since a search meets
+  the same pawns again and again. Passed pawns are looked at only when a
+  position is evaluated.
 - The kernels are written once and compiled for AVX-512 VNNI, AVX-512,
   AVX-VNNI, AVX2, SSE and NEON. Every level gives the same evaluation.
 
@@ -263,7 +270,7 @@ by xushawn, at the share of Stockfish's own recipe). Every position carries the
 value of Leela's BT4 network.
 
 A network's name gives its architecture and run. In
-`luminex_gen768u_14q_i8.nnue`, `gen768u` is the architecture, `14` the run, `q`
+`luminex_gen1024w_02q_i8.nnue`, `gen1024w` is the architecture, `02` the run, `q`
 quantization-aware training and `i8` the int8 format. The built-in network is
 pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 `pin_sha256`), and CMake reads its name there.
@@ -345,8 +352,8 @@ The first two run from the command line and the others inside the engine.
 A score of +1.00 means that the side to move wins half of its games. Stockfish
 prints its scores by the same convention, from a model of its own.
 
-Our model is an ordered logit fitted to 472,020 scored moves of our own games at
-40+0.4 (OpenBench test 621, network gen768u_14q). For an internal score $x$ the
+Our model is an ordered logit fitted to 179,375 scored moves of our own games at
+40+0.4 (OpenBench test 873, network gen1024w_02q). For an internal score $x$ the
 side to move wins and loses with these chances:
 
 ```math
@@ -359,13 +366,13 @@ Here $a$ and $b$ depend on the men on the board through $u = \ln(\text{men} / 32
 
 ```math
 \begin{aligned}
-a &= 228.85 - 229.25\,u - 246.07\,u^2 - 145.74\,u^3 \\
-b &= 90.56 + 63.87\,u + 42.02\,u^2 + 3.54\,u^3
+a &= 239.54 - 92.38\,u + 1.79\,u^2 - 77.84\,u^3 \\
+b &= 91.57 + 117.47\,u + 157.39\,u^2 + 38.23\,u^3
 \end{aligned}
 ```
 
-The score prints as $100 x / a$. That is about $x / 2.3$ with every man on the
-board and $x / 3.9$ with ten.
+The score prints as $100 x / a$. That is about $x / 2.4$ with every man on the
+board and $x / 4.7$ with ten.
 
 - Known wins and sure results from the endgame tables print in internal units.
 - A table result that the 50-move rule may still turn counts as half a pawn
@@ -384,7 +391,7 @@ cmake --build build --config Release -j
 
 This builds for your own CPU with the network inside. Without the first line and
 `-DLUMINEX_EMBED_PINNED=ON` the binary has no network and loads
-`luminex_gen768u_14q_i8.nnue` from the working directory or its own.
+`luminex_gen1024w_02q_i8.nnue` from the working directory or its own.
 
 Clang 23 builds main, every release from v6.7.0 and every OpenBench worker, and
 CI checks it. With lld and without PIE, which `CMakeLists.txt` sets on Linux, it
@@ -520,6 +527,8 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and
   Triumviratus.
 - Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio.
+- One row for a whole local pattern is Michael Buro's idea, from his Othello
+  program Logistello.
 - Above beta the singular test follows the fail-high singular moves of
   Anantharaman, Campbell and Hsu (1988).
 - Quiet checks at the end of a line, recapture extensions, the exchange test
@@ -545,6 +554,7 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 ### Made for Luminex
 
 - The set of relations and how 256 lanes carry them
+- The network's rows for pawn shapes, the balance and passed pawns
 - The correction table of kings and pawns
 - The chance of a quiet move from the move's tables and the node's together, and
   how fast each of them learns

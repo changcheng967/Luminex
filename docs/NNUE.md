@@ -10,6 +10,7 @@ the network name in its section ([ENGINE.md](ENGINE.md#networks) explains the na
 - [V4-GEN768S](#v4-gen768s): gen768s
 - [V5-GEN768T](#v5-gen768t): gen768t
 - [V6-GEN768U](#v6-gen768u): gen768u
+- [V8-GEN1024W](#v8-gen1024w): gen1024w
 - [The template](#the-template)
 
 ---
@@ -612,6 +613,112 @@ Value tail (per bucket, every evaluation):
                                                                                                [ Value tail, bucket b ]
                                                                                                              │
                                                                                                      Dense Linear (16)
+                                                                                                             │
+                                                                                                     SCReLU clamp(0,1)^2
+                                                                                                             │
+                                                                                                     Dense Linear (32)
+                                                                                                             │
+                                                                                                     SCReLU clamp(0,1)^2
+                                                                                                             │
+                                                                                                     Dense Linear (1)
+                                                                                                             │
+                                                                                                       x 300 -> int32
+                                                                                                             │
+                                                                                                             ▼
+                                                                                                 [ Evaluation Output ]
+```
+
+---
+
+## V8-GEN1024W
+
+### 1. General Metadata
+- **Network Name**: gen1024w
+- **Target Engine / Application**: Luminex v6.8.0 (LNT8 net format, layout 2: after the relation rows the table holds further families of rows, each named and with the keys of its vocabulary. No network of the design V7 was used by the engine)
+- **Primary Use Case**: Chess Position Evaluation
+- **Weight Quantization Scheme**: QAT (piece-square tables int16 on the engine's x2048 grid, relation table int8 in steps of 1/128, dense layers int8 with one scale per row and `f32` biases)
+- **Internal Output Scale**: float centipawns (trainer), int32 centipawns (engine)
+
+---
+
+### 2. Input Features & Transformer Layer
+- **Feature Set Name**: HalfKAv2_hm by phase block + attack relations + pawn pairs + pawn shapes + balance + passed pawns (groups 1 to 3 as in V6, with the same prior art. One row for a whole local pattern is Michael Buro's idea, from his Othello program Logistello)
+- **Input Feature Dimension**: `[73728]` + `[121724]` per perspective (Sparse boolean vector)
+- **Feature Breakdown**:
+  1. **Feature Group 1**: Phase block (3, by the men on the board, kings and pawns included: block 0 for 26 or more, 1 for 13 to 25, 2 for 12 or fewer) x king bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included: feature = block x 24,576 + the HalfKAv2_hm index, the same block for both perspectives. At most 32 active rows
+  2. **Feature Group 2**: Attack relations (54,472): a piece attacking a piece of either colour (a pawn on its two capture squares, a knight or king on its jumps, a bishop, rook or queen along each line up to the first occupied square), on squares oriented as group 1, without the king bucket or the block. Not features: a king as the victim, the perspective's own king as the attacker, a pawn attacking a pawn (group 3). A mutual attack between two pieces is one feature
+  3. **Feature Group 3**: Pawn pairs (1,488): two pawns of either colour on the same or adjacent files, oriented as group 1. A pair is active only when one pawn attacks the other's square (210 rows). Groups 2 and 3 together have at most 248 active rows
+  4. **Feature Group 4**: Pawn shapes (39,117): for each of the six windows of three neighbouring files (a to c up to f to h, oriented as group 1), the exact squares of both sides' pawns on ranks 2 to 7. 37,821 rows are the shapes of the network's vocabulary. Any other shape has a coarse row (1,296): the window (6) x what stands on each of its three files (6: no pawn, own pawns, enemy pawns, and with both a pair locked head on, some still to meet, or all past each other). Always 6 active rows
+  5. **Feature Group 5**: Balance (16,279): each side's knights, bishops and rooks (up to 2 of each) and queens (none or some), whether two single bishops run on opposite colours, each side's pawns on either half of the board (up to 4) and its passed pawns (up to 2), where the vocabulary has it. Else the same pieces with each side's number of pawns and whether one half of the board has none, else one last row. Always 1 active row
+  6. **Feature Group 6**: Passed pawns (10,368), one row for each on its fifth rank or further: whose it is (2) x its rank (3) x its file's distance from the edge (4) x its next square (4: free, free but attacked by the enemy, held by an own piece, held by an enemy piece) x whether the enemy attacks the queening square (2) x the enemy king's distance to that square (6) x the own king's to the next square (3) x the enemy's force (3: pawns alone, minor pieces, a rook or queen). At most 16 active rows
+- **Perspective Symmetry**: Dual Perspective (`side-to-move` / `other-side`)
+
+---
+
+### 3. Perspective Accumulator Subnet
+- **Input Dimension**: `[73728]` + `[121724]` (Sparse boolean)
+- **Output Dimension**: `[2048]` (Combined `[1024]` side-to-move + `[1024]` other side)
+- **Layer Breakdown**:
+  - `Sparse Linear (piece-squares)`: Input `[73728]` (three blocks of `[24576]`) to Output `[1024]` per perspective | Weights: `FP<i16, x2048>`, Bias: `FP<i32, x2048>` (one bias for every block)
+  - `Sparse Linear (relations and groups 4 to 6)`: Input `[121724]` to Output `[256]` per perspective | Weights: `FP<i8, x128>`, no bias
+  - `Combination`: lanes `0..255`: `sat16(psq + clamp(rel, -511, 511) * 16)` on the x2048 grid, and lanes `256..1023`: `psq`
+  - `Activation`: SCReLU `clamp(in, 0, 1)^2` after the stm / nstm concatenation, requantized to `u8` (x127)
+
+---
+
+### 4. Subnet Selection & Bucketing Logic
+- **Routing Factor**: Piece count (men on the board, kings included), twice: the feature layer's phase block and the output bucket
+- **Bucket Selection Logic**: phase block `0` for 26 or more men, `1` for 13 to 25, `2` for 12 or fewer. Output bucket `Index = (piece_count - 1) * 8 / 32` (2-4, 5-8, ..., 29-32 men)
+- **Number of Buckets**: `3` phase blocks of the piece-square table and `8` output buckets, each holding a value tail
+- **Combined Perspective State**: Concatenated `[2048]` tensor fed into the selected bucket's value tail
+
+---
+
+### 5. Main Subnet Architecture
+
+Value tail (per bucket, every evaluation):
+
+| Layer Index | Layer Type | Input Shape | Output Shape | Activation / Operation | Fixed-Point Type |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **L2** | Dense Linear | `[2048]` | `[8]` | SCReLU `clamp(in, 0, 1)^2`, requantized to `u8` (x127) | `i8` weights (one scale per row), `f32` bias |
+| **L3** | Dense Linear | `[8]` | `[32]` | SCReLU `clamp(in, 0, 1)^2`, requantized to `u8` (x127) | `i8` weights (one scale per row), `f32` bias |
+| **Out** | Dense Linear | `[32]` | `[1]` | None | `i8` weights (own scale), `f32` bias |
+
+---
+
+### 6. Output Conversion & Post-Processing
+- **Perspective Average Shortcut**: None
+- **Output Addition**: None
+- **Final Rescaling Formula**:
+  $$
+  \text{Value} = \text{round}(out \times 300)
+  $$
+- **Final Return Type**: Signed Integer (`int32`) / Centipawns, side-to-move relative
+
+---
+
+### 7. Dataflow Execution Diagram (Text Pipeline)
+
+```text
+[ Board State ] ──► phase block p by the men on the board: 0 for 26 or more, 1 for 13 to 25, 2 for 12 or fewer
+│
+├──► Side-To-Move Perspective ──┬──► Piece-squares: Sparse Linear [73728 -> 1024], block p ────────┐
+│                               └──► Relations, shapes, balance, passed pawns: [121724 -> 256]     │
+│                                    clamp(-511, 511) x 16 -> + lanes 0..255 (saturating) ─────────┤
+│                                                                                                  ├─► Accumulator [2048]
+└──► Opponent Perspective ──────┬──► Piece-squares: Sparse Linear [73728 -> 1024], block p ────────┤         │
+                                └──► Relations, shapes, balance, passed pawns: [121724 -> 256]     │         │
+                                     clamp(-511, 511) x 16 -> + lanes 0..255 (saturating) ─────────┘         │
+                                                                                                             ▼
+                                                                                              SCReLU clamp(0,1)^2 -> u8
+                                                                                                             │
+                                                                                                 Bucket Routing Logic
+                                                                                              (piece_count - 1) * 8 / 32
+                                                                                                             │
+                                                                                                             ▼
+                                                                                               [ Value tail, bucket b ]
+                                                                                                             │
+                                                                                                      Dense Linear (8)
                                                                                                              │
                                                                                                      SCReLU clamp(0,1)^2
                                                                                                              │
