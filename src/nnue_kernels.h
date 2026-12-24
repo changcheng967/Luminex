@@ -128,8 +128,8 @@ struct Kernels {
     float (*bias_add)(float b, int32_t d, float s);
     // gen768t's relation lanes (T of them, a multiple of 64): child = parent + the
     // table's rows add[0..na) - its rows sub[0..ns), T int8 weights a row, summed
-    // in int16 (the sums never overflow: at most 248 rows of |q| <= 127 are active
-    // in any position). Where rel_block = B is not 0 the rows are arranged first
+    // in int16 (the sums never overflow: at most 248 relation rows and gen768w's 7
+    // of |q| <= 127 are kept in them). Where rel_block = B is not 0 the rows are arranged first
     // (arrange_relations in nnue.cpp): in each block of B lanes, byte 2j holds lane
     // j and byte 2j + 1 lane B / 2 + j, each plus 128
     void (*rel_rows)(const int16_t* parent, int16_t* child, const int8_t* table, const uint32_t* add, int na,
@@ -473,7 +473,10 @@ inline int32_t dot_i8_vnni(const int8_t* w, const uint8_t* a, int n) {
 // zero-extended inputs, then reduce.
 inline int32_t dot_i8_vnni_small(const int8_t* w, const uint8_t* a, int n) {
     __m512i av, wv;
-    if (n <= 16) {
+    if (n <= 8) {
+        av = _mm512_zextsi128_si512(_mm_loadl_epi64((const __m128i*)a));
+        wv = _mm512_zextsi128_si512(_mm_loadl_epi64((const __m128i*)w));
+    } else if (n <= 16) {
         av = _mm512_zextsi128_si512(_mm_loadu_si128((const __m128i*)a));
         wv = _mm512_zextsi128_si512(_mm_loadu_si128((const __m128i*)w));
     } else if (n <= 32) {
@@ -903,8 +906,8 @@ inline void rel_tile(const int16_t* parent, int16_t* child, const int8_t* table,
 }
 #endif
 
-// gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, in int16. At most 248
-// rows of |q| <= 127 are ever active, so no lane overflows and the order of the rows does not matter.
+// gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes, in int16. At most 255
+// rows of |q| <= 127 are ever kept in them, so no lane overflows and the order of the rows does not matter.
 void rel_rows(const int16_t* parent, int16_t* child, const int8_t* table, const uint32_t* add, int na,
               const uint32_t* sub, int ns, int T) {
 #if RELV_BLOCK
@@ -1264,6 +1267,19 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
                            (const __m256i*)&t.l3_w[static_cast<size_t>(g + 2 * k) * 16])), ones);
             const __m256i r = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
             tail8(_mm256_permutevar8x32_epi32(r, order), t.l3_b + g, t.ics3 + g, h3 + g);
+        }
+    } else if (L2 == 8 && L3 % 8 == 0) {
+        // The same for 8 inputs, four outputs a register: the 8 L2 bytes in every quarter. One vphaddd ends each
+        // output's sum and leaves the eight in the order 0 1 4 5 2 3 6 7.
+        const __m256i a = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*)h2_i8));
+        const __m256i ones = _mm256_set1_epi16(1);
+        for (int g = 0; g < L3; g += 8) {
+            auto four = [&](int o) {
+                return _mm256_madd_epi16(_mm256_maddubs_epi16(a, _mm256_loadu_si256(
+                           (const __m256i*)&t.l3_w[static_cast<size_t>(g + o) * 8])), ones);
+            };
+            const __m256i r = _mm256_hadd_epi32(four(0), four(4));
+            tail8(_mm256_permute4x64_epi64(r, _MM_SHUFFLE(3, 1, 2, 0)), t.l3_b + g, t.ics3 + g, h3 + g);
         }
     } else {
         for (int o = 0; o < L3; ++o)

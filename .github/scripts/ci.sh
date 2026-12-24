@@ -20,7 +20,7 @@
 # ----- the network pin
 # The network the release binaries carry. fetch-net downloads it and checks
 # its sha256, so every build embeds exactly the shipped file. The pin is
-# gen768u_14q (luminex_gen768u_14q_i8.nnue on the engine-archives
+# gen1024w_02q (luminex_gen1024w_02q_i8.nnue on the engine-archives
 # pre-release). Shipping a new network means attaching it to a release and
 # moving pin_url, pin_sha256 and pin_about here. The url's file name is the
 # network's real name and its only source: fetch-net saves the file under it,
@@ -29,9 +29,9 @@
 # the file under it (net fails a build that names another network).
 # pin_about, the network's name and a line on how it was made, goes into the
 # development build's notes (dev-release).
-pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen768u_14q_i8.nnue
-pin_sha256=d97725504f7133450009d67da56e9713699c13129390e2731c443c260058b587
-pin_about="gen768u_14q: V6 (gen768u, docs/NNUE.md), gen768t with its piece-square table once per phase block (PB3: three blocks chosen by the men on the board, an idea published by the Triumviratus engine). The file is LNT8 with 73,728 piece-square rows. It is gen768u_01's float network trained on for 50,000 more steps on Leela data relabelled by BT4 (eleven months of test91 games, and test80 games of July 2023 to February 2024), with 3 percent of every batch from positions sampled inside Stockfish's search during its self-play and valued by BT4 (the set sf-searchtree-bt4 by xushawn, at the share of Stockfish's own recipe), then 30K steps of QAT on the same mix. Its output is scaled by 0.97 to keep the scale of the network before it"
+pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen1024w_02q_i8.nnue
+pin_sha256=f1a2ec1d80676988938382e289589e70d247cff8c63b046e90ce33b4b5f73cec
+pin_about="gen1024w_02q: V8 (gen1024w, docs/NNUE.md), gen768u widened from 768 to 1,024 lanes, with eight readouts in place of sixteen and three more kinds of inputs: the pawns of three neighbouring files as they stand, the whole balance of material, and passed pawns with what stands before them. The file is LNT8 with 73,728 piece-square rows and 121,724 relation rows. It is gen768u_01's float network, given the new inputs and trained for 50,000 steps, widened and trained for 450,000, then for 1,350,000 more, on Leela data relabelled by BT4 (eleven months of test91 games, and test80 games of July 2023 to June 2024), with 3 percent of every batch from positions sampled inside Stockfish's search during its self-play and valued by BT4 (the set sf-searchtree-bt4 by xushawn, at the share of Stockfish's own recipe). Its readouts alone then learned the engine's rounding for 20,000 steps. Its output is scaled by 0.97 to keep the scale of the network before it"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
