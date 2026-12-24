@@ -1461,19 +1461,23 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
 
-    // Whether the bound would end this node if the entry is deep enough. Not near
-    // the 50-move draw: a bound proven with more clock left does not transfer
-    const bool bound_cuts = !pv_node && pos.halfmove_clock() < 88
+    // Near the 50-move draw no bound of the table ends a node: one proven with
+    // more clock left does not transfer
+    const bool bounds_hold = pos.halfmove_clock() < 88;
+    // Whether the bound would end this node if the entry is deep enough
+    const bool bound_cuts = !pv_node && bounds_hold
                          && (tt_bound_probed & (tt_value >= beta ? BOUND_LOWER : BOUND_UPPER));
 
     // The entry is asked for the depth that the node would really be searched at,
     // after the ply of the hindsight rule and the one that it loses for want of a
     // hash move (both below). Else a node that lost a ply never cut on the entry
     // it had stored itself when it was asked again at the same depth. The two
-    // matter to an entry of the node's depth or up to two plies less
+    // matter to an entry of the node's depth or up to two plies less. A known
+    // endgame, whose eval is not corrected, is asked for its whole depth
     Depth asked = depth;
     if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2) {
-        if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
+        Value known_value;
+        if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE && !known_endgame(pos, known_value)) {
             const int own_eval = tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200);
             asked += hindsight(ss - 1, depth, Value(own_eval * (200 - pos.halfmove_clock()) / 200));
         }
@@ -1772,8 +1776,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // node though the entry is up to four plies short. In check too, where Stockfish
     // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024)
     const Value far_above = Value(beta + 337);
-    if (!pv_node && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4 && tt_value >= far_above
-        && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN)
+    if (!pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4
+        && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN)
         return far_above;
 
     // ================================================================
