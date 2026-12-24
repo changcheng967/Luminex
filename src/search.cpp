@@ -230,7 +230,11 @@ struct NodeOdds {
 };
 
 struct SearchWorker {
-    Stack stack[MAX_PLY_PLUS_6];
+    // The search stack, whose entries before the root's hold no move ever: the nodes near the root find them where they
+    // look for the moves that led to them, up to six plies back
+    static constexpr int BEFORE_ROOT = 6;
+    Stack stack_room[BEFORE_ROOT + MAX_PLY_PLUS_6];
+    Stack* const stack = stack_room + BEFORE_ROOT;
     // 16 bits suffice (history_step). The main history is indexed by the side
     // to move and the move's from and to squares: the reply tables already
     // index the moving piece and its destination, and this table adds where
@@ -443,9 +447,13 @@ inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece p
     ss->voices.speaks = false;
 }
 
-// What is known of the moves after the one made `back` plies before the node of ss, zeros where there was none
-inline ReplyRows& replies_to(const Stack* ss, int back) {
-    return ss->ply >= back - 1 ? *(ss - back)->replies : no_replies;   // the root's entry stands at ply -1
+// What is known of the moves after the one made `back` plies before the node of ss, zeros where there was none. The
+// entries before the root's hold no move (SearchWorker::stack_room)
+inline ReplyRows& replies_to(const Stack* ss, int back) { return *(ss - back)->replies; }
+
+// Whether an entry is one of no_replies, which nothing teaches
+inline bool is_silent(const int16_t* entry) {
+    return uintptr_t(entry) - uintptr_t(&no_replies) < sizeof(ReplyRows);
 }
 
 // The rows of the histories that the reduction of a node's quiet moves reads, found once for all of them: the main
@@ -525,10 +533,7 @@ inline int odds_of(int sum) { return int(int64_t(sum) * 65536 / ODDS); }
 // Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose pawn structure has pawn_row
 inline void find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, Piece pc, Move m, Voices& v) {
     const int pt = piece_type_of(pc), to = int(m.to());
-    const auto reply = [&](int back, int16_t (ReplyRows::*part)[6][64]) -> int16_t* {
-        ReplyRows& r = replies_to(ss, back);
-        return &r == &no_replies ? nullptr : &(r.*part)[pt][to];
-    };
+    const auto reply = [&](int back, int16_t (ReplyRows::*part)[6][64]) { return &(replies_to(ss, back).*part)[pt][to]; };
     v.entry[0] = &w->move_odds[int(color_of_piece(pc))][int(m.from())][to];
     v.entry[1] = reply(1, &ReplyRows::one_ply_odds);
     v.entry[2] = reply(2, &ReplyRows::two_ply_odds);
@@ -536,7 +541,7 @@ inline void find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_r
     v.entry[4] = reply(4, &ReplyRows::two_ply_odds);
     v.entry[5] = reply(6, &ReplyRows::two_ply_odds);
     v.entry[6] = &pawn_row[int(pc)][to];
-    v.entry[7] = ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][int(pc)][to] : nullptr;
+    v.entry[7] = ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][int(pc)][to] : &no_replies.two_ply_odds[pt][to];
 }
 
 // The first lessons of an entry weigh more, since it has little to lose. The weights by the lessons it has had, in
@@ -554,7 +559,7 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
 inline void teach_voices(const Voices& v, int error, int weight) {
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
     for (int i = 0; i < Voices::COUNT; ++i) {
-        if (!v.entry[i]) continue;
+        if (is_silent(v.entry[i])) continue;
         const int lessons = *v.entry[i] & 15, value = *v.entry[i] >> 4;
         const int64_t rate = int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000;
         const int step = int((int64_t(error) * weight * EARLY_WEIGHT[lessons] * rate + (int64_t(1) << 33)) >> 34);
@@ -1128,8 +1133,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // 50-move draw approaches. Not in a known endgame: there it scales the
         // whole known-win score, so one ply of leaf depth moves it by more than
         // the mating gradient does, and the search follows leaf depth instead.
-        eval = pos.halfmove_clock() > 0 && !known_eg
-             ? Value(raw_eval * (200 - pos.halfmove_clock()) / 200) : raw_eval;
+        // At clock 0 this is the eval itself, so nothing asks whether it is 0.
+        eval = known_eg ? raw_eval : Value(raw_eval * (200 - pos.halfmove_clock()) / 200);
 
         // The node stands pat on the hash value where its bound says more than
         // the static eval. Known from Stockfish (Lucas Braesch, 2013)
@@ -1505,8 +1510,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         // Draw-clock damping: decisive evals count for less as the 50-move
         // draw nears. Caches and the TT keep the undamped value.
-        eval = pos.halfmove_clock() > 0 && !known_eg
-             ? Value(base_eval * (200 - pos.halfmove_clock()) / 200) : base_eval;
+        eval = known_eg ? base_eval : Value(base_eval * (200 - pos.halfmove_clock()) / 200);
     }
     // What reverse futility and razoring read: the static eval, or the hash
     // value where its bound says more. So a position that a search found lost is
@@ -1568,11 +1572,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
         (ss - 1)->reduction = 0;
-        if (prior_reduction >= 3 && !opponent_worsening) {
-            depth++;
-        } else if (prior_reduction >= 0 && depth >= 2 && eval + (ss - 1)->static_eval > 195) {
-            depth--;
-        }
+        // Both are summed up without a jump, which the processor would guess wrong too often
+        const bool deeper = (prior_reduction >= 3) & !opponent_worsening;
+        const bool shallower = (prior_reduction >= 0) & (depth >= 2) & (eval + (ss - 1)->static_eval > 195);
+        depth += int(deeper) - int(shallower & !deeper);
     }
 
     // Internal iterative reduction without a TT move, from depth 4. Not in the
@@ -1595,7 +1598,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // options could take it, so a node cuts only with its eval at beta or above.
     {
         const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
-                                           + ((ss->improving || opponent_worsening) ? 0 : sp.rfp_not_improving)
+                                           + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
                                            + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0));
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
@@ -1816,6 +1819,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const bool all_node = !pv_node && !cut_node;
     const int gap_eval = pos.is_check() ? ss->static_eval : eval;   // in check the one carried from two plies back
     const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + (on_pv ? RANK_ON_PV : 0);
+    const int rank_slope = improving ? 512 : 512 + RANK_NOT_IMPROVING;   // of the logarithms' product, 512ths
+    // By how many nodes at the children's ply have cut, three and more alike
+    const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
+                                 LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
     const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100
                             - (on_pv ? LMR_ON_PV + (pv_node ? LMR_PV_NODE : 0) : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
@@ -1896,8 +1903,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const int cap_hist = m.is_capture()
                            ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[std::min(moves_met, 255)];
-        const int rank_reduction = log_product + (improving ? 0 : log_product * RANK_NOT_IMPROVING / 512)
-                                 + rank_node_part;
+        const int rank_reduction = log_product * rank_slope / 512 + rank_node_part;
 
         // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
@@ -2009,10 +2015,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                    + (tt_depth >= depth ? LMR_HASH_DEEP + (cut_node ? LMR_HASH_DEEP_CUT : 0) : 0);
             // More where nodes at the child's ply keep cutting, and less for the hash move where they do not
             const int child_cutoffs = (ss + 1)->cutoff_count;
-            if (child_cutoffs > 1)
-                r += LMR_CUTOFFS_2 + (child_cutoffs > 2 ? LMR_CUTOFFS_3 : 0) + (all_node ? LMR_CUTOFFS_ALL : 0);
-            else if (m == tt_move)
-                r -= LMR_HASH_MOVE;
+            r += cutoffs_part[std::min(child_cutoffs, 3)];
+            if (m == tt_move && child_cutoffs <= 1) r -= LMR_HASH_MOVE;
             if (is_quiet) {
                 const QuietHistory h = quiet_history(rows, piece_type_of(mover), m);
                 r -= (LMR_MAIN * h.main + LMR_ONE_PLY * h.one_ply + LMR_TWO_PLY * h.two_ply) / 1024 * LMR_HISTORY / 100;
@@ -2050,8 +2054,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // What the node says of a quiet move, found before the search counts the move
         NodeVoices node_voices{};
         if (is_quiet) {
-            const int band = moves_played <= 3 ? moves_played : moves_played <= 5 ? 4 : moves_played <= 8 ? 5
-                           : moves_played <= 14 ? 6 : 7;
+            // The first four searched moves apart, then to the 6th, the 9th, the 15th, and all later ones together
+            static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
+            const int band = BAND[std::min(moves_played, 15)];
             node_voices = {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
                             &node_hash[m == tt_move ? 1 : 0],
                             &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
@@ -2832,7 +2837,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
     begin_worker_search(w);
 
     // Initialize stack
-    for (int i = 0; i < MAX_PLY_PLUS_6; ++i) {
+    for (int i = -SearchWorker::BEFORE_ROOT; i < MAX_PLY_PLUS_6; ++i) {
         w->stack[i].ply = i - 1;
         w->stack[i].current_move = MOVE_NONE;
         w->stack[i].moved_piece = NO_PIECE;
@@ -2957,7 +2962,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
     // The search stack: stack[0] is the root's entry at ply -1 (it holds the
     // root move being searched), stack[1] the root moves' children at ply 0
-    for (int i = 0; i < MAX_PLY_PLUS_6; ++i) {
+    for (int i = -SearchWorker::BEFORE_ROOT; i < MAX_PLY_PLUS_6; ++i) {
         worker->stack[i].ply = i - 1;
         worker->stack[i].current_move = MOVE_NONE;
         worker->stack[i].moved_piece = NO_PIECE;

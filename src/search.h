@@ -24,7 +24,8 @@ struct ReplyRows {
     int16_t two_ply_odds[6][64];  // its own side's moves two, four and six plies after it
 };
 
-// What speaks for a quiet move: its entry in each of the tables that hold log odds, null where the line has no such move
+// What speaks for a quiet move: its entry in each of the tables that hold log odds. Where the line has no such move it is
+// an entry that always holds 0 (no_replies), so that a sum has nothing to ask
 struct Voices {
     static constexpr int COUNT = 8;   // main, the replies one, two, three, four and six plies back, pawns, low-ply
     int16_t* entry[COUNT] = {};
@@ -32,8 +33,7 @@ struct Voices {
 
     int sum() const {
         int s = 0;
-        for (const int16_t* e : entry)
-            if (e) s += *e;
+        for (const int16_t* e : entry) s += *e;
         return s;
     }
 };
