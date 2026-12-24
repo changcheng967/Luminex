@@ -1559,8 +1559,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
-    // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
-    if (!pv_node && !pos.is_check() && depth <= 4) {
+    // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm.
+    // Not where alpha is a known win or loss: that is no scale for a margin of
+    // the eval, as futility asks too (eval_tells). Below a known win every node
+    // would be razored, and a mate near the horizon missed
+    if (!pv_node && !pos.is_check() && depth <= 4 && std::abs(int(alpha)) < VALUE_KNOWN_WIN) {
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
         if (refined_eval + razor_margin < alpha) {
             // qsearch fail-high against the (alpha-1, alpha) window returns
