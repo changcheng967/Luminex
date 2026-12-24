@@ -8,9 +8,11 @@
 
 namespace luminex {
 
-// A generated move and the score move ordering gives it
+// A generated move and the score move ordering gives it. `place`, which generate() writes, is the type of the piece that
+// moves times 64 plus the square it enters, the move's place in every table of six types by 64 squares
 struct ScoredMove {
     Move move;
+    uint16_t place;
     Value value;
 };
 
