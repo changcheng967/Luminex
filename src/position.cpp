@@ -667,25 +667,29 @@ bool Position::see_ge(Move m, Value threshold) const {
     do {
         const Color taker = Color(side ^ 1);
         const Bitboard own = pieces(taker) & occ;
-        const Bitboard diagonal = bishop_attacks_bb(to, occ), straight = rook_attacks_bb(to, occ);
-        // The taker's pieces that attack the square, by kind. All kinds are looked up at once: which one comes first no
-        // processor can guess, and a wrong guess costs more than the lines of the sliders
-        const Bitboard takers[KING] = {pawn_attacks_bb(side, to) & own & pieces(PAWN),
-                                       knight_attacks_bb(to) & own & pieces(KNIGHT), diagonal & own & pieces(BISHOP),
-                                       straight & own & pieces(ROOK), (diagonal | straight) & own & pieces(QUEEN)};
-        unsigned kinds = 0;
-        for (int k = PAWN; k < KING; ++k) kinds |= unsigned(takers[k] != 0) << k;
-        if (!kinds) {
-            // The king takes last, and only where the other side has nothing left that attacks the square
-            const Bitboard other = pieces(side) & occ;
-            const bool king_takes = (king_attacks_bb(to) & own & pieces(KING))
-                && !(other & ((pawn_attacks_bb(taker, to) & pieces(PAWN)) | (knight_attacks_bb(to) & pieces(KNIGHT))
-                              | (king_attacks_bb(to) & pieces(KING)) | (diagonal & (pieces(BISHOP) | pieces(QUEEN)))
-                              | (straight & (pieces(ROOK) | pieces(QUEEN)))));
-            return (king_takes ? taker : side) == us;
+        PieceType kind;
+        Bitboard with;   // the taker's pieces of its least valuable kind that attacks the square
+        if ((with = pawn_attacks_bb(side, to) & own & pieces(PAWN))) kind = PAWN;
+        else if ((with = knight_attacks_bb(to) & own & pieces(KNIGHT))) kind = KNIGHT;
+        else {
+            const Bitboard diagonal = bishop_attacks_bb(to, occ);
+            if ((with = diagonal & own & pieces(BISHOP))) kind = BISHOP;
+            else {
+                const Bitboard straight = rook_attacks_bb(to, occ);
+                if ((with = straight & own & pieces(ROOK))) kind = ROOK;
+                else if ((with = (diagonal | straight) & own & pieces(QUEEN))) kind = QUEEN;
+                else {
+                    // The king takes last, and only where the other side has nothing left that attacks the square
+                    const Bitboard other = pieces(side) & occ;
+                    const bool king_takes = (king_attacks_bb(to) & own & pieces(KING))
+                        && !(other & ((pawn_attacks_bb(taker, to) & pieces(PAWN)) | (knight_attacks_bb(to) & pieces(KNIGHT))
+                                      | (king_attacks_bb(to) & pieces(KING)) | (diagonal & (pieces(BISHOP) | pieces(QUEEN)))
+                                      | (straight & (pieces(ROOK) | pieces(QUEEN)))));
+                    return (king_takes ? taker : side) == us;
+                }
+            }
         }
-        const PieceType kind = PieceType(std::countr_zero(kinds));
-        occ ^= takers[kind] & -takers[kind];
+        occ ^= with & -with;
         room = PIECE_VALUE[stands] - room - 1;
         stands = kind;
         side = taker;
