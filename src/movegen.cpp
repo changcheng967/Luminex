@@ -22,8 +22,8 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
         reach = more_than_one(pos.checkers()) ? BB_EMPTY : between_bb(ksq, lsb(pos.checkers())) | pos.checkers();
 
     const auto add = [&](Square from, Square to, uint16_t flags) { (list++)->move = Move(from, to, flags); };
-    // The quiet moves are written four at a time and the list grows by their number: how many a piece has no processor can
-    // guess. What stands beyond that number is written over, or lies past the end of the list
+    // The quiet moves are written four at a time and the list then grows by their number, since no processor can guess how
+    // many a piece has. What stands beyond that number is written over later or lies past the end of the list
     const auto add_all = [&](Square from, Bitboard takes, Bitboard steps) {
         if constexpr (CAPTURES) while (takes) add(from, pop_lsb(takes), MF_CAPTURE);
         if constexpr (QUIETS) {

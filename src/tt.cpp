@@ -52,8 +52,8 @@ void TranspositionTable::new_search() {
 }
 
 // The place of the first entry that holds the key's position, 3 for none. depth_ == 0 marks an empty slot (clear() zeroes
-// the table), and stored entries are depth + 127 >= 127. All three are asked at once: which one it is no processor can
-// guess, and a wrong guess costs more than the two questions
+// the table), and stored entries are depth + 127 >= 127. All three are asked at once, since no processor can guess which
+// one it is, and a wrong guess costs more than the other two questions
 static int place_of(const TTCluster& cluster, uint64_t key) {
     unsigned hits = 1u << 3;
     for (int i = 0; i < 3; ++i) {

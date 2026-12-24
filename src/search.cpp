@@ -1133,7 +1133,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // 50-move draw approaches. Not in a known endgame: there it scales the
         // whole known-win score, so one ply of leaf depth moves it by more than
         // the mating gradient does, and the search follows leaf depth instead.
-        // At clock 0 the sum gives the eval back, so it is not asked for.
+        // At clock 0 this is the eval itself, so nothing asks whether it is 0.
         eval = known_eg ? raw_eval : Value(raw_eval * (200 - pos.halfmove_clock()) / 200);
 
         // The node stands pat on the hash value where its bound says more than

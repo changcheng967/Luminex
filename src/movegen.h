@@ -18,7 +18,8 @@ struct ScoredMove {
 // 4 KB at MAX_MOVES on every node that generates moves. The generator leaves
 // each score unset, so a list must be scored over all its entries before any
 // score is read, or uninitialised memory is read and nothing reports it.
-// Nothing reads past the entries written. An unsigned char array creates
+// Nothing reads past the end of a list, but the generator may write up to four
+// entries there, which MAX_MOVES has room for. An unsigned char array creates
 // implicit-lifetime objects such as ScoredMove as they are written.
 template <int N>
 struct MoveStorage {
