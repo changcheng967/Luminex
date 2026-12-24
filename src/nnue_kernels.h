@@ -110,9 +110,9 @@ struct Kernels {
     void (*refresh_lanes)(int16_t* lanes, const int32_t* bias, const int16_t* const* rows, int nrows, int n);
     // jobs[0..njobs) as DeltaRows describes
     void (*update_lanes)(const DeltaRows* jobs, int njobs, int n);
-    // exact int32 sums: entry -= sub rows, entry += add rows, then lanes = entry
-    // saturated to int16
-    void (*refresh_cached)(int32_t* entry, const int16_t* const* sub, int nsub,
+    // entry -= sub rows, entry += add rows in wrapping int16 arithmetic, then
+    // lanes = entry
+    void (*refresh_cached)(int16_t* entry, const int16_t* const* sub, int nsub,
                            const int16_t* const* add, int nadd, int16_t* lanes, int n);
     // The forward pass of an int8 tail (LNI8/LNB8/LNR8) or a float one (LNN1)
     // from the side to move's and the other side's lanes: the output before
@@ -568,9 +568,9 @@ inline void tail8(uint8_t* out, const int32x4_t* s, const float* b, const float*
 // x2048 grid), in whatever order the rows came and however far a partial sum
 // strayed on the way. Saturating per row would clip such a partial sum and
 // leave the lane wrong for the rest of the line. A sum that does not fit
-// wraps, and the lane is exact again once the sum is back in range. The cached
-// refresh's int32 entries are exact and saturate only on their copy into the
-// lanes (store_saturated).
+// wraps, and the lane is exact again once the sum is back in range. The refresh
+// cache's entries are kept the same way, so a lane does not depend on how it
+// was reached, by moves or by a refresh.
 
 // Add one feature row to a perspective's lanes (wrapping int16).
 inline void add_row(int16_t* acc, const int16_t* w, int n) {
@@ -658,55 +658,6 @@ inline void init_bias(int16_t* acc, const int32_t* bias, int n) {
 #endif
 }
 
-inline void add_row_i32(int32_t* acc, const int16_t* w, int n) {
-#if defined(LK_AVX512)
-    for (int l = 0; l < n; l += 16)
-        _mm512_storeu_si512((__m512i*)(acc + l), _mm512_add_epi32(
-            _mm512_loadu_si512((const __m512i*)(acc + l)),
-            _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(w + l)))));
-#elif defined(LK_AVX2)
-    for (int l = 0; l < n; l += 8)
-        _mm256_storeu_si256((__m256i*)(acc + l), _mm256_add_epi32(
-            _mm256_loadu_si256((const __m256i*)(acc + l)),
-            _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(w + l)))));
-#else
-    for (int l = 0; l < n; ++l) acc[l] += w[l];
-#endif
-}
-inline void sub_row_i32(int32_t* acc, const int16_t* w, int n) {
-#if defined(LK_AVX512)
-    for (int l = 0; l < n; l += 16)
-        _mm512_storeu_si512((__m512i*)(acc + l), _mm512_sub_epi32(
-            _mm512_loadu_si512((const __m512i*)(acc + l)),
-            _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(w + l)))));
-#elif defined(LK_AVX2)
-    for (int l = 0; l < n; l += 8)
-        _mm256_storeu_si256((__m256i*)(acc + l), _mm256_sub_epi32(
-            _mm256_loadu_si256((const __m256i*)(acc + l)),
-            _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(w + l)))));
-#else
-    for (int l = 0; l < n; ++l) acc[l] -= w[l];
-#endif
-}
-// int32 lanes to int16 lanes with signed saturation.
-inline void store_saturated(int16_t* dst, const int32_t* src, int n) {
-#if defined(LK_AVX512)
-    for (int l = 0; l < n; l += 16)
-        _mm256_storeu_si256((__m256i*)(dst + l),
-            _mm512_cvtsepi32_epi16(_mm512_loadu_si512((const __m512i*)(src + l))));
-#elif defined(LK_AVX2)
-    for (int l = 0; l < n; l += 16) {
-        __m256i lo = _mm256_loadu_si256((const __m256i*)(src + l));
-        __m256i hi = _mm256_loadu_si256((const __m256i*)(src + l + 8));
-        // packs works per 128-bit half: reorder the 64-bit quarters back
-        __m256i p = _mm256_permute4x64_epi64(_mm256_packs_epi32(lo, hi), 0xD8);
-        _mm256_storeu_si256((__m256i*)(dst + l), p);
-    }
-#else
-    for (int l = 0; l < n; ++l) dst[l] = int16_t(src[l] < -32768 ? -32768 : (src[l] > 32767 ? 32767 : src[l]));
-#endif
-}
-
 // ---- the table's entries ----
 void refresh_lanes(int16_t* lanes, const int32_t* bias, const int16_t* const* rows, int nrows, int n) {
     init_bias(lanes, bias, n);
@@ -725,121 +676,93 @@ void update_lanes(const DeltaRows* jobs, int njobs, int n) {
     }
 }
 
-#if defined(LK_AVX512) || defined(LK_AVX2) || defined(LK_NEON)
-// R vectors of an entry's int32 lanes from lane l, held in registers through every row of the refresh, so the
-// entry is read and written once rather than once a row. Then the int16 lanes, saturated as store_saturated does.
-template <int R>
-inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
-                         const int16_t* const* add, int nadd, int16_t* lanes, int l) {
+// A vector of LANEV int16 lanes and the steps the two kernels below need, on every level with vectors. The relation
+// kernel reads its rows in blocks of RELV_BLOCK lanes, two vectors each (not on NEON)
 #if defined(LK_AVX512)
-    __m512i a[R];
-    for (int k = 0; k < R; ++k) a[k] = _mm512_loadu_si512((const void*)(entry + l + 16 * k));
-    for (int i = 0; i < nsub; ++i)
-        for (int k = 0; k < R; ++k)
-            a[k] = _mm512_sub_epi32(a[k], _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(sub[i] + l + 16 * k))));
-    for (int i = 0; i < nadd; ++i)
-        for (int k = 0; k < R; ++k)
-            a[k] = _mm512_add_epi32(a[k], _mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)(add[i] + l + 16 * k))));
-    for (int k = 0; k < R; ++k) {
-        _mm512_storeu_si512((void*)(entry + l + 16 * k), a[k]);
-        _mm256_storeu_si256((__m256i*)(lanes + l + 16 * k), _mm512_cvtsepi32_epi16(a[k]));
-    }
-#elif defined(LK_NEON)
-    static_assert(R % 2 == 0, "a load of a row's int16 weights serves two vectors");
-    int32x4_t a[R];
-    for (int k = 0; k < R; ++k) a[k] = vld1q_s32(entry + l + 4 * k);
-    for (int i = 0; i < nsub; ++i)
-        for (int k = 0; k < R; k += 2) {
-            const int16x8_t w = vld1q_s16(sub[i] + l + 4 * k);
-            a[k] = vsubw_s16(a[k], vget_low_s16(w));
-            a[k + 1] = vsubw_high_s16(a[k + 1], w);
-        }
-    for (int i = 0; i < nadd; ++i)
-        for (int k = 0; k < R; k += 2) {
-            const int16x8_t w = vld1q_s16(add[i] + l + 4 * k);
-            a[k] = vaddw_s16(a[k], vget_low_s16(w));
-            a[k + 1] = vaddw_high_s16(a[k + 1], w);
-        }
-    for (int k = 0; k < R; k += 2) {
-        vst1q_s32(entry + l + 4 * k, a[k]);
-        vst1q_s32(entry + l + 4 * k + 4, a[k + 1]);
-        vst1q_s16(lanes + l + 4 * k, vqmovn_high_s32(vqmovn_s32(a[k]), a[k + 1]));
-    }
-#else
-    static_assert(R % 2 == 0, "the int16 lanes are packed from pairs of vectors");
-    __m256i a[R];
-    for (int k = 0; k < R; ++k) a[k] = _mm256_loadu_si256((const __m256i*)(entry + l + 8 * k));
-    for (int i = 0; i < nsub; ++i)
-        for (int k = 0; k < R; ++k)
-            a[k] = _mm256_sub_epi32(a[k], _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(sub[i] + l + 8 * k))));
-    for (int i = 0; i < nadd; ++i)
-        for (int k = 0; k < R; ++k)
-            a[k] = _mm256_add_epi32(a[k], _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)(add[i] + l + 8 * k))));
-    for (int k = 0; k < R; k += 2) {
-        _mm256_storeu_si256((__m256i*)(entry + l + 8 * k), a[k]);
-        _mm256_storeu_si256((__m256i*)(entry + l + 8 * k + 8), a[k + 1]);
-        // packs works per 128-bit half: reorder the 64-bit quarters back
-        _mm256_storeu_si256((__m256i*)(lanes + l + 8 * k), _mm256_permute4x64_epi64(_mm256_packs_epi32(a[k], a[k + 1]), 0xD8));
-    }
-#endif
-}
-#endif
-
-// The int32 sums are exact, so the order of the rows does not matter.
-void refresh_cached(int32_t* entry, const int16_t* const* sub, int nsub,
-                    const int16_t* const* add, int nadd, int16_t* lanes, int n) {
-#if defined(LK_AVX512) || defined(LK_AVX2) || defined(LK_NEON)
-#if defined(LK_AVX512)
-    constexpr int VW = 16, R = 8;   // int32 lanes a vector, vectors a tile
-#elif defined(LK_AVX2)
-    constexpr int VW = 8, R = 8;
-#else
-    constexpr int VW = 4, R = 16;
-#endif
-    int l = 0;
-    for (; l + R * VW <= n; l += R * VW) refresh_tile<R>(entry, sub, nsub, add, nadd, lanes, l);
-    for (; l < n; l += 32) refresh_tile<32 / VW>(entry, sub, nsub, add, nadd, lanes, l);   // L1 is a multiple of 32
-#else
-    for (int i = 0; i < nsub; ++i) sub_row_i32(entry, sub[i], n);
-    for (int i = 0; i < nadd; ++i) add_row_i32(entry, add[i], n);
-    store_saturated(lanes, entry, n);
-#endif
-}
-
-// The relation kernel's vector of RELV_BLOCK / 2 int16 lanes and the steps it needs, on every level with vectors
-#if defined(LK_AVX512)
+#define LANEV 32
 #define RELV_BLOCK 64
-using RelV = __m512i;
-inline RelV relv_load(const void* p) { return _mm512_loadu_si512(p); }
-inline void relv_store(void* p, RelV v) { _mm512_storeu_si512(p, v); }
-inline RelV relv_set1(int x) { return _mm512_set1_epi16(int16_t(x)); }
-inline RelV relv_add(RelV a, RelV b) { return _mm512_add_epi16(a, b); }
-inline RelV relv_sub(RelV a, RelV b) { return _mm512_sub_epi16(a, b); }
-inline RelV relv_high(RelV a) { return _mm512_srli_epi16(a, 8); }
-inline RelV relv_to_high(RelV a) { return _mm512_slli_epi16(a, 8); }
+using LaneV = __m512i;
+inline LaneV lanev_load(const void* p) { return _mm512_loadu_si512(p); }
+inline void lanev_store(void* p, LaneV v) { _mm512_storeu_si512(p, v); }
+inline LaneV lanev_set1(int x) { return _mm512_set1_epi16(int16_t(x)); }
+inline LaneV lanev_add(LaneV a, LaneV b) { return _mm512_add_epi16(a, b); }
+inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm512_sub_epi16(a, b); }
+inline LaneV lanev_high(LaneV a) { return _mm512_srli_epi16(a, 8); }
+inline LaneV lanev_to_high(LaneV a) { return _mm512_slli_epi16(a, 8); }
 #elif defined(LK_AVX2)
+#define LANEV 16
 #define RELV_BLOCK 32
-using RelV = __m256i;
-inline RelV relv_load(const void* p) { return _mm256_loadu_si256((const __m256i*)p); }
-inline void relv_store(void* p, RelV v) { _mm256_storeu_si256((__m256i*)p, v); }
-inline RelV relv_set1(int x) { return _mm256_set1_epi16(int16_t(x)); }
-inline RelV relv_add(RelV a, RelV b) { return _mm256_add_epi16(a, b); }
-inline RelV relv_sub(RelV a, RelV b) { return _mm256_sub_epi16(a, b); }
-inline RelV relv_high(RelV a) { return _mm256_srli_epi16(a, 8); }
-inline RelV relv_to_high(RelV a) { return _mm256_slli_epi16(a, 8); }
+using LaneV = __m256i;
+inline LaneV lanev_load(const void* p) { return _mm256_loadu_si256((const __m256i*)p); }
+inline void lanev_store(void* p, LaneV v) { _mm256_storeu_si256((__m256i*)p, v); }
+inline LaneV lanev_set1(int x) { return _mm256_set1_epi16(int16_t(x)); }
+inline LaneV lanev_add(LaneV a, LaneV b) { return _mm256_add_epi16(a, b); }
+inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm256_sub_epi16(a, b); }
+inline LaneV lanev_high(LaneV a) { return _mm256_srli_epi16(a, 8); }
+inline LaneV lanev_to_high(LaneV a) { return _mm256_slli_epi16(a, 8); }
 #elif defined(LK_SSE2_LANES)
+#define LANEV 8
 #define RELV_BLOCK 16
-using RelV = __m128i;
-inline RelV relv_load(const void* p) { return _mm_loadu_si128((const __m128i*)p); }
-inline void relv_store(void* p, RelV v) { _mm_storeu_si128((__m128i*)p, v); }
-inline RelV relv_set1(int x) { return _mm_set1_epi16(int16_t(x)); }
-inline RelV relv_add(RelV a, RelV b) { return _mm_add_epi16(a, b); }
-inline RelV relv_sub(RelV a, RelV b) { return _mm_sub_epi16(a, b); }
-inline RelV relv_high(RelV a) { return _mm_srli_epi16(a, 8); }
-inline RelV relv_to_high(RelV a) { return _mm_slli_epi16(a, 8); }
+using LaneV = __m128i;
+inline LaneV lanev_load(const void* p) { return _mm_loadu_si128((const __m128i*)p); }
+inline void lanev_store(void* p, LaneV v) { _mm_storeu_si128((__m128i*)p, v); }
+inline LaneV lanev_set1(int x) { return _mm_set1_epi16(int16_t(x)); }
+inline LaneV lanev_add(LaneV a, LaneV b) { return _mm_add_epi16(a, b); }
+inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm_sub_epi16(a, b); }
+inline LaneV lanev_high(LaneV a) { return _mm_srli_epi16(a, 8); }
+inline LaneV lanev_to_high(LaneV a) { return _mm_slli_epi16(a, 8); }
+#elif defined(LK_NEON)
+#define LANEV 8
+#define RELV_BLOCK 0
+using LaneV = int16x8_t;
+inline LaneV lanev_load(const int16_t* p) { return vld1q_s16(p); }
+inline void lanev_store(int16_t* p, LaneV v) { vst1q_s16(p, v); }
+inline LaneV lanev_add(LaneV a, LaneV b) { return vaddq_s16(a, b); }
+inline LaneV lanev_sub(LaneV a, LaneV b) { return vsubq_s16(a, b); }
 #else
+#define LANEV 0
 #define RELV_BLOCK 0
 #endif
+
+#if LANEV
+// R vectors of an entry's lanes from lane l, held in registers through every row of the refresh, so the entry is
+// read and written once rather than once a row
+template <int R>
+inline void refresh_tile(int16_t* entry, const int16_t* const* sub, int nsub,
+                         const int16_t* const* add, int nadd, int16_t* lanes, int l) {
+    LaneV a[R];
+    for (int k = 0; k < R; ++k) a[k] = lanev_load(entry + l + LANEV * k);
+    for (int i = 0; i < nsub; ++i)
+        for (int k = 0; k < R; ++k) a[k] = lanev_sub(a[k], lanev_load(sub[i] + l + LANEV * k));
+    for (int i = 0; i < nadd; ++i)
+        for (int k = 0; k < R; ++k) a[k] = lanev_add(a[k], lanev_load(add[i] + l + LANEV * k));
+    for (int k = 0; k < R; ++k) {
+        lanev_store(entry + l + LANEV * k, a[k]);
+        lanev_store(lanes + l + LANEV * k, a[k]);
+    }
+}
+#endif
+
+// Lanes wrap, so the order of the rows does not matter.
+void refresh_cached(int16_t* entry, const int16_t* const* sub, int nsub,
+                    const int16_t* const* add, int nadd, int16_t* lanes, int n) {
+#if LANEV
+    // Vectors a tile. AVX2 adds a row from memory, so all its sixteen registers hold lanes. NEON has 32
+#if (defined(LK_AVX2) && !defined(LK_AVX512)) || defined(LK_NEON)
+    constexpr int R = 16;
+#else
+    constexpr int R = 8;
+#endif
+    int l = 0;
+    for (; l + R * LANEV <= n; l += R * LANEV) refresh_tile<R>(entry, sub, nsub, add, nadd, lanes, l);
+    for (; l < n; l += 32) refresh_tile<32 / LANEV>(entry, sub, nsub, add, nadd, lanes, l);   // L1 is a multiple of 32
+#else
+    for (int i = 0; i < nsub; ++i)
+        for (int l = 0; l < n; ++l) entry[l] = int16_t(int(entry[l]) - int(sub[i][l]));
+    for (int i = 0; i < nadd; ++i) add_row(entry, add[i], n);
+    std::memcpy(lanes, entry, sizeof(int16_t) * size_t(n));
+#endif
+}
 
 #if RELV_BLOCK
 // R blocks of the relation lanes from lane l, held in registers through every row. Read as 16-bit words, a row's
@@ -849,33 +772,33 @@ inline RelV relv_to_high(RelV a) { return _mm_slli_epi16(a, 8); }
 // row, takes the rows' offset out again.
 template <int R>
 inline void rel_tile(const int16_t* parent, int16_t* child, const int8_t* table, const uint32_t* add, int na,
-                     const uint32_t* sub, int ns, int T, RelV bias, int l) {
+                     const uint32_t* sub, int ns, int T, LaneV bias, int l) {
     constexpr int B = RELV_BLOCK;
-    RelV w[R], h[R];
+    LaneV w[R], h[R];
     for (int k = 0; k < R; ++k) {
-        w[k] = relv_sub(relv_load(parent + l + B * k), bias);
-        h[k] = relv_set1(0);
+        w[k] = lanev_sub(lanev_load(parent + l + B * k), bias);
+        h[k] = lanev_set1(0);
     }
     for (int i = 0; i < na; ++i) {
         const int8_t* row = table + size_t(add[i]) * size_t(T) + l;
         for (int k = 0; k < R; ++k) {
-            const RelV x = relv_load(row + B * k);
-            w[k] = relv_add(w[k], x);
-            h[k] = relv_add(h[k], relv_high(x));
+            const LaneV x = lanev_load(row + B * k);
+            w[k] = lanev_add(w[k], x);
+            h[k] = lanev_add(h[k], lanev_high(x));
         }
     }
     for (int i = 0; i < ns; ++i) {
         const int8_t* row = table + size_t(sub[i]) * size_t(T) + l;
         for (int k = 0; k < R; ++k) {
-            const RelV x = relv_load(row + B * k);
-            w[k] = relv_sub(w[k], x);
-            h[k] = relv_sub(h[k], relv_high(x));
+            const LaneV x = lanev_load(row + B * k);
+            w[k] = lanev_sub(w[k], x);
+            h[k] = lanev_sub(h[k], lanev_high(x));
         }
     }
     for (int k = 0; k < R; ++k) {
-        const RelV second = relv_sub(relv_load(parent + l + B * k + B / 2), bias);
-        relv_store(child + l + B * k, relv_sub(w[k], relv_to_high(h[k])));
-        relv_store(child + l + B * k + B / 2, relv_add(second, h[k]));
+        const LaneV second = lanev_sub(lanev_load(parent + l + B * k + B / 2), bias);
+        lanev_store(child + l + B * k, lanev_sub(w[k], lanev_to_high(h[k])));
+        lanev_store(child + l + B * k + B / 2, lanev_add(second, h[k]));
     }
 }
 #elif defined(LK_NEON)
@@ -912,7 +835,7 @@ void rel_rows(const int16_t* parent, int16_t* child, const int8_t* table, const 
               const uint32_t* sub, int ns, int T) {
 #if RELV_BLOCK
     constexpr int R = 4;   // blocks a tile, two registers each
-    const RelV bias = relv_set1(128 * (na - ns));
+    const LaneV bias = lanev_set1(128 * (na - ns));
     int l = 0;
     for (; l + R * RELV_BLOCK <= T; l += R * RELV_BLOCK) rel_tile<R>(parent, child, table, add, na, sub, ns, T, bias, l);
     for (; l < T; l += 64) rel_tile<64 / RELV_BLOCK>(parent, child, table, add, na, sub, ns, T, bias, l);
@@ -1011,7 +934,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     };
 #if defined(LK_AVX2)
     // ---- SCReLU and quantization in one pass, without a float h[] ----
-    uint8_t h_i8[2 * NNUE_L1_MAX];
+    alignas(64) uint8_t h_i8[2 * NNUE_L1_MAX];
     const __m256 sc127 = _mm256_set1_ps(127.0f);  // shared for quant8 (L3/out)
 #if defined(LK_AVX512)
     // AVX-512, 64 lanes per pass, in 16-bit integer steps (screlu_i16): the
@@ -1517,6 +1440,7 @@ constexpr Kernels kernels = {
 #undef LK_L2_PAIRS
 #undef LK_L2_LAYOUT
 #undef LK_L3_BATCHED
+#undef LANEV
 #undef RELV_BLOCK
 
 #endif  // !LUMINEX_NNUE_DISPATCH || LK_NAMESPACE
