@@ -1461,8 +1461,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
 
-    // Near the 50-move draw no bound of the table ends a node: one proven with
-    // more clock left does not transfer
+    // No hash cutoff near the 50-move draw: a bound proven with more clock left
+    // does not transfer
     const bool bounds_hold = pos.halfmove_clock() < 88;
     // Whether the bound would end this node if the entry is deep enough
     const bool bound_cuts = !pv_node && bounds_hold
