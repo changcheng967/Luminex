@@ -909,8 +909,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     if (!blocks) { std::fprintf(stderr, "nnue: NUM_INPUTS mismatch %d\n", NI); return false; }
     if (L1 <= 0 || L1 > NNUE_L1_MAX) { std::fprintf(stderr, "nnue: L1=%d out of range (max %d)\n", L1, NNUE_L1_MAX); return false; }
     // The SIMD loops step L1 in 32-lane blocks and L2/L3 in 8-lane blocks, and
-    // the small VNNI dots read at most 64 bytes.
-    if (L1 % 32 != 0 || L2 <= 0 || L2 > 64 || L2 % 8 != 0 || L3 <= 0 || L3 > 64 || L3 % 8 != 0) {
+    // the small VNNI dots read 8, 16, 32 or 64 bytes.
+    const auto dense = [](int n) { return n == 8 || n == 16 || n == 32 || n == 64; };
+    if (L1 % 32 != 0 || !dense(L2) || !dense(L3)) {
         std::fprintf(stderr, "nnue: unsupported layer sizes L1=%d L2=%d L3=%d\n", L1, L2, L3);
         return false;
     }
@@ -1481,7 +1482,7 @@ static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, const OwnRows
 // the enemy's force (0 pawns only, 1 a minor piece, 2 a rook or queen). Attacks are those on the board as it stands. A
 // view's own pawns have the first half of the rows, the other side's the second. rows[p] gets the rows of side p's
 // view, in one order for both. Returns how many there are.
-constexpr int MAX_PASSED = 16;
+constexpr int MAX_PASSED = 48;   // a pawn on every square of those ranks, since a position set by hand may have more than sixteen
 
 // Every square's diagonals on an empty board
 constexpr auto DIAGONALS = [] {
