@@ -1472,14 +1472,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // after the ply of the hindsight rule and the one that it loses for want of a
     // hash move (both below). Else a node that lost a ply never cut on the entry
     // it had stored itself when it was asked again at the same depth. The two
-    // matter to an entry of the node's depth or up to two plies less. A known
-    // endgame, whose eval is not corrected, is asked for its whole depth
+    // matter to an entry of the node's depth or up to two plies less
     Depth asked = depth;
     if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2) {
-        Value known_value;
-        if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE && !known_endgame(pos, known_value)) {
-            const int own_eval = tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200);
-            asked += hindsight(ss - 1, depth, Value(own_eval * (200 - pos.halfmove_clock()) / 200));
+        if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
+            // The eval as the node will have it, neither corrected nor damped in a known endgame
+            Value own_eval;
+            if (!known_endgame(pos, own_eval))
+                own_eval = Value((tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200))
+                                 * (200 - pos.halfmove_clock()) / 200);
+            asked += hindsight(ss - 1, depth, own_eval);
         }
         if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
     }
