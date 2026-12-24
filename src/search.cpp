@@ -1388,14 +1388,20 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     (ss + 2)->cutoff_count = 0;
 
     // Transposition table lookup. do_move and do_null_move already prefetched
-    // this entry when they finished the key.
+    // this entry when they finished the key. A singular test searches the node
+    // without one move and keeps an entry of its own, under a key that holds the
+    // move left out. So its result serves the next test of that move, and the best
+    // of the other moves comes first there. Stockfish had such an entry up to
+    // version 8 (Joona Kiiski, 2009)
+    const Move left_out = ss->excluded_move;
+    const uint64_t node_key = left_out ? pos.key() ^ uint64_t(left_out.raw()) * 0x9E3779B97F4A7C15ULL : pos.key();
     bool found;
     g_stats.tt_probes++;
-    TTEntry* tte = TT.probe(pos.key(), found);
+    TTEntry* tte = TT.probe(node_key, found);
     // One read of the slot, as in qsearch: the node uses this copy, checked
     // against the key again, and keeps tte only to store
     const TTEntry tt_entry = *tte;
-    found = found && tt_entry.key32 == uint32_t(pos.key() >> 32);
+    found = found && tt_entry.key32 == uint32_t(node_key >> 32);
     if (found) g_stats.tt_hits++;
 
     // A colliding entry's move may not fit here: check it in full
@@ -1417,16 +1423,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
 
-    // TT cutoff. Never in an excluded node: the singular search probes the
-    // entry under test and would prove the bound with itself. Nor near the
-    // 50-move draw: a bound proven with more clock left does not transfer.
-    if (!pv_node && !ss->excluded_move && found && tt_depth >= depth &&
+    // TT cutoff. Not near the 50-move draw: a bound proven with more clock left
+    // does not transfer.
+    if (!pv_node && found && tt_depth >= depth &&
         pos.halfmove_clock() < 88 &&
         (tt_value >= beta ? (tt_bound_probed & BOUND_LOWER) : (tt_bound_probed & BOUND_UPPER))) {
         g_stats.tt_cutoffs++;
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
-        // are Stockfish's too), the reply tables a seventh as much as the main one
-        if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion()) {
+        // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
+        if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out) {
             const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
             const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
             teach_quiet(worker, ss, pos.is_check(), pos.piece_on(tt_move.from()), tt_move, bonus, reply_bonus,
@@ -1560,8 +1565,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Internal iterative reduction without a TT move, from depth 4. Not in the
     // zero-window re-search after a reduced fail-high: that child lacks a hash
-    // move only because its reduced search failed low and stored none
-    if (!pv_node && tt_move == MOVE_NONE && depth >= 4 && !ss->re_search) {
+    // move only because its reduced search failed low and stored none. Nor in a
+    // singular test: the node has a hash move, the one left out
+    if (!pv_node && tt_move == MOVE_NONE && !left_out && depth >= 4 && !ss->re_search) {
         depth--;
         g_stats.iir_reductions++;
     }
@@ -1795,7 +1801,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + (on_pv ? RANK_ON_PV : 0);
     const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100
                             - (on_pv ? LMR_ON_PV + (pv_node ? LMR_PV_NODE : 0) : 0)
-                            + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE ? LMR_CUT_NO_HASH : 0) : 0)
+                            + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
@@ -2011,7 +2017,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 g_stats.lmr_total++;
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
-                if (tt_move == MOVE_NONE) r += LMR_FIRST_NO_HASH;
+                if (tt_move == MOVE_NONE && !left_out) r += LMR_FIRST_NO_HASH;
                 new_depth -= (r > LMR_FIRST ? 1 : 0) + (r > LMR_FIRST + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
             }
         }
@@ -2183,11 +2189,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     history_step(worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())]
                                                         [int(capturesSearched_cap[i])], cap_malus);
 
-                // An excluded (singular verification) node searched a different
-                // move set than its key describes: it must not write the entry.
-                if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move
+                if (!stop.load(std::memory_order_relaxed)
                     && TT.should_store(tte, found, depth + sp.tt_store_slack)) {
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
+                    tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
                 }
                 // A cutoff proves the node is worth at least `value`. Above the
                 // static eval, that says the eval was too low here, so cut nodes
@@ -2461,10 +2465,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // No legal move could be made (do_move refuses one when its state stack is full): the eval, never -INFINITE
     if (moves_played == 0 && !stop.load(std::memory_order_relaxed)) return eval;
 
-    // A stopped search's result is incomplete and is not stored.
-    // An excluded (singular verification) node's result omits the TT move, so
-    // it neither writes the entry nor teaches the correction history.
-    if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move) {
+    // A stopped search's result is incomplete and is not stored. A singular
+    // test's result omits the hash move, so it goes into the test's own entry
+    // alone and teaches neither the histories nor the correction.
+    if (!stop.load(std::memory_order_relaxed)) {
         Bound bound;
         if (best_value >= beta) bound = BOUND_LOWER;
         else if (best_value > original_alpha) bound = BOUND_EXACT;  // PV node improved alpha
@@ -2473,8 +2477,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // failed least is noise. It stores none, so the entry keeps the move an
         // earlier search found (TTEntry::save preserves it).
         if (TT.should_store(tte, found, depth + sp.tt_store_slack))
-            tte->save(pos.key(), value_to_tt(best_value, ss->ply), pv_node, bound, depth,
+            tte->save(node_key, value_to_tt(best_value, ss->ply), pv_node, bound, depth,
                       bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
+        if (left_out) return best_value;
 
         // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
         // capture earns a fixed step. A quiet move earns more with the depth and with how much better it did than
