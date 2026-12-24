@@ -51,6 +51,18 @@ void TranspositionTable::new_search() {
     generation8 += 4;
 }
 
+// The place of the first entry that holds the key's position, 3 for none. depth_ == 0 marks an empty slot (clear() zeroes
+// the table), and stored entries are depth + 127 >= 127. All three are asked at once: which one it is no processor can
+// guess, and a wrong guess costs more than the two questions
+static int place_of(const TTCluster& cluster, uint64_t key) {
+    unsigned hits = 1u << 3;
+    for (int i = 0; i < 3; ++i) {
+        const TTEntry& e = cluster.entry[i];
+        hits |= unsigned((e.key32 == uint32_t(key >> 32)) & (e.depth_ != 0)) << i;
+    }
+    return std::countr_zero(hits);
+}
+
 TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
     if (table.empty()) {
         static TTEntry dummy;
@@ -59,26 +71,21 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
     }
 
     const size_t idx = cluster_of(key);
-    TTEntry* entry = &table[idx].entry[0];
-
-    // depth_ == 0 marks an empty slot (clear() zeroes the table), and stored
-    // entries are depth + 127 >= 127.
-    for (int i = 0; i < 3; ++i, ++entry) {
-        if (entry->depth_ != 0 && entry->key32 == uint32_t(key >> 32)) {
-            if ((entry->gen_bound & 0xFC) != generation8) {
-                entry->gen_bound = uint8_t(generation8 | (entry->gen_bound & 0x3));
-            }
-            found = true;
-            // Cross-search aging lowers the stored depth byte, so an old entry
-            // drops out of both the cutoff check and the replacement ranking.
-            // The clamp at 127 (depth 0) keeps it from reading as an empty slot.
-            if (entry->search_id_ != search_id8) {
-                int age = int(uint8_t(search_id8 - entry->search_id_));
-                entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - 2 * age));
-                entry->search_id_ = search_id8;
-            }
-            return entry;
+    if (const int place = place_of(table[idx], key); place < 3) {
+        TTEntry* entry = &table[idx].entry[place];
+        if ((entry->gen_bound & 0xFC) != generation8) {
+            entry->gen_bound = uint8_t(generation8 | (entry->gen_bound & 0x3));
         }
+        found = true;
+        // Cross-search aging lowers the stored depth byte, so an old entry
+        // drops out of both the cutoff check and the replacement ranking.
+        // The clamp at 127 (depth 0) keeps it from reading as an empty slot.
+        if (entry->search_id_ != search_id8) {
+            int age = int(uint8_t(search_id8 - entry->search_id_));
+            entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - 2 * age));
+            entry->search_id_ = search_id8;
+        }
+        return entry;
     }
 
     // Find the least valuable entry to replace. Old-generation entries are
@@ -99,10 +106,9 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
 
 const TTEntry* TranspositionTable::peek(uint64_t key) const {
     if (table.empty()) return nullptr;
-    const TTEntry* entry = &table[cluster_of(key)].entry[0];
-    for (int i = 0; i < 3; ++i, ++entry)
-        if (entry->depth_ != 0 && entry->key32 == uint32_t(key >> 32)) return entry;
-    return nullptr;
+    const TTCluster& cluster = table[cluster_of(key)];
+    const int place = place_of(cluster, key);
+    return place < 3 ? &cluster.entry[place] : nullptr;
 }
 
 // The permille of the slots in the first 1,000 clusters that this search has
