@@ -397,7 +397,8 @@ bool Position::do_move(Move m) {
     st_ = &st;
     ++game_ply_;
     st.captured_piece = piece_type_of(taken);
-    st.halfmove_clock = pt == PAWN || taken != NO_PIECE ? 0 : old.halfmove_clock + 1;   // for the 50-move rule
+    const bool starts_clock = (pt == PAWN) | (taken != NO_PIECE);   // of the 50-move rule, anew
+    st.halfmove_clock = (old.halfmove_clock + 1) & (int(starts_clock) - 1);
 
     Key key = old.next_key, pawns = old.pawn_key, minor = old.minor_key, major = old.major_key;
     Key own = old.nonpawn_key[us], theirs = old.nonpawn_key[them];
