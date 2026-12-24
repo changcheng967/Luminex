@@ -206,8 +206,8 @@ returns the value halfway between the two.
 
 ### Endgame tables
 
-Our own reader reads the Syzygy tables. A node right after a capture or a pawn
-move asks the WDL tables. When the root itself is in the tables, the DTZ tables
+Luminex reads the Syzygy tables. A node right after a capture or a pawn move
+asks the WDL tables. When the root itself is in the tables, the DTZ tables
 rank its moves, and only those that keep the best result within the 50-move rule
 are played.
 
@@ -516,7 +516,9 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   with a threshold and the lines of sliding pieces by subtraction (hyperbola
   quintessence) are in the chessprogramming wiki.
 - The endgame tables are Ronald de Man's Syzygy tables. We learned the format
-  from Niklas Fiekas' python-chess.
+  from Niklas Fiekas' python-chess. The way from a table's entry to a position's
+  value and to its distance follows python-chess and Ronald de Man's own probing
+  code step by step.
 - Stockfish 2.0 kept the eval changes of quiet moves by piece and square. Here
   each move's own change counts.
 - Tables that add up and learn from the error of their sum predict branches in
@@ -540,5 +542,5 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 - The weights of the reductions, set by the moves they miss
 - The clock's schedule, its closed form and the stop rule's values
 - The budget that counts pondering as thinking time
-- The Syzygy reader
+- The index tables of the Syzygy reader
 - The model behind the printed scores
