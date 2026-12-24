@@ -3174,12 +3174,14 @@ Move search(Position& pos, const SearchBudget& request) {
             depth1_done.store(true, std::memory_order_relaxed);
         }
 
-        // Save root position to TT for PV extraction
+        // Save root position to TT for PV extraction. Its moves are searched at
+        // ply 0, so the root itself stands at ply -1, and a mate is stored by
+        // its distance from there
         if (depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
             bool root_found;
             TTEntry* root_tte = TT.probe(pos.key(), root_found);
             if (TT.should_store(root_tte, root_found, root_depth))
-                root_tte->save(pos.key(), depth_best_value, true, BOUND_EXACT,
+                root_tte->save(pos.key(), value_to_tt(depth_best_value, -1), true, BOUND_EXACT,
                                root_depth, depth_best_move, VALUE_INFINITE, TT.generation());
         }
 
