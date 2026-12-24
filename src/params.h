@@ -83,6 +83,9 @@ inline constexpr int LMR_DEEPER = 2;              // the most a move is searched
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
 inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a hash move
+// Once the last iteration's score lies this far from 0 or farther the game is decided, and no move is searched deeper than
+// its full depth. With ten men or more the better side wins 999 of 1,000 such games by our own win model (search.cpp)
+inline constexpr int DECIDED_GAME = 1000;         // centipawns
 
 // The search again after a reduced move beat alpha
 inline constexpr int RESEARCH_DEEPER = 45;        // a ply deeper from this far above the best, centipawns

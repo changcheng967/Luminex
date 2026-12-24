@@ -35,6 +35,9 @@ std::atomic<bool> stop;
 int root_depth;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
+// Whether the score of this thread's last iteration lies in a decided game (DECIDED_GAME). Set before each iteration from
+// depth 8 on, since the first scores swing too far to tell
+static thread_local bool decided_game = false;
 // The root's static eval sits in stack[0], the root's entry, so the improving and worsening tests of plies 0 to 3
 // can reach back to it. False when the root is in check.
 static thread_local bool root_eval_known = false;
@@ -1979,8 +1982,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
                 // The plies added share the three of the extensions and end at twice the iteration's depth and at the
-                // path cap, so no line grows without end
-                const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
+                // path cap, so no line grows without end. They buy accuracy where a result is still open. In a decided
+                // game only depth finds the mate, and the plies of one line take it from all others, so none is added
+                const bool may_deepen = !decided_game && ss->ply < 2 * iter_depth && !past_path_cap;
                 const int most = may_deepen ? std::clamp(3 - ext_count, 0, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
                 g_stats.lmr_total++;
@@ -2026,13 +2030,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // A reduced move that beats alpha is searched again unreduced
             // with a zero window. Its depth follows the reduced score: far
             // above the current best earns a ply more, barely above it a
-            // ply less. Only a PV node whose score lands inside (alpha, beta)
-            // then pays for the full window, as a PV child.
+            // ply less, and in a decided game none earns more. Only a PV node
+            // whose score lands inside (alpha, beta) then pays for the full
+            // window, as a PV child.
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
             if (value > alpha) {
                 g_stats.lmr_researches++;
                 const int r_depth = full_depth
-                                  + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
+                                  + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER && !decided_game ? 1 : 0)
                                   - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
                 // Not at a depth the reduced search already ran, and not after one
                 // that was not shallower than the full depth. The flag keeps the
@@ -2806,6 +2811,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
             alpha = std::max(Value(-VALUE_INFINITE), Value(prev_value - aspiration_delta));
             beta = std::min(Value(VALUE_INFINITE), Value(prev_value + aspiration_delta));
         }
+        decided_game = d >= 8 && std::abs(int(prev_value)) >= DECIDED_GAME;
 
         ScoredMove moves[MAX_MOVES];
         ScoredMove* end = generate_root_moves(pos_copy, moves);
@@ -3115,6 +3121,7 @@ Move search(Position& pos, const SearchBudget& request) {
             alpha = std::max(Value(-VALUE_INFINITE), Value(best_value - aspiration_delta));
             beta = std::min(Value(VALUE_INFINITE), Value(best_value + aspiration_delta));
         }
+        decided_game = root_depth >= 8 && std::abs(int(best_value)) >= DECIDED_GAME;
 
         // The depth the helpers keep up with (helper_thread_func)
         main_depth.store(root_depth, std::memory_order_relaxed);
