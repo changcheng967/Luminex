@@ -1238,6 +1238,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             continue;
         }
 
+        // Two captures are enough, as in Stockfish (Michael Chaly, 2020). A
+        // promotion, a check and a recapture are tried all the same
+        if (!in_check && moves_searched >= 2 && !it->move.is_promotion() && best_value > -VALUE_KNOWN_WIN
+            && it->move.to() != (ss - 1)->current_move.to() && !CheckSquares(pos).gives_check(pos, it->move)) {
+            continue;
+        }
+
         note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
 
         if (!pos.do_move(it->move)) {
@@ -1423,9 +1430,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
 
+    // An entry without a move answers from one ply less, since the node would lose
+    // that ply for want of a hash move (below). Else a node never cut on the entry
+    // it had stored itself when it was asked again at the same depth
+    const bool ply_less = tt_move == MOVE_NONE && !left_out && depth >= 4 && !ss->re_search;
+
     // TT cutoff. Not near the 50-move draw: a bound proven with more clock left
     // does not transfer.
-    if (!pv_node && found && tt_depth >= depth &&
+    if (!pv_node && found && tt_depth >= depth - ply_less &&
         pos.halfmove_clock() < 88 &&
         (tt_value >= beta ? (tt_bound_probed & BOUND_LOWER) : (tt_bound_probed & BOUND_UPPER))) {
         g_stats.tt_cutoffs++;
@@ -1637,7 +1649,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         if (piece_count < 4) R -= 1;
 
-        R = std::max(2, std::min(R, depth - 1));
+        // The child may have no depth left. Then it is a quiescence search, as in
+        // Stockfish
+        R = std::max(2, std::min(R, int(depth)));
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, !cut_node);
         pos.undo_null_move();
 
@@ -1922,11 +1936,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 const int n = std::min(depth, QUIET_ODDS_DEPTH_MAX);
                 left += (odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET)
                       / (QUIET_ODDS_PLY + QUIET_ODDS_CURVE * (n - 9) * (n - 8));
-                // It goes when the eval and a margin do not beat alpha. That sum is the most the move is worth, so the
+                // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
                     const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0);
-                    if (sum <= alpha) {
+                    if (sum + QUIET_FUT_SHORT <= alpha) {
                         g_stats.futility_prunes++;
                         best_value = std::max(best_value, Value(sum));
                         list_ends = true;
@@ -2355,13 +2369,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Eval-change ordering: a quiet move's change of the raw static eval
         // (the child's, from our side, less the node's) joins its score,
         // clamped to 300 cp, up to 64 moves a node. From depth 11 every
-        // child takes part (its hash entry, or a fresh eval). At depths 7 to
+        // child takes part (its hash entry, or a fresh eval). At depths 9 and
         // 10, with the network, only children found in the table: a fresh eval
         // costs more there than the order gains. key_after misses a new en
         // passant square, lost castling rights and castling, and a child in
         // check keeps no eval, so those children give none.
         const bool eval_order = order_depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
-        const bool eo_hash_only = !eval_order && order_depth >= 7 && nnue::enabled() && !pos.is_check() && !known_eg
+        const bool eo_hash_only = !eval_order && order_depth >= 9 && nnue::enabled() && !pos.is_check() && !known_eg
                                   && tt_store_eval != VALUE_INFINITE;
         const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
         if (eo_peek)

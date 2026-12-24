@@ -40,6 +40,7 @@ inline constexpr int QUIET_FUT_DEPTH = 12;        // futility acts below this de
 inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 0, centipawns
 inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
 inline constexpr int QUIET_FUT_ABOVE = 67;        // more of it where the eval beats alpha, centipawns
+inline constexpr int QUIET_FUT_SHORT = 30;        // how far below alpha the two must stay together, centipawns
 inline constexpr int QUIET_EXCHANGE = 10;         // what it may lose by exchange, centipawns a squared ply
 
 // Pruning a capture by futility, and a capture or a quiet check by exchange

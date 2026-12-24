@@ -118,13 +118,15 @@ A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
 kind of move costs about the same number of misses for the nodes it saves.
 
-A node without a hash move is searched a ply shallower. On the principal
-variation a shallower search finds a hash move first, and once a move has raised
-alpha there, the other moves are searched shallower.
+A node without a hash move is searched a ply shallower, so a hash entry of that
+depth ends it too. On the principal variation a shallower search finds a hash
+move first, and once a move has raised alpha there, the other moves are searched
+shallower.
 
 ### Extensions
 
-The singular test searches a node again without its hash move:
+The singular test searches a node again without its hash move. Its result stands
+in a hash entry of its own, so the next test of the position starts from it:
 
 - When no other move comes close, the hash move is extended by one to three
   plies, and the other moves by one.
@@ -198,8 +200,9 @@ itself.
 
 ### Quiescence search
 
-At the end of a line only captures are searched, filtered by exchange. The first
-two plies then add the quiet checks that lose nothing by exchange. In check,
+At the end of a line only captures are searched, filtered by exchange, and at
+most two of them besides promotions, checks and recaptures. The first two plies
+then add the quiet checks that lose nothing by exchange. In check,
 every evasion is searched. When the static eval already reaches beta, the node
 returns the value halfway between the two. The value of the hash table takes the
 place of the static eval here where its bound says more.
@@ -480,7 +483,9 @@ other engines. This section lists the ideas.
 - The HalfKAv2_hm features, and a tail chosen by the number of men
 - How moves are skipped and reduced
 - What the histories are told apart by, and what is added to order quiet moves
-- The singular test, null move verification, ProbCut and razoring
+- The singular test and its hash entry, null move verification, ProbCut and
+  razoring
+- How many captures the quiescence search tries
 - The choice of the hash entry that a new one replaces
 - The value returned between beta and the eval
 - The ranking of root moves by the endgame tables
