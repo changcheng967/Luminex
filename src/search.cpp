@@ -314,6 +314,12 @@ inline Value cached_evaluate(const Position& pos, bool tactical, StatCount& hits
     return Value(e.value);
 }
 
+// The network's eval of a position from the cache by its key alone, or VALUE_INFINITE where the cache has none
+inline Value peek_eval_cache(uint64_t key) {
+    const EvalCacheEntry& e = worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
+    return e.check == (uint32_t(key >> 32) | 1u) ? Value(e.value) : VALUE_INFINITE;
+}
+
 // The parts of a position the correction history looks at: the pawns, White's
 // pieces, Black's pieces, the minor pieces, the major pieces, and the kings with
 // the pawns.
@@ -1238,11 +1244,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             continue;
         }
 
-        // Two captures are enough, as in Stockfish (Michael Chaly, 2020). A
-        // promotion, a check and a recapture are tried all the same
-        if (!in_check && moves_searched >= 2 && !it->move.is_promotion() && best_value > -VALUE_KNOWN_WIN
-            && it->move.to() != (ss - 1)->current_move.to() && !CheckSquares(pos).gives_check(pos, it->move)) {
-            continue;
+        // Two captures are enough, as in Stockfish (Michael Chaly, 2020), and one
+        // whose victim and a margin do not lift the eval to alpha is not tried. The
+        // node still claims that sum (the chessprogramming wiki's delta pruning, in
+        // Stockfish from the start). A promotion, a check and a recapture are tried
+        // all the same
+        if (!in_check && !it->move.is_promotion() && best_value > -VALUE_KNOWN_WIN
+            && it->move.to() != (ss - 1)->current_move.to()) {
+            const PieceType victim = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
+            const Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim]);
+            if ((moves_searched >= 2 || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
+                if (moves_searched < 2) best_value = std::max(best_value, most);
+                continue;
+            }
         }
 
         note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
@@ -1333,6 +1347,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     return best_value;
+}
+
+// Hindsight depth, the ply that a node gains or loses by what its parent did: a
+// parent reduced 3 or more while the opponent is not worsening was likely
+// reduced too far, so add a ply. Otherwise a high sum of both plies' evals takes
+// one off, whether or not the parent was reduced, but not where it was searched
+// deeper than its depth.
+inline int hindsight(const Stack* parent, Depth depth, Value eval) {
+    if (parent->reduction >= 3 && eval <= -parent->static_eval) return 1;
+    return parent->reduction >= 0 && depth >= 2 && eval + parent->static_eval > 195 ? -1 : 0;
 }
 
 // Main search function (internal worker)
@@ -1430,16 +1454,26 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
 
-    // An entry without a move answers from one ply less, since the node would lose
-    // that ply for want of a hash move (below). Else a node never cut on the entry
-    // it had stored itself when it was asked again at the same depth
-    const bool ply_less = tt_move == MOVE_NONE && !left_out && depth >= 4 && !ss->re_search;
+    // Whether the bound would end this node if the entry is deep enough. Not near
+    // the 50-move draw: a bound proven with more clock left does not transfer
+    const bool bound_cuts = !pv_node && pos.halfmove_clock() < 88
+                         && (tt_bound_probed & (tt_value >= beta ? BOUND_LOWER : BOUND_UPPER));
 
-    // TT cutoff. Not near the 50-move draw: a bound proven with more clock left
-    // does not transfer.
-    if (!pv_node && found && tt_depth >= depth - ply_less &&
-        pos.halfmove_clock() < 88 &&
-        (tt_value >= beta ? (tt_bound_probed & BOUND_LOWER) : (tt_bound_probed & BOUND_UPPER))) {
+    // The entry is asked for the depth that the node would really be searched at,
+    // after the ply of the hindsight rule and the one that it loses for want of a
+    // hash move (both below). Else a node that lost a ply never cut on the entry
+    // it had stored itself when it was asked again at the same depth. The two
+    // matter to an entry of the node's depth or up to two plies less
+    Depth asked = depth;
+    if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2) {
+        if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
+            const int own_eval = tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200);
+            asked += hindsight(ss - 1, depth, Value(own_eval * (200 - pos.halfmove_clock()) / 200));
+        }
+        if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
+    }
+
+    if (bound_cuts && tt_depth >= asked) {
         g_stats.tt_cutoffs++;
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
@@ -1558,21 +1592,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         ss->forced_ply_count = ss->ply >= 2 ? (ss - 2)->forced_ply_count + 1 : 1;
     }
 
-    // Hindsight depth: a parent reduced 3 or more while the opponent is not
-    // worsening was likely reduced too far, so add a ply. Otherwise a high sum
-    // of both plies' evals takes one off, whether or not the parent was
-    // reduced, but not where it was searched deeper than its depth. From ply 1:
-    // the rule reads only the parent.
+    // Hindsight depth, from ply 1: the rule reads only the parent
     if (!pv_node && ss->ply >= 1 && !pos.is_check()) {
-        int prior_reduction = (ss - 1)->reduction;
+        depth += hindsight(ss - 1, depth, eval);
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
         (ss - 1)->reduction = 0;
-        if (prior_reduction >= 3 && !opponent_worsening) {
-            depth++;
-        } else if (prior_reduction >= 0 && depth >= 2 && eval + (ss - 1)->static_eval > 195) {
-            depth--;
-        }
     }
 
     // Internal iterative reduction without a TT move, from depth 4. Not in the
@@ -1601,6 +1626,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // since pruning there shortcuts the measurement it exists to make
         if (!pv_node && !pos.is_check() && depth <= 11 && refined_eval - rev_margin >= beta && !ss->excluded_move) {
             g_stats.rev_futility_prunes++;
+            // The static eval stays in the hash table where the node had no entry,
+            // for its next visit and for the order of the quiet moves above it.
+            // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
+            if (!found)
+                tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
             return refined_eval;
         }
     }
@@ -1619,14 +1649,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     }
 
-    // Null move pruning. No second null in a row, and none inside a
-    // verification search's ply window. The side to move needs a piece of its
-    // own: with only king and pawns, passing is the move zugzwang forbids.
-    // piece_count (both sides' pieces) still sizes R and the verification.
+    // Null move pruning, at expected cut nodes alone, as in Stockfish (Shahin M.
+    // Shahin, 2024). No second null in a row, and none inside a verification
+    // search's ply window. The side to move needs a piece of its own: with only
+    // king and pawns, passing is the move zugzwang forbids. piece_count (both
+    // sides' pieces) still sizes R and the verification.
     int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
-    bool null_move_ok = !pv_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
+    bool null_move_ok = cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
                           eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) &&
                           !ss->excluded_move &&
                           (ss - 1)->current_move != MOVE_NULL &&
@@ -1652,7 +1683,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // The child may have no depth left. Then it is a quiescence search, as in
         // Stockfish
         R = std::max(2, std::min(R, int(depth)));
-        Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, !cut_node);
+        Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
 
         if (null_value >= beta) {
@@ -1666,7 +1697,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 int saved_disable_ply = worker->nmp_disabled_ply;
                 worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
                 ss->revisit = true;
-                Value verify = search_worker(pos, ss, beta - 1, beta, depth - R, !cut_node);
+                Value verify = search_worker(pos, ss, beta - 1, beta, depth - R, false);
                 ss->revisit = false;
                 worker->nmp_disabled_ply = saved_disable_ply;
                 if (verify >= beta) {
@@ -1721,10 +1752,23 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
             if (value >= rbeta) {
                 g_stats.probcut_prunes++;
+                // The bound and the capture stay in the hash table, a ply deeper than
+                // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
+                if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
+                              TT.generation());
                 return value;
             }
         }
     }
+
+    // A small ProbCut from the hash entry alone: a lower bound far above beta ends the
+    // node though the entry is up to four plies short. In check too, where Stockfish
+    // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024)
+    const Value far_above = Value(beta + 337);
+    if (!pv_node && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4 && tt_value >= far_above
+        && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN)
+        return far_above;
 
     // ================================================================
     // Staged move generation: the TT move, then captures and promotions,
@@ -2369,18 +2413,22 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Eval-change ordering: a quiet move's change of the raw static eval
         // (the child's, from our side, less the node's) joins its score,
         // clamped to 300 cp, up to 64 moves a node. From depth 11 every
-        // child takes part (its hash entry, or a fresh eval). At depths 9 and
-        // 10, with the network, only children found in the table: a fresh eval
-        // costs more there than the order gains. key_after misses a new en
-        // passant square, lost castling rights and castling, and a child in
-        // check keeps no eval, so those children give none.
+        // child takes part (its hash entry, the eval cache, or a fresh eval). At
+        // depths 9 and 10, with the network, only children found in one of the
+        // two: a fresh eval costs more there than the order gains. key_after
+        // misses a new en passant square, lost castling rights and castling, and
+        // a child in check keeps no eval, so those children give none.
         const bool eval_order = order_depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
         const bool eo_hash_only = !eval_order && order_depth >= 9 && nnue::enabled() && !pos.is_check() && !known_eg
                                   && tt_store_eval != VALUE_INFINITE;
         const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
         if (eo_peek)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
-                if (it->move != tt_move && !it->move.is_castling()) TT.prefetch(pos.key_after(it->move));
+                if (it->move != tt_move && !it->move.is_castling()) {
+                    const Key after = pos.key_after(it->move);
+                    TT.prefetch(after);
+                    prefetch_eval_cache(after);
+                }
         int eval_ordered = 0;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             const Move m = it->move;
@@ -2401,9 +2449,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
                 if ((eval_order || eo_hash_only) && eval_ordered < 64 && pos.legal(m, true)) {
                     Value child = VALUE_INFINITE;
-                    if (eo_peek && !m.is_castling())
-                        if (const TTEntry* ce = TT.peek(pos.key_after(m)); ce && ce->eval() != VALUE_INFINITE)
-                            child = ce->eval();
+                    if (eo_peek && !m.is_castling()) {
+                        const Key after = pos.key_after(m);
+                        if (const TTEntry* ce = TT.peek(after)) child = ce->eval();
+                        if (child == VALUE_INFINITE) child = peek_eval_cache(after);
+                    }
                     if (child == VALUE_INFINITE && eval_order && pos.do_move(m)) {
                         child = eval_cached_raw(pos);
                         pos.undo_move(m);
@@ -2697,9 +2747,22 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 value = -search_worker(pos, worker->stack + 1, -beta, -running_alpha,
                                        asp_depth, false);
             } else {
-                // Zero-window scout search
+                // Zero-window scout search. A late root move is searched shallower first, by what its rank takes off
+                // at any PV node (the move loop's sum), and again in full where it beats alpha. Stockfish reduces at
+                // its root too
+                const int rank = root_moves_searched + 1;
+                const int r = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)]
+                            + RANK_OFFSET - RANK_PV_NODE + RANK_ON_PV
+                            + LMR_OFFSET - LMR_ON_PV - LMR_PV_NODE - LMR_RANK * rank;
+                const int first_depth = std::min(asp_depth, std::max(1, asp_depth - r / LMR_PLY) + 1);
                 value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
-                                       asp_depth, true);
+                                       first_depth, true);
+                if (first_depth < asp_depth && value > running_alpha && !stop.load(std::memory_order_relaxed)) {
+                    worker->stack[1].re_search = true;
+                    value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
+                                           asp_depth, true);
+                    worker->stack[1].re_search = false;
+                }
                 // A stopped scout's value is not used
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(it->move);
@@ -2786,20 +2849,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     return r;
 }
 
-// Ages a worker that persists across searches: half of the history and capture
-// history goes (the gravity formula decays them within a search, while across
-// searches they only age gently). The tables that hold log odds keep all they
-// know but what they learned near the last root.
+// Readies a worker that persists across searches: its tables keep all they know
+// but what they learned near the last root.
 static void begin_worker_search(SearchWorker* w) {
     std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
-    for (int c = 0; c < 2; ++c)
-        for (int f = 0; f < 64; ++f)
-            for (int t = 0; t < 64; ++t)
-                w->history[c][f][t] /= 2;
-    for (int p = 0; p < 12; ++p)
-        for (int s = 0; s < 64; ++s)
-            for (int c = 0; c < 7; ++c)
-                w->capture_history[p][s][c] /= 2;
 }
 
 // The last iteration the search may start: "go depth", else MAX_PLY. "go mate
