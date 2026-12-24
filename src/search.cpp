@@ -219,7 +219,7 @@ struct NodeOdds {
     int32_t place[6][16][8];   // the node's label and whether it is in check, its depth, how many moves were searched
     int32_t gap[6][17] = {};   // the label again, and the static eval less beta in steps of 50 centipawns
     int32_t hash[64][2] = {};  // what the hash entry says of the node, and whether the move is the entry's
-    int32_t line[8][8] = {};   // the last move's place in its node, and whether it captured, improving and on the PV
+    int32_t line[9][8] = {};   // the last move's place in its node (8: a null move), if it captured, improving, on the PV
     int32_t mover[6][2] = {};  // the piece that moves, and whether it gives check
 
     NodeOdds() {
@@ -1622,12 +1622,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     if (null_move_ok) {
         // The child reads this ply as its (ss-1): MOVE_NULL bans a second null,
-        // a pass has no replies to learn or to read, and no LMR reduction was
-        // applied to reach it.
+        // a pass has no replies to learn or to read and no place among the moves,
+        // and no LMR reduction was applied to reach it.
         ss->current_move = MOVE_NULL;
         ss->moved_piece = NO_PIECE;
         ss->replies = &no_replies;
         ss->voices.speaks = false;
+        ss->move_count = 0;
         ss->reduction = 0;
         pos.do_null_move();
 
@@ -1689,8 +1690,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
             if (!pos.legal(m)) continue;
 
-            // The child's (ss-1) must describe this capture, not a stale move
+            // The child's (ss-1) must describe this capture, not a stale move. It
+            // counts as a first move
             note_move(worker, ss, false, m, pos.piece_on(m.from()));
+            ss->move_count = 1;
             ss->reduction = 0;
             if (!pos.do_move(m)) continue;
 
@@ -1806,8 +1809,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
 
-    // What the node says of the chance of its quiet moves, but for the parts that the move decides (node_voices)
-    static constexpr uint8_t PARENT_RANK[17] = {0, 0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
+    // What the node says of the chance of its quiet moves, but for the parts that the move decides (node_voices). A null
+    // move has no place, so its child stands apart
+    static constexpr uint8_t PARENT_RANK[17] = {8, 0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
     NodeOdds& node_odds = worker->node_odds;
     const int node_label = (pv_node ? 2 : cut_node ? 1 : 0) + (pos.is_check() ? 3 : 0);
     const int from_beta = pos.is_check() ? 0 : std::clamp(int(eval) - int(beta), -400, 400);
