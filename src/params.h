@@ -40,6 +40,7 @@ inline constexpr int QUIET_FUT_DEPTH = 12;        // futility acts below this de
 inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 0, centipawns
 inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
 inline constexpr int QUIET_FUT_ABOVE = 67;        // more of it where the eval beats alpha, centipawns
+inline constexpr int QUIET_FUT_SHORT = 30;        // how far below alpha the two must stay together, centipawns
 inline constexpr int QUIET_EXCHANGE = 10;         // what it may lose by exchange, centipawns a squared ply
 
 // Pruning a capture by futility, and a capture or a quiet check by exchange
@@ -178,6 +179,16 @@ inline constexpr int ORDER_EVAL_CP = 70;          // for a centipawn that the mo
 inline constexpr int EVASION_ONE_PLY = 209;       // weight of the one-ply reply table, percent
 inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply table, percent
 
+// The correction history (search.cpp explains it above teach_correction)
+inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its six tables adds to an eval, centipawns
+inline constexpr int CORRECTION_LESSON_MAX = 200; // the most of a miss that a lesson takes, centipawns
+inline constexpr int CORRECTION_NEW = 350;        // the variance of an entry never taught, square centipawns
+inline constexpr int CORRECTION_NOISE_CUT = 600;  // the variance of what a cut says, square centipawns
+inline constexpr int CORRECTION_NOISE_LOW = 850;  // of what a node that failed low says
+inline constexpr int CORRECTION_NOISE_TAKE = 12000; // of what a cut by a capture says
+inline constexpr int CORRECTION_DRIFT = 5;        // what a lesson adds to an entry's variance, 16ths of a square centipawn
+inline constexpr int CORRECTION_LEAK = 150;       // what an entry gives back of its value beside a lesson's miss, percent
+
 } // namespace luminex
 
 // =====================================================================================================================
@@ -216,8 +227,6 @@ struct SPSAParams {
     int dext_margin      = 16;
     // Qsearch skips captures with SEE below qs_see_coeff * depth (depth <= 0)
     int qs_see_coeff     = 30;
-    // Correction history update weight: min(corr_weight_max, depth + 1) / 256
-    int corr_weight_max  = 15;
 
     // Null-move pruning at depth <= nmp_shallow_depth needs the static eval
     // at least nmp_shallow_margin above beta (deeper: at beta)
@@ -287,7 +296,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpEvalDiv",      &SPSAParams::nmp_eval_div,       50,   600},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
-    {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},

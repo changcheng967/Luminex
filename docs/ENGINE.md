@@ -92,7 +92,9 @@ A node can end before it searches a move. These rules are tried in this order:
 | ProbCut | A capture beats beta by a margin in a shallower search |
 
 On the principal variation only mate distance and the endgame tables apply. The
-last four rules need a static eval, so a node in check skips them.
+last four rules need a static eval, so a node in check skips them. Reverse
+futility and razoring read the value of the hash table in its place where the
+bound says more than the static eval.
 
 ### Skipping a move
 
@@ -123,13 +125,15 @@ A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
 kind of move costs about the same number of misses for the nodes it saves.
 
-A node without a hash move is searched a ply shallower. On the principal
-variation a shallower search finds a hash move first, and once a move has raised
-alpha there, the other moves are searched shallower.
+A node without a hash move is searched a ply shallower, so a hash entry of that
+depth ends it too. On the principal variation a shallower search finds a hash
+move first, and once a move has raised alpha there, the other moves are searched
+shallower.
 
 ### Extensions
 
-The singular test searches a node again without its hash move:
+The singular test searches a node again without its hash move. Its result stands
+in a hash entry of its own, so the next test of the position starts from it:
 
 - When no other move comes close, the hash move is extended by one to three
   plies, and the other moves by one.
@@ -194,15 +198,21 @@ tables take about 22 MB a thread.
 The correction history shifts the static eval by what similar positions taught
 about its error. Its tables look at the pawns, the other pieces, the minor
 pieces, the major pieces, and the kings with the pawns, each for the side to
-move. They learn by least squares on their sum, so each table moves by its share
-of the error that is left.
+move. Every entry also knows how unsure it is, and the tables share an error by
+that: a new entry learns at once, one that has seen much hardly moves. A cut
+teaches more than a node that failed low, and a cut by a capture the least. And
+since the searched values an entry learns from carry corrections themselves, each
+lesson takes a part of the entry back, so that nothing grows by listening to
+itself.
 
 ### Quiescence search
 
-At the end of a line only captures are searched, filtered by exchange. The first
-two plies then add the quiet checks that lose nothing by exchange. In check,
+At the end of a line only captures are searched, filtered by exchange, and at
+most two of them besides promotions, checks and recaptures. The first two plies
+then add the quiet checks that lose nothing by exchange. In check,
 every evasion is searched. When the static eval already reaches beta, the node
-returns the value halfway between the two.
+returns the value halfway between the two. The value of the hash table takes the
+place of the static eval here where its bound says more.
 
 ### Endgame tables
 
@@ -480,7 +490,9 @@ other engines. This section lists the ideas.
 - The HalfKAv2_hm features, and a tail chosen by the number of men
 - How moves are skipped and reduced
 - What the histories are told apart by, and what is added to order quiet moves
-- The singular test, null move verification, ProbCut and razoring
+- The singular test and its hash entry, null move verification, ProbCut and
+  razoring
+- How many captures the quiescence search tries
 - The choice of the hash entry that a new one replaces
 - The value returned between beta and the eval
 - The ranking of root moves by the endgame tables
@@ -493,14 +505,15 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 
 ### From Stash
 
-- The correction history and how it learns. Stash moves each table toward the
-  newest error, here each adds its share of the error that is left
+- The correction history, its tables and what they look at
 - Stopping by the stability of the best move
 - The features of the hand-crafted evaluation
 
 ### From elsewhere
 
 - NNUE is Yu Nasu's, made for computer shogi.
+- The correction history learns by a Kalman filter (1960), simplified. That each
+  lesson takes a part of an entry back is known from Stockfish's histories.
 - Piece-square tables by the number of men were published by the Triumviratus
   engine. Stockfish's K32H3 and nettest #531's K32Q2P4 are related work.
 - Relations between pieces are threat inputs, which other engines had first:
