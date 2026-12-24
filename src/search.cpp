@@ -1385,7 +1385,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // TT cutoff. Never in an excluded node: the singular search probes the
     // entry under test and would prove the bound with itself. Nor near the
     // 50-move draw: a bound proven with more clock left does not transfer.
-    if (!pv_node && !ss->excluded_move && found && tt_depth >= depth &&
+    // A win by mate that is at least so good, and a loss by mate that is at
+    // least so bad, are proven whatever the depth of the entry (known from
+    // Glaurung, by Tord Romstad, 2008). That a mate is no faster holds only as
+    // deep as the entry. And no mate counts where it no longer stands: a
+    // repetition may have broken it since.
+    const bool sure_mate = tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY;
+    if (!pv_node && !ss->excluded_move && found && (tt_depth >= depth || sure_mate) &&
+        (std::abs(int(tt_value)) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry.value())) &&
         pos.halfmove_clock() < 88 &&
         (tt_value >= beta ? (tt_bound_probed & BOUND_LOWER) : (tt_bound_probed & BOUND_UPPER))) {
         g_stats.tt_cutoffs++;

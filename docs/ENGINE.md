@@ -77,7 +77,7 @@ A node can end before it searches a move. These rules are tried in this order:
 | Rule | The node ends when |
 |---|---|
 | Mate distance | A mate already found is shorter than any from here |
-| Hash table | It holds a deep enough bound |
+| Hash table | It holds a deep enough bound, or a mate proven at any depth |
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
 | Razoring | Near the leaves the eval is far below alpha, and a quiescence search agrees |
