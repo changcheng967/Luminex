@@ -562,14 +562,15 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
         v.entry[i] = e;
         sum += *e;
     };
-    add(0, w->move_odds[int(piece_color(pc))][0] + (m.raw() & 0xFFF));
-    add(1, replies_to(ss, 1).one_ply_odds[0] + place);
-    add(2, replies_to(ss, 2).two_ply_odds[0] + place);
-    add(3, replies_to(ss, 3).one_ply_odds[0] + place);
-    add(4, replies_to(ss, 4).two_ply_odds[0] + place);
-    add(5, replies_to(ss, 6).two_ply_odds[0] + place);
-    add(6, pawn_row[0] + of_piece);
-    add(7, ss->ply >= 1 && ss->ply <= 3 ? w->low_ply_odds[ss->ply][0] + of_piece : no_replies.two_ply_odds[0] + place);
+    add(0, &w->move_odds[int(piece_color(pc))][0][0] + (m.raw() & 0xFFF));
+    add(1, &replies_to(ss, 1).one_ply_odds[0][0] + place);
+    add(2, &replies_to(ss, 2).two_ply_odds[0][0] + place);
+    add(3, &replies_to(ss, 3).one_ply_odds[0][0] + place);
+    add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
+    add(5, &replies_to(ss, 6).two_ply_odds[0][0] + place);
+    add(6, &pawn_row[0][0] + of_piece);
+    add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
+                                        : &no_replies.two_ply_odds[0][0] + place);
     return sum;
 }
 
