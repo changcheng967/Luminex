@@ -639,7 +639,7 @@ static thread_local uint64_t last_reported_nodes = 0;
 static constexpr int LMR_PLY = 1024;   // a ply in the units of the reductions
 // The logarithms of the depth and of a move's rank, whose product the rank
 // reduction starts from (the chessprogramming wiki's late move reductions)
-static const std::array<int, 256> log_table = [] {
+static std::array<int, 256> log_table = [] {
     std::array<int, 256> t{};
     for (int i = 1; i < 256; ++i)
         t[i] = int(RANK_LOG / 100.0 * std::log(double(i)));
@@ -922,15 +922,8 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
 // quotient, rounded toward 0, by a multiplier for each depth, since a division takes the processor many times longer. It
 // is exact while the points times what the multiplier is too large by stay below 2^32
 inline int plies_of_odds(int points, int depth) {
-    static constexpr auto POINTS_A_PLY = [](int n) { return QUIET_ODDS_PLY + QUIET_ODDS_CURVE * (n - 9) * (n - 8); };
-    static constexpr std::array<int64_t, QUIET_ODDS_DEPTH_MAX + 1> MULTIPLIER = [] {
-        std::array<int64_t, QUIET_ODDS_DEPTH_MAX + 1> t{};
-        for (int n = 0; n <= QUIET_ODDS_DEPTH_MAX; ++n) t[n] = (int64_t(1) << 32) / POINTS_A_PLY(n) + 1;
-        return t;
-    }();
-    static_assert((int64_t(Voices::COUNT) * 32768 * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET)
-                  * std::max(POINTS_A_PLY(0), POINTS_A_PLY(QUIET_ODDS_DEPTH_MAX)) < int64_t(1) << 32);
-    return int(points * MULTIPLIER[std::min(depth, QUIET_ODDS_DEPTH_MAX)] >> 32) + (points < 0);
+    const int n = std::min(depth, QUIET_ODDS_DEPTH_MAX);   // by a division for the tuning night, whose constants change
+    return points / (QUIET_ODDS_PLY + QUIET_ODDS_CURVE * (n - 9) * (n - 8));
 }
 
 // The first lessons of an entry weigh more, since it has little to lose. The weights by the lessons it has had, in
@@ -951,7 +944,9 @@ inline void teach_voices(const Voices& v, int error, int weight) {
         if (is_silent(v.entry[i])) return;
         const int lessons = *v.entry[i] & 15, value = *v.entry[i] >> 4;
         const int64_t rate = int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000;
-        const int step = int((int64_t(error) * weight * EARLY_WEIGHT[lessons] * rate + (int64_t(1) << 33)) >> 34);
+        // No step is larger than LIMIT, so no weight that an option gives a lesson carries an entry over it
+        const int64_t whole = (int64_t(error) * weight * EARLY_WEIGHT[lessons] * rate + (int64_t(1) << 33)) >> 34;
+        const int step = int(std::clamp<int64_t>(whole, -LIMIT, LIMIT));
         *v.entry[i] = int16_t((value + step - value * std::abs(step) / LIMIT) * 16 + std::min(lessons + 1, 15));
     };
 #if defined(__AVX2__)
@@ -976,7 +971,8 @@ inline void teach_voices(const Voices& v, int error, int weight) {
         const __m256i push = _mm256_set1_epi32(error * weight), half = _mm256_set1_epi64x(int64_t(1) << 33);
         const __m256i even = _mm256_add_epi64(_mm256_mul_epi32(rate, push), half);
         const __m256i odd = _mm256_add_epi64(_mm256_mul_epi32(_mm256_srli_epi64(rate, 32), push), half);
-        const __m256i step = _mm256_srai_epi32(_mm256_blend_epi32(_mm256_srli_epi64(even, 32), odd, 0xAA), 2);
+        const __m256i whole = _mm256_srai_epi32(_mm256_blend_epi32(_mm256_srli_epi64(even, 32), odd, 0xAA), 2);
+        const __m256i step = _mm256_max_epi32(_mm256_min_epi32(whole, _mm256_set1_epi32(LIMIT)), _mm256_set1_epi32(-LIMIT));
         const __m256i fade = _mm256_cvttps_epi32(
             _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_mullo_epi32(value, _mm256_abs_epi32(step))), _mm256_set1_ps(LIMIT)));
         const __m256i lesson = _mm256_add_epi32(_mm256_set1_epi32(1), _mm256_cmpeq_epi32(lessons, all));
@@ -1459,7 +1455,7 @@ struct QuietScores {
 };
 
 // Two numbers for each type of piece: 0, and what a move loses that enters a square attacked by a lesser piece
-static constexpr std::array<int, 12> LESSER_WORTH = [] {
+static std::array<int, 12> LESSER_WORTH = [] {
     std::array<int, 12> t{};
     for (int i = 0; i < 6; ++i) t[2 * i + 1] = ORDER_LESSER[i] * ODDS / 1000;
     return t;
@@ -1714,7 +1710,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (!tt_found && own_on(SPSAParams::get().stand_stores))
                 tte->save(pos.key(), tt_eval_store, false, BOUND_NONE, 0, MOVE_NONE, tt_eval_store, TT.generation());
             if (std::abs(int(eval)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
-                return Value((int(eval) + int(beta)) / 2);
+                return QS_STAND_PAT == 50 ? Value((int(eval) + int(beta)) / 2)   // as main rounds it
+                                          : Value(int(beta) + (int(eval) - int(beta)) * QS_STAND_PAT / 100);
             return beta;
         }
         best_value = eval;
@@ -1727,7 +1724,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // No capture can lift the node above eval + delta, which is the bound it
     // returns. SmallOut takes it out
     if (!in_check && !own_on(SPSAParams::get().small_out)) {
-        Value delta = 200 + QUEEN_VALUE;  // Assume best case: can capture a queen
+        Value delta = Value(QS_DELTA + int(QUEEN_VALUE));  // Assume best case: can capture a queen
         if (eval + delta < alpha) {
             g_stats.delta_prunes_qs++;
             g_stats.qs_delta_prunes++;
@@ -1825,7 +1822,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && (it->move.to() != (ss - 1)->current_move.to()
                 || (own_on(SPSAParams::get().recap_null) && (ss - 1)->current_move == MOVE_NULL))) {
             const PieceType victim = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
-            Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim]);
+            Value most = Value(eval + QS_TAKE_MARGIN + CAPTURE_FUT_VICTIM[victim]);
             // DoubtQs: less where the correction of the eval is unsure, asked for only where it can decide
             if (const int side = own_side(SPSAParams::get().doubt_qs);
                 side && moves_searched < 2 && std::abs(int(most) - int(alpha)) <= DOUBT_MAX)
@@ -1894,7 +1891,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         end = gen_quiet_checks(pos, moves);
         for (ScoredMove* it = moves; it != end; ++it) {
             const Move m = it->move;
-            if (m == quiet_first || !pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
+            if (m == quiet_first || !pos.legal(m, true) || !pos.see_ge(m, Value(-QS_CHECK_LOSS)))
                 continue;
             note_move(worker, ss, false, m, pos.piece_on(m.from()));
             if (!pos.do_move(m)) {
@@ -1982,7 +1979,7 @@ inline bool hangs(const Position& pos, Color us) {
 inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // Summed up without a jump, which the processor would guess wrong too often
     const bool deeper = (parent->reduction >= 3) & (eval <= -parent->static_eval);
-    const bool shallower = (parent->reduction >= 0) & (depth >= 2) & (eval + parent->static_eval > 195);
+    const bool shallower = (parent->reduction >= 0) & (depth >= 2) & (eval + parent->static_eval > HINDSIGHT_SUM);
     return int(deeper) - int(shallower & !deeper);
 }
 
@@ -2426,7 +2423,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, Stack* ss, Move m,
         const bool only_eval = own_on(sp.bare_entry) && tt_bound_probed == 0;
         int rev_margin = sp.rev_fut_coeff * depth
                        + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving) + rfp_bend
-                       + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0)
+                       + (queens_on ? sp.queens_rfp : 0) + (ending ? -REVERSE_FUT_ENDING : 0)
                        - ((found && !only_eval) || own_on(sp.ko_rfp_unseen) ? 0 : RFP_UNSEEN * depth)
                        - (depth == 1 && cut_node && !own_on(sp.ko_rfp_last_cut) ? RFP_LAST_CUT : 0)
                        // RfpCutTwo: the same at the last ply but one
@@ -2536,7 +2533,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, Stack* ss, Move m,
     // SmallPcSlope: how far above rises by 22 a ply of depth up to depth 14 and is as today at depth 8, or falls so. In Hobbes
     // (Dan Kelsey) it rises with the depth. SmallPcGap: it rises by 60 for each ply that the entry is short and is as today
     // at two, or falls so. Known from Triumviratus (Francesco Torsello) and Cinder (Bruno Dutra)
-    const Value far_above = Value(beta + 337 + own_side(sw.small_pc_slope) * 22 * (std::min(depth, 14) - 8)
+    const Value far_above = Value(beta + HASH_FAR_ABOVE + own_side(sw.small_pc_slope) * 22 * (std::min(depth, 14) - 8)
                                   + own_side(sw.small_pc_gap) * 60 * (std::clamp(depth - tt_depth, 0, 4) - 2));
     const bool small_probcut = !pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER)
                             && tt_depth >= depth - 4 && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN
@@ -2885,7 +2882,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, Stack* ss, Move m,
             if (singular_value < sBeta - depth * sp.dext_margin / 16 + unsure && !(own_on(sw.double_gate) && ttPv)) {
                 singular_extension = 2;
                 // Three when they fail by more than three plies' worth (depth * 48 / 16)
-                if (singular_value < sBeta - depth * 48 / 16 + unsure
+                if (singular_value < sBeta - depth * SINGULAR_THREE / 16 + unsure
                     && !(own_on(sw.double_gate) && (tt_move.is_capture() || tt_move.is_promotion())))
                     singular_extension = 3;
             }
@@ -3253,7 +3250,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, Stack* ss, Move m,
         // Only a check whose exchange gains at least 123 is extended: a check
         // whose piece is simply taken, or barely holds, leaves little forcing to
         // look deeper into.
-        if (gives_chk && pos.see_ge(m, Value(123))) {
+        if (gives_chk && pos.see_ge(m, Value(CHECK_EXT_GAIN))) {
             ext_count++;
             g_stats.check_extensions++;
         }
@@ -4068,7 +4065,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, Stack* ss, Move m,
                 }
                 if (child != VALUE_INFINITE) {
                     ++eval_ordered;
-                    it->value += ORDER_EVAL_CP * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                    it->value += ORDER_EVAL_CP * std::clamp(-int(child) - int(tt_store_eval), -EVAL_ORDER_MAX, EVAL_ORDER_MAX);
                 }
             }
         }
@@ -5449,6 +5446,12 @@ void clear_search_history() {
 
 void clear_clock_lag() {
     reset_clock_lag();
+}
+
+// Tuning only: after an option changed a constant (tune.h)
+void constants_changed() {
+    for (int i = 1; i < 256; ++i) log_table[i] = int(RANK_LOG / 100.0 * std::log(double(i)));
+    for (int i = 0; i < 6; ++i) LESSER_WORTH[2 * i + 1] = ORDER_LESSER[i] * ODDS / 1000;
 }
 
 } // namespace luminex

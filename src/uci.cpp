@@ -3,6 +3,7 @@
 #endif
 #include "luminex.h"
 #include "book.h"
+#include "tune.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -389,6 +390,8 @@ void handle_uci() {
         for (const SPSAOption& o : SPSA_OPTIONS)
             safe_output(std::format("option name {} type spin default {} min {} max {}\n",
                                     o.name, sp.*o.field, o.min, o.max));
+        for (const TuneOption& o : TUNE_OPTIONS)
+            safe_output(std::format("option name {} type spin default {} min {} max {}\n", o.name, *o.value, o.min, o.max));
     }
     // UCI_Chess960 is deliberately not advertised: castling is implemented
     // for standard chess only.
@@ -682,6 +685,13 @@ void handle_setoption(const std::string& cmd) {
     } else if (const SPSAOption* o = find_spsa_option(name)) {
         if (const std::optional<int> v = spin_value(o->min, o->max))
             SPSAParams::get().*o->field = *v;
+    } else if (const TuneOption* t = std::find_if(std::begin(TUNE_OPTIONS), std::end(TUNE_OPTIONS),
+                                                  [&](const TuneOption& o) { return name == o.name; });
+               t != std::end(TUNE_OPTIONS)) {
+        if (const std::optional<int> v = spin_value(t->min, t->max)) {
+            *t->value = *v;
+            constants_changed();
+        }
     } else if (name == "Ponder") {
         // The GUI's permission to ponder: it starts each ponder search (go ponder)
     } else if (name == "UCI_ShowWDL") {
