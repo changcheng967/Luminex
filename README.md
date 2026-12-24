@@ -122,6 +122,8 @@ every binary) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.
 - The endgame tables are Ronald de Man's
   [Syzygy](https://github.com/syzygy1/tb) tables. We learned their format from
   the reader in [python-chess](https://github.com/niklasf/python-chess) by
-  Niklas Fiekas, and the root ranking and in-search probes follow Stockfish's.
+  Niklas Fiekas. The way from a table's entry to a position's value follows that
+  reader and Ronald de Man's own probing code, and the root ranking and in-search
+  probes follow Stockfish's.
 - Testing runs on [OpenBench](https://github.com/AndyGrant/OpenBench) by Andrew
   Grant.

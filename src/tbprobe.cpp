@@ -24,9 +24,10 @@ namespace luminex {
 // =====================================================================================================================
 // Ronald de Man's Syzygy tables (github.com/syzygy1/tb) hold every position of up to 7 men: its value under the
 // 50-move rule (the .rtbw files) and the plies to its next capture or pawn move on the best line (the .rtbz files).
-// This reader is ours, written for Luminex from the format, which we learned from python-chess's reader (Niklas
-// Fiekas, chess/syzygy.py). Our tests compare its every probe with that reader's. The index tables are built from
-// their definitions here, not copied.
+// The code is written for Luminex. We learned the format from python-chess's reader (Niklas Fiekas,
+// chess/syzygy.py). The way from a table's entry to a position's value (settle to dtz_full below) is not ours: it
+// follows that reader and Ronald de Man's own probing code step by step. Our tests compare every probe with
+// python-chess's. The index tables are built from their definitions here, not copied.
 
 namespace tb {
 
@@ -696,6 +697,8 @@ Found read_table(const Position& pos, bool dtz, int wdl, int& out) {
     return Found::Value;
 }
 
+// From here to dtz_full the steps are Ronald de Man's, as python-chess has them.
+//
 // The WDL value with the captures settled: the tables leave a position whose best move is a capture any value, so
 // alpha-beta over the captures (en passant aside: the tables know none) decides. capture_wins: set when the best
 // move is a winning capture, which makes the DTZ one ply.
