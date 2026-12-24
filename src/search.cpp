@@ -15,7 +15,11 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace luminex {
 
@@ -463,6 +467,13 @@ inline bool is_silent(const int16_t* entry) {
     return uintptr_t(entry) - uintptr_t(&no_replies) < sizeof(ReplyRows);
 }
 
+// Whether the rows that a node reads of one table are all different ones. A move made again two or four plies later has
+// the same rows, and then one entry may speak twice for a quiet move
+inline bool rows_apart(const Stack* ss) {
+    const auto differ = [&](int a, int b) { return (ss - a)->replies != (ss - b)->replies; };
+    return differ(1, 3) & differ(2, 4) & differ(2, 6) & differ(4, 6);
+}
+
 // The rows of the histories that the reduction of a node's quiet moves reads, found once for all of them: the main
 // history's by the squares a move leaves and enters, and those of the replies to the opponent's last move and of the
 // moves after our own last one, by the type of the piece that moves and its destination
@@ -591,6 +602,42 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
 // 0, so it stays within ODDS_LIMIT
 inline void teach_voices(const Voices& v, int error, int weight) {
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
+#if defined(__AVX2__)
+    // Eight entries at once, where no two of them are the same. The weights by the lessons fit a byte each, the rates by
+    // them 24 bits, and a product below 2^24 has the same quotient in floating point once its fraction is cut off
+    if (v.apart) {
+        static constexpr auto RATE = [](int i) { return int(int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000); };
+        static constexpr auto EARLY = [](int n) { return char(EARLY_WEIGHT[n]); };
+        static_assert(EARLY_WEIGHT[0] < 256);
+        const __m256i entries = _mm256_cvtepi16_epi32(_mm_setr_epi16(*v.entry[0], *v.entry[1], *v.entry[2], *v.entry[3],
+                                                                     *v.entry[4], *v.entry[5], *v.entry[6], *v.entry[7]));
+        const __m256i all = _mm256_set1_epi32(15), lessons = _mm256_and_si256(entries, all);
+        const __m256i value = _mm256_srai_epi32(entries, 4);
+        const __m256i early = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(_mm_setr_epi8(EARLY(0), EARLY(1), EARLY(2), EARLY(3), EARLY(4), EARLY(5), EARLY(6),
+                                                      EARLY(7), EARLY(8), EARLY(9), EARLY(10), EARLY(11), EARLY(12), EARLY(13),
+                                                      EARLY(14), EARLY(15))),
+            _mm256_or_si256(lessons, _mm256_set1_epi32(int(0x80808000))));
+        const __m256i rate = _mm256_mullo_epi32(early, _mm256_setr_epi32(RATE(0), RATE(1), RATE(2), RATE(3), RATE(4),
+                                                                         RATE(5), RATE(6), RATE(7)));
+        const __m256i push = _mm256_set1_epi32(error * weight), half = _mm256_set1_epi64x(int64_t(1) << 33);
+        const __m256i even = _mm256_add_epi64(_mm256_mul_epi32(rate, push), half);
+        const __m256i odd = _mm256_add_epi64(_mm256_mul_epi32(_mm256_srli_epi64(rate, 32), push), half);
+        const __m256i step = _mm256_srai_epi32(_mm256_blend_epi32(_mm256_srli_epi64(even, 32), odd, 0xAA), 2);
+        const __m256i fade = _mm256_cvttps_epi32(
+            _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_mullo_epi32(value, _mm256_abs_epi32(step))), _mm256_set1_ps(LIMIT)));
+        const __m256i lesson = _mm256_add_epi32(_mm256_set1_epi32(1), _mm256_cmpeq_epi32(lessons, all));
+        const __m256i taught = _mm256_add_epi32(_mm256_add_epi32(entries, lesson),
+                                                _mm256_slli_epi32(_mm256_sub_epi32(step, fade), 4));
+        const __m128i packed = _mm_packs_epi32(_mm256_castsi256_si128(taught), _mm256_extracti128_si256(taught, 1));
+        const auto write = [&]<int I>() {
+            if (!is_silent(v.entry[I])) *v.entry[I] = int16_t(_mm_extract_epi16(packed, I));
+        };
+        [&]<int... I>(std::integer_sequence<int, I...>) { (write.template operator()<I>(), ...); }(
+            std::make_integer_sequence<int, Voices::COUNT>());
+        return;
+    }
+#endif
     for (int i = 0; i < Voices::COUNT; ++i) {
         if (is_silent(v.entry[i])) continue;
         const int lessons = *v.entry[i] & 15, value = *v.entry[i] >> 4;
@@ -1951,6 +1998,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
+    ss->voices.apart = rows_apart(ss);
 
     // What the node says of the chance of its quiet moves, but for the parts that the move decides (node_voices). A null
     // move has no place, so its child stands apart
