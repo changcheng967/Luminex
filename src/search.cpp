@@ -2193,7 +2193,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // piece counts verify early (zugzwang-prone endgames).
             if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
                 // VerifyReal: with few pieces at least a third of the depth. The reduction leaves nothing of it up to depth
-                // 12 or so, and then the verification is a captures search that stands pat on the very eval it is to check
+                // 10, and then the verification is a captures search that stands pat on the very eval it is to check
                 const Depth verify_depth = own_on(sp.verify_real) && piece_count < 4 ? std::max(depth - R, depth / 3)
                                                                                      : depth - R;
                 int saved_disable_ply = worker->nmp_disabled_ply;
@@ -3171,7 +3171,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // two: a fresh eval costs more there than the order gains. key_after
         // misses a new en passant square, lost castling rights and castling, and
         // a child in check keeps no eval, so those children give none.
-        // SmallOut takes out the fresh evals, and from depth 9 on the known ones stay.
+        // SmallOut takes out the fresh evals, and from depth 9 on the known ones stay
         const bool eval_order = order_depth >= 11 && !own_on(sp.small_out) && !pos.is_check() && !known_eg
                              && tt_store_eval != VALUE_INFINITE;
         const bool eo_hash_only = !eval_order && order_depth >= 9 && nnue::enabled() && !pos.is_check() && !known_eg
