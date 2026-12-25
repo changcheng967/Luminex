@@ -688,6 +688,9 @@ void handle_setoption(const std::string& cmd) {
         params.show_wdl = (value == "true");
     } else if (name == "Clear Hash") {
         TT.clear();
+    } else if (name == "Clear Histories") {   // measuring only: all that a search has learned but the hash table
+        clear_correction_history();
+        clear_search_history();
     } else if (name == "BookFile") {
         g_book_path = value;
         if (!value.empty() && value != "<empty>") {
