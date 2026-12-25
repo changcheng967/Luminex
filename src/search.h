@@ -64,8 +64,10 @@ public:
     // iterative deepening, which must not teach the opponent's move its eval change again
     bool revisit = false;
     // ParentScore of ideas-engines, B: what the histories say of current_move, in the units of the reductions, 0 where the
-    // switch is off and after a pass
+    // switch is off and after a pass. FirstRefuted: whether it is a quiet move that the node tried first, or right after its
+    // hash move
     int record = 0;
+    bool first_guess = false;
     Voices voices;   // of the quiet move that the node looks at
 };
 

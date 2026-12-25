@@ -520,6 +520,7 @@ inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece p
     ss->replies = &w->replies[(kind * 12 + int(pc)) * 64 + int(m.to())];
     ss->voices.speaks = false;
     ss->record = 0;
+    ss->first_guess = false;
 }
 
 // What is known of the moves after the one made `back` plies before the node of ss, zeros where there was none. The
@@ -2000,6 +2001,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         ss->voices.speaks = false;
         ss->move_count = 0;
         ss->record = 0;
+        ss->first_guess = false;
         ss->reduction = 0;
         pos.do_null_move();
 
@@ -2123,6 +2125,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     bool capturesSearched_defended[64];                // whether their targets were defended (TakeDefended)
     uint8_t quiet_tries[64], capturesSearched_tries[64];   // how often each of the two lists' moves was searched (TriedCount)
     int raises = 0;                                    // the moves that raised alpha here without a cutoff (RaiseLmr)
+    bool losers_turn = false;                          // whether the captures put back for their exchange have begun (LoserLmr)
 
     // Internal iterative deepening: a PV node without a TT move finds one
     if (pv_node && tt_move == MOVE_NONE && depth >= 4) {
@@ -2187,6 +2190,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             singular_extension = -3;
         }
     }
+
+    // NegLabel: where the singular test took plies off the hash move the node counts as an expected cut node from here on,
+    // since other moves came close to beta as well. Known from Stormphrax (Ciekce)
+    if (singular_extension < 0 && own_on(sp.neg_label)) cut_node = true;
 
     // What the rules of the move loop read of the node, once for all its moves. An eval at beta or above counts as
     // improving too, and a node whose hash entry came from a PV node still counts as on the PV
@@ -2330,6 +2337,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // Joona Kiiski (2010) and Stefano80 (2016)
         if (may_prune() && !m.is_promotion()) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
+            // PvJudge: at a PV node as at a ply deeper, so less is skipped, or as at a ply less deep. PlentyChess (Yoshie2000)
+            // has wider margins there, and Viridithas (Cosmo Bobak) skips nothing by these rules
+            if (pv_node) left += own_side(sp.pv_judge);
             // A node in check has no eval, and a known win's is no scale for a margin. FirstQuiet: the first quiet move of a
             // node is not judged by it either, as in Obsidian (gab8192)
             const bool eval_tells = !pos.is_check() && std::abs(int(eval)) < VALUE_KNOWN_WIN
@@ -2448,7 +2458,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // by candirufish (2022), a move searched deeper by Michael Chaly (2021), the correction by Shawn Xu (2024), the
         // scale at all nodes by Stefan Geschwentner (2025), alpha less the eval by Adarsh Das (2026) and the bound by
         // the root's depth by Joost VandeVondele (2026). The chessprogramming wiki describes the product of logarithms
-        const bool reduced = depth >= 2 && moves_played > 0;
+        // PvLater: at a PV node the second move is not reduced either, as in Clover (Luca Metehau) and Hobbes (Dan Kelsey)
+        const bool reduced = depth >= 2 && moves_played > (pv_node && own_on(sp.pv_later) ? 1 : 0);
         Depth new_depth = full_depth;
         if (reduced || (depth >= 2 && !pv_node)) {
             int r = rank_reduction + lmr_node_part - LMR_RANK * moves_met;
@@ -2495,6 +2506,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             }
             // QueenTrade: a ply more for a trade of queens that wins nothing, as in Zoomies
             if (own_on(sp.queen_trade) && captured_pt == QUEEN && m != tt_move && even_queen_trade(pos, m)) r += LMR_PLY;
+            // LoserLmr: three quarters of a ply more for a capture that was put back for its exchange. Hobbes (Dan Kelsey),
+            // Clover (Luca Metehau), Caissa (Michal Witanowski) and PlentyChess (Yoshie2000) have such a part
+            if (losers_turn && m.is_capture()) r += own_side(sp.loser_lmr) * 768;
+            // DitherLmr: noise of a sixteenth of a ply either way, so that equal moves do not all round alike, as in Reckless
+            // (Arseniy Surkov)
+            if (own_on(sp.dither_lmr)) r += int(local_nodes % 128) - 64;
             if (is_quiet) {
                 r -= (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
                    * LMR_HISTORY / 100;
@@ -2528,6 +2545,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
                 const int most = may_deepen ? std::clamp(3 - ext_count, 0, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 + own_side(sp.pv_two) : 0);
+                // OldPvBack: a ply deeper too at a node that was on the PV, where the sum lies well below 0, as in Stormphrax
+                // (Ciekce), but no more plies than any move may gain. PvTakeFull: a capture of a PV node keeps its depth, as in
+                // Berserk (Jay Honnold) and Caissa (Michal Witanowski)
+                if (own_on(sp.old_pv_back) && ttPv && !pv_node && r < -900 && new_depth < full_depth + most) ++new_depth;
+                if (own_on(sp.pv_take_full) && pv_node && m.is_capture()) new_depth = std::max(new_depth, full_depth);
                 g_stats.lmr_total++;
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
@@ -2566,6 +2588,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (own_on(sp.parent_score))
             ss->record = is_quiet ? (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
                        : m.is_capture() ? LMR_VICTIM[captured_pt] + LMR_CAPTURE_HIST * cap_hist / 1024 : 0;
+        // FirstRefuted: a cutoff of the child will cost this move, if it is the node's first guess (below)
+        if (own_on(sp.first_refuted))
+            ss->first_guess = is_quiet && m != tt_move && moves_played == (tt_move != MOVE_NONE ? 1 : 0) && !left_out;
         // NodeShare counts the nodes of the moves of the first two plies
         const bool counts_nodes = ss->ply <= 1 && !left_out && own_on(sp.node_share);
         const uint64_t nodes_before = counts_nodes ? local_nodes : 0;
@@ -2578,6 +2603,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         Value value;
         int look_answer = 0;   // LookReply: the depth of a second search that beat beta, less than 0 where it fell to alpha
         uint8_t tries = 1;     // TriedCount: how many searches the move gets here
+        bool look_beat = false;   // LookBonus: whether its reduced search beat alpha
         if (reduced) {
             // LMR: reduced zero-window search. Its child is an expected cut node, at a cut node too: a cut node whose
             // first move did not cut is acting as an all node, and an all node's children are cut nodes (Knuth and
@@ -2595,9 +2621,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
             if (value > alpha) {
                 g_stats.lmr_researches++;
+                look_beat = true;
+                // SecondByDepth: both margins grow with the depth, by two centipawns and by one a ply, as in Obsidian
+                // (gab8192), Stormphrax (Ciekce), Viridithas (Cosmo Bobak) and Berserk (Jay Honnold)
+                const bool by_depth = own_on(sp.second_by_depth);
+                const int deeper = by_depth ? 35 + 2 * full_depth : RESEARCH_DEEPER;
+                const int shallower = by_depth ? full_depth : RESEARCH_SHALLOWER;
                 const int r_depth = full_depth
-                                  + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
-                                  - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
+                                  + (new_depth < full_depth && value > best_value + deeper ? 1 : 0)
+                                  - (value < best_value + shallower ? 1 : 0);
                 // SkipSecond: a PV node goes straight to its open window below where its own hash entry, four plies deeper
                 // than this search would be, says that the node fails low. Known from PlentyChess (Yoshie2000)
                 const bool spared = pv_node && own_on(sp.skip_second) && (tt_bound_probed & BOUND_UPPER)
@@ -2668,6 +2700,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             const int step = look_answer > 0 ? size : -size;
             teach_quiet(worker, ss, pos.is_check(), mover, m, 0, step / 2, step / 3);
         }
+        // LookBonus: one that beat alpha in its reduced search earns there whatever the second one says, a fixed step as in
+        // Stockfish. PlentyChess (Yoshie2000) has it too
+        if (look_beat && is_quiet && own_on(sp.look_bonus)) teach_quiet(worker, ss, pos.is_check(), mover, m, 0, 350, 240);
 
         int moves_played_before = moves_played;
         moves_played++;
@@ -2715,8 +2750,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // right. The reply tables learn about seven times slower than the main one. The shape and the
                 // rates are Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and KazApps (2025),
                 // the falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda (2026)
+                // PassTeaches: and one higher right after a pass of the opponent, whose refutation it is, as in Viridithas (Cosmo
+                // Bobak)
                 const int learn_depth = depth + (!pos.is_check() && eval <= value ? 1 : 0)
-                                      + (value >= beta + BONUS_CLEAR ? 1 : 0);
+                                      + (value >= beta + BONUS_CLEAR ? 1 : 0)
+                                      + (own_on(sp.pass_teaches) && (ss - 1)->current_move == MOVE_NULL ? 1 : 0);
                 int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX)
                           + (m == tt_move ? BONUS_HASH_MOVE : 0);
                 // The switches of ideas-engines, B, in the lessons. OffHashCut: where another move than the hash move cuts, it
@@ -2729,6 +2767,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     return step * times(searches) * (off_hash && failed == tt_move ? 3 : 2) / 2;
                 };
                 if (off_hash) bonus += BONUS_PLY;
+                // CutEarns: a cutoff earns less where it was expected, as in Reckless (Arseniy Surkov) and Hobbes, or more
+                if (cut_node) bonus = std::max(0, bonus - own_side(sp.cut_earns) * 90);
                 // ParentScore: the bonus is larger where the move that led here had a good record, since to refute that one
                 // says more, and smaller where it had a bad one. Known from Stockfish (Taras Vuk, 2025)
                 if (own_on(sp.parent_score)) bonus = std::max(0, bonus + (ss - 1)->record * 35 / 100);
@@ -2736,7 +2776,17 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // MalusDepth: at an expected all node the moves that failed pay as at a ply deeper, as in Clover (Luca
                 // Metehau)
                 const int fail_depth = learn_depth + (all_node && own_on(sp.malus_depth) ? 1 : 0);
-                const int penalty = std::clamp(PENALTY_PLY * fail_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
+                int penalty = std::clamp(PENALTY_PLY * fail_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
+                // ManyPayLess: three percent less for each move that failed, 20 moves at the most, as in Reckless (Arseniy
+                // Surkov) and in Stockfish in 2025
+                if (own_on(sp.many_pay_less)) penalty = penalty * (100 - 3 * std::min(moves_played_before, 20)) / 100;
+                // FirstRefuted: the quiet move that led here pays in the reply tables, if it was its node's first guess beside
+                // the hash move, two thirds of what one that failed at this node would. Known from Stockfish
+                if ((ss - 1)->first_guess && own_on(sp.first_refuted) && !left_out) {
+                    const int step = -(penalty * PENALTY_MAIN / 100) * 2 / 3;
+                    teach_quiet(worker, ss - 1, (ss - 1)->forced_ply_count > 0, (ss - 1)->moved_piece, (ss - 1)->current_move, 0,
+                                step * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100, step * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
+                }
                 if (is_quiet) {
                     const bool in_check = pos.is_check();
                     teach_quiet(worker, ss, in_check, mover, m, times(tries) * (bonus * BONUS_MAIN / 100),
@@ -2850,6 +2900,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 PieceType captured = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
+                // VictimMore: the worth of the pieces counts twice against the history, which is nearer to Stockfish, or half
+                if (const int side = own_side(sp.victim_more)) mvv_lva = side > 0 ? 2 * mvv_lva : mvv_lva / 2;
                 int cap_hist = capture_entry(worker, is_defended(m), pos.piece_on(m.from()), m.to(), captured);
                 // QueenTrade: a trade of queens that wins nothing waits with the losing captures, as in Zoomies
                 const bool waits = captured == QUEEN && own_on(sp.queen_trade) && even_queen_trade(pos, m);
@@ -2910,7 +2962,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // Searches the deferred captures, the best first. Returns true on a beta cutoff
     bool losing_done = false;
     auto losing_captures = [&]() -> bool {
-        losing_done = true;
+        losing_done = losers_turn = true;
         for (int i = 0; i < bad_cap_count; ++i) {
             if (stop.load(std::memory_order_relaxed)) break;
             int best = i;
@@ -2987,14 +3039,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // The switches of ideas-engines, B, in the order, in thousandths of a unit of the log odds. PushThreat: a pawn that
         // another one holds on its new square and that attacks a piece from there comes sooner by the worth of the best one,
         // as in Viridithas (Cosmo Bobak). HitsHigher: so does a move to a square that the other side does not attack, if it
-        // attacks a piece of higher worth from there or, by a knight or the queen, one that nobody defends, as in Reckless
-        // (Arseniy Surkov). WallPawn: a pawn beside our king comes later while he stands on the first rank, Reckless's too.
-        // StructRefute: the last quiet move that cut where the pawns and kings stood like this comes sooner, as in Clover
-        // (Luca Metehau). NodeShare: at the first two plies a move comes sooner by its share of the nodes that the node's
-        // moves took so far, as in Caissa (Michal Witanowski). SquareVoices joins them (squares_say)
+        // attacks a piece of higher worth from there or, by a knight or the queen, one that nobody defends, or if it brings a
+        // rook to their king's file, as in Reckless (Arseniy Surkov). WallPawn: a pawn beside our king comes later while he
+        // stands on the first rank, Reckless's too. StructRefute: the last quiet move that cut where the pawns and kings stood
+        // like this comes sooner, as in Clover (Luca Metehau). HitsRing: so does a piece that attacks a square beside their
+        // king from its new one, and PawnSooner: every pawn, or pawns later, both Clover's. NodeShare: at the first two plies
+        // a move comes sooner by its share of the nodes that the node's moves took so far, as in Caissa (Michal Witanowski).
+        // SquareVoices joins them (squares_say)
         const bool by_nodes = own_on(sp.node_share) && ss->ply <= 1;
         if (own_on(sp.push_threat) || own_on(sp.hits_higher) || own_on(sp.wall_pawn) || own_on(sp.struct_refute)
-            || own_on(sp.square_voices) || by_nodes) {
+            || own_on(sp.hits_ring) || own_side(sp.pawn_sooner) || own_on(sp.square_voices) || by_nodes) {
             static constexpr int PUSH_WORTH[5] = {150, 600, 600, 900, 1200};   // pawn to queen
             const Bitboard our_pawns = pos.pieces(stm, PAWN), majors = pos.pieces(them, ROOK, QUEEN);
             const Bitboard loose = pos.pieces(them) & ~attacked;   // the pieces of the other side that it does not defend
@@ -3003,9 +3057,20 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 hits[PAWN] = pawn_attacks_bb(them, pos.pieces(them, KNIGHT, BISHOP) | majors);
                 for (Bitboard b = majors | (loose & pos.pieces(BISHOP)); b;) hits[KNIGHT] |= knight_attacks_bb(pop_lsb(b));
                 for (Bitboard b = pos.pieces(them, ROOK); b;) hits[BISHOP] |= bishop_attacks_bb(pop_lsb(b), occ);
+                hits[ROOK] = file_bb(file_of(pos.king_sq(them)));
                 for (Bitboard b = loose & pos.pieces(BISHOP); b;) hits[QUEEN] |= rook_attacks_bb(pop_lsb(b), occ);
                 for (Bitboard b = loose & pos.pieces(ROOK); b;) hits[QUEEN] |= bishop_attacks_bb(pop_lsb(b), occ);
                 for (Bitboard& h : hits) h &= ~attacked;
+            }
+            Bitboard ring[6] = {};   // the squares from which a piece attacks one beside their king
+            if (own_on(sp.hits_ring)) {
+                for (Bitboard b = king_attacks_bb(pos.king_sq(them)); b;) {
+                    const Square s = pop_lsb(b);
+                    ring[KNIGHT] |= knight_attacks_bb(s);
+                    ring[BISHOP] |= bishop_attacks_bb(s, occ);
+                    ring[ROOK] |= rook_attacks_bb(s, occ);
+                }
+                ring[QUEEN] = ring[BISHOP] | ring[ROOK];
             }
             const Square our_king = pos.king_sq(stm);
             const Bitboard wall = own_on(sp.wall_pawn) && relative_rank(stm, our_king) == RANK_1
@@ -3024,7 +3089,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                             break;
                         }
                 }
+                if (kind == PAWN) more += own_side(sp.pawn_sooner) * 300;
                 if (hits[kind] & square_bb(m.to())) more += 320;
+                if (ring[kind] & square_bb(m.to())) more += 250;
                 if (wall & square_bb(m.from())) more -= 420;
                 if (m == refutation) more += 1000;
                 if (by_nodes) more += 3 * node_share_of(worker, pos, m);

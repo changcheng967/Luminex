@@ -347,6 +347,21 @@ struct SPSAParams {
     //
     // Captures search. At its first ply a quiet hash move goes first if its bound is not an upper one
     int qs_hash_quiet = 0;
+    //
+    // Sixteen more, found on the way. A reduced quiet move that beats alpha earns in the reply tables whatever its second
+    // search says. The margins of the second search's depth grow with the depth. At PV nodes no capture is reduced, the
+    // second move is not, and the pruning rules judge a move a ply deeper, or a ply less deep
+    int look_bonus = 0, second_by_depth = 0, pv_take_full = 0, pv_later = 0, pv_judge = 0;
+    // A capture that was put back for its exchange goes less deep, or deeper. A node whose hash move lost plies in the
+    // singular test counts as an expected cut node from there on. A little noise in the reduction. A move with a negative
+    // sum goes a ply deeper at a node that was on the PV
+    int loser_lmr = 0, neg_label = 0, dither_lmr = 0, old_pv_back = 0;
+    // A cutoff earns less at expected cut nodes, or more. One right after a pass teaches as at a ply deeper. One costs the
+    // first quiet move that led there. The more moves failed, the less each pays
+    int cut_earns = 0, pass_teaches = 0, first_refuted = 0, many_pay_less = 0;
+    // Sooner come a quiet move that attacks a square beside their king, and pawn moves, or these later. The worth of the
+    // victim counts twice in the order of the captures, or half
+    int hits_ring = 0, pawn_sooner = 0, victim_more = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -419,6 +434,22 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NodeShare",       &SPSAParams::node_share,       -100,   100},
     {"MalusDepth",      &SPSAParams::malus_depth,      -100,   100},
     {"QsHashQuiet",     &SPSAParams::qs_hash_quiet,    -100,   100},
+    {"LookBonus",       &SPSAParams::look_bonus,       -100,   100},
+    {"SecondByDepth",   &SPSAParams::second_by_depth,  -100,   100},
+    {"PvTakeFull",      &SPSAParams::pv_take_full,     -100,   100},
+    {"PvLater",         &SPSAParams::pv_later,         -100,   100},
+    {"PvJudge",         &SPSAParams::pv_judge,         -100,   100},
+    {"LoserLmr",        &SPSAParams::loser_lmr,        -100,   100},
+    {"NegLabel",        &SPSAParams::neg_label,        -100,   100},
+    {"DitherLmr",       &SPSAParams::dither_lmr,       -100,   100},
+    {"OldPvBack",       &SPSAParams::old_pv_back,      -100,   100},
+    {"CutEarns",        &SPSAParams::cut_earns,        -100,   100},
+    {"PassTeaches",     &SPSAParams::pass_teaches,     -100,   100},
+    {"FirstRefuted",    &SPSAParams::first_refuted,    -100,   100},
+    {"ManyPayLess",     &SPSAParams::many_pay_less,    -100,   100},
+    {"HitsRing",        &SPSAParams::hits_ring,        -100,   100},
+    {"PawnSooner",      &SPSAParams::pawn_sooner,      -100,   100},
+    {"VictimMore",      &SPSAParams::victim_more,      -100,   100},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
