@@ -290,6 +290,79 @@ struct SPSAParams {
         std::fclose(f);
     }
 
+    // -----------------------------------------------------------------------------------------------------------------
+    // THE BLOCK OF ideas-engines, B (tests only, never merged as it is)
+    // -----------------------------------------------------------------------------------------------------------------
+    // Each is one small idea of another engine, off at 0, and with all of them at 0 the search is the one without this
+    // block. On at 50 and above, and where a line says "or" the other way round at -50 and below (own_side). search.cpp
+    // explains each one where it acts, by its name, and says whose it is
+    //
+    // Reductions. Less off the PV too where the hash entry is as deep as the node, or more. More where the parent was
+    // reduced far more than this move is, or less. A reduced move of a PV node goes a ply deeper, or a ply less deep. More
+    // for each move that has raised alpha before, or less
+    int lmr_hash_deep = 0, parent_gap = 0, pv_two = 0, raise_lmr = 0;
+    // The second search of a reduced quiet move teaches the reply tables. A PV node goes straight to the open window in place
+    // of it
+    int look_reply = 0, skip_second = 0;
+    // At expected cut nodes more for quiet moves, or less. Then four pairs of facts, more where both hold, or less: a cut
+    // node that is not improving, a cut node and a capture, an entry from the PV that is as deep as the node, a cut node and
+    // a check
+    int cut_quiet = 0, pair_cut_worse = 0, pair_cut_take = 0, pair_pv_deep = 0, pair_check_cut = 0;
+    // A quiet move whose piece is lost by exchange on its new square goes less deep, or deeper. So do all moves where the eval
+    // stands far above beta and nothing of ours is attacked by a lesser piece, and at nodes of the root's side where it
+    // stands far above the root's. Three steps in place of improving or not, the third more reduction where the eval has
+    // fallen far, or less
+    int lands_bad = 0, high_eval = 0, root_eval = 0, worsening = 0;
+    // A quiet move to a square that both sides attack goes less deep, or deeper. A knight or bishop that lands on an outpost
+    // is reduced less, or more. A trade of queens that wins nothing comes after the quiet moves and goes a ply less deep
+    int contest_square = 0, outpost = 0, queen_trade = 0;
+    // What expected all nodes add to a reduction counts twice, or not at all. The first move of a node off the PV loses a ply
+    // from a smaller sum on up to depth 4, or never one
+    int all_shrink = 0, full_trim = 0;
+    //
+    // Skipping. Futility never drops the first quiet move of a node. The first quiet move that it drops is searched all the
+    // same if the exchange test lets it, and the list ends behind it
+    int first_quiet = 0, fut_see = 0;
+    // The exchange bar of a quiet move is laxer for one with good odds, or stricter. That of a capture leans twice as much
+    // on its history, or not at all. It grows with the square of the depth, and the one of quiet moves in a straight line
+    int see_history_quiet = 0, see_history_take = 0, take_see_square = 0, quiet_see_line = 0;
+    // The futility margin of a capture is wider on the square of the last move
+    int fut_recapture = 0;
+    //
+    // Order and histories. Sooner come a pawn that another one holds and that attacks a piece, and a move that attacks a
+    // piece of higher worth from a safe square. Later comes a pawn in front of our king. The last quiet move that cut where
+    // the pawns and kings stood alike comes sooner
+    int push_threat = 0, hits_higher = 0, wall_pawn = 0, struct_refute = 0;
+    // A lesson counts as often as the move was searched at the node. Captures of a target that is defended have a history
+    // apart. An entry of the reply tables fades by what all of them say. A cutoff by another move than the hash move teaches
+    // more, and the hash move loses more
+    int tried_count = 0, take_defended = 0, shared_decay = 0, off_hash_cut = 0;
+    // The bonus of a cutoff is larger where the move that led there had a good record. The reply tables learn faster the more
+    // of them agree that a move is good. Two small tables of the log odds, by the square a move leaves and by the one it
+    // enters. The change of the eval teaches below depth 6 or at a first visit alone
+    int parent_score = 0, chain_reply = 0, square_voices = 0, eval_teach_low = 0;
+    // Promotions to less than a queen wait with the losing captures. At the root and the two plies below a quiet move comes
+    // sooner by its share of the nodes so far. At expected all nodes a failed move pays as at a ply deeper
+    int under_last = 0, node_share = 0, malus_depth = 0;
+    //
+    // Captures search. At its first ply a quiet hash move goes first if its bound is not an upper one
+    int qs_hash_quiet = 0;
+    //
+    // Sixteen more, found on the way. A reduced quiet move that beats alpha earns in the reply tables whatever its second
+    // search says. The margins of the second search's depth grow with the depth. At PV nodes no capture is reduced, the
+    // second move is not, and the pruning rules judge a move a ply deeper, or a ply less deep
+    int look_bonus = 0, second_by_depth = 0, pv_take_full = 0, pv_later = 0, pv_judge = 0;
+    // A capture that was put back for its exchange goes less deep, or deeper. A node whose hash move lost plies in the
+    // singular test counts as an expected cut node from there on. A little noise in the reduction. A move with a negative
+    // sum goes a ply deeper at a node that was on the PV
+    int loser_lmr = 0, neg_label = 0, dither_lmr = 0, old_pv_back = 0;
+    // A cutoff earns less at expected cut nodes, or more. One right after a pass teaches as at a ply deeper. One costs the
+    // first quiet move that led there. The more moves failed, the less each pays
+    int cut_earns = 0, pass_teaches = 0, first_refuted = 0, many_pay_less = 0;
+    // Sooner come a quiet move that attacks a square beside their king, and pawn moves, or these later. The worth of the
+    // victim counts twice in the order of the captures, or half
+    int hits_ring = 0, pawn_sooner = 0, victim_more = 0;
+
     static SPSAParams& get() {
         static SPSAParams instance;
         return instance;
@@ -317,6 +390,66 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpEvalDiv",      &SPSAParams::nmp_eval_div,       50,   600},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
+    // The block of ideas-engines, B
+    {"LmrHashDeep",     &SPSAParams::lmr_hash_deep,    -100,   100},
+    {"ParentGap",       &SPSAParams::parent_gap,       -100,   100},
+    {"PvTwo",           &SPSAParams::pv_two,           -100,   100},
+    {"RaiseLmr",        &SPSAParams::raise_lmr,        -100,   100},
+    {"LookReply",       &SPSAParams::look_reply,       -100,   100},
+    {"SkipSecond",      &SPSAParams::skip_second,      -100,   100},
+    {"CutQuiet",        &SPSAParams::cut_quiet,        -100,   100},
+    {"PairCutWorse",    &SPSAParams::pair_cut_worse,   -100,   100},
+    {"PairCutTake",     &SPSAParams::pair_cut_take,    -100,   100},
+    {"PairPvDeep",      &SPSAParams::pair_pv_deep,     -100,   100},
+    {"PairCheckCut",    &SPSAParams::pair_check_cut,   -100,   100},
+    {"LandsBad",        &SPSAParams::lands_bad,        -100,   100},
+    {"HighEval",        &SPSAParams::high_eval,        -100,   100},
+    {"RootEval",        &SPSAParams::root_eval,        -100,   100},
+    {"Worsening",       &SPSAParams::worsening,        -100,   100},
+    {"ContestSquare",   &SPSAParams::contest_square,   -100,   100},
+    {"Outpost",         &SPSAParams::outpost,          -100,   100},
+    {"QueenTrade",      &SPSAParams::queen_trade,      -100,   100},
+    {"AllShrink",       &SPSAParams::all_shrink,       -100,   100},
+    {"FullTrim",        &SPSAParams::full_trim,        -100,   100},
+    {"FirstQuiet",      &SPSAParams::first_quiet,      -100,   100},
+    {"FutSee",          &SPSAParams::fut_see,          -100,   100},
+    {"SeeHistoryQuiet", &SPSAParams::see_history_quiet, -100,  100},
+    {"SeeHistoryTake",  &SPSAParams::see_history_take, -100,   100},
+    {"TakeSeeSquare",   &SPSAParams::take_see_square,  -100,   100},
+    {"QuietSeeLine",    &SPSAParams::quiet_see_line,   -100,   100},
+    {"FutRecapture",    &SPSAParams::fut_recapture,    -100,   100},
+    {"PushThreat",      &SPSAParams::push_threat,      -100,   100},
+    {"HitsHigher",      &SPSAParams::hits_higher,      -100,   100},
+    {"WallPawn",        &SPSAParams::wall_pawn,        -100,   100},
+    {"StructRefute",    &SPSAParams::struct_refute,    -100,   100},
+    {"TriedCount",      &SPSAParams::tried_count,      -100,   100},
+    {"TakeDefended",    &SPSAParams::take_defended,    -100,   100},
+    {"SharedDecay",     &SPSAParams::shared_decay,     -100,   100},
+    {"OffHashCut",      &SPSAParams::off_hash_cut,     -100,   100},
+    {"ParentScore",     &SPSAParams::parent_score,     -100,   100},
+    {"ChainReply",      &SPSAParams::chain_reply,      -100,   100},
+    {"SquareVoices",    &SPSAParams::square_voices,    -100,   100},
+    {"EvalTeachLow",    &SPSAParams::eval_teach_low,   -100,   100},
+    {"UnderLast",       &SPSAParams::under_last,       -100,   100},
+    {"NodeShare",       &SPSAParams::node_share,       -100,   100},
+    {"MalusDepth",      &SPSAParams::malus_depth,      -100,   100},
+    {"QsHashQuiet",     &SPSAParams::qs_hash_quiet,    -100,   100},
+    {"LookBonus",       &SPSAParams::look_bonus,       -100,   100},
+    {"SecondByDepth",   &SPSAParams::second_by_depth,  -100,   100},
+    {"PvTakeFull",      &SPSAParams::pv_take_full,     -100,   100},
+    {"PvLater",         &SPSAParams::pv_later,         -100,   100},
+    {"PvJudge",         &SPSAParams::pv_judge,         -100,   100},
+    {"LoserLmr",        &SPSAParams::loser_lmr,        -100,   100},
+    {"NegLabel",        &SPSAParams::neg_label,        -100,   100},
+    {"DitherLmr",       &SPSAParams::dither_lmr,       -100,   100},
+    {"OldPvBack",       &SPSAParams::old_pv_back,      -100,   100},
+    {"CutEarns",        &SPSAParams::cut_earns,        -100,   100},
+    {"PassTeaches",     &SPSAParams::pass_teaches,     -100,   100},
+    {"FirstRefuted",    &SPSAParams::first_refuted,    -100,   100},
+    {"ManyPayLess",     &SPSAParams::many_pay_less,    -100,   100},
+    {"HitsRing",        &SPSAParams::hits_ring,        -100,   100},
+    {"PawnSooner",      &SPSAParams::pawn_sooner,      -100,   100},
+    {"VictimMore",      &SPSAParams::victim_more,      -100,   100},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
@@ -324,6 +457,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
+
+// What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off
+constexpr bool own_on(int option) { return option >= 50; }
+constexpr int own_side(int option) { return option >= 50 ? 1 : option <= -50 ? -1 : 0; }
 
 // A default outside its own range makes the match runners refuse the engine
 // before the first move, so such a table does not compile.

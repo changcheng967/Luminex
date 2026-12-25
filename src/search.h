@@ -63,6 +63,12 @@ public:
     // Set by the node only around the searches it runs at this same entry, the null move's verification and internal
     // iterative deepening, which must not teach the opponent's move its eval change again
     bool revisit = false;
+    // ParentScore of ideas-engines, B: what the histories say of current_move, in the units of the reductions, 0 where the
+    // switch is off and after a pass. FirstRefuted: whether it is a quiet move that the node tried first, or right after its
+    // hash move
+    int record = 0;
+    bool first_guess = false;
+    Bitboard guarded = 0;   // TakeDefended: the squares that the other side attacks at this node, none where the switch is off
     Voices voices;   // of the quiet move that the node looks at
 };
 
