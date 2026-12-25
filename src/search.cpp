@@ -940,12 +940,17 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
 // 0, so it stays within ODDS_LIMIT
 inline void teach_voices(const Voices& v, int error, int weight) {
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
+    // LessonSlow and LessonLong: the pace of all entries, and of those with the full count of lessons alone, in 64ths
+    if (const int pace = own_side(SPSAParams::get().lesson_slow)) weight = pace > 0 ? weight * 2 / 3 : weight * 3 / 2;
+    const int taught_often = own_side(SPSAParams::get().lesson_long);
+    const int full = taught_often > 0 ? 32 : taught_often < 0 ? 96 : EARLY_WEIGHT[15];
     const auto teach = [&](int i) {
         if (is_silent(v.entry[i])) return;
         const int lessons = *v.entry[i] & 15, value = *v.entry[i] >> 4;
         const int64_t rate = int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000;
         // No step is larger than LIMIT, so no weight that an option gives a lesson carries an entry over it
-        const int64_t whole = (int64_t(error) * weight * EARLY_WEIGHT[lessons] * rate + (int64_t(1) << 33)) >> 34;
+        const int64_t whole = (int64_t(error) * weight * (lessons == 15 ? full : EARLY_WEIGHT[lessons]) * rate
+                               + (int64_t(1) << 33)) >> 34;
         const int step = int(std::clamp<int64_t>(whole, -LIMIT, LIMIT));
         *v.entry[i] = int16_t((value + step - value * std::abs(step) / LIMIT) * 16 + std::min(lessons + 1, 15));
     };
@@ -964,7 +969,7 @@ inline void teach_voices(const Voices& v, int error, int weight) {
         const __m256i early = _mm256_shuffle_epi8(
             _mm256_broadcastsi128_si256(_mm_setr_epi8(EARLY(0), EARLY(1), EARLY(2), EARLY(3), EARLY(4), EARLY(5), EARLY(6),
                                                       EARLY(7), EARLY(8), EARLY(9), EARLY(10), EARLY(11), EARLY(12), EARLY(13),
-                                                      EARLY(14), EARLY(15))),
+                                                      EARLY(14), char(full))),
             _mm256_or_si256(lessons, _mm256_set1_epi32(int(0x80808000))));
         const __m256i rate = _mm256_mullo_epi32(early, _mm256_setr_epi32(RATE(0), RATE(1), RATE(2), RATE(3), RATE(4),
                                                                          RATE(5), RATE(6), RATE(7)));
@@ -2143,6 +2148,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, Stack* ss, Move m,
     // place of 4. IirTwo: two of them at an expected cut node from depth 8 on, where the first move should have been known
     const auto plies_unguided = [&](Depth d) -> int {
         if (pv_node || tt_move != MOVE_NONE || left_out || ss->re_search || d < 4 - own_side(sp.iir_from)) return 0;
+        if (own_on(sp.iir_not_all) && !cut_node) return 0;
         return own_on(sp.iir_two) && cut_node && d >= 8 ? 2 : 1;
     };
 

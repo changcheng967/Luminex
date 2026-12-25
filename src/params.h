@@ -459,6 +459,12 @@ struct SPSAParams {
     // quarter of its rows. A hash move that ends its node teaches the tables from depth 3 on alone. The replies three, four
     // and six plies back speak from depth 3 on alone
     int own_deep = 0, own_few = 0, hash_teach_deep = 0, far_deep = 0;
+    // For long searches. An entry keeps its depth however many searches old it is. An old entry counts eight plies less for
+    // each search since when one has to go, so a deep one outlives this search's shallow ones (both as in Stockfish). No
+    // ply less for want of a hash move where every move is expected to fail, as there too. All tables of the quiet moves
+    // learn at two thirds of their pace, or at three halves. Ours: only the entries with 15 lessons and more do, at a half
+    // or at three halves
+    int age_none = 0, keep_old = 0, iir_not_all = 0, lesson_slow = 0, lesson_long = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -860,6 +866,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"OwnFew",          &SPSAParams::own_few,          -100,   100},
     {"HashTeachDeep",   &SPSAParams::hash_teach_deep,  -100,   100},
     {"FarDeep",         &SPSAParams::far_deep,         -100,   100},
+    {"AgeNone",         &SPSAParams::age_none,         -100,   100},
+    {"KeepOld",         &SPSAParams::keep_old,         -100,   100},
+    {"IirNotAll",       &SPSAParams::iir_not_all,      -100,   100},
+    {"LessonSlow",      &SPSAParams::lesson_slow,      -100,   100},
+    {"LessonLong",      &SPSAParams::lesson_long,      -100,   100},
 };
 
 // What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off

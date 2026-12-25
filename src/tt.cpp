@@ -81,7 +81,8 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
         // an old entry drops out of both the cutoff check and the replacement ranking.
         // The clamp at 127 (depth 0) keeps it from reading as an empty slot.
         if (entry->search_id_ != search_id8) {
-            int age = int(uint8_t(search_id8 - entry->search_id_)) * (own_on(SPSAParams::get().ko_hash_age) ? 2 : 1);
+            const int step = own_on(SPSAParams::get().age_none) ? 0 : own_on(SPSAParams::get().ko_hash_age) ? 2 : 1;
+            int age = int(uint8_t(search_id8 - entry->search_id_)) * step;
             entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - age));
             entry->search_id_ = search_id8;
         }
@@ -91,13 +92,15 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
     // Find the least valuable entry to replace. Old-generation entries are
     // discounted first (they lose authority to anything current). Within the
     // same generation the shallowest depth goes.
+    const bool keep_old = own_on(SPSAParams::get().keep_old);
+    const auto worth = [&](const TTEntry& e) {
+        const int searches = uint8_t(generation8 - (e.gen_bound & 0xFC)) >> 2;
+        return int(e.depth_) - (searches == 0 ? 0 : keep_old ? 8 * searches : 127);
+    };
     TTEntry* replace = &table[idx].entry[0];
     for (int i = 1; i < 3; ++i) {
         TTEntry* e = &table[idx].entry[i];
-        if (e->depth_ - ((e->gen_bound & 0xFC) == generation8 ? 0 : 127) <
-            replace->depth_ - ((replace->gen_bound & 0xFC) == generation8 ? 0 : 127)) {
-            replace = e;
-        }
+        if (worth(*e) < worth(*replace)) replace = e;
     }
 
     found = false;
