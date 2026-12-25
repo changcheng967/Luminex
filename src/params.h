@@ -301,8 +301,8 @@ struct SPSAParams {
     // reduced far more than this move is, or less. A reduced move of a PV node goes a ply deeper, or a ply less deep. More
     // for each move that has raised alpha before, or less
     int lmr_hash_deep = 0, parent_gap = 0, pv_two = 0, raise_lmr = 0;
-    // The second search of a reduced quiet move teaches the reply tables. A PV node goes straight to the open window where
-    // its hash entry is deeper than that search and says that it fails low
+    // The second search of a reduced quiet move teaches the reply tables. A PV node goes straight to the open window in place
+    // of it
     int look_reply = 0, skip_second = 0;
     // At expected cut nodes more for quiet moves, or less. Then four pairs of facts, more where both hold, or less: a cut
     // node that is not improving, a cut node and a capture, an entry from the PV that is as deep as the node, a cut node and

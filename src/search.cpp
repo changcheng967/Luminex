@@ -2644,11 +2644,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 const int r_depth = full_depth
                                   + (new_depth < full_depth && value > best_value + deeper ? 1 : 0)
                                   - (value < best_value + shallower ? 1 : 0);
-                // SkipSecond: a PV node goes straight to its open window below where its own hash entry, two plies deeper than
-                // this search would be, says that the node fails low. That is so after a raise of alpha, which takes two plies
-                // off the later moves. Known from PlentyChess (Yoshie2000), which asks for more than four
-                const bool spared = pv_node && own_on(sp.skip_second) && (tt_bound_probed & BOUND_UPPER)
-                                 && tt_value < alpha && tt_depth >= r_depth + 2;
+                // SkipSecond: a PV node goes straight to its open window below, whatever the value, as in Zoomies. PlentyChess
+                // (Yoshie2000) does so only where its own hash entry is far deeper and says that the node fails low, which
+                // hardly ever holds in ours
+                const bool spared = pv_node && own_on(sp.skip_second) && r_depth > new_depth && new_depth < full_depth;
                 // Not at a depth the reduced search already ran, and not after one
                 // that was not shallower than the full depth. The flag keeps the
                 // child from its internal iterative reduction
@@ -2666,7 +2665,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     pos.undo_move(m);
                     return false;
                 }
-                if (pv_node && value > alpha && value < beta) {
+                if (pv_node && value > alpha && (value < beta || spared)) {
                     ++tries;
                     value = -search_worker(pos, ss + 1, -beta, -alpha, r_depth, false);
                     if (stop.load(std::memory_order_relaxed)) {
