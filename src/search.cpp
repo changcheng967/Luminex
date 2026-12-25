@@ -247,6 +247,19 @@ struct SearchWorker {
     // the move starts.
     int16_t history[2][64][64] = {};
     int16_t capture_history[12][64][7] = {};
+    // The tables of ideas-engines, B, that its switches alone read and write. By the side to move, the pawns and the kings
+    // the last quiet move that cut (StructRefute), and the history of the captures whose target is defended (TakeDefended)
+    Move refutations[2][1 << 14] = {};
+    int16_t defended_captures[12][64][7] = {};
+    // By the side to move the log odds of the square that a quiet move leaves and of the one that it enters, in 65536ths of
+    // a unit (SquareVoices). And the nodes that a move near the root took in this search, under a key of its own (NodeShare)
+    int32_t square_odds[2][2][64] = {};
+    struct NodeCount {
+        uint32_t check = 0;
+        uint32_t nodes = 0;
+    };
+    static constexpr int NODE_COUNTS = 4096;
+    NodeCount node_counts[NODE_COUNTS] = {};
     // Per worker, not shared: these are written after every quiet move. They
     // stand on large pages, since each node reads rows far apart in them.
     LargeArray<ReplyRows> replies;         // 9 MiB
@@ -265,19 +278,6 @@ struct SearchWorker {
     // threads, and the TT already shares evals between threads. It keeps its
     // entries from one search to the next (clear_search_history clears it).
     EvalCacheEntry eval_cache[EVAL_CACHE_SIZE] = {};
-    // The tables of ideas-engines, B, that its switches alone read and write. By the side to move, the pawns and the kings
-    // the last quiet move that cut (StructRefute), and the history of the captures whose target is defended (TakeDefended)
-    Move refutations[2][1 << 14] = {};
-    int16_t defended_captures[12][64][7] = {};
-    // By the side to move the log odds of the square that a quiet move leaves and of the one that it enters, in 65536ths of
-    // a unit (SquareVoices). And the nodes that a move near the root took in this search, under a key of its own (NodeShare)
-    int32_t square_odds[2][2][64] = {};
-    struct NodeCount {
-        uint32_t check = 0;
-        uint32_t nodes = 0;
-    };
-    static constexpr int NODE_COUNTS = 4096;
-    NodeCount node_counts[NODE_COUNTS] = {};
     // Ply below which null moves are banned while a null-move verification
     // search is running (0 = no ban)
     int nmp_disabled_ply = 0;
@@ -2745,13 +2745,13 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             capturesSearched_tries[capturesSearched_count] = tries;
             capturesSearched_count++;
         }
+        if (value > alpha) ++raises;
 
         if (value > best_value) {
             best_value = value;
             best_move_found = m;
 
             if (value > alpha) {
-                ++raises;
                 alpha = value;
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
@@ -2808,6 +2808,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     teach_quiet(worker, ss - 1, (ss - 1)->forced_ply_count > 0, (ss - 1)->moved_piece, (ss - 1)->current_move, 0,
                                 step * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100, step * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
                 }
+                // What the captures that failed pay beyond the penalty below, by OffHashCut and TriedCount
+                if (off_hash || own_on(sp.tried_count))
+                    for (int i = 0; i < capturesSearched_count; ++i) {
+                        const int step = -(penalty * PENALTY_CAPTURE / 100);
+                        const int more = pays(capturesSearched[i], step, capturesSearched_tries[i]) - step;
+                        if (capturesSearched[i] != m)
+                            teach_capture(worker, ss, capturesSearched_piece[i], capturesSearched[i], capturesSearched_cap[i], more);
+                    }
                 if (is_quiet) {
                     const bool in_check = pos.is_check();
                     teach_quiet(worker, ss, in_check, mover, m, bonus * BONUS_MAIN / 100,
@@ -2826,15 +2834,6 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     if (own_on(sp.struct_refute)) refutation_of(worker, pos) = m;
                 } else if (captured_pt != PT_NONE)
                     teach_capture(worker, ss, mover, m, captured_pt, bonus * BONUS_CAPTURE / 100);
-
-                // What the captures that failed pay beyond the penalty below, by OffHashCut and TriedCount
-                if (off_hash || own_on(sp.tried_count))
-                    for (int i = 0; i < capturesSearched_count; ++i) {
-                        const int step = -(penalty * PENALTY_CAPTURE / 100);
-                        const int more = pays(capturesSearched[i], step, capturesSearched_tries[i]) - step;
-                        if (capturesSearched[i] != m)
-                            teach_capture(worker, ss, capturesSearched_piece[i], capturesSearched[i], capturesSearched_cap[i], more);
-                    }
 
                 // Every capture searched is penalized except the cutoff move, when
                 // it is the last capture searched (a non-capture promotion is not
