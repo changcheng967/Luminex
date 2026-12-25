@@ -337,6 +337,13 @@ struct SPSAParams {
     // apart. An entry of the reply tables fades by what all of them say. A cutoff by another move than the hash move teaches
     // more, and the hash move loses more
     int tried_count = 0, take_defended = 0, shared_decay = 0, off_hash_cut = 0;
+    // The bonus of a cutoff is larger where the move that led there had a good record. The reply tables learn faster the more
+    // of them agree that a move is good. Two small tables of the log odds, by the square a move leaves and by the one it
+    // enters. The change of the eval teaches below depth 6 or at a first visit alone
+    int parent_score = 0, chain_reply = 0, square_voices = 0, eval_teach_low = 0;
+    // Promotions to less than a queen wait with the losing captures. At the root and the two plies below a quiet move comes
+    // sooner by its share of the nodes so far. At expected all nodes a failed move pays as at a ply deeper
+    int under_last = 0, node_share = 0, malus_depth = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -401,6 +408,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TakeDefended",    &SPSAParams::take_defended,    -100,   100},
     {"SharedDecay",     &SPSAParams::shared_decay,     -100,   100},
     {"OffHashCut",      &SPSAParams::off_hash_cut,     -100,   100},
+    {"ParentScore",     &SPSAParams::parent_score,     -100,   100},
+    {"ChainReply",      &SPSAParams::chain_reply,      -100,   100},
+    {"SquareVoices",    &SPSAParams::square_voices,    -100,   100},
+    {"EvalTeachLow",    &SPSAParams::eval_teach_low,   -100,   100},
+    {"UnderLast",       &SPSAParams::under_last,       -100,   100},
+    {"NodeShare",       &SPSAParams::node_share,       -100,   100},
+    {"MalusDepth",      &SPSAParams::malus_depth,      -100,   100},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
