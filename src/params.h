@@ -17,7 +17,7 @@ namespace luminex {
 // search.cpp explains each rule where it acts.
 
 // Reverse futility: what is taken off its margin, which stands with the options at the end of this file
-inline constexpr int RFP_UNSEEN = 16;             // for each ply of depth where the position has no hash entry, centipawns
+inline constexpr int RFP_UNSEEN = 16;             // for each ply of depth where there is no hash entry, centipawns
 inline constexpr int RFP_LAST_CUT = 24;           // at depth 1 where the node is expected to cut, centipawns
 // And for the doubt of the correction, which is the usual size of its error in centipawns
 inline constexpr int DOUBT_USUAL = 33;            // the doubt for which nothing is taken off, centipawns
@@ -90,8 +90,8 @@ inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken 
 inline constexpr int LMR_VICTIM_WEIGHT = 100;     // weight of that, percent
 inline constexpr int LMR_ALPHA_GAP = 737;         // added for each centipawn the eval lies below alpha, hundredths
 inline constexpr int LMR_GAP_MIN = -38, LMR_GAP_MAX = 70;   // that gap counts between these, centipawns
-inline constexpr int LMR_UNREST = 4;              // taken off for each centipawn that the move's last value lay from its eval
-inline constexpr int LMR_UNREST_USUAL = 80;       // beyond this distance, centipawns
+inline constexpr int LMR_UNREST = 4;              // taken off for each centipawn from the move's last value to its eval
+inline constexpr int LMR_UNREST_USUAL = 80;       // beyond so many
 inline constexpr int LMR_UNREST_MIN = -256, LMR_UNREST_MAX = 768;   // the least and the most that gives
 inline constexpr int LMR_ALL_NODE = 117;          // an all node adds the sum times this over the divisor that follows
 inline constexpr int LMR_ALL_PLY = 239;           // that divisor for each ply of depth
@@ -192,8 +192,7 @@ inline constexpr int ORDER_LESSER[6] = {0, 790, 830, 1290, 2560, 0};   // thousa
 inline constexpr int ORDER_CHECK = 1010;          // for one that loses at most ORDER_CHECK_LOSS, thousandths of a unit
 inline constexpr int ORDER_CHECK_LOSS = 79;       // by exchange, centipawns
 inline constexpr int ORDER_EVAL_CP = 62;          // for a centipawn that the move adds to the eval, points of an entry
-// A capture that loses more than this by exchange comes after the quiet moves, but before those with a score below the last
-// line
+// A capture that loses more than this by exchange comes after the quiet moves whose score is at least ORDER_LAST
 inline constexpr int CAPTURE_LOSS[6] = {32, 121, 128, 198, 395, 0};   // by the piece it takes, centipawns
 inline constexpr int CAPTURE_LOSS_HIST = 15;      // more of it for 1024 points of capture history, centipawns
 inline constexpr int ORDER_LAST = -5600;          // points of an entry

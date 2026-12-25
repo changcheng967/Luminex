@@ -97,6 +97,16 @@ four rules from reverse futility to ProbCut need a static eval, so a node in
 check skips them. Reverse futility and razoring read the value of the hash table
 in its place where the bound says more than the static eval.
 
+Reverse futility asks for less where the position has no hash entry yet, which
+is Stockfish's rule. It also asks for less at the last ply of an expected cut
+node, and the less sure the eval's correction is, the sooner it cuts. Those two
+are ours. The null move asks for less when others have cut beside the node, as in
+Stockfish.
+
+A node that beats beta says and stores a value drawn toward beta, the more the
+shallower it is, as Stockfish does. Its hash entry loses a ply of depth with
+every new search.
+
 ### Skipping a move
 
 Once one move is searched and does not lose, others may be skipped. A move is
@@ -104,7 +114,9 @@ judged at the depth its rank leaves it, which is the node's depth less what late
 moves are reduced by. Promotions are never skipped.
 
 - No further quiet move is searched after a number of legal moves that grows
-  with the depth.
+  with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
+  smaller below, and a quiet move that is skipped by exchange does not count.
+  Both are ours.
 - A quiet move is skipped when its tables give it too small a chance to beat
   alpha for the depth.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
@@ -119,8 +131,10 @@ skipped for its chance or for the static eval ends them.
 Late moves are searched to a smaller depth first, and again deeper when they
 beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
-cut, the move's history and how far the eval lies below alpha. The sum can also
-search a move deeper.
+cut, the move's history and how far the eval lies below alpha. One term is our
+own: a move whose last search ended far from the static eval of its position is
+reduced less, since a ply changes much there. The sum can also search a move
+deeper.
 
 A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
@@ -129,14 +143,18 @@ kind of move costs about the same number of misses for the nodes it saves.
 A node without a hash move is searched a ply shallower. A node whose move was
 reduced a lot gets a ply back when the opponent stands no worse than before, and
 one where the last two evals add up to much loses a ply. The hash table is asked
-for the depth that is left after these. On the principal variation a shallower
-search finds a hash move first, and once a move has raised alpha there, the other
-moves are searched shallower. The root reduces its late moves by their rank.
+for the depth that is left after these. A reduced move that gains more static
+eval than every reduced move before it gets a ply back as well, as in Stockfish.
+On the principal variation a shallower search finds a hash move first, a hash
+move from a deeper entry keeps its last ply (Stockfish's too), and once a move
+has raised alpha there, the other moves are searched shallower. The root reduces
+its late moves by their rank.
 
 ### Extensions
 
-The singular test searches a node again without its hash move. Its result stands
-in a hash entry of its own, so the next test of the position starts from it:
+From depth 5 on the singular test searches a node again without its hash move.
+Its result stands in a hash entry of its own, so the next test of the position
+starts from it:
 
 - When no other move comes close, the hash move is extended by one to three
   plies, and the other moves by one.
@@ -157,6 +175,10 @@ brought no cutoff.
 3. Quiet moves
 4. Captures that lose material
 
+What a capture may lose by exchange before it counts as losing follows the piece
+it takes and its history, and quiet moves with a very small chance come after
+the losing captures. Both are known from Stockfish.
+
 A quiet move's score is its chance to beat alpha, as the tables below see it.
 Leaving the attack of a lesser piece and giving check add to it, and entering
 such an attack takes the same off. Away from the leaves it also counts how much
@@ -165,7 +187,7 @@ from the cache of evals, and at greater depth a child without one is evaluated.
 
 ### What the search remembers of moves
 
-Eight tables tell how likely a quiet move is to beat alpha. They set the order
+Nine tables tell how likely a quiet move is to beat alpha. They set the order
 of the quiet moves and which of them are skipped.
 
 | Tables | Told apart by |
@@ -174,27 +196,30 @@ of the quiet moves and which of them are skipped.
 | Replies, five tables | The moves played one, two, three, four and six plies before |
 | Pawn structure | The pawns on the board |
 | Low ply | The first three plies of the search |
+| Own pieces | Where the king and pieces of the side to move stand |
 
-Their entries are log odds and add up. Five small tables add what the node
-itself says: its type and depth, the moves already searched, the static eval
-against beta, the hash entry, the last move and the piece that moves. The sum
-stands for a chance, and all of them learn from one error:
+The last one is ours. Their entries are log odds and add up. Five small tables
+add what the node itself says: its type and depth, the moves already searched,
+the static eval against beta, the hash entry, the last move and the piece that
+moves. The sum stands for a chance, and all of them learn from one error:
 
 - After a move's search each entry moves by its share of the outcome less that
   chance. A surprise teaches a lot, and what was expected teaches next to
   nothing.
-- The change a move makes to the static eval teaches the eight tables in the
+- The change a move makes to the static eval teaches the nine tables in the
   same way, before the search does.
+- A reduced move that beats alpha teaches before it is searched again, and so
+  does a quiet hash move whose entry ends the node. Both are Stockfish's.
 
 The reductions read older histories, by the squares and by the replies one and
 two plies before. The quiescence search orders its quiet evasions by the same
 three, and the root its quiet moves by the first. In these histories the move
-that cut gains, the moves tried before it lose, and where every move failed low
-the opponent's move that led there gains. Captures have a history of their own,
-by piece, square and what they take.
+that cut gains, and more where it beat beta clearly, the moves tried before it
+lose, and where every move failed low the opponent's move that led there gains.
+Captures have a history of their own, by piece, square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
-tables take about 22 MB a thread. They keep what they know from one search to
+tables take about 35 MB a thread. They keep what they know from one search to
 the next, all but the low ply table.
 
 ### Correction history
