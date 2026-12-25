@@ -273,6 +273,18 @@ struct SPSAParams {
     // and grows with the square of the last score. After a fail high its lower end follows. After a fail low its upper end
     // goes three quarters of the way down, or one quarter, in place of half. The depth falls from the first fail high on
     int optimism = 0, asp_square = 0, asp_narrow = 0, asp_three = 0, root_drop_first = 0;
+    // More of the same kinds, met in the same engines. Every new node leaves its eval in the hash table at once. A cutoff by
+    // the hash table teaches its move only after one of the first three moves. An entry that is deep enough but whose bound
+    // is of no use gives a shallow node a ply, or takes one
+    int eval_stores = 0, hash_cut_early = 0, misfit_ply = 0;
+    // Reverse futility in check, by the hash value. None where a quiet hash move has a poor record. No null move where the
+    // hash entry says that the node stays below beta, and none where the singular test comes. The null move's bar is higher
+    // where the entry came from the PV, or lower. A pass goes a ply less deep where the side to move improves, or a ply deeper
+    int rfp_in_check = 0, rfp_hash_move = 0, null_hash_gate = 0, null_no_sing = 0, null_pv = 0, null_better = 0;
+    // The bar of the small ProbCut from the hash entry rises with the depth, or falls. ProbCut only where the eval reaches
+    // beta. The second and the third ply of the singular test come sooner the larger the correction of the eval is, or later.
+    // A multi-cut says a value drawn toward beta
+    int small_pc_slope = 0, pc_above_beta = 0, double_corr = 0, mcut_draw = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -388,6 +400,19 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AspNarrow",       &SPSAParams::asp_narrow,       -100,   100},
     {"AspThree",        &SPSAParams::asp_three,        -100,   100},
     {"RootDropFirst",   &SPSAParams::root_drop_first,  -100,   100},
+    {"EvalStores",      &SPSAParams::eval_stores,      -100,   100},
+    {"HashCutEarly",    &SPSAParams::hash_cut_early,   -100,   100},
+    {"MisfitPly",       &SPSAParams::misfit_ply,       -100,   100},
+    {"RfpInCheck",      &SPSAParams::rfp_in_check,     -100,   100},
+    {"RfpHashMove",     &SPSAParams::rfp_hash_move,    -100,   100},
+    {"NullHashGate",    &SPSAParams::null_hash_gate,   -100,   100},
+    {"NullNoSing",      &SPSAParams::null_no_sing,     -100,   100},
+    {"NullPv",          &SPSAParams::null_pv,          -100,   100},
+    {"NullBetter",      &SPSAParams::null_better,      -100,   100},
+    {"SmallPcSlope",    &SPSAParams::small_pc_slope,   -100,   100},
+    {"PcAboveBeta",     &SPSAParams::pc_above_beta,    -100,   100},
+    {"DoubleCorr",      &SPSAParams::double_corr,      -100,   100},
+    {"McutDraw",        &SPSAParams::mcut_draw,        -100,   100},
     // The end of that block
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},

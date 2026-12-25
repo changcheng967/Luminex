@@ -813,8 +813,8 @@ static void set_root_eval(const Position& pos, Stack* root) {
 }
 
 // Optimism: before each iteration the evals of the search are made to lean toward the side that the root's last score
-// favours, by 45 centipawns times score over score and 80, or away from it. So the side that stands better avoids what
-// levels the game out. Known from Stockfish, Reckless, PlentyChess, Stormphrax and Viridithas
+// favours, or away from it, by less than 45 centipawns and by half of that at a score of 80. So the side that stands better
+// avoids what levels the game out. Known from Stockfish, Reckless, PlentyChess, Stormphrax and Viridithas
 static void lean_on_score(const Position& root, Value score) {
     const int side = own_side(SPSAParams::get().optimism), size = std::abs(int(score)), us = int(root.side_to_move());
     const int lean = size < VALUE_KNOWN_WIN ? side * 45 * int(score) / (size + 80) : 0;   // no score yet at first
@@ -1783,7 +1783,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     if (bound_cuts && tt_depth >= asked + int(in_band)) {
         // HashCutMalus: the quiet move that led here, if it was among the first three that its node searched, pays in the
         // reply tables of the reductions as one that failed before a cutoff at this depth. A cutoff by the hash table says
-        // as much against it as one by a search. Known from Stockfish, Obsidian (gab8192), Alexandria and Astra
+        // as much against it as one by a search. Known from Stockfish, Obsidian (Gabriele Lombardo), Alexandria and Astra
         const Move led_here = (ss - 1)->current_move;
         if (own_on(sw.hash_cut_malus) && tt_value >= beta && !left_out && !ss->revisit && (ss - 1)->moved_piece != NO_PIECE
             && (ss - 1)->move_count <= 3 && !led_here.is_capture() && !led_here.is_promotion()) {
@@ -1796,7 +1796,10 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         // are Stockfish's too), the reply tables a seventh as much as the main one. The tables that order the quiet
         // moves hear of it as of a search that beat alpha, since a move that is not searched any more tells them
         // nothing else (Lucas Braesch in Stockfish, 2013). Not in a singular test
-        if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out) {
+        // HashCutEarly: and only after one of the first three moves of the parent, for behind the later ones a cutoff is what
+        // everyone expects. Known from Reckless (Arseniy Surkov)
+        const bool expected = own_on(sw.hash_cut_early) && (ss - 1)->move_count >= 4;
+        if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out && !expected) {
             const Piece mover = pos.piece_on(tt_move.from());
             const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
             const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
@@ -1814,6 +1817,14 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     if (found && tt_depth < depth) {
         g_stats.tt_hit_but_shallow++;
     }
+
+    // MisfitPly: an entry as deep as the node that cannot end it, since its bound tells nothing for this window, marks a
+    // position that searches have not settled. Up to depth 6 such a node goes a ply deeper, or a ply less deep. Known from
+    // Calvin (Dan Kelsey). Not beyond twice the iteration's depth in plies, so no line grows without end
+    if (const int side = own_side(sw.misfit_ply);
+        side != 0 && !pv_node && !left_out && bounds_hold && tt_bound_probed != 0 && !bound_cuts && tt_depth >= depth
+        && depth <= 6 && depth + side >= 1 && (cut_node || tt_value <= alpha) && ss->ply < 2 * iter_depth)
+        depth += side;
 
     // Endgame tables, right after a capture or a pawn move: their WDL values
     // take the 50-move counter as zero. A win the rule draws scores a draw
@@ -1869,6 +1880,11 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     }
     // The eval as the tables of corrections see it, which learn from what they missed, whether they were heard or not
     const Value told_eval = Value(eval + unsaid * (200 - pos.halfmove_clock()) / 200);
+    // EvalStores: a position that the hash table does not know leaves its static eval there at once, since a node that ends
+    // by the null move or by razoring would leave nothing. Known from Stockfish, Obsidian (Gabriele Lombardo), Berserk (Jay
+    // Honnold) and many others
+    if (own_on(sw.eval_stores) && !found && !left_out && !pos.is_check())
+        tte->save(pos.table_key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
     // What reverse futility and razoring read: the static eval, or the hash
     // value where its bound says more. So a position that a search found lost is
     // not taken for a good one by its static eval at the next visit. Known from
@@ -1976,7 +1992,15 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         if (const int side = own_side(sw.rfp_threat);
             side != 0 && cuts(rev_margin + std::min(0, side * 50)) && under_lesser_attack(pos))
             rev_margin += side * 50;
-        if (cuts(rev_margin)) {
+        // RfpHashMove: the eval does not speak for a node whose hash move is quiet and has a poor record in the histories.
+        // Known from Berserk (Jay Honnold). Stockfish, Viridithas and Alexandria let no node with a quiet hash move go so
+        const auto poor_hash_move = [&]() -> bool {
+            if (!own_on(sw.rfp_hash_move) || !tt_move || tt_move.is_capture() || tt_move.is_promotion()) return false;
+            const QuietRows rows(worker, ss, pos.side_to_move());
+            const QuietHistory record = quiet_history(rows, pos.piece_type_on(tt_move.from()), tt_move);
+            return record.main + record.one_ply + record.two_ply < 8000;
+        };
+        if (cuts(rev_margin) && !poor_hash_move()) {
             g_stats.rev_futility_prunes++;
             // The static eval stays in the hash table where the node had no entry,
             // for its next visit and for the order of the quiet moves above it.
@@ -1986,6 +2010,13 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             return refined_eval;
         }
     }
+
+    // RfpInCheck: a node in check has no static eval, but the lower bound of its hash entry may stand for it here, however
+    // shallow it is, with a margin of 40 more. Known from PlentyChess (Yoshie2000)
+    if (own_on(sw.rfp_in_check) && pos.is_check() && !pv_node && !left_out && depth <= 11 && bounds_hold
+        && (tt_bound_probed & BOUND_LOWER) && std::abs(int(tt_value)) < VALUE_KNOWN_WIN
+        && tt_value - sp.rev_fut_coeff * depth - 40 >= beta)
+        return tt_value;
 
     // RazorReach: razoring goes on from depth 4 to depth 7, its margin in a straight line of 320 a ply, or it ends at depth 2
     // already (below). Viridithas (Cosmo Bobak) and Stockfish razor in a straight line at every depth
@@ -2026,9 +2057,11 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // NullSlope: the bar falls by 10 a ply from 40 more at depth 2 to 40 less at depth 10, or rises so. Stormphrax (Ciekce),
     // Stockfish and Reckless lower theirs with the depth. NullReplies: it is 20 lower where fewer than two of the nodes a ply
     // below have cut lately, since the opponent finds no answers there, or 20 higher. Known from Caissa (Michal Witanowski)
-    // and Reckless. The two may take it below beta
+    // and Reckless. NullPv: it is 70 higher where the hash entry came from the PV, as in Reckless (Arseniy Surkov), or 70
+    // lower. They may take it below beta
     const int null_lean = own_side(sw.null_slope) * std::clamp((6 - depth) * 10, -40, 40)
-                        - own_side(sw.null_replies) * ((ss + 1)->cutoff_count < 2 ? 20 : 0);
+                        - own_side(sw.null_replies) * ((ss + 1)->cutoff_count < 2 ? 20 : 0)
+                        + own_side(sw.null_pv) * (ttPv ? 70 : 0);
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     const int null_bar = std::max(0, (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)
@@ -2038,6 +2071,13 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                           !ss->excluded_move &&
                           (ss - 1)->current_move != MOVE_NULL &&
                           ss->ply >= worker->nmp_disabled_ply;
+    // NullHashGate: no pass where the hash entry says that the node stays below beta. Known from Stormphrax, Halogen,
+    // Viridithas, Hobbes and Tarnished. NullNoSing: none where the singular test below will run, for its multi-cut ends the
+    // node as well and with a better proof. Known from Reckless (Arseniy Surkov)
+    if ((own_on(sw.null_hash_gate) && (tt_bound_probed & BOUND_UPPER) && tt_value < beta)
+        || (own_on(sw.null_no_sing) && tt_move && depth >= 5 && tt_depth >= depth - 4 && (tt_bound_probed & BOUND_LOWER)
+            && std::abs(int(tt_value)) < VALUE_KNOWN_WIN))
+        null_move_ok = false;
 
     if (null_move_ok) {
         // The child reads this ply as its (ss-1): MOVE_NULL bans a second null,
@@ -2059,6 +2099,9 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         // NullBlind: a ply more where the hash table knows no bound of the position, from depth 4 on, or a ply less. Known
         // from Alexandria (Zuppa, CJ and others)
         if (depth >= 4 && tt_bound_probed == 0) R += own_side(sw.null_blind);
+        // NullBetter: a ply more where the side to move stands better than two plies before, or a ply less. Known from Caissa
+        // (Michal Witanowski) and Reckless
+        if (ss->improving) R += own_side(sw.null_better);
 
         if (piece_count < 4) R -= 1;
 
@@ -2117,9 +2160,11 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         rdepth = std::max(-1, rdepth - own_side(sw.pc_eval_depth) * std::clamp((int(eval) - int(beta)) / 210, -1, 3));
         // PcHashGate: no capture is tried where a hash entry as deep as ProbCut's own answer has a value below its bar. Known
         // from Stormphrax, Integral, Berserk (Jay Honnold) and Obsidian. PcCutOnly: none but at expected cut nodes, for a
-        // node that shall fail low has no such capture. Known from Viridithas (Cosmo Bobak) and Reckless
+        // node that shall fail low has no such capture. Known from Viridithas (Cosmo Bobak) and Reckless. PcAboveBeta: none
+        // where the static eval lies below beta and no hash value reaches the bar, as in Reckless (Arseniy Surkov)
         const bool hopeless = (own_on(sw.pc_hash_gate) && tt_bound_probed != 0 && tt_depth > rdepth && tt_value < rbeta)
-                           || (own_on(sw.pc_cut_only) && !cut_node);
+                           || (own_on(sw.pc_cut_only) && !cut_node)
+                           || (own_on(sw.pc_above_beta) && eval < beta && !(tt_bound_probed != 0 && tt_value >= rbeta));
 
         MoveStorage<MAX_MOVES> probcut_storage;
         ScoredMove* const probcut_moves = probcut_storage.data();
@@ -2170,7 +2215,9 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // A small ProbCut from the hash entry alone: a lower bound far above beta ends the
     // node though the entry is up to four plies short. In check too, where Stockfish
     // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024)
-    const Value far_above = Value(beta + 337);
+    // SmallPcSlope: how far above rises by 22 a ply of depth up to depth 14 and is as today at depth 8, or falls so. In Hobbes
+    // (Dan Kelsey) it rises with the depth
+    const Value far_above = Value(beta + 337 + own_side(sw.small_pc_slope) * 22 * (std::min(depth, 14) - 8));
     if (!pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4
         && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN)
         return far_above;
@@ -2252,10 +2299,13 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             // Two plies when the rivals fail well below the singular bound
             // DoubleGate: not at a node whose entry came from the PV, and the third ply for a quiet hash move alone. Known
             // from Obsidian (Gabriele Lombardo) and Integral, whose test runs at PV nodes too
-            if (singular_value < sBeta - depth * sp.dext_margin / 16 && !(own_on(sw.double_gate) && ttPv)) {
+            // DoubleCorr: both margins are smaller by an eighth of the correction of the eval, whose size tells how badly the
+            // eval knows the position, or larger. Known from Stockfish (Shawn Xu), Reckless, Stormphrax and Coda
+            const int unsure = own_side(sw.double_corr) * std::abs(correction) / 8;
+            if (singular_value < sBeta - depth * sp.dext_margin / 16 + unsure && !(own_on(sw.double_gate) && ttPv)) {
                 singular_extension = 2;
                 // Three when they fail by more than three plies' worth (depth * 48 / 16)
-                if (singular_value < sBeta - depth * 48 / 16
+                if (singular_value < sBeta - depth * 48 / 16 + unsure
                     && !(own_on(sw.double_gate) && (tt_move.is_capture() || tt_move.is_promotion())))
                     singular_extension = 3;
             }
@@ -2271,6 +2321,10 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             // the test, so it stands further back in positions like this one. Stockfish charges a multi-cut to a count of
             // how often hash moves are right (Syine Mineta, 2025), not to the move
             if (own_on(sw.mcut_malus)) charge_move(worker, pos, ss, tt_move, (depth - 1) / 2);
+            // McutDraw: the node says a value drawn toward beta, the more the shallower the test was, as a cutoff of the
+            // move loop does. Known from Hobbes (Dan Kelsey), Reckless and Stormphrax
+            if (own_on(sw.mcut_draw) && std::abs(int(singular_value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
+                return Value((int(singular_value) * ((depth - 1) / 2) + int(beta)) / ((depth - 1) / 2 + 1));
             return singular_value;
         } else if (own_on(sw.rival_clears) && singular_value > tt_value) {
             // RivalClears: a rival came out better than the hash value itself, so the hash move is the first no longer. It
