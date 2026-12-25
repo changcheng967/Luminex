@@ -21,8 +21,8 @@ A UCI chess engine in C++23 with an NNUE evaluation.
 
 Luminex runs in any UCI chess GUI, such as Cute Chess, En Croissant, Nibbler
 or Arena. Parts of its code come from Stockfish and Stash, and its networks learn
-the values of Leela Chess Zero, as [Credits and license](#credits-and-license)
-details.
+the values of Leela Chess Zero. The [NOTICE](NOTICE) file and
+[Credits and license](#credits-and-license) say what comes from whom.
 
 ## Strength
 
@@ -97,9 +97,11 @@ of every run.
 
 ## Credits and license
 
-Luminex is licensed under the [GNU General Public License v3.0](LICENSE), and
-its networks (the `.nnue` files attached to releases and the one built into
-every binary) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+Luminex is copyright (C) 2025-2026 Cheng Chang and licensed under the
+[GNU General Public License v3.0](LICENSE). Its networks (the `.nnue` files
+attached to releases and the one built into every binary) are under
+[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). All copyright
+notices are in [NOTICE](NOTICE), so keep that file with any copy you pass on.
 
 - Some foundational code derives from
   [Stockfish](https://github.com/official-stockfish/Stockfish) (copyright the
