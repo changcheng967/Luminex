@@ -1967,8 +1967,15 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     const SPSAParams& sp = SPSAParams::get();
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
     // RfpCurve: the margin of reverse futility bends with the depth and stands as today at depth 4, up to 12 smaller before
-    // it and 96 larger at depth 8, or the other way round. Stormphrax (Ciekce) has a part by the square of the depth
-    const int rfp_bend = own_side(sw.rfp_curve) * 3 * depth * (depth - 4);
+    // it and 96 larger at depth 8, or the other way round. Stormphrax (Ciekce) has a part by the square of the depth.
+    // RfpGain: it is smaller by an eighth of what the eval has gained over two plies, up to 25, and larger by what it has
+    // lost, or the other way round. Known from Reckless (Arseniy Surkov). RfpRaised: a quarter of the correction is added to
+    // it, so an eval that owes its height to the correction is trusted less, or more. Known from Triumviratus (Francesco
+    // Torsello)
+    const int gained = !pos.is_check() && ss->ply >= 2 - root_reach ? int(eval) - int((ss - 2)->static_eval) : 0;
+    const int rfp_bend = own_side(sw.rfp_curve) * 3 * depth * (depth - 4)
+                       - own_side(sw.rfp_gain) * std::clamp(gained / 8, -25, 25)
+                       + own_side(sw.rfp_raised) * (refined_eval == eval ? correction / 4 : 0);
     // An ending: 12 men or fewer, kings and pawns counted
     const bool ending = popcount(pos.pieces()) <= 12;
 
@@ -1990,6 +1997,21 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         // The doubt is asked for only where it can decide, and it says nothing where the hash value stands for the eval
         if (refined_eval == eval && !known_eg && cuts(rev_margin - DOUBT_MAX))
             rev_margin -= std::clamp((correction_doubt(pos) - DOUBT_USUAL) * DOUBT_WEIGHT, DOUBT_MIN, DOUBT_MAX);
+        // RfpRecord: the margin is wider the better the record of the move that led here is, by up to 60, or tighter, since a
+        // move that often works may have done something that the eval does not show. Known from Integral
+        if (const int side = own_side(sw.rfp_record); side != 0 && (ss - 1)->moved_piece != NO_PIECE && cuts(rev_margin - 60)) {
+            const Move led_here = (ss - 1)->current_move;
+            const Piece mover = (ss - 1)->moved_piece;
+            const PieceType victim = led_here.is_en_passant() ? PAWN : pos.captured_type();
+            int record = 0;
+            if (!led_here.is_capture()) {
+                const QuietRows rows(worker, ss - 1, piece_color(mover));
+                const QuietHistory quiet = quiet_history(rows, piece_kind(mover), led_here);
+                record = quiet.main + quiet.one_ply + quiet.two_ply;
+            } else if (victim != PT_NONE)
+                record = worker->capture_history[int(mover)][int(led_here.to())][int(victim)];
+            rev_margin += side * std::clamp(record / 400, -60, 60);
+        }
         // RfpThreat: the margin is 50 wider where a lesser piece attacks one of ours, or 50 tighter, looked at only where that
         // can decide. Halogen (Kieren Pearson) widens it so, Caissa and Viridithas give up a part for improving there
         if (const int side = own_side(sw.rfp_threat);
@@ -2061,10 +2083,13 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // Stockfish and Reckless lower theirs with the depth. NullReplies: it is 20 lower where fewer than two of the nodes a ply
     // below have cut lately, since the opponent finds no answers there, or 20 higher. Known from Caissa (Michal Witanowski)
     // and Reckless. NullPv: it is 70 higher where the hash entry came from the PV, as in Reckless (Arseniy Surkov), or 70
-    // lower. They may take it below beta
+    // lower. NullMen: it is 3 higher for each man less than twenty on the board, up to 30, and lower for each one more, or the
+    // other way round, since a pass proves less the fewer pieces there are to answer with. Triumviratus (Francesco Torsello)
+    // tells its bar apart by four bands of men. They may take it below beta
     const int null_lean = own_side(sw.null_slope) * std::clamp((6 - depth) * 10, -40, 40)
                         - own_side(sw.null_replies) * ((ss + 1)->cutoff_count < 2 ? 20 : 0)
-                        + own_side(sw.null_pv) * (ttPv ? 70 : 0);
+                        + own_side(sw.null_pv) * (ttPv ? 70 : 0)
+                        + own_side(sw.null_men) * std::clamp((20 - popcount(pos.pieces())) * 3, -30, 30);
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     const int null_bar = std::max(0, (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)
@@ -2159,6 +2184,12 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
 
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
         Value see_threshold = Value(std::max(int(rbeta - eval), 0));
+        // PcSlope: the bar rises by 12 a ply up to depth 14 and is as today at depth 7, or falls so. In Cinder (Bruno Dutra)
+        // and Triumviratus it rises with the depth
+        if (const int side = own_side(sw.pc_slope)) {
+            rbeta += side * 12 * (std::min(depth, 14) - 7);
+            see_threshold = Value(std::max(int(rbeta - eval), 0));
+        }
         // PcSeeShare: ten sixteenths of that are enough, since the captures search below tells the rest. Known from Obsidian
         // (Gabriele Lombardo)
         if (own_on(sw.pc_see_share)) see_threshold = Value(see_threshold * 10 / 16);
@@ -2224,8 +2255,10 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // node though the entry is up to four plies short. In check too, where Stockfish
     // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024)
     // SmallPcSlope: how far above rises by 22 a ply of depth up to depth 14 and is as today at depth 8, or falls so. In Hobbes
-    // (Dan Kelsey) it rises with the depth
-    const Value far_above = Value(beta + 337 + own_side(sw.small_pc_slope) * 22 * (std::min(depth, 14) - 8));
+    // (Dan Kelsey) it rises with the depth. SmallPcGap: it rises by 60 for each ply that the entry is short and is as today
+    // at two, or falls so. Known from Triumviratus (Francesco Torsello) and Cinder (Bruno Dutra)
+    const Value far_above = Value(beta + 337 + own_side(sw.small_pc_slope) * 22 * (std::min(depth, 14) - 8)
+                                  + own_side(sw.small_pc_gap) * 60 * (std::clamp(depth - tt_depth, 0, 4) - 2));
     if (!pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4
         && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN)
         return far_above;

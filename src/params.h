@@ -286,8 +286,13 @@ struct SPSAParams {
     // A multi-cut says a value drawn toward beta
     int small_pc_slope = 0, pc_above_beta = 0, double_corr = 0, mcut_draw = 0;
     // Up to depth 4 a hash bound does not end a node that is expected to do the opposite. ProbCut from depth 3 on, or from
-    // depth 5
-    int hash_label = 0, pc_from = 0;
+    // depth 5. Its bar rises with the depth, or falls
+    int hash_label = 0, pc_from = 0, pc_slope = 0;
+    // The margin of reverse futility is smaller the more the eval has improved, or larger. Wider where the correction has
+    // raised the eval and tighter where it has lowered it, or the other way. Wider the better the record of the move that
+    // led here is, or tighter. The bar of the null move is higher with few men on the board and lower with many, or the other
+    // way. The bar of the small ProbCut is higher the more plies its entry is short, or lower
+    int rfp_gain = 0, rfp_raised = 0, rfp_record = 0, null_men = 0, small_pc_gap = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -418,6 +423,12 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"McutDraw",        &SPSAParams::mcut_draw,        -100,   100},
     {"HashLabel",       &SPSAParams::hash_label,       -100,   100},
     {"PcFrom",          &SPSAParams::pc_from,          -100,   100},
+    {"PcSlope",         &SPSAParams::pc_slope,         -100,   100},
+    {"RfpGain",         &SPSAParams::rfp_gain,         -100,   100},
+    {"RfpRaised",       &SPSAParams::rfp_raised,       -100,   100},
+    {"RfpRecord",       &SPSAParams::rfp_record,       -100,   100},
+    {"NullMen",         &SPSAParams::null_men,         -100,   100},
+    {"SmallPcGap",      &SPSAParams::small_pc_gap,     -100,   100},
     // The end of that block
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
