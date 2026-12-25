@@ -28,7 +28,7 @@ inline constexpr int NNUE_L1_MAX = 1024;
 // buffers are sized from it.
 inline constexpr int NNUE_DENSE_MAX = 64;
 // The largest activation byte a dense layer reads (SCReLU's window top, x127). The int16 sums of the AVX2
-// kernels are exact up to it, and arrange_tails pairs L2's input chunks from it (L2Layout::Pairs).
+// kernels are exact up to it, and arrange_tails groups L2's input chunks by it (L2Layout::Groups).
 inline constexpr int NNUE_ACT_MAX = 127;
 // Feature weights and accumulator lanes are int16 at this scale: SCReLU's
 // window [0, 1] is lanes [0, 2048], and int16 holds sums up to 16.0 window
@@ -43,7 +43,7 @@ inline constexpr float NNUE_FT_SCALE = 2048.0f;
 enum class L2Layout : uint8_t {
     OutputMajor,   // as stored: row o holds output o's 2*L1 weights
     Chunk32,       // AVX2 with AVX-512 or AVX-VNNI, and NEON: per 32-input chunk, the L2 outputs' 32 weights each
-    Pairs,         // AVX2 alone and SSE4.1: 32-input chunks in pairs (TailView::l2_slot), in vpacksswb's order, four outputs a pass
+    Groups,        // AVX2 alone and SSE4.1: 32-input chunks in groups (TailView::l2_slot), in vpacksswb's order, four outputs a pass
     ByInput4,      // AVX-512 VNNI with L2 = 16: per 4 inputs, the 16 outputs' 4 weights each
 };
 
@@ -68,10 +68,10 @@ struct TailView {
     float out_b = 0.0f;
     bool l2_by_input = false;
     bool l3_batched = false;
-    // Pairs: each 32-input chunk's slot in the activation bytes the kernel reads (slots 2k and 2k + 1 are pair
-    // k), and the number of pairs. The slots after the pairs hold one chunk each
+    // Groups: each 32-input chunk's slot in the activation bytes the kernel reads, and how many neighbouring slots
+    // are a group, whose products may meet in one int16 sum (1, 2, 4 or 8, group_chunks)
     const uint8_t* l2_slot = nullptr;
-    int l2_pairs = 0;
+    int l2_group = 1;
 };
 
 // One side of a child accumulator, from its parent's lanes and the feature
@@ -198,6 +198,7 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <type_traits>
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
 #include <immintrin.h>
 #define LK_X86 1
@@ -257,7 +258,7 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 #endif
 #endif
 #if (defined(LK_AVX2) && !defined(LK_AVX512) && !defined(LK_AVXVNNI)) || defined(LK_SSE41)
-#define LK_L2_PAIRS 1          // L2 over paired input chunks (L2Layout::Pairs): AVX2 alone, which Zen 2 runs, and SSE4.1
+#define LK_L2_GROUPS 1         // L2 over groups of input chunks (L2Layout::Groups): AVX2 alone, which Zen 2 runs, and SSE4.1
 #endif
 
 namespace luminex::nnue::LK_NAMESPACE {
@@ -268,9 +269,19 @@ constexpr float FT_WINV = 1.0f / NNUE_FT_SCALE;
 // products fit int16: 2 * ACT_MAX * 128 <= 32767.
 constexpr int ACT_MAX = NNUE_ACT_MAX;
 static_assert(2 * ACT_MAX * 128 <= 32767, "AVX2's vpmaddubsw would saturate and differ from VNNI");
-// The paired L2 kernel's low-byte sums: at most one term a slot (AVX2) or two (SSE4.1, a slot's halves), each in
+// The grouped L2 kernel's low-byte sums: at most one term a slot (AVX2) or two (SSE4.1, a slot's halves), each in
 // [0, 255], must stay below 2^15.
-static_assert(2 * NNUE_L1_MAX / 16 * 255 <= 32767, "the paired L2 kernel's low-byte sums would not fit int16");
+static_assert(2 * NNUE_L1_MAX / 16 * 255 <= 32767, "the grouped L2 kernel's low-byte sums would not fit int16");
+#if defined(LK_L2_GROUPS)
+// f with the size of L2's groups (TailView::l2_group) as a constant
+template <class F>
+inline void by_group(int group, const F& f) {
+    if (group == 8) f(std::integral_constant<int, 8>());
+    else if (group == 4) f(std::integral_constant<int, 4>());
+    else if (group == 2) f(std::integral_constant<int, 2>());
+    else f(std::integral_constant<int, 1>());
+}
+#endif
 
 inline float clip01(float x) { float c = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); return c * c; }
 
@@ -1036,13 +1047,13 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
         for (; l < L1; l += 64) put(l, _mm512_loadu_si512(acc + l), _mm512_loadu_si512(acc + l + 32));
     }
 #else
-    // 32 lanes per pass. Pairs' weights are laid out in vpacksswb's order, elsewhere a qword permute takes the
+    // 32 lanes per pass. Groups' weights are laid out in vpacksswb's order, elsewhere a qword permute takes the
     // bytes back to input order.
     for (int side = 0; side < 2; ++side) {
         const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
         auto put = [&](int l, __m256i x0, __m256i x1) {
             const __m256i y = screlu_bytes(x0, x1);
-#if defined(LK_L2_PAIRS)
+#if defined(LK_L2_GROUPS)
             _mm256_storeu_si256((__m256i*)(h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32]), y);   // the chunk's slot
 #else
             _mm256_storeu_si256((__m256i*)(h_i8 + side * L1 + l), _mm256_permute4x64_epi64(y, 0xD8));
@@ -1090,11 +1101,11 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
     // Per-output dot (output-major weights, no reorder).
     for (int o = 0; o < L2; ++o)
         h2[o] = clip01(bias_add(t.l2_b[o], dot_i8_vnni(&t.l2_w[static_cast<size_t>(o) * 2 * L1], h_i8, 2 * L1), t.ics2[o]));
-#elif defined(LK_L2_PAIRS)
+#elif defined(LK_L2_GROUPS)
     // L2 for AVX2 alone, the level Zen 2 runs, where vpmaddubsw and vpmaddwd share one pipe (FP0), so
-    // vpmaddubsw is the loop's only multiply. Pair k's two chunks (slots 2k, 2k + 1) add their products in int16, x: arrange_tails
-    // paired them so that the sum is exact for every output whatever the activations (in each lane, ACT_MAX x
-    // the four weights' |w| fits int16). Each output keeps two int16 sums: lo, of the x's in wrapping
+    // vpmaddubsw is the loop's only multiply. A group of G chunks (G slots side by side) adds its products in int16, x:
+    // group_chunks chose the groups so that the sum is exact for every output whatever the activations. Each output
+    // keeps two int16 sums: lo, of the x's in wrapping
     // arithmetic, and hi, of their high bytes x >> 8 (in [-128, 127]). x - 256 (x >> 8) is x's low byte, in
     // [0, 255], so lo - 256 hi is the low bytes' sum, exact although lo wrapped: it lies in [0, 255 n] for n
     // terms, below 2^15 for n <= 128 (the static_assert at ACT_MAX), and hi stays within 128 n. The lane's
@@ -1103,8 +1114,6 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
     // admits only L1 a multiple of 32, so the activations came from the 32-lane loop above, which writes each
     // chunk to its slot.
     {
-        const int nslot = 2 * L1 / 32, np = t.l2_pairs;
-        const int8_t* w = t.l2_w;
         const __m256i ones = _mm256_set1_epi16(1), k256 = _mm256_set1_epi16(256);
         auto add = [](__m256i& lo, __m256i& hi, __m256i x) {
             lo = _mm256_add_epi16(lo, x);
@@ -1116,29 +1125,33 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
                                     _mm256_madd_epi16(_mm256_sub_epi16(lo, _mm256_slli_epi16(hi, 8)), ones));
         };
         alignas(32) int32_t d[NNUE_DENSE_MAX];
-        for (int q = 0; q < L2; q += 4) {
-            __m256i lo0 = _mm256_setzero_si256(), lo1 = lo0, lo2 = lo0, lo3 = lo0;
-            __m256i hi0 = lo0, hi1 = lo0, hi2 = lo0, hi3 = lo0;
-            const uint8_t* a = h_i8;
-            for (int k = 0; k < np; ++k, a += 64, w += 256) {
-                const __m256i a0 = _mm256_loadu_si256((const __m256i*)a);
-                const __m256i a1 = _mm256_loadu_si256((const __m256i*)(a + 32));
-                auto two = [&](int o) {
-                    return _mm256_add_epi16(_mm256_maddubs_epi16(a0, _mm256_loadu_si256((const __m256i*)(w + 64 * o))),
-                                            _mm256_maddubs_epi16(a1, _mm256_loadu_si256((const __m256i*)(w + 64 * o + 32))));
-                };
-                add(lo0, hi0, two(0)); add(lo1, hi1, two(1)); add(lo2, hi2, two(2)); add(lo3, hi3, two(3));
+        const auto dots = [&]<int G>(std::integral_constant<int, G>) {
+            const int8_t* w = t.l2_w;
+            for (int q = 0; q < L2; q += 4) {
+                __m256i lo0 = _mm256_setzero_si256(), lo1 = lo0, lo2 = lo0, lo3 = lo0;
+                __m256i hi0 = lo0, hi1 = lo0, hi2 = lo0, hi3 = lo0;
+                for (const uint8_t* a = h_i8; a < h_i8 + 2 * L1; a += 32 * G, w += 128 * G) {
+                    // chunk c's products for output q + o
+                    const auto x = [&](int c, int o) {
+                        return _mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(a + 32 * c)),
+                                                    _mm256_loadu_si256((const __m256i*)(w + 128 * c + 32 * o)));
+                    };
+                    __m256i x0 = x(0, 0), x1 = x(0, 1), x2 = x(0, 2), x3 = x(0, 3);
+                    for (int c = 1; c < G; ++c) {
+                        x0 = _mm256_add_epi16(x0, x(c, 0));
+                        x1 = _mm256_add_epi16(x1, x(c, 1));
+                        x2 = _mm256_add_epi16(x2, x(c, 2));
+                        x3 = _mm256_add_epi16(x3, x(c, 3));
+                    }
+                    add(lo0, hi0, x0); add(lo1, hi1, x1); add(lo2, hi2, x2); add(lo3, hi3, x3);
+                }
+                // the four outputs' sums: two vphaddd levels, then the 128-bit halves added (outputs q to q + 3)
+                const __m256i r = _mm256_hadd_epi32(_mm256_hadd_epi32(total(lo0, hi0), total(lo1, hi1)),
+                                                    _mm256_hadd_epi32(total(lo2, hi2), total(lo3, hi3)));
+                _mm_store_si128((__m128i*)(d + q), _mm_add_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256(r, 1)));
             }
-            for (int s = 2 * np; s < nslot; ++s, a += 32, w += 128) {
-                const __m256i a0 = _mm256_loadu_si256((const __m256i*)a);
-                auto one = [&](int o) { return _mm256_maddubs_epi16(a0, _mm256_loadu_si256((const __m256i*)(w + 32 * o))); };
-                add(lo0, hi0, one(0)); add(lo1, hi1, one(1)); add(lo2, hi2, one(2)); add(lo3, hi3, one(3));
-            }
-            // the four outputs' sums: two vphaddd levels, then the 128-bit halves added (outputs q to q + 3)
-            const __m256i r = _mm256_hadd_epi32(_mm256_hadd_epi32(total(lo0, hi0), total(lo1, hi1)),
-                                                _mm256_hadd_epi32(total(lo2, hi2), total(lo3, hi3)));
-            _mm_store_si128((__m128i*)(d + q), _mm_add_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256(r, 1)));
-        }
+        };
+        by_group(t.l2_group, dots);
         for (int o = 0; o < L2; o += 8)
             tail8(_mm256_load_si256((const __m256i*)(d + o)), t.l2_b + o, t.ics2 + o, h2 + o);
     }
@@ -1251,7 +1264,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
 #elif defined(LK_SSE41)
     // x86-64-v2, the CPUs before AVX2 (Westmere to Ivy Bridge): the AVX2 level's steps, a register of its at a time in
     // two halves. SCReLU and quantization, 32 lanes a pass (screlu_bytes), each chunk's bytes in its slot and in
-    // vpacksswb's order, as the weights are laid out (L2Layout::Pairs).
+    // vpacksswb's order, as the weights are laid out (L2Layout::Groups).
     uint8_t h_i8[2 * NNUE_L1_MAX];
     for (int side = 0; side < 2; ++side) {
         const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
@@ -1269,14 +1282,12 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
         for (; l < L1; l += 32) put(l, [&](int i) { return _mm_loadu_si128((const __m128i*)(acc + i)); });
     }
     if (act_nonzero) { long long nz = 0; for (int i = 0; i < 2 * L1; ++i) nz += (h_i8[i] != 0); *act_nonzero += nz; }
-    // L2 in pairs of chunks, the AVX2 kernel's steps and its layout (its comment says why the int16 sums lo and hi are
+    // L2 in groups of chunks, the AVX2 kernel's steps and its layout (its comment says why the int16 sums lo and hi are
     // exact): on these CPUs too pmaddubsw and pmaddwd share one port, so the loop does without pmaddwd. A chunk's two
     // halves add to the same sums, twice the terms a lane (the static_assert at ACT_MAX).
     const __m128i ones = _mm_set1_epi16(1);
     uint8_t h2_i8[NNUE_DENSE_MAX];
     {
-        const int nslot = 2 * L1 / 32, np = t.l2_pairs;
-        const int8_t* w = t.l2_w;
         const __m128i k256 = _mm_set1_epi16(256);
         const auto load = [](const void* p) { return _mm_loadu_si128((const __m128i*)p); };
         const auto add = [](__m128i& lo, __m128i& hi, __m128i x) {
@@ -1287,29 +1298,32 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
         const auto total = [&](__m128i lo, __m128i hi) {
             return _mm_add_epi32(_mm_madd_epi16(hi, k256), _mm_madd_epi16(_mm_sub_epi16(lo, _mm_slli_epi16(hi, 8)), ones));
         };
-        for (int q = 0; q < L2; q += 4) {
-            __m128i lo0 = _mm_setzero_si128(), lo1 = lo0, lo2 = lo0, lo3 = lo0;
-            __m128i hi0 = lo0, hi1 = lo0, hi2 = lo0, hi3 = lo0;
-            const uint8_t* a = h_i8;
-            for (int k = 0; k < np; ++k, a += 64, w += 256)
-                for (int half = 0; half < 32; half += 16) {
-                    const __m128i a0 = load(a + half), a1 = load(a + half + 32);
-                    const auto two = [&](int o) {
-                        return _mm_add_epi16(_mm_maddubs_epi16(a0, load(w + 64 * o + half)),
-                                             _mm_maddubs_epi16(a1, load(w + 64 * o + half + 32)));
-                    };
-                    add(lo0, hi0, two(0)); add(lo1, hi1, two(1)); add(lo2, hi2, two(2)); add(lo3, hi3, two(3));
-                }
-            for (int s = 2 * np; s < nslot; ++s, a += 32, w += 128)
-                for (int half = 0; half < 32; half += 16) {
-                    const __m128i a0 = load(a + half);
-                    const auto one = [&](int o) { return _mm_maddubs_epi16(a0, load(w + 32 * o + half)); };
-                    add(lo0, hi0, one(0)); add(lo1, hi1, one(1)); add(lo2, hi2, one(2)); add(lo3, hi3, one(3));
-                }
-            const __m128i d = _mm_hadd_epi32(_mm_hadd_epi32(total(lo0, hi0), total(lo1, hi1)),
-                                             _mm_hadd_epi32(total(lo2, hi2), total(lo3, hi3)));
-            tail4(h2_i8 + q, d, t.l2_b + q, t.ics2 + q);
-        }
+        const auto dots = [&]<int G>(std::integral_constant<int, G>) {
+            const int8_t* w = t.l2_w;
+            for (int q = 0; q < L2; q += 4) {
+                __m128i lo0 = _mm_setzero_si128(), lo1 = lo0, lo2 = lo0, lo3 = lo0;
+                __m128i hi0 = lo0, hi1 = lo0, hi2 = lo0, hi3 = lo0;
+                for (const uint8_t* a = h_i8; a < h_i8 + 2 * L1; a += 32 * G, w += 128 * G)
+                    for (int half = 0; half < 32; half += 16) {
+                        // half of chunk c's products for output q + o
+                        const auto x = [&](int c, int o) {
+                            return _mm_maddubs_epi16(load(a + 32 * c + half), load(w + 128 * c + 32 * o + half));
+                        };
+                        __m128i x0 = x(0, 0), x1 = x(0, 1), x2 = x(0, 2), x3 = x(0, 3);
+                        for (int c = 1; c < G; ++c) {
+                            x0 = _mm_add_epi16(x0, x(c, 0));
+                            x1 = _mm_add_epi16(x1, x(c, 1));
+                            x2 = _mm_add_epi16(x2, x(c, 2));
+                            x3 = _mm_add_epi16(x3, x(c, 3));
+                        }
+                        add(lo0, hi0, x0); add(lo1, hi1, x1); add(lo2, hi2, x2); add(lo3, hi3, x3);
+                    }
+                const __m128i d = _mm_hadd_epi32(_mm_hadd_epi32(total(lo0, hi0), total(lo1, hi1)),
+                                                 _mm_hadd_epi32(total(lo2, hi2), total(lo3, hi3)));
+                tail4(h2_i8 + q, d, t.l2_b + q, t.ics2 + q);
+            }
+        };
+        by_group(t.l2_group, dots);
     }
     // L3, four outputs a pass: two outputs a register for 8 inputs, one for 16
     uint8_t h3_i8[NNUE_DENSE_MAX];
@@ -1519,8 +1533,8 @@ float forward_float(const int16_t* acc_stm, const int16_t* acc_nstm, const TailV
 #if defined(LK_AVX512VNNI)
 #define LK_L2_LAYOUT L2Layout::ByInput4
 #define LK_L3_BATCHED true
-#elif defined(LK_L2_PAIRS)
-#define LK_L2_LAYOUT L2Layout::Pairs
+#elif defined(LK_L2_GROUPS)
+#define LK_L2_LAYOUT L2Layout::Groups
 #define LK_L3_BATCHED false
 #elif defined(LK_AVX2) || defined(LK_NEON)
 #define LK_L2_LAYOUT L2Layout::Chunk32
@@ -1555,7 +1569,7 @@ constexpr Kernels kernels = {
 #undef LK_DISPATCH
 #undef LK_SSE2_LANES
 #undef LK_SSE41
-#undef LK_L2_PAIRS
+#undef LK_L2_GROUPS
 #undef LK_L2_LAYOUT
 #undef LK_L3_BATCHED
 #undef RELV_BLOCK
