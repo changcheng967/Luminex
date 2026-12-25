@@ -761,7 +761,7 @@ fi
   echo
   echo "Every binary carries $net_line$net_since The same file is attached on its own as \`$net_name\`, for builds without a network inside: load it with the \`NNUEFile\` option."
   echo
-  echo "The network is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), the engine under GPL-3.0. It was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0), and on [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) by xushawn, positions from inside Stockfish's search valued by Leela's BT4 network, under the same license."
+  echo "The network is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), the engine under GPL-3.0. It was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0), and on [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) by xushawn, positions from inside Stockfish's search valued by Leela's BT4 network, under the same license. The copyright notices are in [NOTICE]($url/blob/$sha/NOTICE)."
   echo
   echo "## Changes since $stable"
   echo
@@ -929,8 +929,9 @@ done
 # ## Credits
 #
 # Training data, testing and attribution, then the license line. It names
-# both licenses and carries the notice the Open Database License asks of
-# anything made from Leela's data and from the set of searched positions:
+# both licenses, points to the copyright notices and carries the notice the
+# Open Database License asks of anything made from Leela's data and from the
+# set of searched positions. TAG is the release's own tag:
 #
 # > Luminex is licensed under GPL-3.0, and its networks under
 # > [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The
@@ -941,7 +942,8 @@ done
 # > (ODbL 1.0), and on
 # > [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
 # > by xushawn, positions from inside Stockfish's search valued by Leela's BT4
-# > network, under the same license.
+# > network, under the same license. The copyright notices are in
+# > [NOTICE](https://github.com/changcheng967/Luminex/blob/TAG/NOTICE).
 
 # ----- bench-line
 # The commit's last "Bench: N" line must be BENCH, the node count every build
