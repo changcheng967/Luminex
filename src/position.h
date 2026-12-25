@@ -78,9 +78,7 @@ public:
 
     Key key() const;
     Key key_after(Move m) const;   // the key m leads to, nearly: for prefetching the child's hash entry
-    // The two keys as the hash table knows them, which are the same but for ClockKey of ideas-engines
-    Key table_key() const;
-    Key table_key_after(Move m) const;
+    Key table_key() const;   // the key that finds the position in the hash table, which is key() but for ClockKey
     Key pawn_key() const;
     Key nonpawn_key(Color c) const;
     Key minor_key() const;
@@ -185,29 +183,29 @@ namespace Zobrist {
     void init();
 }
 
+// ClockKey of ideas-engines: the hash table tells a position apart by the clock of the 50-move rule too, in steps of eight
+// plies from the 16th on, since the same board is worth less the nearer that draw comes. The clock changes the low half of
+// the key alone, which finds the entry, and not the high half, which names the position in it. So a probe, a peek and a
+// prefetch need the key with the clock and a store may take either. Repetitions go by the plain key. Known from Reckless
+// (Arseniy Surkov), Hobbes (Dan Kelsey), Halogen and PlentyChess (Yoshie2000)
+inline Key clock_part(int halfmoves) {
+    if (!own_on(SPSAParams::get().clock_key) || halfmoves < 16) return 0;
+    return Key(uint32_t(halfmoves / 8 - 1) * 0x9E3779B1u);
+}
+
 // The key m leads to, for prefetching the child's hash entry when the move is picked rather than when it is made:
 // the moved piece, a captured piece, the side to move and the parent's en passant square. Castling's rook, a
 // promotion, an en passant capture, a new en passant square and lost castling rights are left out: they are rare,
-// and for them the prefetch only loads a line the probe will not read.
+// and for them the prefetch only loads a line the probe will not read. It is the key as the hash table knows it (ClockKey)
 inline Key Position::key_after(Move m) const {
     const Square from = m.from(), to = m.to();
     const Key* const mover = Zobrist::psq[board[from]];
-    return st_->next_key ^ mover[from] ^ mover[to] ^ Zobrist::psq[board[to]][to];
+    const bool starts_clock = board[from] == WHITE_PAWN || board[from] == BLACK_PAWN || board[to] != NO_PIECE;
+    return st_->next_key ^ mover[from] ^ mover[to] ^ Zobrist::psq[board[to]][to]
+         ^ clock_part(starts_clock ? 0 : st_->halfmove_clock + 1);
 }
 
-// ClockKey of ideas-engines: the hash table tells a position apart by the clock of the 50-move rule too, in steps of eight
-// plies from the 16th on, since the same board is worth less the nearer that draw comes. Repetitions go by the plain key.
-// Known from Reckless (Arseniy Surkov), Hobbes (Dan Kelsey), Halogen and PlentyChess (Yoshie2000)
-inline Key clock_part(int halfmoves) {
-    if (!own_on(SPSAParams::get().clock_key) || halfmoves < 16) return 0;
-    return Key(halfmoves / 8 - 1) * 0xD6E8FEB86659FD93ULL;
-}
 inline Key Position::table_key() const { return st_->key ^ clock_part(st_->halfmove_clock); }
-inline Key Position::table_key_after(Move m) const {
-    const Piece mover = board[m.from()];
-    const bool starts_clock = mover == WHITE_PAWN || mover == BLACK_PAWN || board[m.to()] != NO_PIECE;
-    return key_after(m) ^ clock_part(starts_clock ? 0 : st_->halfmove_clock + 1);
-}
 
 void init_zobrist();
 

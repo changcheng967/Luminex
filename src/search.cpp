@@ -317,7 +317,7 @@ inline void prefetch_eval_cache(uint64_t key) {
 // different checks. Every check is odd, so a slot never written, which holds 0,
 // matches no position.
 inline Value cached_evaluate(const Position& pos, bool tactical, StatCount& hits, StatCount& misses) {
-    const uint64_t key = pos.key();
+    const uint64_t key = pos.table_key();   // key_after, by which a move's child is looked up here, knows the clock too
     EvalCacheEntry& e = worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
     const uint32_t check = (uint32_t(key >> 32) ^ (tactical && !nnue::enabled() ? 0x9E3779B9u : 0u)) | 1u;
     if (e.check == check) {
@@ -1320,7 +1320,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // fields read at different times could mix two positions. The node uses
     // this copy, checked against the key again, and keeps tte only to store.
     const TTEntry tt_entry = *tte;
-    tt_found = tt_found && tt_entry.key32 == uint32_t(pos.table_key() >> 32);
+    tt_found = tt_found && tt_entry.key32 == uint32_t(pos.key() >> 32);
     Value tt_value = tt_found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     Move tt_move = MOVE_NONE;
     bool in_check = pos.is_check();
@@ -1397,7 +1397,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // next visit and for the order of the quiet moves above it. Known from Stockfish, where it keeps the eval alone
             // since Linmiao Xu (2026)
             if (!tt_found && own_on(SPSAParams::get().stand_stores))
-                tte->save(pos.table_key(), tt_eval_store, false, BOUND_NONE, 0, MOVE_NONE, tt_eval_store, TT.generation());
+                tte->save(pos.key(), tt_eval_store, false, BOUND_NONE, 0, MOVE_NONE, tt_eval_store, TT.generation());
             if (std::abs(int(eval)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
                 return Value((int(eval) + int(beta)) / 2);
             return beta;
@@ -1486,7 +1486,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (!pos.legal(it->move, true)) {
             continue;
         }
-        TT.prefetch(pos.table_key_after(it->move));   // loads during the exchange test below
+        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
 
         // Skip captures that fail the SEE threshold (never promotions or
         // evasions). The threshold falls with depth, tolerating worse captures.
@@ -1515,7 +1515,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!pos.do_move(it->move)) {
             continue;   // refused, and the position is unchanged: nothing to undo
         }
-        prefetch_eval_cache(pos.key());
+        prefetch_eval_cache(pos.table_key());
 
         moves_searched++;
 
@@ -1535,7 +1535,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // it: keep both, so the next visit cuts on the bound or tries that
             // move first.
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-                tte->save(pos.table_key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
+                tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
                           it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
             }
             return value;  // fail-soft
@@ -1562,7 +1562,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (!pos.do_move(m)) {
                 continue;   // refused, and the position is unchanged: nothing to undo
             }
-            prefetch_eval_cache(pos.key());
+            prefetch_eval_cache(pos.table_key());
             moves_searched++;
             Value value = -qsearch(pos, ss + 1, -beta, -alpha, depth - 1);
             if (stop.load(std::memory_order_relaxed)) {
@@ -1572,7 +1572,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             pos.undo_move(m);
             if (value >= beta) {
                 if (TT.should_store(tte, tt_found, 0))
-                    tte->save(pos.table_key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
                               TT.generation());
                 return value;  // fail-soft
             }
@@ -1593,7 +1593,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // should_store keeps deeper entries. The cutoffs above stored their own
     // lower bounds, so this value is below beta: an upper bound.
     if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-        tte->save(pos.table_key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
+        tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
                   MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
     }
 
@@ -1844,7 +1844,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                                                                                   : Value(VALUE_DRAW + wdl);
                 const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
                 if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
-                    tte->save(pos.table_key(), value_to_tt(value, ss->ply), ttPv, bound,
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound,
                               std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE, TT.generation());
                     return value;
                 }
@@ -1887,7 +1887,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // by the null move or by razoring would leave nothing. Known from Stockfish, Obsidian (Gabriele Lombardo), Berserk (Jay
     // Honnold) and many others
     if (own_on(sw.eval_stores) && !found && !left_out && !pos.is_check())
-        tte->save(pos.table_key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
+        tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
     // What reverse futility and razoring read: the static eval, or the hash
     // value where its bound says more. So a position that a search found lost is
     // not taken for a good one by its static eval at the next visit. Known from
@@ -2031,7 +2031,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             // for its next visit and for the order of the quiet moves above it.
             // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
             if (!found)
-                tte->save(pos.table_key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
+                tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
             return refined_eval;
         }
     }
@@ -2244,7 +2244,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                 // The bound and the capture stay in the hash table, a ply deeper than
                 // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
                 if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
-                    tte->save(pos.table_key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
                               TT.generation());
                 return value;
             }
@@ -2484,7 +2484,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         if (((may_be_illegal & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true)) return false;
         ++moves_met;
         ++places;
-        const Key after = pos.table_key_after(m);
+        const Key after = pos.key_after(m);
         TT.prefetch(after);   // the child's hash entry loads during the pruning tests below
 
         // What the pruning rules and the reduction read of the move, once for all of them: whether it gives check, its
@@ -2669,7 +2669,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         if (!pos.do_move(m)) {
             return false;
         }
-        prefetch_eval_cache(pos.key());
+        prefetch_eval_cache(pos.table_key());
 
         Value value;
         if (reduced) {
@@ -3055,8 +3055,9 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         if (eo_peek)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if (it->move != tt_move && !it->move.is_castling()) {
-                    TT.prefetch(pos.table_key_after(it->move));
-                    prefetch_eval_cache(pos.key_after(it->move));
+                    const Key after = pos.key_after(it->move);
+                    TT.prefetch(after);
+                    prefetch_eval_cache(after);
                 }
         if (eval_order || eo_hash_only) {
             int eval_ordered = 0;
@@ -3065,8 +3066,9 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                 if (m == tt_move || !pos.legal(m, true)) continue;
                 Value child = VALUE_INFINITE;
                 if (eo_peek && !m.is_castling()) {
-                    if (const TTEntry* ce = TT.peek(pos.table_key_after(m))) child = ce->eval();
-                    if (child == VALUE_INFINITE) child = peek_eval_cache(pos.key_after(m));
+                    const Key after = pos.key_after(m);
+                    if (const TTEntry* ce = TT.peek(after)) child = ce->eval();
+                    if (child == VALUE_INFINITE) child = peek_eval_cache(after);
                 }
                 if (child == VALUE_INFINITE && eval_order && pos.do_move(m)) {
                     child = eval_cached_raw(pos);
@@ -3901,7 +3903,7 @@ Move search(Position& pos, const SearchBudget& request) {
             bool root_found;
             TTEntry* root_tte = TT.probe(pos.table_key(), root_found);
             if (TT.should_store(root_tte, root_found, root_depth))
-                root_tte->save(pos.table_key(), depth_best_value, true, BOUND_EXACT,
+                root_tte->save(pos.key(), depth_best_value, true, BOUND_EXACT,
                                root_depth, depth_best_move, VALUE_INFINITE, TT.generation());
         }
 
