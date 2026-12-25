@@ -2061,8 +2061,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // sure the correction of the eval is. It never falls below 0, so a node cuts
     // only with its eval at beta or above. Not in a singular verification: ProbCut
     // and the null move skip it too, since pruning there shortcuts the measurement
-    // it exists to make
-    if (!pv_node && !pos.is_check() && depth <= 11 && !ss->excluded_move) {
+    // it exists to make. QuietNoRfp: none where the hash move is quiet, since then a
+    // move is known that the eval does not show (known from Stockfish)
+    const bool quiet_hash = tt_move && !tt_move.is_capture() && !tt_move.is_promotion();
+    if (!pv_node && !pos.is_check() && depth <= 11 && !ss->excluded_move && !(own_on(sp.quiet_no_rfp) && quiet_hash)) {
         // BareEntry: an entry that this rule has left with nothing but the static eval (below) counts as none. Else a node
         // that it cut at its first visit has a wider margin at the next one, though no search has said anything since
         const bool only_eval = own_on(sp.bare_entry) && tt_bound_probed == 0;
@@ -2074,11 +2076,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // rule has cut beside this one, under the same parent
         rev_margin += own_side(sp.unrest_rfp) * restless / 4 - own_side(sp.rfp_beside) * 6 * std::min(ss->rfp_cuts, 5);
         // RfpLate: tighter the later the opponent's move stood among his own, since a late move is seldom his best. RfpTake:
-        // wider right after he took something. RfpWasPv: wider where the node was once on the PV
+        // wider right after he took something
         const int his_place = std::min((ss - 1)->move_count, 12);
         rev_margin += own_side(sp.rfp_late) * (his_place > 0 ? 6 - 2 * his_place : 0)
-                    + own_side(sp.rfp_take) * ((ss - 1)->current_move.is_capture() ? 20 : 0)
-                    + own_side(sp.rfp_was_pv) * (ttPv ? 30 : 0);
+                    + own_side(sp.rfp_take) * ((ss - 1)->current_move.is_capture() ? 20 : 0);
         const auto cuts = [&](int margin) { return refined_eval - std::max(0, margin) >= beta; };
         // The doubt is asked for only where it can decide, and it says nothing where the hash value stands for the eval
         if (refined_eval == eval && !known_eg && cuts(rev_margin - DOUBT_MAX))
@@ -2215,7 +2216,6 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // verification's measurement. With both queens on the bar is queens_pc
     // higher. QuietNoPc: none where the hash move is quiet, for then no capture was
     // the best move so far (Shahin M. Shahin in Reckless, 2025)
-    const bool quiet_hash = tt_move && !tt_move.is_capture() && !tt_move.is_promotion();
     if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move
         && !(own_on(sp.quiet_no_pc) && quiet_hash)) {
         Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0), VALUE_INFINITE - 200);

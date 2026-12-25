@@ -343,10 +343,10 @@ struct SPSAParams {
     // never seen
     int fut_label = 0, see_label = 0, doubt_fut = 0, child_new_fut = 0;
     // Reverse futility tighter the later the opponent's move stood among his own, or wider. Wider right after he took
-    // something, or tighter. Wider where the node was once on the PV, or tighter. The null move's bar higher where a lesser
-    // piece attacks one of ours, or lower. ProbCut tries the captures by their worth, and the one that cuts earns in its
-    // history. Where the rivals of the singular test come close to beta too, the node goes a ply less deep
-    int rfp_late = 0, rfp_take = 0, rfp_was_pv = 0, hang_null = 0, prob_order = 0, prob_teaches = 0, rivals_shallow = 0;
+    // something, or tighter. None where the hash move is quiet. The null move's bar higher where a lesser piece attacks one
+    // of ours, or lower. ProbCut tries the captures by their worth, and the one that cuts earns in its history. Where the
+    // rivals of the singular test come close to beta too, the node goes a ply less deep
+    int rfp_late = 0, rfp_take = 0, quiet_no_rfp = 0, hang_null = 0, prob_order = 0, prob_teaches = 0, rivals_shallow = 0;
     // An entry with nothing but a static eval counts as none in reverse futility. The null move's verification with few
     // pieces is a real search. The hash table is asked for the depth with the ply that a record gain gives back. Three
     // captures at the first ply of the captures search. The second quiet move that is dropped ends the list, not the first.
@@ -503,7 +503,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ChildNewFut",     &SPSAParams::child_new_fut,    -100,   100},
     {"RfpLate",         &SPSAParams::rfp_late,         -100,   100},
     {"RfpTake",         &SPSAParams::rfp_take,         -100,   100},
-    {"RfpWasPv",        &SPSAParams::rfp_was_pv,       -100,   100},
+    {"QuietNoRfp",      &SPSAParams::quiet_no_rfp,     -100,   100},
     {"HangNull",        &SPSAParams::hang_null,        -100,   100},
     {"ProbOrder",       &SPSAParams::prob_order,       -100,   100},
     {"ProbTeaches",     &SPSAParams::prob_teaches,     -100,   100},
