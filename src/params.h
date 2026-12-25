@@ -328,6 +328,15 @@ struct SPSAParams {
     int see_history_quiet = 0, see_history_take = 0, take_see_square = 0, quiet_see_line = 0;
     // The futility margin of a capture is wider on the square of the last move
     int fut_recapture = 0;
+    //
+    // Order and histories. Sooner come a pawn that another one holds and that attacks a piece, and a move that attacks a
+    // piece of higher worth from a safe square. Later comes a pawn in front of our king. The last quiet move that cut where
+    // the pawns and kings stood alike comes sooner
+    int push_threat = 0, hits_higher = 0, wall_pawn = 0, struct_refute = 0;
+    // A lesson counts as often as the move was searched at the node. Captures of a target that is defended have a history
+    // apart. An entry of the reply tables fades by what all of them say. A cutoff by another move than the hash move teaches
+    // more, and the hash move loses more
+    int tried_count = 0, take_defended = 0, shared_decay = 0, off_hash_cut = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -384,6 +393,14 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TakeSeeSquare",   &SPSAParams::take_see_square,  -100,   100},
     {"QuietSeeLine",    &SPSAParams::quiet_see_line,   -100,   100},
     {"FutRecapture",    &SPSAParams::fut_recapture,    -100,   100},
+    {"PushThreat",      &SPSAParams::push_threat,      -100,   100},
+    {"HitsHigher",      &SPSAParams::hits_higher,      -100,   100},
+    {"WallPawn",        &SPSAParams::wall_pawn,        -100,   100},
+    {"StructRefute",    &SPSAParams::struct_refute,    -100,   100},
+    {"TriedCount",      &SPSAParams::tried_count,      -100,   100},
+    {"TakeDefended",    &SPSAParams::take_defended,    -100,   100},
+    {"SharedDecay",     &SPSAParams::shared_decay,     -100,   100},
+    {"OffHashCut",      &SPSAParams::off_hash_cut,     -100,   100},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
