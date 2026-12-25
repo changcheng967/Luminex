@@ -354,6 +354,13 @@ struct SPSAParams {
     // a ply by hindsight a second time. A cutoff teaches the correction from the value found, not from the one drawn to beta
     int bare_entry = 0, verify_real = 0, ask_gain = 0, qs_three = 0, ends_second = 0, check_see = 0, hind_once = 0,
         raw_miss = 0;
+    // The rules that won in TEST 1014, a step further. What a restless move has taken off its reduction: more where its last
+    // search found it better than it looks and less where worse, or the other way. Half for a capture, or half as much
+    // again. Half where that search was a captures search, or half as much again. A reduced move that leaves its side far
+    // worse than the best one so far loses a ply. Reverse futility tighter at cut nodes at the last ply but one too. A good
+    // capture may lose more at cut nodes, or less. The captures search's margin smaller at a position never seen, or larger
+    int unrest_sign = 0, unrest_takes = 0, unrest_from_qs = 0, record_loss = 0, rfp_cut_two = 0, take_bar_label = 0,
+        unseen_qs = 0;
     // One switch takes out together the small rules that TEST 1014 found worth nothing: fresh evals in the order of the
     // quiet moves, the replies six plies back, deepening for a hash move on the PV, delta pruning, checks first among the
     // captures, the shuffling test, the raw eval at the captures search's last ply, its quiet checks at the first
@@ -518,6 +525,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CheckSee",        &SPSAParams::check_see,        -100,   100},
     {"HindOnce",        &SPSAParams::hind_once,        -100,   100},
     {"RawMiss",         &SPSAParams::raw_miss,         -100,   100},
+    {"UnrestSign",      &SPSAParams::unrest_sign,      -100,   100},
+    {"UnrestTakes",     &SPSAParams::unrest_takes,     -100,   100},
+    {"UnrestFromQs",    &SPSAParams::unrest_from_qs,   -100,   100},
+    {"RecordLoss",      &SPSAParams::record_loss,      -100,   100},
+    {"RfpCutTwo",       &SPSAParams::rfp_cut_two,      -100,   100},
+    {"TakeBarLabel",    &SPSAParams::take_bar_label,   -100,   100},
+    {"UnseenQs",        &SPSAParams::unseen_qs,        -100,   100},
     {"SmallOut",        &SPSAParams::small_out,        -100,   100},
 };
 

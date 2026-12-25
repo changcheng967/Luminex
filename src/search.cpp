@@ -713,7 +713,8 @@ inline void know_places(SearchWorker* w, Stack* ss, const Position& pos) {
                                                                             : nullptr;
 }
 
-// Whether the low-ply table speaks at a ply: at plies 1 to 3, or with LowPlyFive of ideas-own to 5
+// Whether the low-ply table speaks at a ply: at plies 1 to 3, or with LowPlyFive of ideas-own to 5, about as far as
+// Stockfish's does
 inline bool is_low_ply(int ply) { return ply >= 1 && ply <= (own_on(SPSAParams::get().low_ply_five) ? 5 : 3); }
 
 // Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose position has the rows pawn_row
@@ -1594,6 +1595,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (const int side = own_side(SPSAParams::get().doubt_qs);
                 side && moves_searched < 2 && std::abs(int(most) - int(alpha)) <= DOUBT_MAX)
                 most -= side * doubt_points(pos);
+            // UnseenQs: less where the position has no hash entry
+            most -= own_side(SPSAParams::get().unseen_qs) * (tt_found ? 0 : 30);
             // QsThree: three captures at the first ply, two below
             const int enough = depth == 0 && own_on(SPSAParams::get().qs_three) ? 3 : 2;
             if ((moves_searched >= enough || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
@@ -2028,7 +2031,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             && (ss - 1)->forced_ply_count == 0) {
             if ((ss - 1)->best_gain != Stack::NO_GAIN) depth++;
             (ss - 1)->best_gain = gain;
-        }
+        } else if (own_on(sp.record_loss) && depth >= 2 && (ss - 1)->reduction >= 1 && !(ss - 1)->excluded_move
+                   && (ss - 1)->forced_ply_count == 0 && (ss - 1)->best_gain != Stack::NO_GAIN
+                   && gain < (ss - 1)->best_gain - 200)
+            // RecordLoss: and one that leaves its side far worse than the best of them so far loses a ply
+            depth--;
         // HindOnce: not in a singular test or in a null move's verification, which run at this same stack entry for a node
         // that may have lost its ply already. The reset below spares them the ply given back, not the one taken off
         if (!(own_on(sp.hind_once) && (left_out || ss->revisit))) depth += hindsight(ss - 1, depth, eval);
@@ -2075,7 +2082,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         int rev_margin = sp.rev_fut_coeff * depth
                        + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
                        + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0)
-                       - (found && !only_eval ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
+                       - (found && !only_eval ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0)
+                       // RfpCutTwo: the same at the last ply but one
+                       - (depth == 2 && cut_node && own_on(sp.rfp_cut_two) ? RFP_LAST_CUT : 0);
         // UnrestRfp: wider where the node's last search moved its eval far. RfpBeside: tighter for each node that this very
         // rule has cut beside this one, under the same parent
         rev_margin += own_side(sp.unrest_rfp) * restless / 4 - own_side(sp.rfp_beside) * 6 * std::min(ss->rfp_cuts, 5);
@@ -2236,7 +2245,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         ScoredMove* const probcut_moves = probcut_storage.data();
         ScoredMove* probcut_end = generate<MOVES_CAPTURES>(pos, probcut_moves);
 
-        // ProbOrder: the captures by their victim and their record, in place of the order they are generated in
+        // ProbOrder: the captures by their victim and their record, in place of the order they are generated in. Stockfish
+        // and most engines order them too
         const auto victim_of = [&](Move m) { return m.is_en_passant() ? PAWN : pos.piece_type_on(m.to()); };
         const bool by_worth = own_on(sp.prob_order);
         if (by_worth)
@@ -2727,11 +2737,19 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             }
             // Less where the value that the last search of this very move left in the child's entry lies far from the
             // child's static eval, since a ply changes much there. This one is ours
+            // What it takes off weighs by quarters with three switches of ideas-own. UnrestSign: more where that search
+            // found the move better than it looks, less where it found it worse. UnrestTakes: half for a capture.
+            // UnrestFromQs: half where that search was a captures search
             const TTEntry* const last = TT.peek(after);
             if (last && last->bound() != BOUND_NONE && last->eval() != VALUE_INFINITE
-                && std::abs(int(last->value())) < VALUE_KNOWN_WIN)
-                r -= std::clamp((std::abs(int(last->value()) - int(last->eval())) - LMR_UNREST_USUAL) * LMR_UNREST,
-                                LMR_UNREST_MIN, LMR_UNREST_MAX);
+                && std::abs(int(last->value())) < VALUE_KNOWN_WIN) {
+                const int unrest = std::clamp((std::abs(int(last->value()) - int(last->eval())) - LMR_UNREST_USUAL)
+                                              * LMR_UNREST, LMR_UNREST_MIN, LMR_UNREST_MAX);
+                const int quarters = 4 + own_side(sp.unrest_sign) * (last->value() < last->eval() ? 2 : -2)
+                                   - own_side(sp.unrest_takes) * (is_quiet ? 0 : 2)
+                                   - own_side(sp.unrest_from_qs) * (last->depth() <= 0 ? 2 : 0);
+                r -= unrest > 0 ? unrest * std::max(quarters, 0) / 4 : unrest;
+            }
             // ChildUnseen: more for a move to a position that the hash table does not know
             if (!last) r += own_side(sp.child_unseen) * 200;
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
@@ -3012,7 +3030,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = capture_points(worker, ss, pos.piece_on(m.from()), m, captured);
-                if (pos.see_ge(m, Value(-(CAPTURE_LOSS[captured] + CAPTURE_LOSS_HIST * cap_hist / 1024)))) {
+                // TakeBarLabel: a good capture may lose more at an expected cut node, or less
+                const int label_bar = own_side(sp.take_bar_label) * (cut_node ? 40 : 0);
+                if (pos.see_ge(m, Value(-(CAPTURE_LOSS[captured] + CAPTURE_LOSS_HIST * cap_hist / 1024 + label_bar)))) {
                     score = 1500000 + mvv_lva + cap_hist;
                 } else {
                     // Bad capture: deferred (losing_captures)
