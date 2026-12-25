@@ -1507,6 +1507,21 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     return best_value;
 }
 
+// How restless a position is (ideas-own): how far the value that its last search left in its hash entry lies from the
+// static eval there, in centipawns, or -1 where no entry says so. A ply changes much where the two lie far apart
+inline int unrest_of(const TTEntry* entry) {
+    if (!entry || entry->bound() == BOUND_NONE || entry->eval() == VALUE_INFINITE
+        || std::abs(int(entry->value())) >= VALUE_KNOWN_WIN) return -1;
+    return std::abs(int(entry->value()) - int(entry->eval()));
+}
+
+// A value beyond a bound, drawn toward it, the more the shallower the node, as a cutoff of the move loop draws its own
+// toward beta (ideas-own: NullDraw, ProbDraw and LowDraw). A sure win or loss stays as it is
+inline Value drawn_toward(Value value, Value bound, int depth) {
+    if (std::abs(int(value)) >= VALUE_KNOWN_WIN || std::abs(int(bound)) >= VALUE_KNOWN_WIN) return value;
+    return Value((int(value) * depth + int(bound)) / (depth + 1));
+}
+
 // Hindsight depth, the ply that a node gains or loses by what its parent did: a
 // parent reduced 3 or more while the opponent is not worsening was likely
 // reduced too far, so add a ply. Otherwise a high sum of both plies' evals takes
@@ -1579,7 +1594,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // has six entries to spare)
     (ss + 2)->cutoff_count = 0;
     (ss + 1)->null_cuts = 0;
+    (ss + 1)->null_fails = (ss + 1)->rfp_cuts = 0;
     ss->best_gain = Stack::NO_GAIN;
+    ss->below_pass = (ss - 1)->below_pass || (ss - 1)->current_move == MOVE_NULL;   // PassLmr
 
     // Transposition table lookup. do_move and do_null_move already prefetched
     // this entry when they finished the key. A singular test searches the node
@@ -1613,6 +1630,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // The bound as probed: the cutoff and the singular test read this, not the
     // slot, which the null move or ProbCut may have overwritten since
     const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
+    // The hash table does not know the position (ideas-own). A singular test has no entry of its own at first, but its
+    // position was searched all the same
+    const bool unseen = !found && !left_out;
+    // And how restless the node is by its own entry, in centipawns beyond the usual, 0 where no entry says so (ideas-own)
+    const int node_unrest = found && !left_out ? unrest_of(&tt_entry) : -1;
+    const int restless = node_unrest < 0 ? 0 : std::clamp(node_unrest - LMR_UNREST_USUAL, -40, 160);
 
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
@@ -1624,13 +1647,23 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const bool bound_cuts = !pv_node && bounds_hold
                          && (tt_bound_probed & (tt_value >= beta ? BOUND_LOWER : BOUND_UPPER));
 
+    // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
+    const SPSAParams& sp = SPSAParams::get();
+
+    // The plies that a node of depth d loses for want of a hash move (below). IirFrom: from depth 3 on, or from depth 5, in
+    // place of 4. IirTwo: two of them at an expected cut node from depth 8 on, where the first move should have been known
+    const auto plies_unguided = [&](Depth d) -> int {
+        if (pv_node || tt_move != MOVE_NONE || left_out || ss->re_search || d < 4 - own_side(sp.iir_from)) return 0;
+        return own_on(sp.iir_two) && cut_node && d >= 8 ? 2 : 1;
+    };
+
     // The entry is asked for the depth that the node would really be searched at,
     // after the ply of the hindsight rule and the one that it loses for want of a
     // hash move (both below). Else a node that lost a ply never cut on the entry
     // it had stored itself when it was asked again at the same depth. The two
     // matter to an entry of the node's depth or up to two plies less
     Depth asked = depth;
-    if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2) {
+    if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - (own_on(sp.iir_two) ? 3 : 2)) {
         if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
             // The eval as the node will have it, neither corrected nor damped in a known endgame
             Value own_eval;
@@ -1639,7 +1672,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                                  * (200 - pos.halfmove_clock()) / 200);
             asked += hindsight(ss - 1, depth, own_eval);
         }
-        if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
+        asked -= plies_unguided(asked);
     }
 
     if (bound_cuts && tt_depth >= asked) {
@@ -1787,16 +1820,24 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // zero-window re-search after a reduced fail-high: that child lacks a hash
     // move only because its reduced search failed low and stored none. Nor in a
     // singular test: the node has a hash move, the one left out
-    if (!pv_node && tt_move == MOVE_NONE && !left_out && depth >= 4 && !ss->re_search) {
-        depth--;
+    if (const int plies = plies_unguided(depth)) {
+        depth -= plies;
         g_stats.iir_reductions++;
     }
 
-    // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
-    const SPSAParams& sp = SPSAParams::get();
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
     // An ending: 12 men or fewer, kings and pawns counted
     const bool ending = popcount(pos.pieces()) <= 12;
+    // How unsure the correction of the eval is, as reverse futility counts it below, asked for once a node by the switches
+    // of ideas-own that go by it
+    constexpr int NOT_ASKED = -1000;
+    int doubt_known = NOT_ASKED;
+    const auto doubt = [&]() -> int {
+        if (doubt_known == NOT_ASKED)
+            doubt_known = pos.is_check() || known_eg
+                        ? 0 : std::clamp((correction_doubt(pos) - DOUBT_USUAL) * DOUBT_WEIGHT, DOUBT_MIN, DOUBT_MAX);
+        return doubt_known;
+    };
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
     // tighter, and in an ending 30 tighter. A position without a hash entry has
@@ -1812,12 +1853,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                        + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
                        + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0)
                        - (found ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
+        // UnrestRfp: wider where the node's last search moved its eval far. RfpBeside: tighter for each node that this very
+        // rule has cut beside this one, under the same parent
+        rev_margin += own_side(sp.unrest_rfp) * restless / 4 - own_side(sp.rfp_beside) * 6 * std::min(ss->rfp_cuts, 5);
         const auto cuts = [&](int margin) { return refined_eval - std::max(0, margin) >= beta; };
         // The doubt is asked for only where it can decide, and it says nothing where the hash value stands for the eval
         if (refined_eval == eval && !known_eg && cuts(rev_margin - DOUBT_MAX))
             rev_margin -= std::clamp((correction_doubt(pos) - DOUBT_USUAL) * DOUBT_WEIGHT, DOUBT_MIN, DOUBT_MAX);
         if (cuts(rev_margin)) {
             g_stats.rev_futility_prunes++;
+            ss->rfp_cuts++;   // RfpBeside
             // The static eval stays in the hash table where the node had no entry,
             // for its next visit and for the order of the quiet moves above it.
             // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
@@ -1830,6 +1875,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
     if (!pv_node && !pos.is_check() && depth <= 4) {
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
+        // UnsureRazor: a position that the search knows little of is asked sooner, for the captures search answers there
+        if (const int side = own_side(sp.unsure_razor)) razor_margin -= side * (2 * doubt() + (unseen ? 40 : 0));
         if (refined_eval + razor_margin < alpha) {
             // qsearch fail-high against the (alpha-1, alpha) window returns
             // exactly alpha, which is an upper bound, not a confirmed fail-low
@@ -1841,6 +1888,17 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         }
     }
 
+    // A small ProbCut from the hash entry alone: a lower bound far above beta ends the
+    // node though the entry is up to four plies short. In check too, where Stockfish
+    // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024). It stands
+    // after the null move and ProbCut, where it is asked for below. SmallFirst: here,
+    // before the two, which cost a search
+    const Value far_above = Value(beta + 337);
+    const bool small_probcut = !pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER)
+                            && tt_depth >= depth - 4 && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN
+                            && std::abs(int(tt_value)) < VALUE_KNOWN_WIN;
+    if (small_probcut && own_on(sp.small_first)) return far_above;
+
     // Null move pruning, at expected cut nodes alone, as in Stockfish (Shahin M.
     // Shahin, 2024). No second null in a row, and none inside a verification
     // search's ply window. The side to move needs a piece of its own: with only
@@ -1850,8 +1908,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
-    const int null_bar = std::max(0, (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)
-                                     - NULL_CUT_BAR * ss->null_cuts);
+    int null_bar = std::max(0, (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)
+                               - NULL_CUT_BAR * ss->null_cuts);
+    // DoubtNull and UnseenNull: the bar is lower where the eval is unsure and where the position was never searched, since a
+    // pass asks the search and not the eval. It may fall below beta
+    if (const int side = own_side(sp.doubt_null)) null_bar -= side * doubt();
+    null_bar -= own_side(sp.unseen_null) * (unseen ? 25 : 0);
+    // NullFails: and higher for each null move that did not cut beside this node, since the opponent has a threat there
+    null_bar += own_side(sp.null_fails) * 20 * std::min(ss->null_fails, 4);
     bool null_move_ok = cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
                           eval >= beta + null_bar &&
                           !ss->excluded_move &&
@@ -1874,6 +1938,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, 3);
 
         if (piece_count < 4) R -= 1;
+        // UnrestNull: a ply less where the node's last search moved its eval far, for such a node hides something
+        if (restless >= 80) R -= own_side(sp.unrest_null);
 
         // The child may have no depth left. Then it is a quiescence search, as in
         // Stockfish
@@ -1884,6 +1950,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (null_value >= beta) {
             // Distrust mate and table-win scores from null move
             if (null_value >= VALUE_TB_WIN_IN_MAX_PLY) null_value = beta;
+            // NullDraw: the value of a pass is drawn toward beta, as a cutoff of the move loop draws its own
+            if (own_on(sp.null_draw)) null_value = drawn_toward(null_value, beta, depth);
 
             // Verification: same position, nulls banned for the first
             // 3/4 of the remaining depth. High depth always verifies, and low
@@ -1906,14 +1974,22 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 return null_value;
             }
         }
+        ss->null_fails++;   // NullFails
     }
 
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
-    // higher.
-    if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
+    // higher. QuietNoPc: none where the hash move is quiet, for then no capture was
+    // the best move so far (Shahin M. Shahin in Reckless, 2025)
+    const bool quiet_hash = tt_move && !tt_move.is_capture() && !tt_move.is_promotion();
+    if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move
+        && !(own_on(sp.quiet_no_pc) && quiet_hash)) {
         Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0), VALUE_INFINITE - 200);
-        int rdepth = depth - 5;
+        // DoubtProb and UnseenProb: the bar is lower where the eval is unsure and where the position was never searched
+        if (const int side = own_side(sp.doubt_prob)) rbeta -= side * doubt();
+        rbeta -= own_side(sp.unseen_prob) * (unseen ? 30 : 0);
+        // ProbSecond: the search below the capture goes a ply deeper, or a ply less deep
+        int rdepth = depth - 5 + own_side(sp.prob_second);
 
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
         Value see_threshold = Value(std::max(int(rbeta - eval), 0));
@@ -1949,23 +2025,21 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
             if (value >= rbeta) {
                 g_stats.probcut_prunes++;
+                // ProbDraw: the value is drawn toward beta, as a cutoff of the move loop draws its own
+                if (own_on(sp.prob_draw)) value = drawn_toward(value, beta, depth);
                 // The bound and the capture stay in the hash table, a ply deeper than
                 // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
-                if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
+                const Depth proven = std::max(rdepth + 1, 0);
+                if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, proven))
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, proven, m, tt_store_eval,
                               TT.generation());
                 return value;
             }
         }
     }
 
-    // A small ProbCut from the hash entry alone: a lower bound far above beta ends the
-    // node though the entry is up to four plies short. In check too, where Stockfish
-    // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024)
-    const Value far_above = Value(beta + 337);
-    if (!pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4
-        && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN)
-        return far_above;
+    // The small ProbCut in its usual place
+    if (small_probcut) return far_above;
 
     // ================================================================
     // Staged move generation: the TT move, then captures and promotions,
@@ -2011,7 +2085,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
                        (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     }
-    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 4 && depth >= 5 &&
+    // SingFrom: the test from depth 4 on, or from depth 6. SingSlack: its entry may be five plies short, or three
+    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 4 - own_side(sp.sing_slack) &&
+        depth >= 5 - own_side(sp.sing_from) &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN && !is_shuffling
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -2019,11 +2095,19 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // Where the hash value is above beta the bound comes from beta, so the
         // test asks whether another move nearly reaches what the node needs (the
         // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
-        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin / 320);
+        int margin = depth * sp._singular_margin / 320;
+        // UnrestSing and DoubtSing: the margin is larger where values move much, by the node's last search or by the doubt of
+        // its correction, so that a hash move has to stand out of the noise. SingLowWide: larger at low depth, where the
+        // test is shallow and the margin by the depth next to nothing
+        margin += own_side(sp.unrest_sing) * restless / 20 + own_side(sp.sing_low_wide) * std::max(0, 10 - depth) * 3 / 4;
+        if (const int side = own_side(sp.doubt_sing)) margin += side * doubt() / 8;
+        Value sBeta = Value(std::min(tt_value, beta) - std::max(margin, 1));
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label. A
         // flipped label ran most verifications, which happen at expected cut nodes, as all nodes with less reduction.
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
+        // SingHalf: the test goes a ply deeper, or a ply less deep
+        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, std::max(1, (depth - 1) / 2 + own_side(sp.sing_half)),
+                                             cut_node);
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta) {
             singular_extension = 1;
@@ -2034,6 +2118,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 if (singular_value < sBeta - depth * 48 / 16)
                     singular_extension = 3;
             }
+            // SingOnce: one ply alone below depth 7, where the test is a search of depth 2
+            if (own_on(sp.sing_once) && depth < 7) singular_extension = 1;
             // The node's other moves go a ply deeper too, and the TT move's
             // extension drops by one so its depth stays, unless an extension
             // cap clipped it or the forcing-line extension applies. Stockfish
@@ -2065,7 +2151,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100
                             - (on_pv ? LMR_ON_PV + (pv_node ? LMR_PV_NODE : 0) : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
-                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
+                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0)
+                            // UnrestLmr: less for every move of a restless node. UnseenLmr: more at a position never searched.
+                            // PassLmr: more anywhere below a null move, which only has to show that beta holds
+                            - own_side(sp.unrest_lmr) * restless * 2 + own_side(sp.unseen_lmr) * (unseen ? 200 : 0)
+                            + own_side(sp.pass_lmr) * (ss->below_pass ? 200 : 0);
+    // Our own last move, two plies back, for the switches of ideas-own that know a piece moving again. The replies to the
+    // root's moves have none
+    const Move own_last = (ss - 2)->current_move;
+    const bool has_own_last = own_last != MOVE_NONE && own_last != MOVE_NULL;
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = pawn_row_of(worker, pos);
     PieceToHistory& own_row = own_row_of(worker, pos);
@@ -2106,10 +2200,24 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // ours. The count is a quarter longer at depths 1 and 2, where its last moves still bring more than they cost, and
     // a quarter shorter below, where hardly one in a hundred of them beats alpha. And a quiet move that the exchange
     // test drops takes no place in it, for it had no try
+    //
+    // What ideas-own makes of that number, in percent of it. CountAll and CountCut ask what the node is expected to do: at
+    // an all node a move that is dropped may have been the one that beats alpha, and nobody looks again, while at a cut
+    // node the first moves decide. CountUnseen goes by the hash entry, CountGap by how far the eval stands above alpha,
+    // CountPhase by the men on the board, and CountWorse by whether the opponent's last move has helped him. UnrestCount makes
+    // it longer where the node's last search moved its eval far, DoubtCount shorter where the correction is unsure
+    int count_share = 100 + own_side(sp.count_all) * (all_node ? 25 : 0) - own_side(sp.count_cut) * (cut_node ? 25 : 0)
+                    - own_side(sp.count_unseen) * (unseen ? 25 : 0)
+                    + own_side(sp.count_gap) * std::clamp((gap_eval - int(alpha)) / 4, -25, 25)
+                    + own_side(sp.count_phase) * std::clamp((20 - popcount(pos.pieces())) * 2, -25, 25)
+                    + own_side(sp.count_worse) * (opponent_worsening ? 15 : -15) + own_side(sp.unrest_count) * restless / 5;
+    if (const int side = own_side(sp.doubt_count)) count_share -= side * doubt() / 2;
+    // The most that all of them together may do to it
+    count_share = std::clamp(count_share, 40, 180);
     auto quiet_moves_done = [&]() -> bool {
         const int percent = depth <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP;
         return !pos.is_check() && may_prune()
-            && places >= (LATE_COUNT + depth * depth) * percent / (improving ? 100 : 200);
+            && places >= (LATE_COUNT + depth * depth) * percent * count_share / (improving ? 10000 : 20000);
     };
 
     // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
@@ -2151,6 +2259,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // log odds or its history, and in 1024ths of a ply what its rank and the node alone take off its depth
         const Piece mover = pos.piece_on(m.from());
         const bool gives_chk = gives_check(m);
+        // CheckNoPlace: a quiet check is no late move, whatever its rank, so it takes no place in the late move count
+        if (is_quiet && gives_chk && own_on(sp.check_no_place)) --places;
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
         const int odds = is_quiet ? find_voices(worker, ss, pawn_row, own_row, mover, m, ss->voices) : 0;
         const QuietHistory history = is_quiet ? quiet_history(rows, piece_kind(mover), m) : QuietHistory{};
@@ -2174,6 +2284,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     && eval + CAPTURE_FUT_BASE + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
                        + CAPTURE_FUT_HIST * cap_hist / 1024 <= alpha) {
                     g_stats.futility_prunes++;
+                    if (own_on(sp.drop_no_place)) --places;   // DropNoPlace: it had no try, as a quiet move dropped below
                     return false;
                 }
                 // A capture or a quiet check goes when it loses more by exchange than its depth and history allow. Not
@@ -2183,6 +2294,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 if (!may_stalemate
                     && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024)))) {
                     g_stats.futility_prunes++;
+                    if (m.is_capture() && own_on(sp.drop_no_place)) --places;
                     return false;
                 }
             } else {
@@ -2197,8 +2309,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
-                    const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0);
-                    if (sum + QUIET_FUT_SHORT <= alpha) {
+                    // UnseenFut: a smaller margin at a position never searched. UnrestFut: a wider one for a move whose last
+                    // search ended far from its static eval, asked for only where the usual one would drop it
+                    const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0)
+                                  - own_side(sp.unseen_fut) * (unseen ? 30 : 0);
+                    const auto spared = [&]() -> bool {
+                        const int more = std::clamp((unrest_of(TT.peek(after)) - LMR_UNREST_USUAL) / 2, 0, 100);
+                        return sum + QUIET_FUT_SHORT + more > alpha;
+                    };
+                    if (sum + QUIET_FUT_SHORT <= alpha && !(own_on(sp.unrest_fut) && spared())) {
                         g_stats.futility_prunes++;
                         best_value = std::max(best_value, Value(sum));
                         list_ends = true;
@@ -2280,17 +2399,23 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // How far the eval falls short of alpha
                 if (std::abs(int(alpha)) < VALUE_TB_WIN_IN_MAX_PLY)
                     r += LMR_ALPHA_GAP * std::clamp(int(alpha) - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
+                // TwiceLmr: more for the piece that we have just moved, moving again. BackLmr: more where it goes back to
+                // the square it came from
+                if (has_own_last && m.from() == own_last.to())
+                    r += own_side(sp.twice_lmr) * 200 + own_side(sp.back_lmr) * (m.to() == own_last.from() ? 300 : 0);
             } else if (m.is_capture()) {
                 r -= LMR_VICTIM[captured_pt] * LMR_VICTIM_WEIGHT / 100
                    + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100;
             }
             // Less where the value that the last search of this very move left in the child's entry lies far from the
             // child's static eval, since a ply changes much there. This one is ours
-            if (const TTEntry* last = TT.peek(after);
-                last && last->bound() != BOUND_NONE && last->eval() != VALUE_INFINITE
+            const TTEntry* const last = TT.peek(after);
+            if (last && last->bound() != BOUND_NONE && last->eval() != VALUE_INFINITE
                 && std::abs(int(last->value())) < VALUE_KNOWN_WIN)
                 r -= std::clamp((std::abs(int(last->value()) - int(last->eval())) - LMR_UNREST_USUAL) * LMR_UNREST,
                                 LMR_UNREST_MIN, LMR_UNREST_MAX);
+            // ChildUnseen: more for a move to a position that the hash table does not know
+            if (!last) r += own_side(sp.child_unseen) * 200;
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
@@ -2621,7 +2746,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             for (int j = i + 1; j < bad_cap_count; ++j)
                 if (bad_captures[j].value > bad_captures[best].value) best = j;
             std::swap(bad_captures[i], bad_captures[best]);
+            const int places_before = places;
             if (search_move(bad_captures[i].move, false) && !stop.load(std::memory_order_relaxed)) return true;
+            // LoserNoPlace: a capture that loses takes no place from the quiet moves that come after it
+            if (own_on(sp.loser_no_place)) places = places_before;
         }
         return false;
     };
@@ -2691,6 +2819,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
                 (*it)->value += ORDER_CHECK * ODDS / 1000;
+        // The moves of the piece that we moved last, in thousandths of a unit of the log odds. TwiceOrder: later, since the
+        // same piece twice in a row loses time. PassOrder: sooner right after the opponent has passed, since he gave our
+        // threat its way. BackOrder: later where it goes back to the square it came from
+        const int again = (ss - 1)->current_move == MOVE_NULL ? own_side(sp.pass_order) * 500 : -own_side(sp.twice_order) * 400;
+        const int back = -own_side(sp.back_order) * 700;
+        if ((again || back) && has_own_last)
+            for (ScoredMove* it = quiets; it != quiet_end; ++it)
+                if (it->move.from() == own_last.to() && it->move != tt_move)
+                    it->value += (again + (it->move.to() == own_last.from() ? back : 0)) * ODDS / 1000;
 
         // Eval-change ordering: a quiet move's change of the raw static eval
         // (the child's, from our side, less the node's) joins its score,
@@ -2740,6 +2877,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
             if (quiet_moves_done()) {
                 g_stats.lmp_prunes += quiet_end - it;
+                // UnrestKeeps: of the moves that the count drops, those are still searched whose last search ended twice as
+                // far from their static eval as usual. From depth 3 on, where the node has been searched before
+                if (own_on(sp.unrest_keeps) && order_depth >= 3 && node_unrest >= 0) {
+                    for (ScoredMove* jt = it; jt != quiet_end; ++jt) TT.prefetch(pos.key_after(jt->move));
+                    for (ScoredMove* jt = it; jt != quiet_end && !list_ends; ++jt) {
+                        if (stop.load(std::memory_order_relaxed)) break;
+                        if (jt->move == tt_move || unrest_of(TT.peek(pos.key_after(jt->move))) < 2 * LMR_UNREST_USUAL) continue;
+                        if (search_move(jt->move, true) && !stop.load(std::memory_order_relaxed)) return best_value;
+                    }
+                }
                 break;
             }
 
@@ -2792,6 +2939,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (best_value >= beta) bound = BOUND_LOWER;
         else if (best_value > original_alpha) bound = BOUND_EXACT;  // PV node improved alpha
         else bound = BOUND_UPPER;
+        // LowDraw: where every move failed low, the node says and stores a value drawn toward alpha, as a cutoff draws its
+        // own toward beta, only less. Not in a singular test, since how far its value falls short decides the extension
+        if (bound == BOUND_UPPER && !left_out && own_on(sp.low_draw))
+            best_value = drawn_toward(best_value, original_alpha, depth + 2);
         // A fail-low node has no best move: every move failed, and the one that
         // failed least is noise. It stores none, so the entry keeps the move an
         // earlier search found (TTEntry::save preserves it).
@@ -2973,6 +3124,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         // clears for the nodes below it
         worker->stack[2].cutoff_count = 0;
         worker->stack[1].null_cuts = 0;
+        worker->stack[1].null_fails = worker->stack[1].rfp_cuts = 0;
 
         // Search all root moves with current bounds
         int root_moves_searched = 0;

@@ -266,6 +266,49 @@ struct SPSAParams {
     // positive: a higher bar)
     int queens_rfp = -24, queens_pc = 83;
 
+    // -----------------------------------------------------------------------------------------------------------------
+    // THE BLOCK OF ideas-own (tests only, never merged as it is)
+    // -----------------------------------------------------------------------------------------------------------------
+    // Each is one small idea of our own, off at 0, and with all of them at 0 the search is the one without this block. On at
+    // 50 and above, and where a line says "or" the other way round at -50 and below (own_side). search.cpp explains each
+    // one where it acts, by its name
+    //
+    // The late move count: a quarter longer at expected all nodes, or shorter. A quarter shorter at expected cut nodes, or
+    // longer. A quarter shorter where the position has no hash entry, or longer. Longer the further the eval stands above
+    // alpha and shorter below it, or the other way. Longer in endings and shorter with many men, or the other way. Longer
+    // where the opponent's last move has not helped him and shorter where it has, or the other way
+    int count_all = 0, count_cut = 0, count_unseen = 0, count_gap = 0, count_phase = 0, count_worse = 0;
+    // Its places: a quiet check takes none, a capture put back for its exchange takes none, a capture that is dropped none
+    int check_no_place = 0, loser_no_place = 0, drop_no_place = 0;
+    // Restless moves and nodes, whose last search ended far from their static eval. A restless move that the count drops is
+    // searched all the same, and one that futility drops has a wider margin. At a restless node all moves are reduced less,
+    // or more. A pass is searched a ply deeper, or a ply less deep. Reverse futility's margin is wider, or tighter. The
+    // margin of the singular test is larger, or smaller. The late move count is longer, or shorter
+    int unrest_keeps = 0, unrest_fut = 0, unrest_lmr = 0, unrest_null = 0, unrest_rfp = 0, unrest_sing = 0, unrest_count = 0;
+    // Positions that the search knows little of, by an unsure correction of the eval (doubt) or for want of a hash entry
+    // (unseen). The null move's bar is lower by each of the two, or higher. Razoring's margin smaller by both, or larger.
+    // The futility margin of quiet moves smaller at a position never seen, or larger. The late move count shorter where the
+    // correction is unsure, or longer. The reduction larger at a position never seen, or smaller, and the same for a move
+    // to one. The margin of the singular test larger where the correction is unsure, or smaller. ProbCut's bar lower by
+    // each of the two, or higher
+    int doubt_null = 0, unseen_null = 0, unsure_razor = 0, unseen_fut = 0, doubt_count = 0, unseen_lmr = 0, child_unseen = 0,
+        doubt_sing = 0, doubt_prob = 0, unseen_prob = 0;
+    // The singular test: from depth 4 on, or from depth 6. Its hash entry may be five plies short, or three. Its margin is
+    // larger at low depth, or smaller. No second and third ply below depth 7. It goes a ply deeper, or a ply less deep
+    int sing_from = 0, sing_slack = 0, sing_low_wide = 0, sing_once = 0, sing_half = 0;
+    // Want of a hash move: a ply less from depth 3 on, or from depth 5, and two plies less at deep cut nodes. ProbCut: none
+    // with a quiet hash move, the small one from the hash entry before the null move, the search below the capture a ply
+    // deeper, or a ply less deep
+    int iir_from = 0, iir_two = 0, quiet_no_pc = 0, small_first = 0, prob_second = 0;
+    // What the neighbours did: null moves that failed beside this node raise its bar, or lower it, and nodes that reverse
+    // futility cut beside it make its margin smaller, or larger. A value drawn toward beta after a pass and by ProbCut, and
+    // toward alpha where every move failed low
+    int null_fails = 0, rfp_beside = 0, null_draw = 0, prob_draw = 0, low_draw = 0;
+    // A move that takes back our last one comes later, or sooner, and is reduced more, or less. The same for any move of the
+    // piece that we moved last. Right after a pass of the opponent that piece comes sooner, or later. Every move below a
+    // pass is reduced more, or less
+    int back_order = 0, back_lmr = 0, twice_order = 0, twice_lmr = 0, pass_order = 0, pass_lmr = 0;
+
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
         FILE* f = std::fopen(path.c_str(), "r");
@@ -323,7 +366,59 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
+    // The block of ideas-own
+    {"CountAll",        &SPSAParams::count_all,        -100,   100},
+    {"CountCut",        &SPSAParams::count_cut,        -100,   100},
+    {"CountUnseen",     &SPSAParams::count_unseen,     -100,   100},
+    {"CountGap",        &SPSAParams::count_gap,        -100,   100},
+    {"CountPhase",      &SPSAParams::count_phase,      -100,   100},
+    {"CountWorse",      &SPSAParams::count_worse,      -100,   100},
+    {"CheckNoPlace",    &SPSAParams::check_no_place,   -100,   100},
+    {"LoserNoPlace",    &SPSAParams::loser_no_place,   -100,   100},
+    {"DropNoPlace",     &SPSAParams::drop_no_place,    -100,   100},
+    {"UnrestKeeps",     &SPSAParams::unrest_keeps,     -100,   100},
+    {"UnrestFut",       &SPSAParams::unrest_fut,       -100,   100},
+    {"UnrestLmr",       &SPSAParams::unrest_lmr,       -100,   100},
+    {"UnrestNull",      &SPSAParams::unrest_null,      -100,   100},
+    {"UnrestRfp",       &SPSAParams::unrest_rfp,       -100,   100},
+    {"UnrestSing",      &SPSAParams::unrest_sing,      -100,   100},
+    {"UnrestCount",     &SPSAParams::unrest_count,     -100,   100},
+    {"DoubtNull",       &SPSAParams::doubt_null,       -100,   100},
+    {"UnseenNull",      &SPSAParams::unseen_null,      -100,   100},
+    {"UnsureRazor",     &SPSAParams::unsure_razor,     -100,   100},
+    {"UnseenFut",       &SPSAParams::unseen_fut,       -100,   100},
+    {"DoubtCount",      &SPSAParams::doubt_count,      -100,   100},
+    {"UnseenLmr",       &SPSAParams::unseen_lmr,       -100,   100},
+    {"ChildUnseen",     &SPSAParams::child_unseen,     -100,   100},
+    {"DoubtSing",       &SPSAParams::doubt_sing,       -100,   100},
+    {"DoubtProb",       &SPSAParams::doubt_prob,       -100,   100},
+    {"UnseenProb",      &SPSAParams::unseen_prob,      -100,   100},
+    {"SingFrom",        &SPSAParams::sing_from,        -100,   100},
+    {"SingSlack",       &SPSAParams::sing_slack,       -100,   100},
+    {"SingLowWide",     &SPSAParams::sing_low_wide,    -100,   100},
+    {"SingOnce",        &SPSAParams::sing_once,        -100,   100},
+    {"SingHalf",        &SPSAParams::sing_half,        -100,   100},
+    {"IirFrom",         &SPSAParams::iir_from,         -100,   100},
+    {"IirTwo",          &SPSAParams::iir_two,          -100,   100},
+    {"QuietNoPc",       &SPSAParams::quiet_no_pc,      -100,   100},
+    {"SmallFirst",      &SPSAParams::small_first,      -100,   100},
+    {"ProbSecond",      &SPSAParams::prob_second,      -100,   100},
+    {"NullFails",       &SPSAParams::null_fails,       -100,   100},
+    {"RfpBeside",       &SPSAParams::rfp_beside,       -100,   100},
+    {"NullDraw",        &SPSAParams::null_draw,        -100,   100},
+    {"ProbDraw",        &SPSAParams::prob_draw,        -100,   100},
+    {"LowDraw",         &SPSAParams::low_draw,         -100,   100},
+    {"BackOrder",       &SPSAParams::back_order,       -100,   100},
+    {"BackLmr",         &SPSAParams::back_lmr,         -100,   100},
+    {"TwiceOrder",      &SPSAParams::twice_order,      -100,   100},
+    {"TwiceLmr",        &SPSAParams::twice_lmr,        -100,   100},
+    {"PassOrder",       &SPSAParams::pass_order,       -100,   100},
+    {"PassLmr",         &SPSAParams::pass_lmr,         -100,   100},
 };
+
+// What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off
+constexpr bool own_on(int option) { return option >= 50; }
+constexpr int own_side(int option) { return option >= 50 ? 1 : option <= -50 ? -1 : 0; }
 
 // A default outside its own range makes the match runners refuse the engine
 // before the first move, so such a table does not compile.

@@ -53,6 +53,10 @@ public:
     int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int null_cuts = 0;  // null moves that cut at this ply since the node one ply up was entered, which clears the count
+    // For the switches of ideas-own (params.h). Counted and cleared as null_cuts: the null moves that did not cut, and the
+    // nodes that reverse futility ended. And whether a null move stands above this node
+    int null_fails = 0, rfp_cuts = 0;
+    bool below_pass = false;
     static constexpr int NO_GAIN = -1000000;
     int best_gain = NO_GAIN;  // the most that a reduced move of this node has changed the static eval in our favour
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
