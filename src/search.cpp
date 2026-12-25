@@ -2444,6 +2444,8 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         // Known from Berserk (Jay Honnold). Stockfish, Viridithas and Alexandria let no node with a quiet hash move go so
         const auto poor_hash_move = [&]() -> bool {
             if (!own_on(sw.rfp_hash_move) || !tt_move || tt_move.is_capture() || tt_move.is_promotion()) return false;
+            know_attacks(ss, pos);
+            know_places(worker, ss, pos);
             const QuietRows rows(worker, ss, pos.side_to_move());
             const QuietHistory record = quiet_history(rows, pos.piece_type_on(tt_move.from()), tt_move);
             return record.main + record.one_ply + record.two_ply < 8000;
@@ -4278,7 +4280,7 @@ static void teach_best_line(Position& pos, Move first, int depth) {
         note_move(worker, ss, pos.is_check(), m, mover);
         if (!pos.do_move(m)) break;
         line[plies++] = m;
-        const TTEntry* const entry = pos.is_draw() ? nullptr : TT.peek(pos.key());
+        const TTEntry* const entry = pos.is_draw() ? nullptr : TT.peek(pos.table_key());
         m = entry ? entry->move() : MOVE_NONE;
     }
     while (plies > 0) pos.undo_move(line[--plies]);
