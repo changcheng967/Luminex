@@ -699,6 +699,8 @@ void handle_setoption(const std::string& cmd) {
     } else if (name == "NNUEFile") {
         // The load writes over the network, so no search may be reading it.
         end_search();
+        // LAB: match runners send every option again before each game, and the network in use stays
+        if (!value.empty() && value == g_net_option && nnue::loaded() && !g_mix_changed) return;
         // Every value loads now, the empty one too: it selects the default
         // network, which must replace a file loaded under an earlier value.
         g_net_option = (value == "<empty>") ? std::string() : value;
