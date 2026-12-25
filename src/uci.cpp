@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <expected>
+#include <filesystem>
 #include <optional>
 #include <format>
 #include <iterator>
@@ -55,6 +56,17 @@ static std::mutex io_mutex;
 static std::string g_net_option;      // NNUEFile value (empty = DEFAULT_NET)
 static bool g_net_attempted = false;  // load already tried for this setting
 static bool g_use_nnue = true;
+
+// The file that the network in use came from, without a path for the built-in
+// one. A match runner may send every option again before each game, and a load
+// takes half a second, so a file that has not changed is not loaded twice.
+struct NetFile {
+    std::string path;
+    std::uintmax_t size = 0;
+    std::filesystem::file_time_type written{};
+    bool operator==(const NetFile&) const = default;
+};
+static NetFile g_net_file;
 
 // Directory of the running binary (with trailing separator), or "" if unknown.
 static std::string executable_dir() {
@@ -219,35 +231,56 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     ponder_mode.store(false, std::memory_order_relaxed);
 }
 
-// Load the network file `name` (resolved as resolve_net_path does), saying
-// why when it cannot.
-static bool load_net_file(const std::string& name) {
-    std::string path = resolve_net_path(name);
-    if (path.empty()) {
-        safe_output("info string NNUEFile " + name + " not found\n");
-        return false;
-    }
+static NetFile net_file_at(const std::string& path) {
+    std::error_code error;   // the size and time of a file that cannot be asked say so by their values
+    return {path, std::filesystem::file_size(path, error), std::filesystem::last_write_time(path, error)};
+}
+
+// Load the network file at `path` and note it as the one in use, or say that
+// it does not load.
+static bool load_net_at(const std::string& path) {
+    const NetFile file = net_file_at(path);   // before the load, so that a change during it is seen the next time
     if (!nnue::load(path)) {
         safe_output("info string NNUE network " + path + " failed to load\n");
         return false;
     }
+    g_net_file = file;
     return true;
+}
+
+// Load the network file `name` (resolved as resolve_net_path does), saying
+// why when it cannot.
+static bool load_net_file(const std::string& name) {
+    const std::string path = resolve_net_path(name);
+    if (path.empty()) {
+        safe_output("info string NNUEFile " + name + " not found\n");
+        return false;
+    }
+    return load_net_at(path);
 }
 
 // The default network: the one built into the binary, or for a build without
 // one, the DEFAULT_NET file in the working directory or next to the binary.
 static bool load_default_net() {
     if (nnue::has_embedded()) {
-        if (nnue::load_embedded()) return true;
+        if (nnue::load_embedded()) {
+            g_net_file = {};
+            return true;
+        }
         safe_output("info string the built-in NNUE network failed to load\n");
     }
-    std::string path = resolve_net_path(nnue::DEFAULT_NET);
-    if (path.empty()) return false;
-    if (!nnue::load(path)) {
-        safe_output("info string NNUE network " + path + " failed to load\n");
-        return false;
-    }
-    return true;
+    const std::string path = resolve_net_path(nnue::DEFAULT_NET);
+    return !path.empty() && load_net_at(path);
+}
+
+// Whether a value of NNUEFile names the network in use, and its file is still
+// the one that was loaded.
+static bool names_net_in_use(const std::string& name) {
+    if (!nnue::loaded()) return false;
+    const bool wants_default = name.empty() || name == nnue::DEFAULT_NET;
+    if (wants_default && nnue::has_embedded()) return g_net_file.path.empty();
+    const std::string path = resolve_net_path(wants_default ? nnue::DEFAULT_NET : name);
+    return !path.empty() && net_file_at(path) == g_net_file;
 }
 
 // Load the configured net unless that was already tried for the current
@@ -681,11 +714,14 @@ void handle_setoption(const std::string& cmd) {
     } else if (name == "NNUEFile") {
         // The load writes over the network, so no search may be reading it.
         end_search();
-        // Every value loads now, the empty one too: it selects the default
-        // network, which must replace a file loaded under an earlier value.
+        // Every value that names another network loads now, the empty one too:
+        // it selects the default network, which must replace a file loaded
+        // under an earlier value.
         g_net_option = (value == "<empty>") ? std::string() : value;
-        g_net_attempted = false;
-        ensure_net_loaded(true);
+        if (!names_net_in_use(g_net_option)) {
+            g_net_attempted = false;
+            ensure_net_loaded(true);
+        }
     } else if (name == "SimdLevel") {
         // The network's dense layers are rearranged for the new kernels, so
         // no search may be reading them.
