@@ -30,6 +30,7 @@ struct Voices {
     static constexpr int COUNT = 8;   // main, the replies one, two, three, four and six plies back, pawns, low-ply
     int16_t* entry[COUNT] = {};
     bool speaks = false;   // whether they are current_move's and the next node's static eval may teach them
+    bool apart = false;    // whether no two of them can be the same entry (rows_apart)
 
     int sum() const {
         int s = 0;
