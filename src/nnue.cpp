@@ -755,7 +755,7 @@ static void arrange_tails() {
                 t.l2_slot.assign(nslot, 0);
                 for (int s = 0; s < nslot; ++s) t.l2_slot[order[s]] = uint8_t(s);
                 t.l2_w_i8.assign(t.l2_w_file.size(), 0);
-                // Within a chunk the bytes go in vpackuswb's order, the middle two quarters swapped: the kernel
+                // Within a chunk the bytes go in vpacksswb's order, the middle two quarters swapped: the kernel
                 // stores its activations as packed (the lanes pair_chunks bounds stay whole)
                 size_t at = 0;
                 auto put = [&](int o, int c) {
@@ -904,10 +904,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
     const int blocks = NI == NUM_INPUTS ? 1 : (lnt8 && NI == NUM_INPUTS * PHASE_BLOCKS_MAX ? PHASE_BLOCKS_MAX : 0);
     if (!blocks) { std::fprintf(stderr, "nnue: NUM_INPUTS mismatch %d\n", NI); return false; }
     if (L1 <= 0 || L1 > NNUE_L1_MAX) { std::fprintf(stderr, "nnue: L1=%d out of range (max %d)\n", L1, NNUE_L1_MAX); return false; }
-    // The SIMD loops step L1 in 32-lane blocks and L2/L3 in 8-lane blocks, and
+    // The SIMD loops step L1 in blocks of up to 64 lanes and L2/L3 in 8-lane blocks, and
     // the small VNNI dots read 8, 16, 32 or 64 bytes.
     const auto dense = [](int n) { return n == 8 || n == 16 || n == 32 || n == 64; };
-    if (L1 % 32 != 0 || !dense(L2) || !dense(L3)) {
+    if (L1 % 64 != 0 || !dense(L2) || !dense(L3)) {
         std::fprintf(stderr, "nnue: unsupported layer sizes L1=%d L2=%d L3=%d\n", L1, L2, L3);
         return false;
     }

@@ -43,7 +43,7 @@ inline constexpr float NNUE_FT_SCALE = 2048.0f;
 enum class L2Layout : uint8_t {
     OutputMajor,   // as stored: row o holds output o's 2*L1 weights
     Chunk32,       // AVX2 with AVX-512 or AVX-VNNI, and NEON: per 32-input chunk, the L2 outputs' 32 weights each
-    Pairs,         // AVX2 alone and SSE4.1: 32-input chunks in pairs (TailView::l2_slot), in vpackuswb's order, four outputs a pass
+    Pairs,         // AVX2 alone and SSE4.1: 32-input chunks in pairs (TailView::l2_slot), in vpacksswb's order, four outputs a pass
     ByInput4,      // AVX-512 VNNI with L2 = 16: per 4 inputs, the 16 outputs' 4 weights each
 };
 
@@ -274,90 +274,74 @@ static_assert(2 * NNUE_L1_MAX / 16 * 255 <= 32767, "the paired L2 kernel's low-b
 
 inline float clip01(float x) { float c = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); return c * c; }
 
-// SCReLU's activation byte from an accumulator lane in 16-bit integer steps.
-// The float steps give round(c^2 * 127 / 2^22) for the lane clamped to
-// c in [0, 2048]: c^2 is exact in a float, the x127 rounds once, and no c
-// lands on or next to a half. Here c is clamped to [0, 2047] (2047 and 2048
-// both give 127). v = c^2 / 64 comes from the high half of (c << 5)^2, and
-// round(v * 127 / 2^16) is (the high half of v * 254, plus 1) / 2. Dropping
-// c^2's low 6 bits moves the result by less than 0.002, which changes it for
-// c = 340 only (exact value 3.50027), so a comparison adds its 1. The
-// static_assert checks every c, so the SIMD versions below, which take these
-// steps lane by lane, give the float steps' bytes.
-constexpr int screlu_i16(int x) {
-    const int c = x < 0 ? 0 : (x > 2047 ? 2047 : x);
-    const unsigned a = unsigned(c) << 5, v = (a * a) >> 16, h = (v * 254u) >> 16;
-    return int((h + 1) >> 1) + (c == 340);
+// SCReLU's activation byte from an accumulator lane, x127 with one multiply. For the lane c in [0, 2048] the byte
+// is c^2 * 127 / 2^22 = c * (c - c / 128) / 2^15, which is a rounding high-half multiply (vpmulhrsw, NEON's vqrdmulh)
+// of c with c - (c >> 7). Negative lanes read 0. Above 2048 the quotient is at least 127, so the saturation to
+// signed bytes is the cap, and no lane needs a clamp from above. The shift drops up to 127/128 of a unit of the
+// second factor, less than 1/16 of a byte's step: for 27 of the 2,049 lane values the byte is one more than the
+// nearest one (screlu_near checks that, and nothing else ever differs). The kernels below give these bytes for
+// every int16 lane.
+constexpr int screlu_byte(int x) {
+    const int c = x < 0 ? 0 : x, y = (c * (c - (c >> 7)) + (1 << 14)) >> 15;
+    return y < ACT_MAX ? y : ACT_MAX;
 }
-constexpr bool screlu_i16_exact() {
-    for (int c = 0; c <= int(NNUE_FT_SCALE); ++c)
-        if (screlu_i16(c) != int((static_cast<long long>(c) * c * 127 + (1 << 21)) >> 22)) return false;
-    return true;
+constexpr bool screlu_near() {
+    int above = 0;
+    for (int c = 0; c <= int(NNUE_FT_SCALE); ++c) {
+        const int d = screlu_byte(c) - int((static_cast<long long>(c) * c * 127 + (1 << 21)) >> 22);
+        if (d < 0 || d > 1) return false;
+        above += d;
+    }
+    return above == 27 && screlu_byte(int(NNUE_FT_SCALE)) == ACT_MAX && screlu_byte(32767) == ACT_MAX;
 }
-static_assert(screlu_i16_exact(), "the 16-bit SCReLU must equal round(c^2 * 127 / 2^22) for every c");
+static_assert(screlu_near(), "SCReLU's byte must be round(c^2 * 127 / 2^22), or one more for 27 of the lane values");
 
 #if defined(LK_AVX2)
-// screlu_i16 on 16 lanes
-inline __m256i screlu_i16_256(__m256i x) {
-    const __m256i c = _mm256_min_epi16(_mm256_max_epi16(x, _mm256_setzero_si256()), _mm256_set1_epi16(2047));
-    const __m256i a = _mm256_slli_epi16(c, 5);
-    const __m256i h = _mm256_mulhi_epu16(_mm256_mulhi_epu16(a, a), _mm256_set1_epi16(254));
-    const __m256i y = _mm256_avg_epu16(h, _mm256_setzero_si256());
-    return _mm256_sub_epi16(y, _mm256_cmpeq_epi16(c, _mm256_set1_epi16(340)));
+// screlu_byte on 32 lanes, in vpacksswb's order (it packs inside each 128-bit half)
+inline __m256i screlu_bytes(__m256i x0, __m256i x1) {
+    const auto square = [](__m256i x) {
+        const __m256i c = _mm256_max_epi16(x, _mm256_setzero_si256());
+        return _mm256_mulhrs_epi16(c, _mm256_sub_epi16(c, _mm256_srli_epi16(c, 7)));
+    };
+    return _mm256_packs_epi16(square(x0), square(x1));
 }
 #endif
 #if defined(LK_AVX512)
-// screlu_i16 on 32 lanes
-inline __m512i screlu_i16_512(__m512i x) {
-    const __m512i c = _mm512_min_epi16(_mm512_max_epi16(x, _mm512_setzero_si512()), _mm512_set1_epi16(2047));
-    const __m512i a = _mm512_slli_epi16(c, 5);
-    const __m512i h = _mm512_mulhi_epu16(_mm512_mulhi_epu16(a, a), _mm512_set1_epi16(254));
-    const __m512i y = _mm512_avg_epu16(h, _mm512_setzero_si512());
-    return _mm512_mask_add_epi16(y, _mm512_cmpeq_epi16_mask(c, _mm512_set1_epi16(340)), y, _mm512_set1_epi16(1));
+// screlu_byte on 64 lanes, in vpacksswb's order
+inline __m512i screlu_bytes(__m512i x0, __m512i x1) {
+    const auto square = [](__m512i x) {
+        const __m512i c = _mm512_max_epi16(x, _mm512_setzero_si512());
+        return _mm512_mulhrs_epi16(c, _mm512_sub_epi16(c, _mm512_srli_epi16(c, 7)));
+    };
+    return _mm512_packs_epi16(square(x0), square(x1));
 }
 #endif
-#if defined(LK_SSE41)
-// screlu_i16 on 8 lanes
-inline __m128i screlu_i16_128(__m128i x) {
-    const __m128i c = _mm_min_epi16(_mm_max_epi16(x, _mm_setzero_si128()), _mm_set1_epi16(2047));
-    const __m128i a = _mm_slli_epi16(c, 5);
-    const __m128i h = _mm_mulhi_epu16(_mm_mulhi_epu16(a, a), _mm_set1_epi16(254));
-    const __m128i y = _mm_avg_epu16(h, _mm_setzero_si128());
-    return _mm_sub_epi16(y, _mm_cmpeq_epi16(c, _mm_set1_epi16(340)));
+#if defined(LK_SSE2_LANES)
+// screlu_byte on 16 lanes. Without SSSE3's pmulhrsw the rounded quotient comes from the product's two halves
+inline __m128i screlu_bytes(__m128i x0, __m128i x1) {
+    const auto square = [](__m128i x) {
+        const __m128i c = _mm_max_epi16(x, _mm_setzero_si128()), d = _mm_sub_epi16(c, _mm_srli_epi16(c, 7));
+#if defined(__SSSE3__)
+        return _mm_mulhrs_epi16(c, d);
+#else
+        const __m128i lo = _mm_mullo_epi16(c, d), hi = _mm_mulhi_epi16(c, d);
+        const __m128i half = _mm_and_si128(_mm_srli_epi16(lo, 14), _mm_set1_epi16(1));
+        return _mm_add_epi16(_mm_or_si128(_mm_slli_epi16(hi, 1), _mm_srli_epi16(lo, 15)), half);
+#endif
+    };
+    return _mm_packs_epi16(square(x0), square(x1));
 }
 #endif
 #if defined(LK_NEON)
-// The same byte in NEON's steps, whose high half of a 16-bit product is the
-// signed doubling one, 2ab / 2^16. From a = 16c, v = c^2 / 128 is the rounded
-// high half of its square, and v * 127 / 2^15 is (v * 32255 / 2^15 + v / 128)
-// / 256, rounded in the narrowing add. Checked for every c, as above, and for
-// the a of 32767 that a saturating shift gives from c = 2048 up.
-constexpr int screlu_neon(int a) {
-    const int v = (2 * a * a + 32768) >> 16;
-    return (((2 * v * 32255 + 32768) >> 16) + (v >> 7) + 128) >> 8;
-}
-constexpr bool screlu_neon_exact() {
-    for (int c = 0; c < int(NNUE_FT_SCALE); ++c)
-        if (screlu_neon(16 * c) != screlu_i16(c)) return false;
-    return screlu_neon(32767) == ACT_MAX;
-}
-static_assert(screlu_neon_exact(), "NEON's SCReLU must equal round(c^2 * 127 / 2^22) for every c");
-// 16 times 8 lanes clamped to the window. The saturating shift is the shorter
-// way, but the base level is also what Android's emulators run, and their ARM
-// translators take many times a plain instruction's time for it.
-inline int16x8_t window16(int16x8_t x) {
-#if defined(LK_DOTPROD)
-    return vmaxq_s16(vqshlq_n_s16(x, 4), vdupq_n_s16(0));
-#else
-    return vshlq_n_s16(vminq_s16(vmaxq_s16(x, vdupq_n_s16(0)), vdupq_n_s16(2047)), 4);
-#endif
-}
-// screlu_neon on 16 lanes
-inline uint8x16_t screlu_neon_16(int16x8_t x0, int16x8_t x1) {
-    const int16x8_t a0 = window16(x0), a1 = window16(x1);
-    const int16x8_t v0 = vqrdmulhq_s16(a0, a0), v1 = vqrdmulhq_s16(a1, a1);
-    const int8x8_t y0 = vraddhn_s16(vqrdmulhq_n_s16(v0, 32255), vshrq_n_s16(v0, 7));
-    return vreinterpretq_u8_s8(vraddhn_high_s16(y0, vqrdmulhq_n_s16(v1, 32255), vshrq_n_s16(v1, 7)));
+// screlu_byte on 16 lanes. The cap is a plain minimum, since the base level is also what Android's emulators run,
+// and their ARM translators take many times a plain instruction's time for a saturating one
+inline uint8x16_t screlu_bytes(int16x8_t x0, int16x8_t x1) {
+    const auto square = [](int16x8_t x) {
+        const int16x8_t c = vmaxq_s16(x, vdupq_n_s16(0));
+        const int16x8_t y = vqrdmulhq_s16(c, vsubq_s16(c, vshrq_n_s16(c, 7)));
+        return vreinterpretq_u8_s16(vminq_s16(y, vdupq_n_s16(ACT_MAX)));
+    };
+    return vuzp1q_u8(square(x0), square(x1));
 }
 #endif
 
@@ -987,8 +971,14 @@ void rel_rows(const int16_t* parent, int16_t* child, const int8_t* table, const 
 #endif
 }
 
+// gen768t (LNT8 nets): a lane with its relation term, the saturating int16 sum psq + clamp(rel, -L, L) * 2^rs, for
+// lanes 0..T-1 (RelLanes). Integer steps only, so every level computes the same lanes, and rs <= 6 keeps the
+// shifted term inside int16.
+constexpr int with_rel(int psq, int rel, int rs) {
+    return std::clamp(psq + std::clamp<int>(rel, -NNUE_REL_L, NNUE_REL_L) * (1 << rs), -32768, 32767);
+}
 #if defined(LK_AVX512)
-// combine_rel's steps on 32 lanes, sh the shift rs
+// with_rel on 32 lanes, sh the shift rs
 inline __m512i with_rel_512(const int16_t* psq, const int16_t* rel, __m128i sh) {
     const __m512i lo = _mm512_set1_epi16(int16_t(-NNUE_REL_L)), hi = _mm512_set1_epi16(int16_t(NNUE_REL_L));
     const __m512i r = _mm512_sll_epi16(_mm512_min_epi16(_mm512_max_epi16(_mm512_loadu_si512(rel), lo), hi), sh);
@@ -996,16 +986,15 @@ inline __m512i with_rel_512(const int16_t* psq, const int16_t* rel, __m128i sh) 
 }
 #endif
 #if defined(LK_AVX2)
-// combine_rel's steps on 16 lanes, sh the shift rs
+// with_rel on 16 lanes, sh the shift rs
 inline __m256i with_rel_256(const int16_t* psq, const int16_t* rel, __m128i sh) {
     const __m256i lo = _mm256_set1_epi16(int16_t(-NNUE_REL_L)), hi = _mm256_set1_epi16(int16_t(NNUE_REL_L));
     const __m256i r = _mm256_sll_epi16(_mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)rel), lo), hi), sh);
     return _mm256_adds_epi16(_mm256_loadu_si256((const __m256i*)psq), r);
 }
 #endif
-
 #if defined(LK_SSE2_LANES)
-// combine_rel's steps on 8 lanes, sh the shift rs
+// with_rel on 8 lanes, sh the shift rs
 inline __m128i with_rel_128(const int16_t* psq, const int16_t* rel, __m128i sh) {
     const __m128i lo = _mm_set1_epi16(int16_t(-NNUE_REL_L)), hi = _mm_set1_epi16(int16_t(NNUE_REL_L));
     const __m128i r = _mm_sll_epi16(_mm_min_epi16(_mm_max_epi16(_mm_loadu_si128((const __m128i*)rel), lo), hi), sh);
@@ -1013,150 +1002,60 @@ inline __m128i with_rel_128(const int16_t* psq, const int16_t* rel, __m128i sh) 
 }
 #endif
 #if defined(LK_NEON)
-// combine_rel's steps on 8 lanes, sh the shift rs
+// with_rel on 8 lanes, sh the shift rs
 inline int16x8_t with_rel_128(const int16_t* psq, const int16_t* rel, int16x8_t sh) {
     const int16x8_t lo = vdupq_n_s16(int16_t(-NNUE_REL_L)), hi = vdupq_n_s16(int16_t(NNUE_REL_L));
     return vqaddq_s16(vld1q_s16(psq), vshlq_s16(vminq_s16(vmaxq_s16(vld1q_s16(rel), lo), hi), sh));
 }
 #endif
 
-// gen768t (LNT8 nets): out = the saturating int16 sum psq + clamp(rel, -L, L) * 2^rs, lane by lane, for
-// lanes 0..T-1 (RelLanes). Integer steps only, so every level computes the same lanes, and rs <= 6 keeps the
-// shifted term inside int16.
-void combine_rel(int16_t* out, const int16_t* psq, const int16_t* rel, int T, int rs) {
-#if defined(LK_AVX2)
-    const __m128i sh = _mm_cvtsi32_si128(rs);
-    for (int l = 0; l < T; l += 16) _mm256_storeu_si256((__m256i*)(out + l), with_rel_256(psq + l, rel + l, sh));
-#elif defined(LK_SSE2_LANES)
-    const __m128i sh = _mm_cvtsi32_si128(rs);
-    for (int l = 0; l < T; l += 8) _mm_storeu_si128((__m128i*)(out + l), with_rel_128(psq + l, rel + l, sh));
-#else
-    for (int l = 0; l < T; ++l) {
-        const int r = std::clamp<int>(rel[l], -NNUE_REL_L, NNUE_REL_L) * (1 << rs);
-        out[l] = int16_t(std::clamp(int(psq[l]) + r, -32768, 32767));
-    }
-#endif
-}
-
-// REL (an LNT8 net): lanes 0..T-1 with the relation term, read from rel_comb instead of the accumulator. T is
-// a multiple of 64, so every block of lanes each path below reads lies on one side of it. The AVX2, AVX-512, SSE4.1
-// and NEON activation passes add the term in registers instead (in_pass). Without REL the lanes are read where they are.
+// REL (an LNT8 net): lanes 0..T-1 with the relation term, added in the activation pass. T and L1 are multiples of
+// 64 (load() checks both), so every block of lanes each path below reads lies on one side of T.
 template <bool REL>
-float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const RelLanes* rel, const TailView& t,
+float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe_unused]] const RelLanes* rel, const TailView& t,
                         int L1, int L2, int L3, long long* act_nonzero) {
-    [[maybe_unused]] alignas(64) int16_t rel_comb[REL ? 2 : 1][REL ? NNUE_L1_MAX : 1];
-    [[maybe_unused]] int relT = 0;
-#if defined(LK_AVX512)
-    [[maybe_unused]] const bool in_pass = L1 % 64 == 0;
-#elif defined(LK_AVX2)
-    [[maybe_unused]] const bool in_pass = L1 % 32 == 0;
-#elif defined(LK_NEON) || defined(LK_SSE41)
-    [[maybe_unused]] constexpr bool in_pass = true;   // load() admits only L1 a multiple of 32
-#else
-    [[maybe_unused]] constexpr bool in_pass = false;
-#endif
-    if constexpr (REL) {
-        relT = rel->T;
-        if (!in_pass) {
-            combine_rel(rel_comb[0], acc_stm, rel->stm, relT, rel->rs);
-            combine_rel(rel_comb[1], acc_nstm, rel->nstm, relT, rel->rs);
-        }
-    } else {
-        (void)rel;
-    }
-    [[maybe_unused]] auto src = [&](int side, int l) -> const int16_t* {
-        if constexpr (REL) {
-            if (l < relT) return rel_comb[side] + l;
-        }
-        return (side == 0 ? acc_stm : acc_nstm) + l;
-    };
 #if defined(LK_AVX2)
-    // ---- SCReLU and quantization in one pass, without a float h[] ----
+    // ---- SCReLU and quantization in one pass (screlu_bytes) ----
     uint8_t h_i8[2 * NNUE_L1_MAX];
     const __m256 sc127 = _mm256_set1_ps(127.0f);  // shared for quant8 (L3/out)
 #if defined(LK_AVX512)
-    // AVX-512, 64 lanes per pass, in 16-bit integer steps (screlu_i16): the
-    // float steps' bytes. packus works inside 128-bit lanes, so a qword
-    // permute restores input order.
-    if (in_pass) {
-        const __m512i order = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
-        for (int side = 0; side < 2; ++side) {
-            const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
-            uint8_t* out = h_i8 + side * L1;
-            auto put = [&](int l, __m512i x0, __m512i x1) {
-                const __m512i y = _mm512_packus_epi16(screlu_i16_512(x0), screlu_i16_512(x1));
-                _mm512_storeu_si512(out + l, _mm512_permutexvar_epi64(order, y));
-            };
-            int l = 0;
-            if constexpr (REL) {
-                const int16_t* r = side == 0 ? rel->stm : rel->nstm;
-                const __m128i sh = _mm_cvtsi32_si128(rel->rs);
-                for (; l < relT; l += 64) put(l, with_rel_512(acc + l, r + l, sh), with_rel_512(acc + l + 32, r + l + 32, sh));
-            }
-            for (; l < L1; l += 64) put(l, _mm512_loadu_si512(acc + l), _mm512_loadu_si512(acc + l + 32));
+    // 64 lanes per pass, a qword permute takes vpacksswb's order back to input order
+    const __m512i order = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+    for (int side = 0; side < 2; ++side) {
+        const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
+        uint8_t* out = h_i8 + side * L1;
+        auto put = [&](int l, __m512i x0, __m512i x1) {
+            _mm512_storeu_si512(out + l, _mm512_permutexvar_epi64(order, screlu_bytes(x0, x1)));
+        };
+        int l = 0;
+        if constexpr (REL) {
+            const int16_t* r = side == 0 ? rel->stm : rel->nstm;
+            const __m128i sh = _mm_cvtsi32_si128(rel->rs);
+            for (; l < rel->T; l += 64) put(l, with_rel_512(acc + l, r + l, sh), with_rel_512(acc + l + 32, r + l + 32, sh));
         }
-    } else {
-    const __m512 z16 = _mm512_setzero_ps(), one16 = _mm512_set1_ps(1.0f), sc16 = _mm512_set1_ps(127.0f);
-    const __m512 winv16 = _mm512_set1_ps(FT_WINV);
-    for (int l = 0; l < L1; l += 16) {
-        __m512 s = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)src(0, l)))), winv16);
-        __m512 c = _mm512_min_ps(_mm512_max_ps(s, z16), one16);
-        __m512 sq = _mm512_mul_ps(c, c);
-        __m512i i32 = _mm512_cvtps_epi32(_mm512_mul_ps(sq, sc16));
-        __m256i i16 = _mm512_cvtepi32_epi16(i32);  // AVX512F: 16 int32 to 16 int16
-        __m128i i8 = _mm256_cvtepi16_epi8(i16);     // AVX512BW+VL: 16 int16 to 16 int8
-        // c squared is in [0, 1], so x127 lands in [0, 127] and needs no clamp.
-        _mm_storeu_si128((__m128i*)(h_i8 + l), i8);
-        // nstm
-        s = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256((const __m256i*)src(1, l)))), winv16);
-        c = _mm512_min_ps(_mm512_max_ps(s, z16), one16);
-        sq = _mm512_mul_ps(c, c);
-        i32 = _mm512_cvtps_epi32(_mm512_mul_ps(sq, sc16));
-        i16 = _mm512_cvtepi32_epi16(i32);
-        i8 = _mm256_cvtepi16_epi8(i16);
-        _mm_storeu_si128((__m128i*)(h_i8 + L1 + l), i8);
-    }
+        for (; l < L1; l += 64) put(l, _mm512_loadu_si512(acc + l), _mm512_loadu_si512(acc + l + 32));
     }
 #else
-    if (in_pass) {
-        // 32 lanes per pass in 16-bit integer steps (screlu_i16): the float
-        // steps' bytes. packus works inside 128-bit lanes. Pairs' weights are
-        // laid out in its order, elsewhere a qword permute restores input order.
-        for (int side = 0; side < 2; ++side) {
-            const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
-            auto put = [&](int l, __m256i x0, __m256i x1) {
-                const __m256i y = _mm256_packus_epi16(screlu_i16_256(x0), screlu_i16_256(x1));
+    // 32 lanes per pass. Pairs' weights are laid out in vpacksswb's order, elsewhere a qword permute takes the
+    // bytes back to input order.
+    for (int side = 0; side < 2; ++side) {
+        const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
+        auto put = [&](int l, __m256i x0, __m256i x1) {
+            const __m256i y = screlu_bytes(x0, x1);
 #if defined(LK_L2_PAIRS)
-                _mm256_storeu_si256((__m256i*)(h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32]), y);   // the chunk's slot
+            _mm256_storeu_si256((__m256i*)(h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32]), y);   // the chunk's slot
 #else
-                _mm256_storeu_si256((__m256i*)(h_i8 + side * L1 + l), _mm256_permute4x64_epi64(y, 0xD8));
+            _mm256_storeu_si256((__m256i*)(h_i8 + side * L1 + l), _mm256_permute4x64_epi64(y, 0xD8));
 #endif
-            };
-            int l = 0;
-            if constexpr (REL) {
-                const int16_t* r = side == 0 ? rel->stm : rel->nstm;
-                const __m128i sh = _mm_cvtsi32_si128(rel->rs);
-                for (; l < relT; l += 32) put(l, with_rel_256(acc + l, r + l, sh), with_rel_256(acc + l + 16, r + l + 16, sh));
-            }
-            for (; l < L1; l += 32)
-                put(l, _mm256_loadu_si256((const __m256i*)(acc + l)), _mm256_loadu_si256((const __m256i*)(acc + l + 16)));
+        };
+        int l = 0;
+        if constexpr (REL) {
+            const int16_t* r = side == 0 ? rel->stm : rel->nstm;
+            const __m128i sh = _mm_cvtsi32_si128(rel->rs);
+            for (; l < rel->T; l += 32) put(l, with_rel_256(acc + l, r + l, sh), with_rel_256(acc + l + 16, r + l + 16, sh));
         }
-    } else {
-    const __m256 z = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f), winv8 = _mm256_set1_ps(FT_WINV);
-    for (int l = 0; l < L1; l += 8) {
-        __m256 s = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)src(0, l)))), winv8);
-        __m256 c = _mm256_min_ps(_mm256_max_ps(s, z), one);
-        __m256 sq = _mm256_mul_ps(c, c);
-        __m256i i32 = _mm256_cvtps_epi32(_mm256_mul_ps(sq, sc127));
-        __m128i lo = _mm256_castsi256_si128(i32), hi = _mm256_extracti128_si256(i32, 1);
-        _mm_storel_epi64((__m128i*)(h_i8 + l), _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128()));
-        s = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i*)src(1, l)))), winv8);
-        c = _mm256_min_ps(_mm256_max_ps(s, z), one);
-        sq = _mm256_mul_ps(c, c);
-        i32 = _mm256_cvtps_epi32(_mm256_mul_ps(sq, sc127));
-        lo = _mm256_castsi256_si128(i32); hi = _mm256_extracti128_si256(i32, 1);
-        _mm_storel_epi64((__m128i*)(h_i8 + L1 + l), _mm_packus_epi16(_mm_packs_epi32(lo, hi), _mm_setzero_si128()));
-    }
+        for (; l < L1; l += 32)
+            put(l, _mm256_loadu_si256((const __m256i*)(acc + l)), _mm256_loadu_si256((const __m256i*)(acc + l + 16)));
     }
 #endif
     if (act_nonzero) { long long nz = 0; for (int i = 0; i < 2 * L1; ++i) nz += (h_i8[i] != 0); *act_nonzero += nz; }
@@ -1351,21 +1250,21 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
 #endif
 #elif defined(LK_SSE41)
     // x86-64-v2, the CPUs before AVX2 (Westmere to Ivy Bridge): the AVX2 level's steps, a register of its at a time in
-    // two halves. SCReLU and quantization, 32 lanes a pass in 16-bit integer steps (screlu_i16), each chunk's bytes in its
-    // slot and in vpackuswb's order, as the weights are laid out (L2Layout::Pairs).
+    // two halves. SCReLU and quantization, 32 lanes a pass (screlu_bytes), each chunk's bytes in its slot and in
+    // vpacksswb's order, as the weights are laid out (L2Layout::Pairs).
     uint8_t h_i8[2 * NNUE_L1_MAX];
     for (int side = 0; side < 2; ++side) {
         const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
         const auto put = [&](int l, auto lanes) {
             uint8_t* out = h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32];
-            _mm_storeu_si128((__m128i*)out, _mm_packus_epi16(screlu_i16_128(lanes(l)), screlu_i16_128(lanes(l + 16))));
-            _mm_storeu_si128((__m128i*)(out + 16), _mm_packus_epi16(screlu_i16_128(lanes(l + 8)), screlu_i16_128(lanes(l + 24))));
+            _mm_storeu_si128((__m128i*)out, screlu_bytes(lanes(l), lanes(l + 16)));
+            _mm_storeu_si128((__m128i*)(out + 16), screlu_bytes(lanes(l + 8), lanes(l + 24)));
         };
         int l = 0;
         if constexpr (REL) {
             const int16_t* r = side == 0 ? rel->stm : rel->nstm;
             const __m128i sh = _mm_cvtsi32_si128(rel->rs);
-            for (; l < relT; l += 32) put(l, [&](int i) { return with_rel_128(acc + i, r + i, sh); });
+            for (; l < rel->T; l += 32) put(l, [&](int i) { return with_rel_128(acc + i, r + i, sh); });
         }
         for (; l < L1; l += 32) put(l, [&](int i) { return _mm_loadu_si128((const __m128i*)(acc + i)); });
     }
@@ -1432,28 +1331,23 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         h3_i8[o] = round_u8(clip01(bias_add(t.l3_b[o], dot_i8_128(t.l3_w + static_cast<size_t>(o) * L2, h2_i8, L2), t.ics3[o])) * 127.0f);
     return bias_add(t.out_b, dot_i8_128(t.out_w, h3_i8, L3), t.icso);
 #elif defined(LK_SSE2_LANES)
-    // x86-64 without SSE4.1: the portable path's operations, four lanes at a
-    // time in SSE2, and the dense dots in 16-byte blocks (SSSE3's pmaddubsw
-    // where the build has it, SSE2 widening otherwise).
+    // x86-64 without SSE4.1: SCReLU 16 lanes a pass (screlu_bytes), the dense
+    // dots in 16-byte blocks (SSSE3's pmaddubsw where the build has it, SSE2
+    // widening otherwise), the rest as in the portable path.
     uint8_t h_i8[2 * NNUE_L1_MAX];
-    {
-        const __m128 z = _mm_setzero_ps(), one = _mm_set1_ps(1.0f), winv = _mm_set1_ps(FT_WINV);
-        const __m128 sc = _mm_set1_ps(127.0f);
-        for (int side = 0; side < 2; ++side) {
-            uint8_t* out = h_i8 + side * L1;
-            for (int l = 0; l < L1; l += 8) {
-                const __m128i v = _mm_loadu_si128((const __m128i*)src(side, l));
-                // int16 to int32 sign-extended, to float, x 2^-13 (exact), clamp to [0, 1],
-                // square, x 127, round to nearest even: the scalar path's steps per lane
-                __m128 flo = _mm_mul_ps(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(v, v), 16)), winv);
-                __m128 fhi = _mm_mul_ps(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(v, v), 16)), winv);
-                flo = _mm_min_ps(_mm_max_ps(flo, z), one);
-                fhi = _mm_min_ps(_mm_max_ps(fhi, z), one);
-                const __m128i qlo = _mm_cvtps_epi32(_mm_mul_ps(_mm_mul_ps(flo, flo), sc));
-                const __m128i qhi = _mm_cvtps_epi32(_mm_mul_ps(_mm_mul_ps(fhi, fhi), sc));
-                _mm_storel_epi64((__m128i*)(out + l), _mm_packus_epi16(_mm_packs_epi32(qlo, qhi), _mm_setzero_si128()));
-            }
+    for (int side = 0; side < 2; ++side) {
+        const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
+        const auto put = [&](int l, __m128i x0, __m128i x1) {
+            _mm_storeu_si128((__m128i*)(h_i8 + side * L1 + l), screlu_bytes(x0, x1));
+        };
+        int l = 0;
+        if constexpr (REL) {
+            const int16_t* r = side == 0 ? rel->stm : rel->nstm;
+            const __m128i sh = _mm_cvtsi32_si128(rel->rs);
+            for (; l < rel->T; l += 16) put(l, with_rel_128(acc + l, r + l, sh), with_rel_128(acc + l + 8, r + l + 8, sh));
         }
+        for (; l < L1; l += 16)
+            put(l, _mm_loadu_si128((const __m128i*)(acc + l)), _mm_loadu_si128((const __m128i*)(acc + l + 8)));
     }
     if (act_nonzero) { long long nz = 0; for (int i = 0; i < 2 * L1; ++i) nz += (h_i8[i] != 0); *act_nonzero += nz; }
     const int total_in = 2 * L1;
@@ -1484,7 +1378,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     for (int o = 0; o < L3; ++o) h3_i8[o] = round_u8(h3[o] * 127.0f);
     return bias_add(t.out_b, dot_i8_128(t.out_w, h3_i8, L3), t.icso);
 #elif defined(LK_NEON)
-    // SCReLU and quantization, 16 lanes a pass in 16-bit integer steps (screlu_neon)
+    // SCReLU and quantization, 16 lanes a pass (screlu_bytes)
     alignas(64) uint8_t h_i8[2 * NNUE_L1_MAX];
     for (int side = 0; side < 2; ++side) {
         const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
@@ -1493,10 +1387,10 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         if constexpr (REL) {
             const int16_t* r = side == 0 ? rel->stm : rel->nstm;
             const int16x8_t sh = vdupq_n_s16(int16_t(rel->rs));
-            for (; l < relT; l += 16)
-                vst1q_u8(out + l, screlu_neon_16(with_rel_128(acc + l, r + l, sh), with_rel_128(acc + l + 8, r + l + 8, sh)));
+            for (; l < rel->T; l += 16)
+                vst1q_u8(out + l, screlu_bytes(with_rel_128(acc + l, r + l, sh), with_rel_128(acc + l + 8, r + l + 8, sh)));
         }
-        for (; l < L1; l += 16) vst1q_u8(out + l, screlu_neon_16(vld1q_s16(acc + l), vld1q_s16(acc + l + 8)));
+        for (; l < L1; l += 16) vst1q_u8(out + l, screlu_bytes(vld1q_s16(acc + l), vld1q_s16(acc + l + 8)));
     }
     if (act_nonzero) { long long nz = 0; for (int i = 0; i < 2 * L1; ++i) nz += (h_i8[i] != 0); *act_nonzero += nz; }
     // L2, N outputs a pass (L2Layout::Chunk32: the N of a chunk of 32 inputs lie side by side)
@@ -1522,11 +1416,15 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
 #else
     // Portable int8 path: any other CPU.
     uint8_t h_i8[2 * NNUE_L1_MAX];
-    for (int l = 0; l < L1; ++l) {
-        float s  = *src(0, l)  * FT_WINV; float c  = s  < 0 ? 0 : (s  > 1 ? 1 : s);
-        h_i8[l]        = round_u8(c * c * 127.0f);
-        float s2 = *src(1, l) * FT_WINV; float c2 = s2 < 0 ? 0 : (s2 > 1 ? 1 : s2);
-        h_i8[L1 + l]   = round_u8(c2 * c2 * 127.0f);
+    for (int side = 0; side < 2; ++side) {
+        const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
+        uint8_t* out = h_i8 + side * L1;
+        int l = 0;
+        if constexpr (REL) {
+            const int16_t* r = side == 0 ? rel->stm : rel->nstm;
+            for (; l < rel->T; ++l) out[l] = uint8_t(screlu_byte(with_rel(acc[l], r[l], rel->rs)));
+        }
+        for (; l < L1; ++l) out[l] = uint8_t(screlu_byte(acc[l]));
     }
     if (act_nonzero) { long long nz = 0; for (int i = 0; i < 2 * L1; ++i) nz += (h_i8[i] != 0); *act_nonzero += nz; }
     const int total_in = 2 * L1;
