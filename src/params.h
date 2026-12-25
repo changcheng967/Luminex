@@ -252,10 +252,9 @@ struct SPSAParams {
     // depth 2. Where its captures search finds alpha in reach, the node goes on a ply less deep
     int rfp_curve = 0, rfp_threat = 0, razor_reach = 0, razor_trim = 0;
     // The null move. Its bar falls with the depth, or rises. It is lower where the nodes a ply below have hardly cut, or
-    // higher. A pass goes a ply less deep where the hash table says nothing of the position, or a ply deeper. From depth 10
-    // on a pass that cuts is not believed, the node goes on five plies less deep. The eval may take half the plies from the
-    // root off a pass in place of three, or one at the most
-    int null_slope = 0, null_replies = 0, null_blind = 0, null_shallow = 0, null_eval_cap = 0;
+    // higher. A pass goes a ply deeper where the hash table says nothing of the position, or where it does. From depth 10 on
+    // a pass that cuts is not believed, the node goes on five plies less deep
+    int null_slope = 0, null_replies = 0, null_blind = 0, null_shallow = 0;
     // ProbCut. None where a hash entry that is deep enough stays below its bar. None but at expected cut nodes. Its search
     // is less deep the further the eval stands above beta, or deeper. The capture of the hash entry goes first. The exchange
     // has to win ten sixteenths of what the eval lacks to the bar, not all of it
@@ -279,7 +278,8 @@ struct SPSAParams {
     int eval_stores = 0, hash_cut_early = 0, misfit_ply = 0;
     // Reverse futility in check, by the hash value. None where a quiet hash move has a poor record. No null move where the
     // hash entry says that the node stays below beta, and none where the singular test comes. The null move's bar is higher
-    // where the entry came from the PV, or lower. A pass goes a ply less deep where the side to move improves, or a ply deeper
+    // where the entry came from the PV, or lower. A pass goes a ply deeper where the side to move does not improve, or where
+    // it does
     int rfp_in_check = 0, rfp_hash_move = 0, null_hash_gate = 0, null_no_sing = 0, null_pv = 0, null_better = 0;
     // The bar of the small ProbCut from the hash entry rises with the depth, or falls. ProbCut only where the eval reaches
     // beta. The second and the third ply of the singular test come sooner the larger the correction of the eval is, or later.
@@ -390,7 +390,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NullReplies",     &SPSAParams::null_replies,     -100,   100},
     {"NullBlind",       &SPSAParams::null_blind,       -100,   100},
     {"NullShallow",     &SPSAParams::null_shallow,     -100,   100},
-    {"NullEvalCap",     &SPSAParams::null_eval_cap,    -100,   100},
     {"PcHashGate",      &SPSAParams::pc_hash_gate,     -100,   100},
     {"PcCutOnly",       &SPSAParams::pc_cut_only,      -100,   100},
     {"PcEvalDepth",     &SPSAParams::pc_eval_depth,    -100,   100},
