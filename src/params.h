@@ -282,8 +282,8 @@ struct SPSAParams {
     int check_no_place = 0, loser_no_place = 0, drop_no_place = 0;
     // Restless moves and nodes, whose last search ended far from their static eval. A restless move that the count drops is
     // searched all the same, and one that futility drops has a wider margin. At a restless node all moves are reduced less,
-    // or more. A pass is searched a ply deeper, or a ply less deep. Reverse futility's margin is wider, or tighter. The
-    // margin of the singular test is larger, or smaller. The late move count is longer, or shorter
+    // or more. The null move's bar is higher, or lower. Reverse futility's margin is wider, or tighter. The margin of the
+    // singular test is larger, or smaller. The late move count is longer, or shorter
     int unrest_keeps = 0, unrest_fut = 0, unrest_lmr = 0, unrest_null = 0, unrest_rfp = 0, unrest_sing = 0, unrest_count = 0;
     // Positions that the search knows little of, by an unsure correction of the eval (doubt) or for want of a hash entry
     // (unseen). The null move's bar is lower by each of the two, or higher. Razoring's margin smaller by both, or larger.
@@ -305,9 +305,8 @@ struct SPSAParams {
     // toward alpha where every move failed low
     int null_fails = 0, rfp_beside = 0, null_draw = 0, prob_draw = 0, low_draw = 0;
     // A move that takes back our last one comes later, or sooner, and is reduced more, or less. The same for any move of the
-    // piece that we moved last. Right after a pass of the opponent that piece comes sooner, or later. Every move below a
-    // pass is reduced more, or less
-    int back_order = 0, back_lmr = 0, twice_order = 0, twice_lmr = 0, pass_order = 0, pass_lmr = 0;
+    // piece that we moved last
+    int back_order = 0, back_lmr = 0, twice_order = 0, twice_lmr = 0;
     // Lessons for the tables that order and prune the quiet moves. A second search that takes a find back weighs almost
     // double, or teaches nothing. A find weighs more the later the move stood, or less. A lesson of an expected cut node
     // weighs more and one of an all node less, or the other way. The root's own moves teach. The best line teaches when an
@@ -317,13 +316,37 @@ struct SPSAParams {
         eval_lesson_deep = 0;
     // More places to learn in. Two more tables of the quiet moves, by the parts of the board that both kings are in and by
     // the pieces that both sides have left. The replies to the last move told apart by its two squares in place of its
-    // piece. The main history of the reductions told apart by whether the opponent attacks the two squares. A second
-    // capture history that knows whether the square is defended and whether the last move went there
-    int king_zones = 0, material_odds = 0, reply_squares = 0, threat_main = 0, take_context = 0;
+    // piece. The main history of the reductions told apart by whether the opponent attacks the two squares. A second main
+    // history there and a second capture history, both told apart by where our king and pieces stand. A sixth small table of
+    // what the node says of a quiet move, by how restless its hash entry shows it and by the men on the board
+    int king_zones = 0, material_odds = 0, reply_squares = 0, threat_main = 0, own_history = 0, take_own = 0, node_state = 0;
     // The correction history: one more table by the material, two more by the halves of the pawn board. The low-ply table
-    // speaks to ply 5. The losing captures come in the order of what they lose. No quiet checks in the captures search far
-    // from the root
-    int corr_material = 0, corr_halves = 0, low_ply_five = 0, loser_order = 0, far_no_checks = 0;
+    // speaks to ply 5. The losing captures come in the order of what they lose. In the order of the quiet moves the value of
+    // a child's last search counts in place of its static eval
+    int corr_material = 0, corr_halves = 0, low_ply_five = 0, loser_order = 0, order_value = 0;
+    // The captures search: no quiet checks far from the root, none in answer to a null move. A cutoff says the value halfway
+    // to beta. Its margin smaller where the correction of the eval is unsure, or larger
+    int far_no_checks = 0, pass_no_checks = 0, qs_cut_half = 0, doubt_qs = 0;
+    // The late move count again: longer with a quiet hash move and shorter with one that takes something, or the other way.
+    // Longer near the root and shorter far from it, or the other way. Longer on the PV, or shorter. Longer while the best
+    // move so far falls short of alpha by little, or shorter
+    int count_hash = 0, count_root = 0, count_pv = 0, count_near = 0;
+    // Reductions: more where the correction is unsure, or less. Less where the opponent's last move has not helped him, or
+    // more. More with many men on the board and less with few, or the other way. Less in check, or more. More after a hash
+    // move that was to cut and did not, or less. More for a quiet move right after the opponent took something, or less. Less
+    // for a piece that leaves the attack of a lesser one, or more. Less for a capture of the piece that has just moved, or
+    // more. Half a ply less at the root, or more. In the rank of a quiet move the captures before it count half
+    int doubt_lmr = 0, worse_lmr = 0, phase_lmr = 0, in_check_lmr = 0, hash_fell = 0, after_take = 0, escape_lmr = 0,
+        answer_lmr = 0, root_lmr = 0, quiet_rank = 0;
+    // Margins of the quiet moves: futility and the exchange test laxer at expected all nodes and stricter at cut nodes, or the
+    // other way. The futility margin smaller where the correction is unsure, or larger, and the same for a move to a position
+    // never seen
+    int fut_label = 0, see_label = 0, doubt_fut = 0, child_new_fut = 0;
+    // Reverse futility tighter the later the opponent's move stood among his own, or wider. Wider right after he took
+    // something, or tighter. Wider where the node was once on the PV, or tighter. The null move's bar higher where a lesser
+    // piece attacks one of ours, or lower. ProbCut tries the captures by their worth, and the one that cuts earns in its
+    // history. Where the rivals of the singular test come close to beta too, the node goes a ply less deep
+    int rfp_late = 0, rfp_take = 0, rfp_was_pv = 0, hang_null = 0, prob_order = 0, prob_teaches = 0, rivals_shallow = 0;
     // One switch takes out together the small rules that TEST 1014 found worth nothing: fresh evals in the order of the
     // quiet moves, the replies six plies back, deepening for a hash move on the PV, delta pruning, checks first among the
     // captures, the shuffling test, the raw eval at the captures search's last ply, its quiet checks at the first
@@ -432,8 +455,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"BackLmr",         &SPSAParams::back_lmr,         -100,   100},
     {"TwiceOrder",      &SPSAParams::twice_order,      -100,   100},
     {"TwiceLmr",        &SPSAParams::twice_lmr,        -100,   100},
-    {"PassOrder",       &SPSAParams::pass_order,       -100,   100},
-    {"PassLmr",         &SPSAParams::pass_lmr,         -100,   100},
     {"TakenBack",       &SPSAParams::taken_back,       -100,   100},
     {"LateFind",        &SPSAParams::late_find,        -100,   100},
     {"LabelLesson",     &SPSAParams::label_lesson,     -100,   100},
@@ -445,12 +466,43 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"MaterialOdds",    &SPSAParams::material_odds,    -100,   100},
     {"ReplySquares",    &SPSAParams::reply_squares,    -100,   100},
     {"ThreatMain",      &SPSAParams::threat_main,      -100,   100},
-    {"TakeContext",     &SPSAParams::take_context,     -100,   100},
+    {"OwnHistory",      &SPSAParams::own_history,      -100,   100},
+    {"TakeOwn",         &SPSAParams::take_own,         -100,   100},
+    {"NodeState",       &SPSAParams::node_state,       -100,   100},
     {"CorrMaterial",    &SPSAParams::corr_material,    -100,   100},
     {"CorrHalves",      &SPSAParams::corr_halves,      -100,   100},
     {"LowPlyFive",      &SPSAParams::low_ply_five,     -100,   100},
     {"LoserOrder",      &SPSAParams::loser_order,      -100,   100},
+    {"OrderValue",      &SPSAParams::order_value,      -100,   100},
     {"FarNoChecks",     &SPSAParams::far_no_checks,    -100,   100},
+    {"PassNoChecks",    &SPSAParams::pass_no_checks,   -100,   100},
+    {"QsCutHalf",       &SPSAParams::qs_cut_half,      -100,   100},
+    {"DoubtQs",         &SPSAParams::doubt_qs,         -100,   100},
+    {"CountHash",       &SPSAParams::count_hash,       -100,   100},
+    {"CountRoot",       &SPSAParams::count_root,       -100,   100},
+    {"CountPv",         &SPSAParams::count_pv,         -100,   100},
+    {"CountNear",       &SPSAParams::count_near,       -100,   100},
+    {"DoubtLmr",        &SPSAParams::doubt_lmr,        -100,   100},
+    {"WorseLmr",        &SPSAParams::worse_lmr,        -100,   100},
+    {"PhaseLmr",        &SPSAParams::phase_lmr,        -100,   100},
+    {"InCheckLmr",      &SPSAParams::in_check_lmr,     -100,   100},
+    {"HashFell",        &SPSAParams::hash_fell,        -100,   100},
+    {"AfterTake",       &SPSAParams::after_take,       -100,   100},
+    {"EscapeLmr",       &SPSAParams::escape_lmr,       -100,   100},
+    {"AnswerLmr",       &SPSAParams::answer_lmr,       -100,   100},
+    {"RootLmr",         &SPSAParams::root_lmr,         -100,   100},
+    {"QuietRank",       &SPSAParams::quiet_rank,       -100,   100},
+    {"FutLabel",        &SPSAParams::fut_label,        -100,   100},
+    {"SeeLabel",        &SPSAParams::see_label,        -100,   100},
+    {"DoubtFut",        &SPSAParams::doubt_fut,        -100,   100},
+    {"ChildNewFut",     &SPSAParams::child_new_fut,    -100,   100},
+    {"RfpLate",         &SPSAParams::rfp_late,         -100,   100},
+    {"RfpTake",         &SPSAParams::rfp_take,         -100,   100},
+    {"RfpWasPv",        &SPSAParams::rfp_was_pv,       -100,   100},
+    {"HangNull",        &SPSAParams::hang_null,        -100,   100},
+    {"ProbOrder",       &SPSAParams::prob_order,       -100,   100},
+    {"ProbTeaches",     &SPSAParams::prob_teaches,     -100,   100},
+    {"RivalsShallow",   &SPSAParams::rivals_shallow,   -100,   100},
     {"SmallOut",        &SPSAParams::small_out,        -100,   100},
 };
 
