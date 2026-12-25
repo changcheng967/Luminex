@@ -1362,9 +1362,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         Move m = tt_entry.move();
         // A colliding entry's move may not fit here. Out of check only a
         // capture or a promotion is taken: a quiet check in the entry is
-        // searched in its own stage at qsearch's first ply, and not deeper
+        // searched in its own stage at qsearch's first ply, and not deeper.
+        // QsHashQuiet: at that ply a quiet move is taken as well if the bound
+        // is not an upper one, and goes before the captures. Known from
+        // Stormphrax (Ciekce), where other quiet moves may follow it
+        const bool takes_quiet = own_on(SPSAParams::get().qs_hash_quiet) && depth == 0 && beta - alpha == 1
+                              && (tt_entry.bound() & BOUND_LOWER);
         if (m && pos.legal(m)
-            && (in_check || m.is_capture() || m.is_promotion())) {
+            && (in_check || m.is_capture() || m.is_promotion() || takes_quiet)) {
             tt_move = m;
         }
         // Mate-range values need repetition context qsearch cannot verify,
@@ -1455,6 +1460,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         end = generate<MOVES_LEGAL>(pos, moves);
     } else {
         end = generate<MOVES_CAPTURES>(pos, moves);
+        // The quiet move of QsHashQuiet joins them, and stands first as the hash move
+        if (tt_move != MOVE_NONE && !tt_move.is_capture() && !tt_move.is_promotion()) (end++)->move = tt_move;
     }
 
     int moves_searched = 0;
@@ -1530,7 +1537,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (!in_check && !it->move.is_promotion() && best_value > -VALUE_KNOWN_WIN
             && it->move.to() != (ss - 1)->current_move.to()) {
             const PieceType victim = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
-            const Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim]);
+            const Value most = Value(eval + 240 + (victim == PT_NONE ? 0 : CAPTURE_FUT_VICTIM[victim]));   // none: QsHashQuiet
             if ((moves_searched >= 2 || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
                 if (moves_searched < 2) best_value = std::max(best_value, most);
                 continue;
@@ -1583,7 +1590,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         end = gen_quiet_checks(pos, moves);
         for (ScoredMove* it = moves; it != end; ++it) {
             const Move m = it->move;
-            if (!pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
+            if (m == tt_move || !pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))   // tt_move: QsHashQuiet has tried it
                 continue;
             note_move(worker, ss, false, m, pos.piece_on(m.from()));
             if (!pos.do_move(m)) {

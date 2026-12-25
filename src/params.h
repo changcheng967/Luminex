@@ -344,6 +344,9 @@ struct SPSAParams {
     // Promotions to less than a queen wait with the losing captures. At the root and the two plies below a quiet move comes
     // sooner by its share of the nodes so far. At expected all nodes a failed move pays as at a ply deeper
     int under_last = 0, node_share = 0, malus_depth = 0;
+    //
+    // Captures search. At its first ply a quiet hash move goes first if its bound is not an upper one
+    int qs_hash_quiet = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -415,6 +418,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"UnderLast",       &SPSAParams::under_last,       -100,   100},
     {"NodeShare",       &SPSAParams::node_share,       -100,   100},
     {"MalusDepth",      &SPSAParams::malus_depth,      -100,   100},
+    {"QsHashQuiet",     &SPSAParams::qs_hash_quiet,    -100,   100},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
