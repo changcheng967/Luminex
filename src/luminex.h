@@ -1,3 +1,6 @@
+// Luminex, a UCI chess engine. Copyright (C) 2025-2026 Cheng Chang. Free software under the GNU General Public License
+// v3.0, whose text is in LICENSE. NOTICE names the code and the data that Luminex derives from, and their copyrights.
+//
 // luminex.h holds the engine's name and version, and every header in one: a source file that includes it sees every
 // declaration, each part after the ones it needs. The network's SIMD kernels are apart, in nnue_kernels.h: they
 // are compiled once per instruction-set level, so they include none of this. CMake reads the version,
