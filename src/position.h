@@ -45,6 +45,9 @@ public:
     }
 
     void set(const std::string& fen);
+    // Becomes a copy of other that can make moves from there and take them back. The states before its last one stay
+    // out: a plain copy moves 200 KB and pushes the search's tables out of the caches
+    void set_from(const Position& other);
     std::string fen() const;
 
     Bitboard pieces() const;
