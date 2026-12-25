@@ -1811,9 +1811,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // whose victim and a margin do not lift the eval to alpha is not tried. The
         // node still claims that sum (the chessprogramming wiki's delta pruning, in
         // Stockfish from the start). A promotion, a check and a recapture are tried
-        // all the same
+        // all the same. RecapNull: after a pass there is nothing to recapture, while today a capture on h4, which is where the
+        // sign for a pass points, counts as one
         if (!in_check && !it->move.is_promotion() && it->move != quiet_first && best_value > -VALUE_KNOWN_WIN
-            && it->move.to() != (ss - 1)->current_move.to()) {
+            && (it->move.to() != (ss - 1)->current_move.to()
+                || (own_on(SPSAParams::get().recap_null) && (ss - 1)->current_move == MOVE_NULL))) {
             const PieceType victim = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
             Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim]);
             // DoubtQs: less where the correction of the eval is unsure, asked for only where it can decide
@@ -2165,6 +2167,16 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         }
         asked -= plies_unguided(asked);
     }
+    // Who asks decides how deep the answer has to be (KeepSing, KeepNull, KeepProb, KeepLook, KeepSecond, KeepDeep, KeepFar,
+    // ours): a question that only helps another search may take one that is a ply short, or none but one a ply deeper
+    if (bound_cuts) {
+        const Stack* const parent = ss - 1;
+        const bool after_pass = parent->current_move == MOVE_NULL;
+        asked -= own_side(sp.keep_sing) * int(bool(left_out)) + own_side(sp.keep_null) * int(after_pass)
+               + own_side(sp.keep_prob) * int(ss->by_probcut) + own_side(sp.keep_look) * int(!after_pass && parent->reduction >= 1)
+               + own_side(sp.keep_second) * int(ss->re_search) + own_side(sp.keep_deep) * int(depth >= 9)
+               + own_side(sp.keep_far) * int(std::abs(int(tt_value) - int(beta)) >= 150);
+    }
 
     // HashBand: a lower bound that beats beta by 65 or less has to be a ply deeper to end the node, since a deeper search
     // turns such a verdict the soonest. The band is Caissa's (Michal Witanowski), in our units
@@ -2416,6 +2428,8 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         const int his_place = std::min((ss - 1)->move_count, 12);
         rev_margin += own_side(sp.rfp_late) * (his_place > 0 ? 6 - 2 * his_place : 0)
                     + own_side(sp.rfp_take) * ((ss - 1)->current_move.is_capture() ? 20 : 0);
+        // TrialRfp: tighter right after a pass, whose answer only asks whether the pass holds, or wider
+        rev_margin -= own_side(sp.trial_rfp) * ((ss - 1)->current_move == MOVE_NULL ? 20 : 0);
         const auto cuts = [&](int margin) { return refined_eval - std::max(0, margin) >= beta; };
         // The doubt is asked for only where it can decide, and it says nothing where the hash value stands for the eval
         if (refined_eval == eval && !known_eg && cuts(rev_margin - DOUBT_MAX))
@@ -2725,8 +2739,11 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             // The capture must hold in qsearch first: one whose exchange does not
             // reach ProbCut's beta there is not worth the reduced search
             Value value = -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0);
-            if (value >= rbeta)
+            if (value >= rbeta) {
+                (ss + 1)->by_probcut = true;
                 value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
+                (ss + 1)->by_probcut = false;
+            }
 
             pos.undo_move(m);
 
@@ -2850,7 +2867,10 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             // from Obsidian (Gabriele Lombardo) and Integral, whose test runs at PV nodes too
             // DoubleCorr: both margins are smaller by an eighth of the correction of the eval, whose size tells how badly the
             // eval knows the position, or larger. Known from Stockfish (Viren6, 2025), Reckless, Stormphrax and Coda
-            const int unsure = own_side(sw.double_corr) * std::abs(correction) / 8;
+            // DoubleQuiet: they are smaller by half a centipawn a ply for a quiet hash move, which is the only move for a
+            // reason that the others lack, and larger for a capture, or the other way
+            const int unsure = own_side(sw.double_corr) * std::abs(correction) / 8
+                             + own_side(sp.double_quiet) * (tt_move.is_capture() || tt_move.is_promotion() ? -depth : depth) / 2;
             if (singular_value < sBeta - depth * sp.dext_margin / 16 + unsure && !(own_on(sw.double_gate) && ttPv)) {
                 singular_extension = 2;
                 // Three when they fail by more than three plies' worth (depth * 48 / 16)
@@ -2866,8 +2886,10 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             // raises the node's depth here too.
             depth++;
             singular_extension--;
-        } else if (singular_value >= beta) {
-            // Multi-cut: other moves beat beta too
+        } else if (singular_value >= beta + (own_on(sp.look_mcut) && (ss - 1)->reduction >= 1
+                                             && (ss - 1)->current_move != MOVE_NULL ? 20 : 0)) {
+            // Multi-cut: other moves beat beta too. LookMcut: by 20 in the first search of a reduced move, whose failure
+            // nobody looks at again
             // McutMalus: the hash move pays for it in the tables as one that failed before a cutoff in a search as deep as
             // the test, so it stands further back in positions like this one. Stockfish charges a multi-cut to a count of
             // how often hash moves are right (Syine Mineta, 2025), not to the move
@@ -3117,7 +3139,10 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         // history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange at every depth after
         // Joona Kiiski (2010) and Stefano80 (2016)
         if (may_prune() && !m.is_promotion()) {
-            int left = depth - 1 - rank_reduction / LMR_PLY;
+            // LookPrune: a quarter ply less in the first search of a reduced move, whose good answer is looked at again and whose
+            // bad one is not, or a quarter ply more
+            const bool in_look = (ss - 1)->reduction >= 1 && (ss - 1)->current_move != MOVE_NULL;
+            int left = depth - 1 - (rank_reduction + own_side(sp.look_prune) * (in_look ? LMR_PLY / 4 : 0)) / LMR_PLY;
             // PvJudge: at a PV node as at a ply deeper, so less is skipped, or as at a ply less deep. PlentyChess (Yoshie2000)
             // has wider margins there, and Viridithas (Cosmo Bobak) skips nothing by these rules
             if (pv_node) left += own_side(sp.pv_judge);
@@ -3446,7 +3471,10 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                 // SecondByDepth: both margins grow with the depth, by two centipawns and by one a ply, as in Obsidian
                 // (Gabriele Lombardo), Stormphrax (Ciekce), Viridithas (Cosmo Bobak) and Berserk (Jay Honnold)
                 const bool by_depth = own_on(sp.second_by_depth);
-                const int deeper = by_depth ? 35 + 2 * full_depth : RESEARCH_DEEPER;
+                // ResearchLabel: the bar for the ply more is 20 higher at expected cut nodes, where the move that beats alpha
+                // ends the node, and 20 lower at all nodes, or the other way
+                const int deeper = (by_depth ? 35 + 2 * full_depth : RESEARCH_DEEPER)
+                                 + own_side(sp.research_label) * (cut_node ? 20 : all_node ? -20 : 0);
                 const int shallower = by_depth ? full_depth : RESEARCH_SHALLOWER;
                 const int r_depth = full_depth
                                   + (new_depth < full_depth && value > best_value + deeper ? 1 : 0)
@@ -3671,8 +3699,11 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                 // The cutoff says and stores a value drawn toward beta, the more the shallower the node (Michael Chaly
                 // in Stockfish, 2024, simplified by FauziAkram)
                 const Value value_found = value;
+                // SoftLabel: beta counts twice at expected all nodes, whose cutoffs the parent did not expect, and not at all
+                // at cut nodes, or the other way
+                const int beta_part = 1 + own_side(sp.soft_label) * (all_node ? 1 : cut_node ? -1 : 0);
                 if (std::abs(int(value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
-                    best_value = value = Value((int(value) * depth + int(beta)) / (depth + 1));
+                    best_value = value = Value((int(value) * depth + int(beta) * beta_part) / (depth + beta_part));
 
                 if (!stop.load(std::memory_order_relaxed)
                     && TT.should_store(tte, found, depth + sp.tt_store_slack)) {

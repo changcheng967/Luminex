@@ -428,6 +428,16 @@ struct SPSAParams {
     // quiet moves, the replies six plies back, deepening for a hash move on the PV, delta pruning, checks first among the
     // captures, the shuffling test, the raw eval at the captures search's last ply, its quiet checks at the first
     int small_out = 0;
+    // Who asks decides how deep an answer has to be, ours. The hash entry may be a ply short to end the node, or has to be a
+    // ply deeper: in a singular test, after a pass, below ProbCut's capture, in the first search of a reduced move, in the
+    // second one, from depth 9 on, and where its value lies 150 and more beyond the bound
+    int keep_sing = 0, keep_null = 0, keep_prob = 0, keep_look = 0, keep_second = 0, keep_deep = 0, keep_far = 0;
+    // More after the label of the node, or of the child that asks. The bar for a deeper second search higher at cut nodes and
+    // lower at all nodes, or the other way. A cutoff's value drawn to beta twice as much at all nodes and not at all at cut
+    // nodes, or the other way. The double extension sooner for a quiet hash move and later for a capture, or the other way.
+    // After a pass no capture is a recapture. In the first search of a reduced move a multi-cut has to beat beta by 20, and
+    // its own moves are pruned a quarter ply sooner, or later. After a pass reverse futility 20 tighter, or wider
+    int research_label = 0, soft_label = 0, double_quiet = 0, recap_null = 0, look_mcut = 0, look_prune = 0, trial_rfp = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -793,6 +803,20 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TakeBarLabel",    &SPSAParams::take_bar_label,   -100,   100},
     {"UnseenQs",        &SPSAParams::unseen_qs,        -100,   100},
     {"SmallOut",        &SPSAParams::small_out,        -100,   100},
+    {"KeepSing",        &SPSAParams::keep_sing,        -100,   100},
+    {"KeepNull",        &SPSAParams::keep_null,        -100,   100},
+    {"KeepProb",        &SPSAParams::keep_prob,        -100,   100},
+    {"KeepLook",        &SPSAParams::keep_look,        -100,   100},
+    {"KeepSecond",      &SPSAParams::keep_second,      -100,   100},
+    {"KeepDeep",        &SPSAParams::keep_deep,        -100,   100},
+    {"KeepFar",         &SPSAParams::keep_far,         -100,   100},
+    {"ResearchLabel",   &SPSAParams::research_label,   -100,   100},
+    {"SoftLabel",       &SPSAParams::soft_label,       -100,   100},
+    {"DoubleQuiet",     &SPSAParams::double_quiet,     -100,   100},
+    {"RecapNull",       &SPSAParams::recap_null,       -100,   100},
+    {"LookMcut",        &SPSAParams::look_mcut,        -100,   100},
+    {"LookPrune",       &SPSAParams::look_prune,       -100,   100},
+    {"TrialRfp",        &SPSAParams::trial_rfp,        -100,   100},
 };
 
 // What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off
