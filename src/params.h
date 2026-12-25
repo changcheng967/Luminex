@@ -171,7 +171,7 @@ inline constexpr int HELD_CAPTURE = 1300;         // capture history when that m
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
-// and six plies back, pawns, low-ply, our own pieces
+// and six plies back, pawns, our own pieces, low-ply
 inline constexpr int LESSON_RATE[9] = {25, 110, 80, 80, 50, 40, 70, 70, 70};
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
