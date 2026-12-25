@@ -505,6 +505,10 @@ inline int32_t dot_i8_vnni_small(const int8_t* w, const uint8_t* a, int n) {
 #endif
 
 #if defined(LK_SSE2_LANES)
+// The tables' rows, the lanes and the activation bytes lie on 16-byte boundaries at least. Without AVX only an aligned
+// load can be part of the instruction that uses its value.
+inline __m128i load16(const void* p) { return _mm_load_si128((const __m128i*)p); }
+inline void store16(void* p, __m128i v) { _mm_store_si128((__m128i*)p, v); }
 // 16 uint8 x int8 products, summed in fours into 4 int32 lanes and added to acc.
 inline __m128i dpbusd128(__m128i acc, __m128i a, __m128i w) {
 #if defined(__SSSE3__)
@@ -625,10 +629,7 @@ inline void add_row(int16_t* acc, const int16_t* w, int n) {
             _mm256_loadu_si256((const __m256i*)(acc + l)),
             _mm256_loadu_si256((const __m256i*)(w + l))));
 #elif defined(LK_SSE2_LANES)
-    for (int l = 0; l < n; l += 8)
-        _mm_storeu_si128((__m128i*)(acc + l), _mm_add_epi16(
-            _mm_loadu_si128((const __m128i*)(acc + l)),
-            _mm_loadu_si128((const __m128i*)(w + l))));
+    for (int l = 0; l < n; l += 8) store16(acc + l, _mm_add_epi16(load16(acc + l), load16(w + l)));
 #else
     // int arithmetic, then the conversion to int16_t keeps it modulo 2^16 (C++20)
     for (int l = 0; l < n; ++l) acc[l] = int16_t(int(acc[l]) + int(w[l]));
@@ -662,12 +663,10 @@ inline void delta_rows(const int16_t* parent, int16_t* child, const int16_t* add
     }
 #elif defined(LK_SSE2_LANES)
     for (int l = 0; l < n; l += 8) {
-        __m128i v = _mm_loadu_si128((const __m128i*)(parent + l));
-        v = _mm_add_epi16(v, _mm_loadu_si128((const __m128i*)(add0 + l)));
-        v = _mm_sub_epi16(v, _mm_loadu_si128((const __m128i*)(sub0 + l)));
-        if constexpr (S1) v = _mm_sub_epi16(v, _mm_loadu_si128((const __m128i*)(sub1 + l)));
-        if constexpr (A1) v = _mm_add_epi16(v, _mm_loadu_si128((const __m128i*)(add1 + l)));
-        _mm_storeu_si128((__m128i*)(child + l), v);
+        __m128i v = _mm_sub_epi16(_mm_add_epi16(load16(parent + l), load16(add0 + l)), load16(sub0 + l));
+        if constexpr (S1) v = _mm_sub_epi16(v, load16(sub1 + l));
+        if constexpr (A1) v = _mm_add_epi16(v, load16(add1 + l));
+        store16(child + l, v);
     }
 #else
     for (int l = 0; l < n; ++l) {
@@ -808,7 +807,7 @@ inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
 #elif defined(LK_SSE41)
     static_assert(R % 2 == 0, "the int16 lanes are packed from pairs of vectors");
     __m128i a[R];
-    for (int k = 0; k < R; ++k) a[k] = _mm_loadu_si128((const __m128i*)(entry + l + 4 * k));
+    for (int k = 0; k < R; ++k) a[k] = load16(entry + l + 4 * k);
     for (int i = 0; i < nsub; ++i)
         for (int k = 0; k < R; ++k)
             a[k] = _mm_sub_epi32(a[k], _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i*)(sub[i] + l + 4 * k))));
@@ -816,9 +815,9 @@ inline void refresh_tile(int32_t* entry, const int16_t* const* sub, int nsub,
         for (int k = 0; k < R; ++k)
             a[k] = _mm_add_epi32(a[k], _mm_cvtepi16_epi32(_mm_loadl_epi64((const __m128i*)(add[i] + l + 4 * k))));
     for (int k = 0; k < R; k += 2) {
-        _mm_storeu_si128((__m128i*)(entry + l + 4 * k), a[k]);
-        _mm_storeu_si128((__m128i*)(entry + l + 4 * k + 4), a[k + 1]);
-        _mm_storeu_si128((__m128i*)(lanes + l + 4 * k), _mm_packs_epi32(a[k], a[k + 1]));
+        store16(entry + l + 4 * k, a[k]);
+        store16(entry + l + 4 * k + 4, a[k + 1]);
+        store16(lanes + l + 4 * k, _mm_packs_epi32(a[k], a[k + 1]));
     }
 #else
     static_assert(R % 2 == 0, "the int16 lanes are packed from pairs of vectors");
@@ -887,8 +886,8 @@ inline RelV relv_to_high(RelV a) { return _mm256_slli_epi16(a, 8); }
 #elif defined(LK_SSE2_LANES)
 #define RELV_BLOCK 16
 using RelV = __m128i;
-inline RelV relv_load(const void* p) { return _mm_loadu_si128((const __m128i*)p); }
-inline void relv_store(void* p, RelV v) { _mm_storeu_si128((__m128i*)p, v); }
+inline RelV relv_load(const void* p) { return load16(p); }
+inline void relv_store(void* p, RelV v) { store16(p, v); }
 inline RelV relv_set1(int x) { return _mm_set1_epi16(int16_t(x)); }
 inline RelV relv_add(RelV a, RelV b) { return _mm_add_epi16(a, b); }
 inline RelV relv_sub(RelV a, RelV b) { return _mm_sub_epi16(a, b); }
@@ -1008,8 +1007,7 @@ inline __m256i with_rel_256(const int16_t* psq, const int16_t* rel, __m128i sh) 
 // combine_rel's steps on 8 lanes, sh the shift rs
 inline __m128i with_rel_128(const int16_t* psq, const int16_t* rel, __m128i sh) {
     const __m128i lo = _mm_set1_epi16(int16_t(-NNUE_REL_L)), hi = _mm_set1_epi16(int16_t(NNUE_REL_L));
-    const __m128i r = _mm_sll_epi16(_mm_min_epi16(_mm_max_epi16(_mm_loadu_si128((const __m128i*)rel), lo), hi), sh);
-    return _mm_adds_epi16(_mm_loadu_si128((const __m128i*)psq), r);
+    return _mm_adds_epi16(_mm_sll_epi16(_mm_min_epi16(_mm_max_epi16(load16(rel), lo), hi), sh), load16(psq));
 }
 #endif
 #if defined(LK_NEON)
@@ -1029,7 +1027,7 @@ void combine_rel(int16_t* out, const int16_t* psq, const int16_t* rel, int T, in
     for (int l = 0; l < T; l += 16) _mm256_storeu_si256((__m256i*)(out + l), with_rel_256(psq + l, rel + l, sh));
 #elif defined(LK_SSE2_LANES)
     const __m128i sh = _mm_cvtsi32_si128(rs);
-    for (int l = 0; l < T; l += 8) _mm_storeu_si128((__m128i*)(out + l), with_rel_128(psq + l, rel + l, sh));
+    for (int l = 0; l < T; l += 8) store16(out + l, with_rel_128(psq + l, rel + l, sh));
 #else
     for (int l = 0; l < T; ++l) {
         const int r = std::clamp<int>(rel[l], -NNUE_REL_L, NNUE_REL_L) * (1 << rs);
@@ -1353,13 +1351,13 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
     // x86-64-v2, the CPUs before AVX2 (Westmere to Ivy Bridge): the AVX2 level's steps, a register of its at a time in
     // two halves. SCReLU and quantization, 32 lanes a pass in 16-bit integer steps (screlu_i16), each chunk's bytes in its
     // slot and in vpackuswb's order, as the weights are laid out (L2Layout::Pairs).
-    uint8_t h_i8[2 * NNUE_L1_MAX];
+    alignas(16) uint8_t h_i8[2 * NNUE_L1_MAX];
     for (int side = 0; side < 2; ++side) {
         const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
         const auto put = [&](int l, auto lanes) {
             uint8_t* out = h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32];
-            _mm_storeu_si128((__m128i*)out, _mm_packus_epi16(screlu_i16_128(lanes(l)), screlu_i16_128(lanes(l + 16))));
-            _mm_storeu_si128((__m128i*)(out + 16), _mm_packus_epi16(screlu_i16_128(lanes(l + 8)), screlu_i16_128(lanes(l + 24))));
+            store16(out, _mm_packus_epi16(screlu_i16_128(lanes(l)), screlu_i16_128(lanes(l + 16))));
+            store16(out + 16, _mm_packus_epi16(screlu_i16_128(lanes(l + 8)), screlu_i16_128(lanes(l + 24))));
         };
         int l = 0;
         if constexpr (REL) {
@@ -1367,7 +1365,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
             const __m128i sh = _mm_cvtsi32_si128(rel->rs);
             for (; l < relT; l += 32) put(l, [&](int i) { return with_rel_128(acc + i, r + i, sh); });
         }
-        for (; l < L1; l += 32) put(l, [&](int i) { return _mm_loadu_si128((const __m128i*)(acc + i)); });
+        for (; l < L1; l += 32) put(l, [&](int i) { return load16(acc + i); });
     }
     if (act_nonzero) { long long nz = 0; for (int i = 0; i < 2 * L1; ++i) nz += (h_i8[i] != 0); *act_nonzero += nz; }
     // L2 in pairs of chunks, the AVX2 kernel's steps and its layout (its comment says why the int16 sums lo and hi are
@@ -1379,7 +1377,6 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         const int nslot = 2 * L1 / 32, np = t.l2_pairs;
         const int8_t* w = t.l2_w;
         const __m128i k256 = _mm_set1_epi16(256);
-        const auto load = [](const void* p) { return _mm_loadu_si128((const __m128i*)p); };
         const auto add = [](__m128i& lo, __m128i& hi, __m128i x) {
             lo = _mm_add_epi16(lo, x);
             hi = _mm_add_epi16(hi, _mm_srai_epi16(x, 8));
@@ -1394,17 +1391,17 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
             const uint8_t* a = h_i8;
             for (int k = 0; k < np; ++k, a += 64, w += 256)
                 for (int half = 0; half < 32; half += 16) {
-                    const __m128i a0 = load(a + half), a1 = load(a + half + 32);
+                    const __m128i a0 = load16(a + half), a1 = load16(a + half + 32);
                     const auto two = [&](int o) {
-                        return _mm_add_epi16(_mm_maddubs_epi16(a0, load(w + 64 * o + half)),
-                                             _mm_maddubs_epi16(a1, load(w + 64 * o + half + 32)));
+                        return _mm_add_epi16(_mm_maddubs_epi16(a0, load16(w + 64 * o + half)),
+                                             _mm_maddubs_epi16(a1, load16(w + 64 * o + half + 32)));
                     };
                     add(lo0, hi0, two(0)); add(lo1, hi1, two(1)); add(lo2, hi2, two(2)); add(lo3, hi3, two(3));
                 }
             for (int s = 2 * np; s < nslot; ++s, a += 32, w += 128)
                 for (int half = 0; half < 32; half += 16) {
-                    const __m128i a0 = load(a + half);
-                    const auto one = [&](int o) { return _mm_maddubs_epi16(a0, load(w + 32 * o + half)); };
+                    const __m128i a0 = load16(a + half);
+                    const auto one = [&](int o) { return _mm_maddubs_epi16(a0, load16(w + 32 * o + half)); };
                     add(lo0, hi0, one(0)); add(lo1, hi1, one(1)); add(lo2, hi2, one(2)); add(lo3, hi3, one(3));
                 }
             const __m128i d = _mm_hadd_epi32(_mm_hadd_epi32(total(lo0, hi0), total(lo1, hi1)),
@@ -1421,7 +1418,7 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, const R
         for (; o + 4 <= L3; o += 4) {
             const int8_t* w = t.l3_w + static_cast<size_t>(o) * L2;
             const auto sums = [&](int r) {
-                return _mm_madd_epi16(_mm_maddubs_epi16(in, _mm_loadu_si128((const __m128i*)(w + 16 * r))), ones);
+                return _mm_madd_epi16(_mm_maddubs_epi16(in, load16(w + 16 * r)), ones);
             };
             const __m128i d = L2 == 16 ? _mm_hadd_epi32(_mm_hadd_epi32(sums(0), sums(1)), _mm_hadd_epi32(sums(2), sums(3)))
                                        : _mm_hadd_epi32(sums(0), sums(1));
