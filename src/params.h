@@ -293,6 +293,10 @@ struct SPSAParams {
     // led here is, or tighter. The bar of the null move is higher with few men on the board and lower with many, or the other
     // way. The bar of the small ProbCut is higher the more plies its entry is short, or lower
     int rfp_gain = 0, rfp_raised = 0, rfp_record = 0, null_men = 0, small_pc_gap = 0;
+    // A store that is refused leaves its move in the entry, or only where the entry has none. Razoring believes its captures
+    // search whatever it says. A hash move with rivals loses three plies in both cases. A hash move at low depth goes two
+    // plies deeper where the eval lies far under alpha, and one from depth 5 to 7 where its entry is too shallow for the test
+    int move_stores = 0, razor_sure = 0, neg_both = 0, low_ext_two = 0, shallow_ext = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -429,6 +433,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"RfpRecord",       &SPSAParams::rfp_record,       -100,   100},
     {"NullMen",         &SPSAParams::null_men,         -100,   100},
     {"SmallPcGap",      &SPSAParams::small_pc_gap,     -100,   100},
+    {"MoveStores",      &SPSAParams::move_stores,      -100,   100},
+    {"RazorSure",       &SPSAParams::razor_sure,       -100,   100},
+    {"NegBoth",         &SPSAParams::neg_both,         -100,   100},
+    {"LowExtTwo",       &SPSAParams::low_ext_two,      -100,   100},
+    {"ShallowExt",      &SPSAParams::shallow_ext,      -100,   100},
     // The end of that block
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},

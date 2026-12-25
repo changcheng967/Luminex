@@ -1537,7 +1537,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
                 tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
                           it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
-            }
+            } else TT.keep_move(tte, pos.key(), it->move);   // MoveStores
             return value;  // fail-soft
         }
         if (value > best_value) {
@@ -1574,6 +1574,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 if (TT.should_store(tte, tt_found, 0))
                     tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
                               TT.generation());
+                else TT.keep_move(tte, pos.key(), m);   // MoveStores
                 return value;  // fail-soft
             }
             if (value > best_value) {
@@ -2059,6 +2060,9 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     if (!pv_node && !pos.is_check() && depth <= (own_side(sw.razor_reach) < 0 ? 2 : 4)) {
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
         if (refined_eval + razor_margin < alpha) {
+            // RazorSure: the captures search answers for the node whatever it says, and not only where it agrees. Known from
+            // Stockfish, Reckless, Astra (Semih Oezalp) and Hobbes (Dan Kelsey)
+            if (own_on(sw.razor_sure) && !left_out) return qsearch(pos, ss, alpha, beta, 0);
             // qsearch fail-high against the (alpha-1, alpha) window returns
             // exactly alpha, which is an upper bound, not a confirmed fail-low
             Value qsearch_value = qsearch(pos, ss, alpha - 1, alpha, 0);
@@ -2246,6 +2250,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                 if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
                     tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
                               TT.generation());
+                else TT.keep_move(tte, pos.key(), m);   // MoveStores
                 return value;
             }
         }
@@ -2382,13 +2387,21 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         // NegSwap: three plies where the hash value beats beta and two at the other cut nodes, as in Obsidian, Stormphrax,
         // PlentyChess and Integral
         if (own_on(sw.neg_swap) && singular_extension <= -2) singular_extension = -5 - singular_extension;
-    } else if (own_on(sw.low_ext) && depth < 5 && !pv_node && !left_out && !pos.is_check() && tt_move != MOVE_NONE
-               && (tt_bound_probed & BOUND_LOWER) && std::abs(int(tt_value)) < VALUE_KNOWN_WIN && !is_shuffling
-               && eval <= alpha - 20) {
+        // NegBoth: three plies in both cases, as in Reckless (Arseniy Surkov)
+        if (own_on(sw.neg_both) && singular_extension == -2) singular_extension = -3;
+    } else if ((own_on(sw.low_ext) || own_on(sw.low_ext_two) || own_on(sw.shallow_ext)) && !pv_node && !left_out
+               && !pos.is_check() && tt_move != MOVE_NONE && (tt_bound_probed & BOUND_LOWER) && !is_shuffling
+               && std::abs(int(tt_value)) < VALUE_KNOWN_WIN && eval <= alpha - 20) {
         // LowExt: at the depths that the singular test does not reach, a hash move that a search has found good goes a ply
-        // deeper where the static eval lies 20 or more below alpha, for then this move alone holds the node. Known from
-        // Stormphrax (Ciekce) and Reckless (Arseniy Surkov)
-        singular_extension = 1;
+        // deeper where the static eval lies 20 or more below alpha, for then this move alone holds the node. ShallowExt: the
+        // same from there to depth 7, where the hash entry is too shallow for the test. LowExtTwo: two plies at the low
+        // depths for a quiet move whose entry is no more than three plies short, where the eval lies 35 or more below alpha.
+        // Known from Stormphrax (Ciekce), Hobbes (Dan Kelsey) and Reckless (Arseniy Surkov)
+        if (depth < 5 ? own_on(sw.low_ext) : own_on(sw.shallow_ext) && depth <= 7 && tt_depth < depth - 4)
+            singular_extension = 1;
+        if (own_on(sw.low_ext_two) && depth < 5 && eval <= alpha - 35 && tt_depth >= depth - 3 && !tt_move.is_capture()
+            && !tt_move.is_promotion())
+            singular_extension = 2;
     }
 
     // What the rules of the move loop read of the node, once for all its moves. An eval at beta or above counts as
@@ -2834,7 +2847,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                 if (!stop.load(std::memory_order_relaxed)
                     && TT.should_store(tte, found, depth + sp.tt_store_slack)) {
                     tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
-                }
+                } else TT.keep_move(tte, node_key, m);   // MoveStores
                 // A cutoff proves the node is worth at least `value`. Above the
                 // static eval, that says the eval was too low here, so cut nodes
                 // teach the correction history too, not only fail-low ends. What
@@ -3146,6 +3159,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         if (TT.should_store(tte, found, depth + sp.tt_store_slack))
             tte->save(node_key, value_to_tt(best_value, ss->ply), pv_node, bound, depth,
                       bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
+        else if (bound == BOUND_EXACT) TT.keep_move(tte, node_key, best_move_found);   // MoveStores
         if (left_out) return best_value;
 
         // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A

@@ -96,6 +96,15 @@ public:
         return false;
     }
 
+    // MoveStores of ideas-engines: a result whose store is refused leaves its move in the deeper entry all the same, or only
+    // where that has none. The entry keeps its value and its depth. The first form is known from Stockfish, Reckless,
+    // PlentyChess and Obsidian
+    void keep_move(TTEntry* tte, uint64_t key, Move m) const {
+        const int side = own_side(SPSAParams::get().move_stores);
+        if (side != 0 && m != MOVE_NONE && tte->key32 == uint32_t(key >> 32) && (side > 0 || tte->move() == MOVE_NONE))
+            tte->move16 = m.raw();
+    }
+
     uint8_t generation() const { return generation8; }
     uint8_t search_id() const { return search_id8; }
     void begin_search() { ++search_id8; }  // once per "go": entry ages by 1/search
