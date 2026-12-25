@@ -596,9 +596,9 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
     add(5, &replies_to(ss, 6).two_ply_odds[0][0] + place);
     add(6, &pawn_row[0][0] + of_piece);
-    add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
+    add(7, &own_row[0][0] + of_piece);
+    add(8, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
                                         : &no_replies.two_ply_odds[0][0] + place);
-    add(8, &own_row[0][0] + of_piece);
     return sum;
 }
 
@@ -639,9 +639,9 @@ inline void teach_voices(const Voices& v, int error, int weight) {
         *v.entry[i] = int16_t((value + step - value * std::abs(step) / LIMIT) * 16 + std::min(lessons + 1, 15));
     };
 #if defined(__AVX2__)
-    // The first eight entries at once, where no two of them are the same, and the last one by itself. The weights by
-    // the lessons fit a byte each, the rates by them 24 bits, and a product below 2^24 has the same quotient in
-    // floating point once its fraction is cut off
+    // The first eight entries at once, where no two of them are the same, and the last one, which speaks at three plies
+    // alone, by itself. The weights by the lessons fit a byte each, the rates by them 24 bits, and a product below 2^24
+    // has the same quotient in floating point once its fraction is cut off
     if (v.apart) {
         static constexpr auto RATE = [](int i) { return int(int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000); };
         static constexpr auto EARLY = [](int n) { return char(EARLY_WEIGHT[n]); };
@@ -1813,8 +1813,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                        + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0)
                        - (found ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
         const auto cuts = [&](int margin) { return refined_eval - std::max(0, margin) >= beta; };
-        // The doubt is asked for only where it can decide, and it says nothing where the hash value stands for the eval
-        if (refined_eval == eval && !known_eg && cuts(rev_margin - DOUBT_MAX))
+        // The doubt is asked for only where it decides, not where every margin that it can give cuts or none does. And it
+        // says nothing where the hash value stands for the eval
+        if (refined_eval == eval && !known_eg && cuts(rev_margin - DOUBT_MAX) && !cuts(rev_margin - DOUBT_MIN))
             rev_margin -= std::clamp((correction_doubt(pos) - DOUBT_USUAL) * DOUBT_WEIGHT, DOUBT_MIN, DOUBT_MAX);
         if (cuts(rev_margin)) {
             g_stats.rev_futility_prunes++;
@@ -2106,10 +2107,18 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // ours. The count is a quarter longer at depths 1 and 2, where its last moves still bring more than they cost, and
     // a quarter shorter below, where hardly one in a hundred of them beats alpha. And a quiet move that the exchange
     // test drops takes no place in it, for it had no try
+    static constexpr auto MOST_PLACES = [] {   // by whether the node improves and its depth
+        std::array<std::array<int16_t, 64>, 2> t{};
+        for (int n = 0; n < 64; ++n) {
+            const int places_100 = (LATE_COUNT + n * n) * (n <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP);
+            t[0][n] = int16_t(places_100 / 200);
+            t[1][n] = int16_t(places_100 / 100);
+        }
+        return t;
+    }();
+    static_assert(MOST_PLACES[0][63] > MAX_MOVES);   // so a deeper node has no limit either
     auto quiet_moves_done = [&]() -> bool {
-        const int percent = depth <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP;
-        return !pos.is_check() && may_prune()
-            && places >= (LATE_COUNT + depth * depth) * percent / (improving ? 100 : 200);
+        return !pos.is_check() && may_prune() && places >= MOST_PLACES[improving][std::min(depth, 63)];
     };
 
     // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
@@ -2262,10 +2271,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // by candirufish (2022), a move searched deeper by Michael Chaly (2021), the correction by Shawn Xu (2024), the
         // scale at all nodes by Stefan Geschwentner (2025), alpha less the eval by Adarsh Das (2026) and the bound by
         // the root's depth by Joost VandeVondele (2026). The chessprogramming wiki describes the product of logarithms
-        const bool reduced = depth >= 2 && moves_played > 0;
+        const bool reduced = depth >= 2 && moves_played > 0, by_sum = reduced || (depth >= 2 && !pv_node);
         Depth new_depth = full_depth;
-        if (reduced || (depth >= 2 && !pv_node)) {
-            int r = rank_reduction + lmr_node_part - LMR_RANK * moves_met;
+        int r = 0;
+        if (by_sum) {
+            r = rank_reduction + lmr_node_part - LMR_RANK * moves_met;
             // On the PV less again where the hash value beats alpha and where its search was as deep as this one
             if (on_pv)
                 r -= (tt_bound_probed != 0 && tt_value > alpha ? LMR_HASH_ABOVE : 0)
@@ -2284,6 +2294,31 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 r -= LMR_VICTIM[captured_pt] * LMR_VICTIM_WEIGHT / 100
                    + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100;
             }
+        }
+
+        // The child reads the move, its piece and its place among the moves searched
+        note_move(worker, ss, pos.is_check(), m, mover);
+        ss->voices.speaks = is_quiet && !m.is_promotion();
+        ss->move_count = moves_played + 1;
+
+        // What the node says of a quiet move, found before the search counts the move
+        NodeVoices node_voices{};
+        if (is_quiet) {
+            // The first four searched moves apart, then to the 6th, the 9th, the 15th, and all later ones together
+            static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
+            const int band = BAND[std::min(moves_played, 15)];
+            node_voices = {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
+                            &node_hash[m == tt_move ? 1 : 0],
+                            &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
+        }
+
+        if (!pos.do_move(m)) {
+            return false;
+        }
+        prefetch_eval_cache(pos.key());
+
+        // The rest of the sum waits for the child's hash entry, which has loaded while the move was made
+        if (by_sum) {
             // Less where the value that the last search of this very move left in the child's entry lies far from the
             // child's static eval, since a ply changes much there. This one is ours
             if (const TTEntry* last = TT.peek(after);
@@ -2307,29 +2342,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 new_depth -= (r > LMR_FIRST ? 1 : 0) + (r > LMR_FIRST + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
             }
         }
-
-        // The child reads the move, its piece, its place among the moves searched and its reduction (the hindsight
-        // rule), which leaves the extensions out and is below 0 for a move searched deeper
-        note_move(worker, ss, pos.is_check(), m, mover);
-        ss->voices.speaks = is_quiet && !m.is_promotion();
-        ss->move_count = moves_played + 1;
+        // The child reads its reduction (the hindsight rule), which leaves the extensions out and is below 0 for a move
+        // searched deeper
         ss->reduction = reduced ? full_depth - new_depth : 0;
-
-        // What the node says of a quiet move, found before the search counts the move
-        NodeVoices node_voices{};
-        if (is_quiet) {
-            // The first four searched moves apart, then to the 6th, the 9th, the 15th, and all later ones together
-            static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
-            const int band = BAND[std::min(moves_played, 15)];
-            node_voices = {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
-                            &node_hash[m == tt_move ? 1 : 0],
-                            &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
-        }
-
-        if (!pos.do_move(m)) {
-            return false;
-        }
-        prefetch_eval_cache(pos.key());
 
         Value value;
         if (reduced) {
