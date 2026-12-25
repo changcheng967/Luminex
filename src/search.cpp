@@ -2102,17 +2102,20 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         const int eval_cap = cap_side > 0 ? std::min(ss->ply / 2, 6) : cap_side < 0 ? 1 : 3;
         int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, eval_cap);
         // NullBlind: a ply more where the hash table knows no bound of the position, from depth 4 on, or a ply less. Known
-        // from Alexandria (Zuppa, CJ and others)
-        if (depth >= 4 && tt_bound_probed == 0) R += own_side(sw.null_blind);
-        // NullBetter: a ply more where the side to move stands better than two plies before, or a ply less. Known from Caissa
-        // (Michal Witanowski) and Reckless
-        if (ss->improving) R += own_side(sw.null_better);
+        // from Alexandria (Zuppa, CJ and others). NullBetter: a ply more where the side to move stands better than two plies
+        // before, or a ply less. Known from Caissa (Michal Witanowski) and Reckless
+        const int blind = depth >= 4 && tt_bound_probed == 0 ? own_side(sw.null_blind) : 0;
+        const int better = ss->improving ? own_side(sw.null_better) : 0;
+        R += std::max(blind, 0) + std::max(better, 0);
 
         if (piece_count < 4) R -= 1;
 
         // The child may have no depth left. Then it is a quiescence search, as in
         // Stockfish
         R = std::max(2, std::min(R, int(depth)));
+        // The plies less of the two switches come off here, so that near the leaves a search takes the place of the captures
+        // search, which has no depth left to give
+        R = std::max(1, R + std::min(blind, 0) + std::min(better, 0));
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
 
@@ -2275,9 +2278,10 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN && !is_shuffling
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
-        // SingPlyCap: and none at twice the iteration's depth in plies from the root or further, as in Integral, Berserk
-        // (Jay Honnold) and Obsidian (Gabriele Lombardo)
-        && !ss->excluded_move && !(own_on(sw.sing_ply_cap) && ss->ply >= 2 * iter_depth)) {
+        // SingPlyCap: and none further from the root than the iteration's depth in plies. Integral, Berserk (Jay Honnold)
+        // and Obsidian (Gabriele Lombardo) end theirs at twice that, where it would hardly act here, since no extension
+        // goes beyond two and a half times
+        && !ss->excluded_move && !(own_on(sw.sing_ply_cap) && ss->ply > iter_depth)) {
         // Where the hash value is above beta the bound comes from beta, so the
         // test asks whether another move nearly reaches what the node needs (the
         // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
