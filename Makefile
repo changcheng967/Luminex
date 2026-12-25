@@ -46,15 +46,19 @@ else
   # enables:
   #   x86-64-v4 + avx512_vnni -> cascadelake (Cascade Lake+, Zen 4+)
   #   x86-64-v4 (F CD BW DQ VL) -> x86-64-v4 (Skylake-SP/X: no VNNI)
+  #   flags without avx2      -> x86-64-v2 (Westmere to Ivy Bridge)
   #   otherwise               -> x86-64-v3 (AVX2)
   # Override: MARCH=...
   CPU_FLAGS := $(shell grep -m1 '^flags' /proc/cpuinfo 2>/dev/null)
   HAS_V4    := $(and $(filter avx512f,$(CPU_FLAGS)),$(filter avx512cd,$(CPU_FLAGS)),$(filter avx512bw,$(CPU_FLAGS)),$(filter avx512dq,$(CPU_FLAGS)),$(filter avx512vl,$(CPU_FLAGS)))
   HAS_VNNI  := $(filter avx512_vnni,$(CPU_FLAGS))
+  NO_AVX2   := $(if $(CPU_FLAGS),$(if $(filter avx2,$(CPU_FLAGS)),,yes))
   ifneq ($(and $(HAS_V4),$(HAS_VNNI)),)
     MARCH   ?= cascadelake
   else ifneq ($(HAS_V4),)
     MARCH   ?= x86-64-v4
+  else ifneq ($(NO_AVX2),)
+    MARCH   ?= x86-64-v2
   else
     MARCH   ?= x86-64-v3
   endif
