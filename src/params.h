@@ -290,6 +290,25 @@ struct SPSAParams {
         std::fclose(f);
     }
 
+    // -----------------------------------------------------------------------------------------------------------------
+    // THE BLOCK OF ideas-engines, B (tests only, never merged as it is)
+    // -----------------------------------------------------------------------------------------------------------------
+    // Each is one small idea of another engine, off at 0, and with all of them at 0 the search is the one without this
+    // block. On at 50 and above, and where a line says "or" the other way round at -50 and below (own_side). search.cpp
+    // explains each one where it acts, by its name, and says whose it is
+    //
+    // Reductions. Less off the PV too where the hash entry is as deep as the node, or more. More where the parent was
+    // reduced far more than this move is, or less. A reduced move of a PV node goes a ply deeper, or a ply less deep. More
+    // for each move that has raised alpha before, or less
+    int lmr_hash_deep = 0, parent_gap = 0, pv_two = 0, raise_lmr = 0;
+    // The second search of a reduced quiet move teaches the reply tables. A PV node goes straight to the open window where
+    // its hash entry is far deeper and says that it fails low
+    int look_reply = 0, skip_second = 0;
+    // At expected cut nodes more for quiet moves, or less. Then four pairs of facts, more where both hold, or less: a cut
+    // node that is not improving, a cut node and a capture, an entry from the PV that is as deep as the node, a cut node and
+    // a check
+    int cut_quiet = 0, pair_cut_worse = 0, pair_cut_take = 0, pair_pv_deep = 0, pair_check_cut = 0;
+
     static SPSAParams& get() {
         static SPSAParams instance;
         return instance;
@@ -317,6 +336,18 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpEvalDiv",      &SPSAParams::nmp_eval_div,       50,   600},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
+    // The block of ideas-engines, B
+    {"LmrHashDeep",     &SPSAParams::lmr_hash_deep,    -100,   100},
+    {"ParentGap",       &SPSAParams::parent_gap,       -100,   100},
+    {"PvTwo",           &SPSAParams::pv_two,           -100,   100},
+    {"RaiseLmr",        &SPSAParams::raise_lmr,        -100,   100},
+    {"LookReply",       &SPSAParams::look_reply,       -100,   100},
+    {"SkipSecond",      &SPSAParams::skip_second,      -100,   100},
+    {"CutQuiet",        &SPSAParams::cut_quiet,        -100,   100},
+    {"PairCutWorse",    &SPSAParams::pair_cut_worse,   -100,   100},
+    {"PairCutTake",     &SPSAParams::pair_cut_take,    -100,   100},
+    {"PairPvDeep",      &SPSAParams::pair_pv_deep,     -100,   100},
+    {"PairCheckCut",    &SPSAParams::pair_check_cut,   -100,   100},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
@@ -324,6 +355,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
+
+// What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off
+constexpr bool own_on(int option) { return option >= 50; }
+constexpr int own_side(int option) { return option >= 50 ? 1 : option <= -50 ? -1 : 0; }
 
 // A default outside its own range makes the match runners refuse the engine
 // before the first move, so such a table does not compile.

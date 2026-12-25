@@ -1767,6 +1767,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         ss->forced_ply_count = ss->ply >= 2 ? (ss - 2)->forced_ply_count + 1 : 1;
     }
 
+    // The plies that the parent took off the move that led here, kept for ParentGap since the rule below takes them away
+    const int parent_reduction = (ss - 1)->reduction;
+
     // Hindsight depth, from ply 1: the rule reads only the parent
     if (!pv_node && ss->ply >= 1 && !pos.is_check()) {
         // A reduced move that changes the static eval more in its side's favour than every reduced move before it gets
@@ -1986,6 +1989,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     Piece capturesSearched_piece[64];
     PieceType capturesSearched_cap[64];
     int capturesSearched_count = 0;
+    int raises = 0;   // the moves that raised alpha here without a cutoff (RaiseLmr)
 
     // Internal iterative deepening: a PV node without a TT move finds one
     if (pv_node && tt_move == MOVE_NONE && depth >= 4) {
@@ -2274,6 +2278,21 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             const int child_cutoffs = (ss + 1)->cutoff_count;
             r += cutoffs_part[std::min(child_cutoffs, 3)];
             if (m == tt_move && child_cutoffs <= 1) r -= LMR_HASH_MOVE;
+            // The switches of ideas-engines, B. LmrHashDeep: half a ply less off the PV too where the hash entry is as deep
+            // as the node, as in Berserk (Jay Honnold)
+            const bool deep_entry = tt_depth >= depth;
+            if (deep_entry && !on_pv) r -= own_side(sp.lmr_hash_deep) * 512;
+            // RaiseLmr: a third of a ply more for each move that has raised alpha before this one, as in Viridithas (Cosmo
+            // Bobak) and Stormphrax (Ciekce)
+            r += own_side(sp.raise_lmr) * 341 * raises;
+            // CutQuiet: at an expected cut node half a ply more for a quiet move, and nothing more for a capture, as in
+            // Berserk (Jay Honnold). Then pairs of facts, half a ply more where both hold. Hobbes weighs all the pairs of
+            // nine such facts (Dan Kelsey, 2026). PairCutWorse, PairCutTake and PairCheckCut: a cut node that is not
+            // improving, a capture there, a check there. PairPvDeep: an entry from the PV that is as deep as the node
+            if (cut_node)
+                r += ((is_quiet ? own_side(sp.cut_quiet) : 0) + (improving ? 0 : own_side(sp.pair_cut_worse))
+                      + (m.is_capture() ? own_side(sp.pair_cut_take) : 0) + (gives_chk ? own_side(sp.pair_check_cut) : 0)) * 512;
+            if (deep_entry && ttPv) r += own_side(sp.pair_pv_deep) * 512;
             if (is_quiet) {
                 r -= (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
                    * LMR_HISTORY / 100;
@@ -2292,14 +2311,18 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 r -= std::clamp((std::abs(int(last->value()) - int(last->eval())) - LMR_UNREST_USUAL) * LMR_UNREST,
                                 LMR_UNREST_MIN, LMR_UNREST_MAX);
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
+            // ParentGap: a fifth of a ply more where the parent was reduced by over half a ply more than this move is, as in
+            // Reckless (Arseniy Surkov)
+            if (parent_reduction * LMR_PLY > r + 512) r += own_side(sp.parent_gap) * 200;
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
                 // The plies added share the three of the extensions and end at twice the iteration's depth and at the
-                // path cap, so no line grows without end
+                // path cap, so no line grows without end. PvTwo: two plies deeper again there, as in Reckless (Arseniy
+                // Surkov), or none
                 const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
                 const int most = may_deepen ? std::clamp(3 - ext_count, 0, LMR_DEEPER) : 0;
-                new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
+                new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 + own_side(sp.pv_two) : 0);
                 g_stats.lmr_total++;
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
@@ -2332,6 +2355,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         prefetch_eval_cache(pos.key());
 
         Value value;
+        int look_answer = 0;   // LookReply: the depth of a second search that beat beta, less than 0 where it fell to alpha
         if (reduced) {
             // LMR: reduced zero-window search. Its child is an expected cut node, at a cut node too: a cut node whose
             // first move did not cut is acting as an all node, and an all node's children are cut nodes (Knuth and
@@ -2352,16 +2376,21 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 const int r_depth = full_depth
                                   + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
                                   - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
+                // SkipSecond: a PV node goes straight to its open window below where its own hash entry, four plies deeper
+                // than this search would be, says that the node fails low. Known from PlentyChess (Yoshie2000)
+                const bool spared = pv_node && own_on(sp.skip_second) && (tt_bound_probed & BOUND_UPPER)
+                                 && tt_value < alpha && tt_depth >= r_depth + 4;
                 // Not at a depth the reduced search already ran, and not after one
                 // that was not shallower than the full depth. The flag keeps the
                 // child from its internal iterative reduction
-                if (r_depth > new_depth && new_depth < full_depth) {
+                if (r_depth > new_depth && new_depth < full_depth && !spared) {
                     // A quiet move that beat alpha in its reduced search stood too far back, whatever this search
                     // says, so its tables hear of that one too (Stefan Geschwentner in Stockfish, 2019)
                     if (is_quiet) teach_by_search(ss->voices, node_voices, true, new_depth);
                     (ss + 1)->re_search = true;
                     value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, !cut_node);
                     (ss + 1)->re_search = false;
+                    look_answer = value >= beta ? r_depth : value <= alpha ? -r_depth : 0;
                 }
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(m);
@@ -2404,6 +2433,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
 
+        // LookReply: the second search of a reduced quiet move teaches the reply tables of the reductions as well, half the
+        // bonus of a cutoff at its depth where it beat beta and as much off where it fell back to alpha. Known from Berserk
+        // (Jay Honnold), Obsidian (gab8192), Viridithas (Cosmo Bobak) and Stormphrax (Ciekce)
+        if (look_answer != 0 && is_quiet && own_on(sp.look_reply)) {
+            const int size = std::clamp(BONUS_PLY * std::abs(look_answer) - BONUS_OFFSET, 0, BONUS_MAX) * REPLY_STEP / 100;
+            const int step = look_answer > 0 ? size : -size;
+            teach_quiet(worker, ss, pos.is_check(), mover, m, 0, step / 2, step / 3);
+        }
+
         int moves_played_before = moves_played;
         moves_played++;
         if (is_quiet) g_stats.quiets_searched++;
@@ -2428,6 +2466,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
             if (value > alpha) {
                 alpha = value;
+                ++raises;
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
                 if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
