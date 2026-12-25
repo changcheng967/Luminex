@@ -333,7 +333,7 @@ static const SpinOption* find_spin_option(const std::string& name) {
     return nullptr;
 }
 
-// LAB: the amounts of a network's lessons (nnue::mix_amount), MixA0 to MixE9 by lesson and part. A changed one takes
+// LAB: the amounts of a network's lessons (nnue::mix_amount), MixA0 to MixH9 by lesson and part. A changed one takes
 // effect with the next isready, which loads the network again.
 static bool g_mix_changed = false;
 static int* find_mix_amount(const std::string& name) {
