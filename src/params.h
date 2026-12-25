@@ -171,8 +171,8 @@ inline constexpr int HELD_CAPTURE = 1300;         // capture history when that m
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
-// and six plies back, pawns, low-ply, our own pieces
-inline constexpr int LESSON_RATE[9] = {25, 110, 80, 80, 50, 40, 70, 70, 70};
+// and six plies back, pawns, low-ply, our own pieces, and for ideas-own both kings and the material
+inline constexpr int LESSON_RATE[11] = {25, 110, 80, 80, 50, 40, 70, 70, 70, 60, 60};
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
@@ -308,6 +308,26 @@ struct SPSAParams {
     // piece that we moved last. Right after a pass of the opponent that piece comes sooner, or later. Every move below a
     // pass is reduced more, or less
     int back_order = 0, back_lmr = 0, twice_order = 0, twice_lmr = 0, pass_order = 0, pass_lmr = 0;
+    // Lessons for the tables that order and prune the quiet moves. A second search that takes a find back weighs almost
+    // double, or teaches nothing. A find weighs more the later the move stood, or less. A lesson of an expected cut node
+    // weighs more and one of an all node less, or the other way. The root's own moves teach. The best line teaches when an
+    // iteration ends. A quiet check that cuts in the captures search teaches. The lesson of the static eval weighs more the
+    // deeper the node, or less
+    int taken_back = 0, late_find = 0, label_lesson = 0, root_teaches = 0, pv_teaches = 0, qs_check_teaches = 0,
+        eval_lesson_deep = 0;
+    // More places to learn in. Two more tables of the quiet moves, by the parts of the board that both kings are in and by
+    // the pieces that both sides have left. The replies to the last move told apart by its two squares in place of its
+    // piece. The main history of the reductions told apart by whether the opponent attacks the two squares. A second
+    // capture history that knows whether the square is defended and whether the last move went there
+    int king_zones = 0, material_odds = 0, reply_squares = 0, threat_main = 0, take_context = 0;
+    // The correction history: one more table by the material, two more by the halves of the pawn board. The low-ply table
+    // speaks to ply 5. The losing captures come in the order of what they lose. No quiet checks in the captures search far
+    // from the root
+    int corr_material = 0, corr_halves = 0, low_ply_five = 0, loser_order = 0, far_no_checks = 0;
+    // One switch takes out together the small rules that TEST 1014 found worth nothing: fresh evals in the order of the
+    // quiet moves, the replies six plies back, deepening for a hash move on the PV, delta pruning, checks first among the
+    // captures, the shuffling test, the raw eval at the captures search's last ply, its quiet checks at the first
+    int small_out = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -414,6 +434,24 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TwiceLmr",        &SPSAParams::twice_lmr,        -100,   100},
     {"PassOrder",       &SPSAParams::pass_order,       -100,   100},
     {"PassLmr",         &SPSAParams::pass_lmr,         -100,   100},
+    {"TakenBack",       &SPSAParams::taken_back,       -100,   100},
+    {"LateFind",        &SPSAParams::late_find,        -100,   100},
+    {"LabelLesson",     &SPSAParams::label_lesson,     -100,   100},
+    {"RootTeaches",     &SPSAParams::root_teaches,     -100,   100},
+    {"PvTeaches",       &SPSAParams::pv_teaches,       -100,   100},
+    {"QsCheckTeaches",  &SPSAParams::qs_check_teaches, -100,   100},
+    {"EvalLessonDeep",  &SPSAParams::eval_lesson_deep, -100,   100},
+    {"KingZones",       &SPSAParams::king_zones,       -100,   100},
+    {"MaterialOdds",    &SPSAParams::material_odds,    -100,   100},
+    {"ReplySquares",    &SPSAParams::reply_squares,    -100,   100},
+    {"ThreatMain",      &SPSAParams::threat_main,      -100,   100},
+    {"TakeContext",     &SPSAParams::take_context,     -100,   100},
+    {"CorrMaterial",    &SPSAParams::corr_material,    -100,   100},
+    {"CorrHalves",      &SPSAParams::corr_halves,      -100,   100},
+    {"LowPlyFive",      &SPSAParams::low_ply_five,     -100,   100},
+    {"LoserOrder",      &SPSAParams::loser_order,      -100,   100},
+    {"FarNoChecks",     &SPSAParams::far_no_checks,    -100,   100},
+    {"SmallOut",        &SPSAParams::small_out,        -100,   100},
 };
 
 // What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off

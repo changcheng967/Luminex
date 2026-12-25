@@ -27,8 +27,9 @@ struct ReplyRows {
 // What speaks for a quiet move: its entry in each of the tables that hold log odds. Where the line has no such move it is
 // an entry that always holds 0 (no_replies), so that a sum has nothing to ask
 struct Voices {
-    // Main, the replies one, two, three, four and six plies back, pawns, low-ply, our own pieces
-    static constexpr int COUNT = 9;
+    // Main, the replies one, two, three, four and six plies back, pawns, low-ply, our own pieces, and for ideas-own both
+    // kings and the material
+    static constexpr int COUNT = 11;
     int16_t* entry[COUNT] = {};
     bool speaks = false;   // whether they are current_move's and the next node's static eval may teach them
     bool apart = false;    // whether no two of them can be the same entry (rows_apart)
@@ -57,6 +58,13 @@ public:
     // nodes that reverse futility ended. And whether a null move stands above this node
     int null_fails = 0, rfp_cuts = 0;
     bool below_pass = false;
+    // The squares that the opponent attacks here (ThreatMain and TakeContext), what is known of the moves after current_move
+    // by its squares (ReplySquares), and the rows that the node finds by both kings (KingZones) and by the material
+    // (MaterialOdds). None where the switch is off
+    Bitboard attacked = 0;
+    int16_t* squares_row = nullptr;
+    int16_t* zone_row = nullptr;
+    int16_t* material_row = nullptr;
     static constexpr int NO_GAIN = -1000000;
     int best_gain = NO_GAIN;  // the most that a reduced move of this node has changed the static eval in our favour
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
