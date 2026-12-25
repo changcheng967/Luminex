@@ -350,8 +350,10 @@ struct SPSAParams {
     // An entry with nothing but a static eval counts as none in reverse futility. The null move's verification with few
     // pieces is a real search. The hash table is asked for the depth with the ply that a record gain gives back. Three
     // captures at the first ply of the captures search. The second quiet move that is dropped ends the list, not the first.
-    // A quiet check may lose half as much by exchange, or half as much again
-    int bare_entry = 0, verify_real = 0, ask_gain = 0, qs_three = 0, ends_second = 0, check_see = 0;
+    // A quiet check may lose half as much by exchange, or half as much again. A singular test and a verification do not lose
+    // a ply by hindsight a second time. A cutoff teaches the correction from the value found, not from the one drawn to beta
+    int bare_entry = 0, verify_real = 0, ask_gain = 0, qs_three = 0, ends_second = 0, check_see = 0, hind_once = 0,
+        raw_miss = 0;
     // One switch takes out together the small rules that TEST 1014 found worth nothing: fresh evals in the order of the
     // quiet moves, the replies six plies back, deepening for a hash move on the PV, delta pruning, checks first among the
     // captures, the shuffling test, the raw eval at the captures search's last ply, its quiet checks at the first
@@ -514,6 +516,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QsThree",         &SPSAParams::qs_three,         -100,   100},
     {"EndsSecond",      &SPSAParams::ends_second,      -100,   100},
     {"CheckSee",        &SPSAParams::check_see,        -100,   100},
+    {"HindOnce",        &SPSAParams::hind_once,        -100,   100},
+    {"RawMiss",         &SPSAParams::raw_miss,         -100,   100},
     {"SmallOut",        &SPSAParams::small_out,        -100,   100},
 };
 

@@ -2027,7 +2027,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             if ((ss - 1)->best_gain != Stack::NO_GAIN) depth++;
             (ss - 1)->best_gain = gain;
         }
-        depth += hindsight(ss - 1, depth, eval);
+        // HindOnce: not in a singular test or in a null move's verification, which run at this same stack entry for a node
+        // that may have lost its ply already. The reset below spares them the ply given back, not the one taken off
+        if (!(own_on(sp.hind_once) && (left_out || ss->revisit))) depth += hindsight(ss - 1, depth, eval);
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
         (ss - 1)->reduction = 0;
@@ -2929,6 +2931,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
                 // The cutoff says and stores a value drawn toward beta, the more the shallower the node (Michael Chaly
                 // in Stockfish, 2024, simplified by FauziAkram)
+                const Value value_found = value;
                 if (std::abs(int(value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
                     best_value = value = Value((int(value) * depth + int(beta)) / (depth + 1));
 
@@ -2940,11 +2943,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // static eval, that says the eval was too low here, so cut nodes
                 // teach the correction history too, not only fail-low ends. What
                 // a capture wins says little about the eval, so it teaches little.
+                // RawMiss: from the value that was found, not from the one drawn toward
+                // beta, which often lies below the eval and then teaches nothing
+                const Value taught = own_on(sp.raw_miss) ? value_found : value;
                 if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move && !pv_node
-                    && !pos.is_check() && value > eval && !known_eg
-                    && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN
+                    && !pos.is_check() && taught > eval && !known_eg
+                    && std::abs(taught) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN
                     && depth >= 2) {
-                    teach_correction(pos, value - eval, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
+                    teach_correction(pos, taught - eval, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
                 }
                 if (moves_played_before == 0) g_stats.first_move_cutoffs++;
                 return true;  // beta cutoff
