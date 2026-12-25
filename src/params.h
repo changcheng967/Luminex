@@ -319,6 +319,15 @@ struct SPSAParams {
     // What expected all nodes add to a reduction counts twice, or not at all. The first move of a node off the PV loses a ply
     // from a smaller sum on up to depth 4, or never one
     int all_shrink = 0, full_trim = 0;
+    //
+    // Skipping. Futility never drops the first quiet move of a node. The first quiet move that it drops is searched all the
+    // same if the exchange test lets it, and the list ends behind it
+    int first_quiet = 0, fut_see = 0;
+    // The exchange bar of a quiet move is laxer for one with good odds, or stricter. That of a capture leans twice as much
+    // on its history, or not at all. It grows with the square of the depth, and the one of quiet moves in a straight line
+    int see_history_quiet = 0, see_history_take = 0, take_see_square = 0, quiet_see_line = 0;
+    // The futility margin of a capture is wider on the square of the last move
+    int fut_recapture = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -368,6 +377,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QueenTrade",      &SPSAParams::queen_trade,      -100,   100},
     {"AllShrink",       &SPSAParams::all_shrink,       -100,   100},
     {"FullTrim",        &SPSAParams::full_trim,        -100,   100},
+    {"FirstQuiet",      &SPSAParams::first_quiet,      -100,   100},
+    {"FutSee",          &SPSAParams::fut_see,          -100,   100},
+    {"SeeHistoryQuiet", &SPSAParams::see_history_quiet, -100,  100},
+    {"SeeHistoryTake",  &SPSAParams::see_history_take, -100,   100},
+    {"TakeSeeSquare",   &SPSAParams::take_see_square,  -100,   100},
+    {"QuietSeeLine",    &SPSAParams::quiet_see_line,   -100,   100},
+    {"FutRecapture",    &SPSAParams::fut_recapture,    -100,   100},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},

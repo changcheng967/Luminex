@@ -2216,14 +2216,20 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // Joona Kiiski (2010) and Stefano80 (2016)
         if (may_prune() && !m.is_promotion()) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
-            // A node in check has no eval, and a known win's is no scale for a margin
-            const bool eval_tells = !pos.is_check() && std::abs(int(eval)) < VALUE_KNOWN_WIN;
+            // A node in check has no eval, and a known win's is no scale for a margin. FirstQuiet: the first quiet move of a
+            // node is not judged by it either, as in Obsidian (gab8192)
+            const bool eval_tells = !pos.is_check() && std::abs(int(eval)) < VALUE_KNOWN_WIN
+                                 && !(is_quiet && quiet_count == 0 && own_on(sp.first_quiet));
             if (m.is_capture() || gives_chk) {
                 // A capture without check goes when the eval, a margin, the piece it takes and its history do not beat
-                // alpha together
+                // alpha together. FutRecapture: the margin is wider on the square of the last move, as in Stockfish
+                // (Nonlinear2, 2025)
+                const Move last_move = (ss - 1)->current_move;
+                const int recapture = own_on(sp.fut_recapture) && last_move != MOVE_NONE && last_move != MOVE_NULL
+                                   && m.to() == last_move.to() ? 190 : 0;
                 if (!gives_chk && left < CAPTURE_FUT_DEPTH && eval_tells
                     && eval + CAPTURE_FUT_BASE + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
-                       + CAPTURE_FUT_HIST * cap_hist / 1024 <= alpha) {
+                       + CAPTURE_FUT_HIST * cap_hist / 1024 + recapture <= alpha) {
                     g_stats.futility_prunes++;
                     return false;
                 }
@@ -2231,8 +2237,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
                 const PieceType pt = piece_type_of(mover);
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
-                if (!may_stalemate
-                    && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024)))) {
+                // TakeSeeSquare: what it may lose grows with the square of the depth, level with today's at depth 4, as in
+                // Viridithas (Cosmo Bobak), Alexandria and PlentyChess (Yoshie2000). SeeHistoryTake: its history counts
+                // twice, which is nearer to Tarnished, Calvin and Caipora, or not at all
+                const int may_lose = CAPTURE_EXCHANGE * depth * (own_on(sp.take_see_square) ? depth : 4) / 4
+                                   + CAPTURE_EXCHANGE_HIST * (1 + own_side(sp.see_history_take)) * cap_hist / 1024;
+                if (!may_stalemate && !pos.see_ge(m, Value(-may_lose))) {
                     g_stats.futility_prunes++;
                     return false;
                 }
@@ -2253,19 +2263,29 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                         g_stats.futility_prunes++;
                         best_value = std::max(best_value, Value(sum));
                         list_ends = true;
-                        return false;
+                        // FutSee: this one is searched all the same if the exchange test below lets it, and the list ends
+                        // behind it, as in Berserk (Jay Honnold)
+                        if (!own_on(sp.fut_see)) return false;
                     }
                 }
                 // And when it loses more by exchange than that depth allows. Nothing can take it where the square it enters
                 // is not attacked and no slider looks through the one it leaves
                 const int plies = std::max(left, 0);
+                // QuietSeeLine: what it may lose grows in a straight line, level with today's at depth 4, as in Viridithas
+                // (Cosmo Bobak), Alexandria and Tarnished. SeeHistoryQuiet: it may lose more the better its odds are, half a
+                // pawn at most, or less. Reckless, Tarnished and Calvin have their histories there
+                int may_lose = QUIET_EXCHANGE * plies * (own_on(sp.quiet_see_line) ? 4 : plies);
+                if (const int side = own_side(sp.see_history_quiet)) {
+                    const int lean = (odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET) * 20 / ODDS;
+                    may_lose = std::max(0, may_lose + side * std::clamp(lean, -50, 50));
+                }
                 if (((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from())))
-                    && !pos.see_ge(m, Value(-QUIET_EXCHANGE * plies * plies))) {
+                    && !pos.see_ge(m, Value(-may_lose))) {
                     g_stats.futility_prunes++;
                     --places;
                     return false;
                 }
-                loses_nothing = plies == 0;
+                loses_nothing = may_lose == 0;
             }
         }
 
