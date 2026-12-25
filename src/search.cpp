@@ -2581,27 +2581,22 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         pos.do_null_move();
 
         int margin = std::max(int(eval) - int(beta), 0);
-        // NullEvalCap: what an eval far above beta takes off the pass may reach half the plies from the root in place of
-        // three, up to six, so near the root it takes less. Known from Stockfish (Joost VandeVondele, 2026). Or one ply at
-        // the most everywhere
-        const int cap_side = own_side(sw.null_eval_cap);
-        const int eval_cap = cap_side > 0 ? std::min(ss->ply / 2, 6) : cap_side < 0 ? 1 : 3;
-        int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, eval_cap);
-        // NullBlind: a ply more where the hash table knows no bound of the position, from depth 4 on, or a ply less. Known
-        // from Alexandria (Zuppa, CJ and others). NullBetter: a ply more where the side to move stands better than two plies
-        // before, or a ply less. Known from Caissa (Michal Witanowski) and Reckless
-        const int blind = depth >= 4 && tt_bound_probed == 0 ? own_side(sw.null_blind) : 0;
-        const int better = ss->improving ? own_side(sw.null_better) : 0;
-        R += std::max(blind, 0) + std::max(better, 0);
+        int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, 3);
 
         if (piece_count < 4) R -= 1;
 
         // The child may have no depth left. Then it is a quiescence search, as in
         // Stockfish
         R = std::max(2, std::min(R, int(depth)));
-        // The plies less of the two switches come off here, so that near the leaves a search takes the place of the captures
-        // search, which has no depth left to give
-        R = std::max(1, R + std::min(blind, 0) + std::min(better, 0));
+        // Two switches let a pass from depth 4 on go a ply deeper. They come after the cap, for up to depth 12 it leaves the
+        // pass nothing but the captures search, and there a ply more or less of the reduction would change nothing, but this
+        // makes a search of it. NullBlind: where the hash table knows no bound of the position, or where it knows one, which
+        // is the side that Alexandria (Zuppa, CJ and others) takes. NullBetter: where the side to move does not stand better
+        // than two plies before, as in Caissa (Michal Witanowski) and Reckless, or where it does
+        const int blind = own_side(sw.null_blind), better = own_side(sw.null_better);
+        if (depth >= 4)
+            R = std::max(1, R - int(blind != 0 && (tt_bound_probed == 0) == (blind > 0))
+                              - int(better != 0 && ss->improving == (better < 0)));
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
 
