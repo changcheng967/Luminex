@@ -368,6 +368,19 @@ constexpr uint8_t spread_of(int variance) {
 }
 static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 100 && spread_of(variance_of(255)) == 255);
 
+// How unsure the correction of a position is, as the usual size of its error in centipawns: the root of its six entries'
+// variances together. One that does not know the position counts as one never taught
+inline int correction_doubt(const Position& pos) {
+    const std::array<uint64_t, 6> keys = correction_keys(pos);
+    int total = 0;
+    for (int i = 0; i < 6; ++i) {
+        const uint32_t entry = correction_entry(worker->corrections[i], pos.side_to_move(), keys[i]);
+        const bool known = uint8_t(entry) == correction_tag(keys[i]) && uint8_t(entry >> 8) != 0;
+        total += known ? variance_of(uint8_t(entry >> 8)) : CORRECTION_NEW * 16;
+    }
+    return int(std::sqrt(float(total) / 16) + .5f);
+}
+
 // Teaches the six entries of a position from `error`, the search value less the
 // corrected eval. An entry knows how unsure its value is, as the variance of its
 // error, and the miss is shared by that: each entry takes P / (the six P together
@@ -1539,8 +1552,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         return qsearch(pos, ss, alpha, beta, 0);
     }
 
-    // The cutoffs two plies down are counted from this node's entry (the stack has six entries to spare)
+    // The cutoffs two plies down and the null moves that cut one ply down are counted from this node's entry (the stack
+    // has six entries to spare)
     (ss + 2)->cutoff_count = 0;
+    (ss + 1)->null_cuts = 0;
+    ss->best_gain = Stack::NO_GAIN;
 
     // Transposition table lookup. do_move and do_null_move already prefetched
     // this entry when they finished the key. A singular test searches the node
@@ -1568,7 +1584,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         }
     }
     Value tt_value = found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
-    // probe() ages depth() by 2 plies per search since the store, so stale
+    // probe() ages depth() by a ply per search since the store, so stale
     // entries lose cutoff authority and replacement priority together.
     Depth tt_depth = found ? tt_entry.depth() : DEPTH_ZERO;
     // The bound as probed: the cutoff and the singular test read this, not the
@@ -1723,6 +1739,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
     // Hindsight depth, from ply 1: the rule reads only the parent
     if (!pv_node && ss->ply >= 1 && !pos.is_check()) {
+        // A reduced move that changes the static eval more in its side's favour than every reduced move before it gets a
+        // ply back (AnvilFx in Stockfish, 2026). The first one sets the mark, and the moves of a singular test set none
+        const int gain = -(int(eval) + int((ss - 1)->static_eval));
+        if ((ss - 1)->reduction >= 1 && gain > (ss - 1)->best_gain && !(ss - 1)->excluded_move
+            && (ss - 1)->forced_ply_count == 0) {
+            if ((ss - 1)->best_gain != Stack::NO_GAIN) depth++;
+            (ss - 1)->best_gain = gain;
+        }
         depth += hindsight(ss - 1, depth, eval);
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
@@ -1745,15 +1769,24 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const bool ending = popcount(pos.pieces()) <= 12;
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
-    // tighter, and in an ending 30 tighter. It never falls below 0, where the
-    // options could take it, so a node cuts only with its eval at beta or above.
-    {
-        const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
-                                           + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
-                                           + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0));
-        // Not in a singular verification: ProbCut and the null move skip it too,
-        // since pruning there shortcuts the measurement it exists to make
-        if (!pv_node && !pos.is_check() && depth <= 11 && refined_eval - rev_margin >= beta && !ss->excluded_move) {
+    // tighter, and in an ending 18 tighter. A position without a hash entry has
+    // not said yet that its eval is not enough, so there it is tighter by the
+    // depth (Michael Chaly in Stockfish, 2023). Two parts are ours: it is tighter
+    // at the last ply where the node is expected to cut, and the more so the less
+    // sure the correction of the eval is. It never falls below 0, so a node cuts
+    // only with its eval at beta or above. Not in a singular verification: ProbCut
+    // and the null move skip it too, since pruning there shortcuts the measurement
+    // it exists to make
+    if (!pv_node && !pos.is_check() && depth <= 11 && !ss->excluded_move) {
+        int rev_margin = sp.rev_fut_coeff * depth
+                       + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
+                       + (queens_on ? sp.queens_rfp : 0) + (ending ? -18 : 0)
+                       - (found ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
+        const auto cuts = [&](int margin) { return refined_eval - std::max(0, margin) >= beta; };
+        // The doubt is asked for only where it can decide, and it says nothing where the hash value stands for the eval
+        if (refined_eval == eval && !known_eg && cuts(rev_margin - DOUBT_MAX))
+            rev_margin -= std::clamp((correction_doubt(pos) - DOUBT_USUAL) * DOUBT_WEIGHT, DOUBT_MIN, DOUBT_MAX);
+        if (cuts(rev_margin)) {
             g_stats.rev_futility_prunes++;
             // The static eval stays in the hash table where the node had no entry,
             // for its next visit and for the order of the quiet moves above it.
@@ -1782,12 +1815,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // Shahin, 2024). No second null in a row, and none inside a verification
     // search's ply window. The side to move needs a piece of its own: with only
     // king and pawns, passing is the move zugzwang forbids. piece_count (both
-    // sides' pieces) still sizes R and the verification.
+    // sides' pieces) still sizes R and the verification. Null moves that have cut
+    // beside this node, under the same parent, lower its bar, as in Stockfish (2026).
     int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
+    const int null_bar = std::max(0, (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)
+                                     - NULL_CUT_BAR * ss->null_cuts);
     bool null_move_ok = cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
-                          eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) &&
+                          eval >= beta + null_bar &&
                           !ss->excluded_move &&
                           (ss - 1)->current_move != MOVE_NULL &&
                           ss->ply >= worker->nmp_disabled_ply;
@@ -1831,10 +1867,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 worker->nmp_disabled_ply = saved_disable_ply;
                 if (verify >= beta) {
                     g_stats.null_move_prunes++;
+                    ss->null_cuts++;
                     return null_value;
                 }
             } else {
                 g_stats.null_move_prunes++;
+                ss->null_cuts++;
                 return null_value;
             }
         }
@@ -1943,7 +1981,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
                        (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     }
-    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 4 && depth >= 7 &&
+    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 4 && depth >= 5 &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN && !is_shuffling
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -2075,7 +2113,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (((may_be_illegal & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true)) return false;
         ++moves_met;
         ++places;
-        TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
+        const Key after = pos.key_after(m);
+        TT.prefetch(after);   // the child's hash entry loads during the pruning tests below
 
         // What the pruning rules and the reduction read of the move, once for all of them: whether it gives check, its
         // log odds or its history, and in 1024ths of a ply what its rank and the node alone take off its depth
@@ -2179,8 +2218,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // No extension once the path is ext_path_cap/4 of the iteration's depth
         const bool past_path_cap = sp.ext_path_cap && 4 * ss->ply >= sp.ext_path_cap * iter_depth;
         if (past_path_cap && ext_count > 0) ext_count = 0;
+        // A PV node's hash move keeps a ply where its entry had two or more (Michael Chaly in Stockfish, 2024)
+        const bool keeps_ply = pv_node && m == tt_move && depth - 1 + ext_count == 0 && tt_depth >= 2;
         // Every full-depth search keeps the extension
-        const int full_depth = depth - 1 + ext_count;
+        const int full_depth = depth - 1 + ext_count + (keeps_ply ? 1 : 0);
 
         // The depth of the move's first search. From depth 2 every move after the first is reduced, checks, captures
         // and promotions too, by one sum in 1024ths of a ply, and the first move of a non-PV node reads it as well. The
@@ -2212,6 +2253,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 r -= LMR_VICTIM[captured_pt] * LMR_VICTIM_WEIGHT / 100
                    + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100;
             }
+            // Less where the value that the last search of this very move left in the child's entry lies far from the
+            // child's static eval, since a ply changes much there. This one is ours
+            if (const TTEntry* last = TT.peek(after); last && last->bound() != BOUND_NONE && last->eval() != VALUE_INFINITE
+                                                      && std::abs(int(last->value())) < VALUE_KNOWN_WIN)
+                r -= std::clamp((std::abs(int(last->value()) - int(last->eval())) - LMR_UNREST_USUAL) * LMR_UNREST,
+                                LMR_UNREST_MIN, LMR_UNREST_MAX);
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
@@ -2396,6 +2443,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 for (int i = 0; i < cap_malus_end; ++i)
                     history_step(worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())]
                                                         [int(capturesSearched_cap[i])], cap_malus);
+
+                // The cutoff says and stores a value drawn toward beta, the more the shallower the node (Michael Chaly in
+                // Stockfish, 2024, simplified by FauziAkram)
+                if (std::abs(int(value)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
+                    best_value = value = Value((int(value) * depth + int(beta)) / (depth + 1));
 
                 if (!stop.load(std::memory_order_relaxed)
                     && TT.should_store(tte, found, depth + sp.tt_store_slack)) {
@@ -2880,8 +2932,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         // depth-1 iteration itself searches the root's children at depth 0)
         asp_depth = std::max(asp_depth, std::min(depth - 1, 1));
 
-        // The nodes at ply 0 read the cutoffs of ply 1, which every other node clears two plies down
+        // The nodes at ply 0 read the cutoffs of ply 1 and count their own null moves that cut, which every other node
+        // clears for the nodes below it
         worker->stack[2].cutoff_count = 0;
+        worker->stack[1].null_cuts = 0;
 
         // Search all root moves with current bounds
         int root_moves_searched = 0;

@@ -16,6 +16,17 @@ namespace luminex {
 // odds, and reductions in 1024ths of a ply. A node is on the PV when it is a PV node or its hash entry came from one.
 // search.cpp explains each rule where it acts.
 
+// Reverse futility: what is taken off its margin, which stands with the options at the end of this file
+inline constexpr int RFP_UNSEEN = 16;             // for each ply of depth where the position has no hash entry, centipawns
+inline constexpr int RFP_LAST_CUT = 24;           // at depth 1 where the node is expected to cut, centipawns
+// And for the doubt of the correction, which is the usual size of its error in centipawns
+inline constexpr int DOUBT_USUAL = 33;            // the doubt for which nothing is taken off, centipawns
+inline constexpr int DOUBT_WEIGHT = 3;            // what each centipawn beyond it takes off, centipawns
+inline constexpr int DOUBT_MIN = -20, DOUBT_MAX = 40;   // the least and the most that gives, centipawns
+
+// The null move: what each one that cut beside the node, under the same parent, takes off its bar
+inline constexpr int NULL_CUT_BAR = 39;           // centipawns
+
 // The rank reduction: what a move's rank among the node's legal moves and the node itself ask for. Pruning judges a
 // move at the depth it leaves, and the whole reduction starts from it
 inline constexpr int RANK_LOG = 2244;             // factor of the logarithms of depth and rank, hundredths
@@ -77,11 +88,14 @@ inline constexpr int LMR_CAPTURE_HIST = 68;       // taken off for 1024 points o
 inline constexpr int LMR_HISTORY = 100;           // weight of those four, percent
 inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken off for the piece a capture takes
 inline constexpr int LMR_VICTIM_WEIGHT = 100;     // weight of that, percent
-inline constexpr int LMR_ALPHA_GAP = 984;         // added for each centipawn the eval lies below alpha, hundredths
-inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts between these, centipawns
-inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
-inline constexpr int LMR_ALL_PLY = 256;           // that divisor for each ply of depth
-inline constexpr int LMR_ALL_OFFSET = 286;        // and what is added to it
+inline constexpr int LMR_ALPHA_GAP = 737;         // added for each centipawn the eval lies below alpha, hundredths
+inline constexpr int LMR_GAP_MIN = -38, LMR_GAP_MAX = 70;   // that gap counts between these, centipawns
+inline constexpr int LMR_UNREST = 4;              // taken off for each centipawn that the move's last value lay from its eval
+inline constexpr int LMR_UNREST_USUAL = 80;       // beyond this distance, centipawns
+inline constexpr int LMR_UNREST_MIN = -256, LMR_UNREST_MAX = 768;   // the least and the most that gives
+inline constexpr int LMR_ALL_NODE = 117;          // an all node adds the sum times this over the divisor that follows
+inline constexpr int LMR_ALL_PLY = 239;           // that divisor for each ply of depth
+inline constexpr int LMR_ALL_OFFSET = 259;        // and what is added to it
 inline constexpr int LMR_DEEPER = 2;              // the most a move is searched deeper, plies
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
