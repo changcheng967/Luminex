@@ -27,16 +27,18 @@ struct ReplyRows {
 // What speaks for a quiet move: its entry in each of the tables that hold log odds. Where the line has no such move it is
 // an entry that always holds 0 (no_replies), so that a sum has nothing to ask
 struct Voices {
-    // Main, the replies one, two, three, four and six plies back, pawns, low-ply, our own pieces, and for ideas-own both
-    // kings and the material
-    static constexpr int COUNT = 11;
+    // Main, the replies one, two, three, four and six plies back, pawns, low-ply, our own pieces. Behind them those of
+    // ideas-own that are on, both kings' and the material's
+    static constexpr int COUNT = 11, ALWAYS = 9;
     int16_t* entry[COUNT] = {};
+    int count = ALWAYS;
     bool speaks = false;   // whether they are current_move's and the next node's static eval may teach them
     bool apart = false;    // whether no two of them can be the same entry (rows_apart)
 
     int sum() const {
         int s = 0;
-        for (const int16_t* e : entry) s += *e;
+        for (int i = 0; i < ALWAYS; ++i) s += *entry[i];
+        for (int i = ALWAYS; i < count; ++i) s += *entry[i];
         return s;
     }
 };

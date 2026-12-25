@@ -357,33 +357,41 @@ inline int material_of(const Position& pos) {
     return index;
 }
 
-// The correction tables in use, a bit each. CorrMaterial of ideas-own brings one by the material, CorrHalves two by the
-// pawns on the files a to d and on the files e to h
-inline unsigned corrections_used() {
-    const SPSAParams& sp = SPSAParams::get();
-    return 0x3Fu | (own_on(sp.corr_material) ? 0x40u : 0u) | (own_on(sp.corr_halves) ? 0x180u : 0u);
-}
-
 // The parts of a position the correction history looks at: the pawns, White's
 // pieces, Black's pieces, the minor pieces, the major pieces, and the kings with
-// the pawns. The other three where their tables are in use.
-inline std::array<uint64_t, CORRECTIONS> correction_keys(const Position& pos, unsigned used) {
+// the pawns. CorrMaterial of ideas-own brings one more by the material, CorrHalves
+// two by the pawns on the files a to d and on the files e to h.
+struct CorrectionKeys {
+    uint64_t key[CORRECTIONS];
+    int count;
+};
+inline CorrectionKeys correction_keys(const Position& pos) {
     const uint64_t kings = (uint64_t(pos.king_sq(WHITE)) * 0x9E3779B97F4A7C15ULL)
                          ^ (uint64_t(pos.king_sq(BLACK)) * 0x58DEDDC021B79D2AULL);
-    std::array<uint64_t, CORRECTIONS> keys = {pos.pawn_key(), pos.nonpawn_key(WHITE), pos.nonpawn_key(BLACK), pos.minor_key(),
-                                              pos.major_key(), pos.pawn_key() ^ kings, 0, 0, 0};
-    // Spreads a number over all 64 bits, by the end of MurmurHash3 (Austin Appleby)
-    const auto spread = [](uint64_t x) {
-        x = (x ^ x >> 33) * 0xFF51AFD7ED558CCDULL;
-        x = (x ^ x >> 33) * 0xC4CEB9FE1A85EC53ULL;
-        return x ^ x >> 33;
-    };
-    const Bitboard white = pos.pieces(WHITE, PAWN), black = pos.pieces(BLACK, PAWN);
-    if (used & 0x40) keys[6] = spread(uint64_t(material_of(pos)) * 81 + popcount(white) * 9 + popcount(black) + 1);
-    if (used & 0x180) {
-        constexpr Bitboard LEFT = 0x0F0F0F0F0F0F0F0FULL;
-        keys[7] = spread((white & LEFT) ^ spread(black & LEFT));
-        keys[8] = spread((white & ~LEFT) ^ spread(black & ~LEFT));
+    CorrectionKeys keys;
+    keys.key[0] = pos.pawn_key();
+    keys.key[1] = pos.nonpawn_key(WHITE);
+    keys.key[2] = pos.nonpawn_key(BLACK);
+    keys.key[3] = pos.minor_key();
+    keys.key[4] = pos.major_key();
+    keys.key[5] = pos.pawn_key() ^ kings;
+    keys.count = 6;
+    const SPSAParams& sp = SPSAParams::get();
+    if (own_on(sp.corr_material) || own_on(sp.corr_halves)) {
+        // Spreads a number over all 64 bits, by the end of MurmurHash3 (Austin Appleby)
+        const auto spread = [](uint64_t x) {
+            x = (x ^ x >> 33) * 0xFF51AFD7ED558CCDULL;
+            x = (x ^ x >> 33) * 0xC4CEB9FE1A85EC53ULL;
+            return x ^ x >> 33;
+        };
+        const Bitboard white = pos.pieces(WHITE, PAWN), black = pos.pieces(BLACK, PAWN);
+        if (own_on(sp.corr_material))
+            keys.key[keys.count++] = spread(uint64_t(material_of(pos)) * 81 + popcount(white) * 9 + popcount(black) + 1);
+        if (own_on(sp.corr_halves)) {
+            constexpr Bitboard LEFT = 0x0F0F0F0F0F0F0F0FULL;
+            keys.key[keys.count++] = spread((white & LEFT) ^ spread(black & LEFT));
+            keys.key[keys.count++] = spread((white & ~LEFT) ^ spread(black & ~LEFT));
+        }
     }
     return keys;
 }
@@ -394,15 +402,13 @@ inline uint32_t& correction_entry(CorrectionTable& table, Color stm, uint64_t ke
 inline uint8_t correction_tag(uint64_t key) { return uint8_t(key >> CORRECTION_BITS); }
 
 inline int get_total_correction(const Position& pos) {
-    const unsigned used = corrections_used();
-    const std::array<uint64_t, CORRECTIONS> keys = correction_keys(pos, used);
+    const CorrectionKeys keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
     int sum = 0;
-    for (int i = 0; i < CORRECTIONS; ++i) {
-        if (!(used >> i & 1)) continue;
-        const uint32_t entry = correction_entry(tables[i], stm, keys[i]);
-        sum += uint8_t(entry) == correction_tag(keys[i]) ? int32_t(entry) >> 16 : 0;
+    for (int i = 0; i < keys.count; ++i) {
+        const uint32_t entry = correction_entry(tables[i], stm, keys.key[i]);
+        sum += uint8_t(entry) == correction_tag(keys.key[i]) ? int32_t(entry) >> 16 : 0;
     }
     return sum / 256;
 }
@@ -422,17 +428,15 @@ static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 1
 // How unsure the correction of a position is, as the usual size of its error in centipawns: the root of its six
 // entries' variances together. One that does not know the position counts as one never taught
 inline int correction_doubt(const Position& pos) {
-    const unsigned used = corrections_used();
-    const std::array<uint64_t, CORRECTIONS> keys = correction_keys(pos, used);
+    const CorrectionKeys keys = correction_keys(pos);
     int total = 0;
-    for (int i = 0; i < CORRECTIONS; ++i) {
-        if (!(used >> i & 1)) continue;
-        const uint32_t entry = correction_entry(worker->corrections[i], pos.side_to_move(), keys[i]);
-        const bool known = uint8_t(entry) == correction_tag(keys[i]) && uint8_t(entry >> 8) != 0;
+    for (int i = 0; i < keys.count; ++i) {
+        const uint32_t entry = correction_entry(worker->corrections[i], pos.side_to_move(), keys.key[i]);
+        const bool known = uint8_t(entry) == correction_tag(keys.key[i]) && uint8_t(entry >> 8) != 0;
         total += known ? variance_of(uint8_t(entry >> 8)) : CORRECTION_NEW * 16;
     }
     // The rules that read it know six tables, so more of them count as six
-    total = total * 6 / popcount(used);
+    if (keys.count != 6) total = total * 6 / keys.count;
     return int(std::sqrt(float(total) / 16) + .5f);
 }
 
@@ -463,30 +467,27 @@ inline void teach_correction(const Position& pos, int error, int noise) {
     constexpr int NEW = variance_of(spread_of(CORRECTION_NEW * 16));
     constexpr int MOST = CORRECTION_TABLE_MAX * 256;
     error = std::clamp(error, -CORRECTION_LESSON_MAX, CORRECTION_LESSON_MAX);
-    const unsigned used = corrections_used();
-    const std::array<uint64_t, CORRECTIONS> keys = correction_keys(pos, used);
+    const CorrectionKeys keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
     uint32_t* entries[CORRECTIONS];
     int values[CORRECTIONS], variances[CORRECTIONS];
     int total = noise * 16;
-    for (int i = 0; i < CORRECTIONS; ++i) {
-        if (!(used >> i & 1)) continue;
-        entries[i] = &correction_entry(tables[i], stm, keys[i]);
+    for (int i = 0; i < keys.count; ++i) {
+        entries[i] = &correction_entry(tables[i], stm, keys.key[i]);
         const uint32_t entry = *entries[i];
-        const bool known = uint8_t(entry) == correction_tag(keys[i]) && uint8_t(entry >> 8) != 0;
+        const bool known = uint8_t(entry) == correction_tag(keys.key[i]) && uint8_t(entry >> 8) != 0;
         values[i] = known ? int32_t(entry) >> 16 : 0;
         variances[i] = known ? variance_of(uint8_t(entry >> 8)) : NEW;
         total += variances[i];
     }
     const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all six shares
-    for (int i = 0; i < CORRECTIONS; ++i) {
-        if (!(used >> i & 1)) continue;
+    for (int i = 0; i < keys.count; ++i) {
         const int64_t share = (variances[i] * per_variance) >> 16;   // of the miss, in 65536ths
         const int step = int((share * (error * 256 - values[i] * CORRECTION_LEAK / 100) + 32768) >> 16);
         const int value = std::clamp(values[i] + step, -MOST, MOST);
         const uint8_t spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + CORRECTION_DRIFT);
-        *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | correction_tag(keys[i]);
+        *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | correction_tag(keys.key[i]);
     }
 }
 
@@ -736,8 +737,9 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(6, &pawn_row[0][0] + of_piece);
     add(7, is_low_ply(ss->ply) ? &w->low_ply_odds[ss->ply][0][0] + of_piece : silent);
     add(8, &own_row[0][0] + of_piece);
-    add(9, ss->zone_row ? ss->zone_row + of_piece : silent);
-    add(10, ss->material_row ? ss->material_row + of_piece : silent);
+    v.count = Voices::ALWAYS;
+    if (ss->zone_row) add(v.count++, ss->zone_row + of_piece);
+    if (ss->material_row) add(v.count++, ss->material_row + of_piece);
     return sum;
 }
 
@@ -811,11 +813,11 @@ inline void teach_voices(const Voices& v, int error, int weight) {
         };
         [&]<int... I>(std::integer_sequence<int, I...>) { (write.template operator()<I>(), ...); }(
             std::make_integer_sequence<int, 8>());
-        for (int i = 8; i < Voices::COUNT; ++i) teach(i);
+        for (int i = 8; i < v.count; ++i) teach(i);
         return;
     }
 #endif
-    for (int i = 0; i < Voices::COUNT; ++i) teach(i);
+    for (int i = 0; i < v.count; ++i) teach(i);
 }
 constexpr int LEAST_ERROR = LESSON_LEAST * 4096 / 1000;
 
@@ -831,12 +833,10 @@ inline void teach_by_eval(const Voices& v, int change, int depth) {
 
 // What the node says of one move beside the moves' tables: an entry of each of its small tables
 struct NodeVoices {
-    int32_t* entry[6];
-    int count;   // five of them, or six with NodeState of ideas-own
+    int32_t* entry[5];
+    int32_t* sixth;   // NodeState of ideas-own, none where it is off
     int sum() const {
-        int s = 0;
-        for (int i = 0; i < count; ++i) s += *entry[i];
-        return s;
+        return *entry[0] + *entry[1] + *entry[2] + *entry[3] + *entry[4] + (sixth ? *sixth : 0);
     }
 };
 
@@ -850,7 +850,9 @@ inline int lesson_weight(bool beat_alpha, int depth) {
 // so many percent of it (other than 100 with a switch of ideas-own alone)
 inline void teach_by_search(const Voices& v, const NodeVoices& node, bool beat_alpha, int depth, int percent) {
     const int error = (beat_alpha ? 4096 : 0) - chance(odds_of(v.sum()) + node.sum());
-    for (int i = 0; i < node.count; ++i) *node.entry[i] += error * 16 * LESSON_NODE / 1000;
+    const int node_step = error * 16 * LESSON_NODE / 1000;
+    for (int32_t* entry : node.entry) *entry += node_step;
+    if (node.sixth) *node.sixth += node_step;
     if (std::abs(error) >= LEAST_ERROR && percent > 0)
         teach_voices(v, error, lesson_weight(beat_alpha, depth) * percent / 100);
 }
@@ -2761,8 +2763,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (is_quiet) {
             node_voices = {{&node_odds.place[node_label][std::min(depth, 16) - 1][band_of(moves_played)], &node_gap, &node_line,
                             &node_hash[m == tt_move ? 1 : 0],
-                            &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0], &node_state},
-                           own_on(sp.node_state) ? 6 : 5};
+                            &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]},
+                           own_on(sp.node_state) ? &node_state : nullptr};
         }
 
         if (!pos.do_move(m)) {
