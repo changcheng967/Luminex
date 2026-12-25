@@ -1592,8 +1592,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (const int side = own_side(SPSAParams::get().doubt_qs);
                 side && moves_searched < 2 && std::abs(int(most) - int(alpha)) <= DOUBT_MAX)
                 most -= side * doubt_points(pos);
-            if ((moves_searched >= 2 || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
-                if (moves_searched < 2) best_value = std::max(best_value, most);
+            // QsThree: three captures at the first ply, two below
+            const int enough = depth == 0 && own_on(SPSAParams::get().qs_three) ? 3 : 2;
+            if ((moves_searched >= enough || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
+                if (moves_searched < enough) best_value = std::max(best_value, most);
                 continue;
             }
         }
@@ -1879,6 +1881,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 own_eval = Value((tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200))
                                  * (200 - pos.halfmove_clock()) / 200);
             asked += hindsight(ss - 1, depth, own_eval);
+            // AskGain: and after the ply that a record gain of the static eval gives back (below too)
+            const Stack* const parent = ss - 1;
+            if (own_on(sp.ask_gain) && parent->reduction >= 1 && !parent->excluded_move && parent->forced_ply_count == 0
+                && parent->best_gain != Stack::NO_GAIN
+                && -(int(own_eval) + int(parent->static_eval)) > parent->best_gain) asked++;
         }
         asked -= plies_unguided(asked);
     }
@@ -2056,10 +2063,13 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // and the null move skip it too, since pruning there shortcuts the measurement
     // it exists to make
     if (!pv_node && !pos.is_check() && depth <= 11 && !ss->excluded_move) {
+        // BareEntry: an entry that this rule has left with nothing but the static eval (below) counts as none. Else a node
+        // that it cut at its first visit has a wider margin at the next one, though no search has said anything since
+        const bool only_eval = own_on(sp.bare_entry) && tt_bound_probed == 0;
         int rev_margin = sp.rev_fut_coeff * depth
                        + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
                        + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0)
-                       - (found ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
+                       - (found && !only_eval ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
         // UnrestRfp: wider where the node's last search moved its eval far. RfpBeside: tighter for each node that this very
         // rule has cut beside this one, under the same parent
         rev_margin += own_side(sp.unrest_rfp) * restless / 4 - own_side(sp.rfp_beside) * 6 * std::min(ss->rfp_cuts, 5);
@@ -2177,10 +2187,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // 3/4 of the remaining depth. High depth always verifies, and low
             // piece counts verify early (zugzwang-prone endgames).
             if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
+                // VerifyReal: with few pieces at least a third of the depth. The reduction leaves nothing of it up to depth
+                // 12 or so, and then the verification is a captures search that stands pat on the very eval it is to check
+                const Depth verify_depth = own_on(sp.verify_real) && piece_count < 4 ? std::max(depth - R, depth / 3)
+                                                                                     : depth - R;
                 int saved_disable_ply = worker->nmp_disabled_ply;
-                worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
+                worker->nmp_disabled_ply = ss->ply + 3 * verify_depth / 4;
                 ss->revisit = true;
-                Value verify = search_worker(pos, ss, beta - 1, beta, depth - R, false);
+                Value verify = search_worker(pos, ss, beta - 1, beta, verify_depth, false);
                 ss->revisit = false;
                 worker->nmp_disabled_ply = saved_disable_ply;
                 if (verify >= beta) {
@@ -2481,8 +2495,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     };
 
     // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
-    // those after it stand hardly better, and the list ends there. Ethereal ends its quiet moves so (Andrew Grant)
+    // those after it stand hardly better, and the list ends there. Ethereal ends its quiet moves so (Andrew Grant).
+    // EndsSecond: the second one ends it, since the order reads more than the odds and one drop may be a chance
     bool list_ends = false;
+    int quiets_dropped = 0;
+    const int last_drop = own_on(sp.ends_second) ? 2 : 1;
 
     // LabelLesson: what a lesson of this node weighs for the moves' tables, in percent. At a cut node the move that beats
     // alpha is what the search looks for, at an all node every move is expected to fail
@@ -2573,8 +2590,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
                 const PieceType pt = piece_type_of(mover);
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
+                // CheckSee: a quiet check may lose half as much, or half as much again
+                const int per_ply = CAPTURE_EXCHANGE - (is_quiet ? own_side(sp.check_see) * CAPTURE_EXCHANGE / 2 : 0);
                 if (!may_stalemate
-                    && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024)))) {
+                    && !pos.see_ge(m, Value(-(per_ply * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024)))) {
                     g_stats.futility_prunes++;
                     if (m.is_capture() && own_on(sp.drop_no_place)) --places;
                     return false;
@@ -2583,7 +2602,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // Any other quiet move goes when its log odds are too bad for the depth
                 if (odds * 1000 < -(QUIET_ODDS_FLOOR + QUIET_ODDS_FLOOR_PLY * depth) * ODDS) {
                     g_stats.history_prunes++;
-                    list_ends = true;
+                    list_ends = ++quiets_dropped >= last_drop;
                     return false;
                 }
                 // They then move the depth it is judged at, most at depths 8 and 9
@@ -2605,7 +2624,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     if (sum + QUIET_FUT_SHORT <= alpha && !(own_on(sp.unrest_fut) && spared())) {
                         g_stats.futility_prunes++;
                         best_value = std::max(best_value, Value(sum));
-                        list_ends = true;
+                        list_ends = ++quiets_dropped >= last_drop;
                         return false;
                     }
                 }
