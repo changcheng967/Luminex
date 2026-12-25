@@ -470,8 +470,8 @@ inline bool is_silent(const int16_t* entry) {
 // Whether the rows that a node reads of one table are all different ones. A move made again two or four plies later has
 // the same rows, and then one entry may speak twice for a quiet move
 inline bool rows_apart(const Stack* ss) {
-    const auto differ = [&](int a, int b) { return (ss - a)->replies != (ss - b)->replies; };
-    return differ(1, 3) & differ(2, 4) & differ(2, 6) & differ(4, 6);
+    const auto differ = [&](int a, int b) -> int { return (ss - a)->replies != (ss - b)->replies; };
+    return (differ(1, 3) & differ(2, 4) & differ(2, 6) & differ(4, 6)) != 0;   // no jump between the four
 }
 
 // The rows of the histories that the reduction of a node's quiet moves reads, found once for all of them: the main
