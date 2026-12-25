@@ -333,6 +333,16 @@ static const SpinOption* find_spin_option(const std::string& name) {
     return nullptr;
 }
 
+// LAB: the amounts of a network's lessons (nnue::mix_amount), MixA0 to MixE9 by lesson and part. A changed one takes
+// effect with the next isready, which loads the network again.
+static bool g_mix_changed = false;
+static int* find_mix_amount(const std::string& name) {
+    if (name.size() != 5 || !name.starts_with("Mix")) return nullptr;
+    const int lesson = name[3] - 'A', part = name[4] - '0';
+    const bool known = lesson >= 0 && lesson < nnue::MIX_LESSONS && part >= 0 && part < nnue::MIX_PARTS;
+    return known ? &nnue::mix_amount[lesson][part] : nullptr;
+}
+
 void handle_uci() {
     init_evaluation();
     // Development builds report their build id (CMake's LUMINEX_BUILD_ID,
@@ -357,6 +367,9 @@ void handle_uci() {
             safe_output(std::format("option name {} type spin default {} min {} max {}\n",
                                     o.name, sp.*o.field, o.min, o.max));
     }
+    for (int k = 0; k < nnue::MIX_LESSONS; ++k)   // LAB
+        for (int p = 0; p < nnue::MIX_PARTS; ++p)
+            safe_output(std::format("option name Mix{}{} type spin default 0 min -4096 max 4096\n", char('A' + k), p));
     // UCI_Chess960 is deliberately not advertised: castling is implemented
     // for standard chess only.
     // NNUE evaluation. Without a loadable net the engine uses the HCE and says so.
@@ -649,6 +662,11 @@ void handle_setoption(const std::string& cmd) {
     } else if (const SPSAOption* o = find_spsa_option(name)) {
         if (const std::optional<int> v = spin_value(o->min, o->max))
             SPSAParams::get().*o->field = *v;
+    } else if (int* const amount = find_mix_amount(name)) {   // LAB
+        if (const std::optional<int> v = spin_value(-4096, 4096)) {
+            g_mix_changed |= *amount != *v;
+            *amount = *v;
+        }
     } else if (name == "Ponder") {
         // The GUI's permission to ponder: it starts each ponder search (go ponder)
     } else if (name == "UCI_ShowWDL") {
@@ -685,6 +703,7 @@ void handle_setoption(const std::string& cmd) {
         // network, which must replace a file loaded under an earlier value.
         g_net_option = (value == "<empty>") ? std::string() : value;
         g_net_attempted = false;
+        g_mix_changed = false;   // LAB
         ensure_net_loaded(true);
     } else if (name == "SimdLevel") {
         // The network's dense layers are rearranged for the new kernels, so
@@ -719,6 +738,11 @@ void uci_loop() {
         if (cmd == "uci") {
             handle_uci();
         } else if (cmd == "isready") {
+            if (g_mix_changed) {   // LAB
+                end_search();
+                g_mix_changed = false;
+                ensure_net_loaded(true);
+            }
             ensure_net_loaded();
             TT.ensure_allocated();
             safe_output("readyok\n");

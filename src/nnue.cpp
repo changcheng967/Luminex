@@ -391,6 +391,8 @@ struct DenseTail {
     // the float sum when multiplied by 1 / (s x 127): one factor per output.
     std::vector<float> ics2, ics3;
     float icso = 1.0f;
+    std::vector<float> s2, s3;   // LAB: the scales as the file has them (mix_lessons)
+    float so = 1.0f;
     float out_b = 0.0f;
     TailView view;   // what the kernels read: the vectors above, and the layouts they got
 };
@@ -850,6 +852,120 @@ static bool read_tensor(std::istream& f, std::vector<float>& v, int expected) {
     return f.good();
 }
 
+// LAB: rows of the relation table that belong to one part of the network (mix_amount), counted as the file has them
+struct RowSpan { int first, rows, part; };
+
+int mix_amount[MIX_LESSONS][MIX_PARTS] = {};
+static std::string g_mix_path;   // the file being loaded, empty for the built-in network
+
+// LAB: add the lessons at the end of a network's file to the network just read from it, each by its amounts.
+// The section: "LMIX", int32 lessons, SP, SR. Then for each lesson int8 psq[NI][L1] in steps of 2^-SP of the grid, int32
+// bias[L1] in the same steps, int8 rel[rows][T] in steps of 2^-SR of a relation step, and for each output bucket the
+// changes of its real weights in float: L2[L2][2 L1], its biases, L3[L3][L2], its biases, out[L3] and its bias.
+// The parts: the piece-square tables from 26 men on, from 13 on and below (0 to 2, the bias with their mean), the attack
+// and pawn-pair rows (3), the pawns' shapes (4), the balance (5), the passed pawns (6), the readouts up to 12 men, up to
+// 24 and above (7 to 9). The tables are added in integers and rounded once, so that a script can write the same network.
+static bool mix_lessons(long at, int NI, int rows, size_t T, const std::vector<RowSpan>& spans) {
+    const std::unique_ptr<std::FILE, int (*)(std::FILE*)> file(std::fopen(g_mix_path.c_str(), "rb"), std::fclose);
+    std::FILE* const f = file.get();
+    char tag[4] = {};
+    int32_t h[3] = {};
+    if (!f || std::fseek(f, at, SEEK_SET) || std::fread(tag, 1, 4, f) != 4 || std::memcmp(tag, "LMIX", 4) != 0) return true;
+    bool ok = std::fread(h, 4, 3, f) == 3 && h[0] >= 1 && h[0] <= MIX_LESSONS && h[1] >= 0 && h[1] <= 8 && h[2] >= 0 && h[2] <= 8;
+    if (!ok) return false;
+    const int SP = 10 + h[1], SR = 10 + h[2];   // the shifts that take the amounts' 1024 and the steps out again
+    const size_t L1 = size_t(g_L1), L2 = size_t(g_L2), L3 = size_t(g_L3);
+    const size_t psq = size_t(NI) * L1, rel = size_t(rows) * T, tail = 2 * L1 * L2 + L2 + L2 * L3 + L3 + L3 + 1;
+    const size_t lesson = psq + 4 * L1 + rel + 4 * tail * size_t(g_buckets);
+    const auto get = [&](int k, size_t off, void* to, size_t bytes) {
+        if (std::fseek(f, long(size_t(at) + 16 + lesson * size_t(k) + off), SEEK_SET) || std::fread(to, 1, bytes, f) != bytes) ok = false;
+    };
+    // The lessons' bytes at one place of theirs, each times its amount for a part, summed. False when nothing is added
+    std::vector<int32_t> sum;
+    std::vector<int8_t> d;
+    const auto gather = [&](size_t off, size_t n, int part) {
+        bool any = false;
+        sum.assign(n, 0);
+        d.resize(n);
+        for (int k = 0; k < h[0]; ++k)
+            if (const int a = mix_amount[k][part]) {
+                get(k, off, d.data(), n);
+                for (size_t i = 0; i < n; ++i) sum[i] += a * d[i];
+                any = true;
+            }
+        return any;
+    };
+    const auto rounded = [](auto s, int shift) { return (s + (decltype(s)(1) << (shift - 1))) >> shift; };
+    for (size_t p = 0; p < 3; ++p)
+        for (size_t i = psq / 3 * p, end = psq / 3 * (p + 1), n = 0; i < end; i += n) {
+            n = std::min(size_t(1) << 20, end - i);
+            if (!gather(i, n, int(p))) continue;
+            int16_t* const w = ft_w.data() + i;
+            for (size_t j = 0; j < n; ++j) w[j] = int16_t(std::clamp(w[j] + rounded(sum[j], SP), -32767, 32767));
+        }
+    std::vector<int64_t> bias(L1, 0);
+    std::vector<int32_t> b(L1);
+    for (int k = 0; k < h[0]; ++k)
+        if (const int a = (mix_amount[k][0] + mix_amount[k][1] + mix_amount[k][2]) / 3) {
+            get(k, psq, b.data(), 4 * L1);
+            for (size_t l = 0; l < L1; ++l) bias[l] += int64_t(a) * b[l];
+        }
+    for (size_t l = 0; l < L1; ++l) {
+        ft_b_i32[l] += int32_t(rounded(bias[l], SP));
+        ft_b[l] = float(ft_b_i32[l]) / FT_WSCALE;
+    }
+    const int places = v5rel::n_places(), attacks = v5rel::n_rows();
+    for (const RowSpan& s : spans) {
+        if (!gather(psq + 4 * L1 + size_t(s.first) * T, size_t(s.rows) * T, s.part)) continue;
+        const auto add = [&](int place, int row) {
+            int8_t* const w = g_rel_w.data() + size_t(place) * T;
+            const int32_t* const c = sum.data() + size_t(row - s.first) * T;
+            for (size_t j = 0; j < T; ++j) w[j] = int8_t(std::clamp(w[j] + rounded(c[j], SR), -127, 127));
+        };
+        if (s.first == 0) {   // the rows that have places of their own
+            for (int place = 0; place < places; ++place)
+                if (const int r = v5rel::file_row(place); r >= 0) add(place, r);
+        } else
+            for (int r = s.first; r < s.first + s.rows; ++r) add(places + r - attacks, r);
+    }
+    std::vector<float> x(tail);
+    for (int q = 0; q < g_buckets; ++q) {
+        const int part = q < 3 ? 7 : q < 6 ? 8 : 9;
+        std::vector<double> c(tail, 0.0);
+        bool any = false;
+        for (int k = 0; k < h[0]; ++k)
+            if (const int a = mix_amount[k][part]) {
+                get(k, psq + 4 * L1 + rel + 4 * tail * size_t(q), x.data(), 4 * tail);
+                for (size_t i = 0; i < tail; ++i) c[i] += a / 1024.0 * double(x[i]);
+                any = true;
+            }
+        if (!any) continue;
+        DenseTail& t = g_tails[size_t(q)];
+        const double* p = c.data();
+        // A row's real weights with their changes, in int8 again on the scale that the largest of them asks for
+        const auto row = [&](int8_t* w, size_t n, float& scale, float& ics) {
+            std::vector<float> m(n);
+            float top = 1e-8f;
+            for (size_t i = 0; i < n; ++i) {
+                m[i] = float(double(w[i]) / double(scale) + p[i]);
+                top = std::max(top, std::abs(m[i]));
+            }
+            p += n;
+            scale = 127.0f / top;
+            for (size_t i = 0; i < n; ++i) w[i] = int8_t(std::clamp(std::nearbyint(m[i] * scale), -127.0f, 127.0f));
+            const float cs = scale * 127.0f;
+            ics = 1.0f / cs;
+        };
+        for (size_t o = 0; o < L2; ++o) row(t.l2_w_file.data() + o * 2 * L1, 2 * L1, t.s2[o], t.ics2[o]);
+        for (float& v : t.l2_b) v = float(double(v) + *p++);
+        for (size_t o = 0; o < L3; ++o) row(t.l3_w_file.data() + o * L2, L2, t.s3[o], t.ics3[o]);
+        for (float& v : t.l3_b) v = float(double(v) + *p++);
+        row(t.out_w_i8.data(), L3, t.so, t.icso);
+        t.out_b = float(double(t.out_b) + *p++);
+    }
+    return ok;
+}
+
 // Read a network from f, a file or the copy built into the binary, and name is
 // what the report calls it.
 static bool load_stream(std::istream& f, const std::string& name) {
@@ -930,6 +1046,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_rel_T = g_pass_base = 0;   // an LNT8 net sets these again once it has loaded whole
     g_shapes = g_balance = g_own_rows = false;
     int pass_base = 0;
+    std::vector<RowSpan> spans{{0, v5rel::n_rows(), 3}};   // LAB
     bool shapes = false, balance = false;
     long long clamped = 0;
     if (lnt8) {
@@ -989,6 +1106,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
                                  tag, fam[0], fam[1]);
                     return false;
                 }
+                spans.push_back({at, fam[0], tag[1] == 'A' && tag[2] == 'W' ? 4 : tag[0] == 'B' ? 5 : 6});   // LAB
                 at += fam[0];
             }
             if (!f || at != rh[1]) { std::fprintf(stderr, "nnue: LNT8 layout 2 whose row families do not fill its table\n"); return false; }
@@ -1018,8 +1136,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
         // L2 and L3 are kept as stored, and arrange_tails lays them out for the kernels.
         // The factor 1 / (s x 127) of each output, computed once here (the same
         // floats, bit for bit, as computing it at every evaluation).
+        std::vector<float> sc;   // LAB: the last scales read
         auto read_scales = [&](std::vector<float>& ics, int rows_n, bool per_row) -> bool {
-            std::vector<float> sc;
             if (per_row) { if (!read_tensor(f, sc, rows_n)) return false; }
             else { float one = 1.0f; f.read(reinterpret_cast<char*>(&one), 4); sc.assign(rows_n, one); }
             ics.resize(rows_n);
@@ -1032,9 +1150,11 @@ static bool load_stream(std::istream& f, const std::string& name) {
         if (!read_i8(t.l2_w_file, L2 * 2 * L1)) return false;
         if (!read_tensor(f, t.l2_b, L2)) return false;
         if (!read_scales(t.ics2, L2, rows)) return false;
+        t.s2 = sc;
         if (!read_i8(t.l3_w_file, L3 * L2)) return false;
         if (!read_tensor(f, t.l3_b, L3)) return false;
         if (!read_scales(t.ics3, L3, rows)) return false;
+        t.s3 = sc;
         if (!read_i8(t.out_w_i8, L3)) return false;
         std::vector<float> ob;
         if (!read_tensor(f, ob, 1)) return false;
@@ -1043,6 +1163,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
             std::vector<float> ico;
             if (!read_scales(ico, 1, false)) return false;
             t.icso = ico[0];
+            t.so = sc[0];
         }
         if (!f) { std::fprintf(stderr, "nnue: truncated dense tail\n"); return false; }
         }
@@ -1061,9 +1182,11 @@ static bool load_stream(std::istream& f, const std::string& name) {
         f.read(reinterpret_cast<char*>(&t.out_b), sizeof(float));
     }
     // An optional DOSL linear head (a LINH section of float weights), which this engine skips.
+    long mix_at = 0;   // LAB: where the network ends and its lessons may begin
     {
         char tag[4] = {0,0,0,0};
         std::streampos save = f.tellg();
+        mix_at = long(std::streamoff(save));
         f.read(tag, 4);
         if (f.gcount() == 4 && tag[0]=='L' && tag[1]=='I' && tag[2]=='N' && tag[3]=='H') {
             int32_t n = 0; f.read(reinterpret_cast<char*>(&n), 4);
@@ -1073,6 +1196,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
         } else {
             f.seekg(save);   // not a LINH section, so rewind (older net format)
         }
+    }
+    if (lnt8 && !g_mix_path.empty() && !mix_lessons(mix_at, NI, rh[1], size_t(rh[0]), spans)) {
+        std::fprintf(stderr, "nnue: damaged lessons in %s\n", g_mix_path.c_str());
+        return false;
     }
     choose_kernels();
     if (lnt8) {
@@ -1116,6 +1243,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
 bool load(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) { std::fprintf(stderr, "nnue: cannot open %s\n", path.c_str()); return false; }
+    g_mix_path = path;
     return load_stream(f, path);
 }
 
@@ -1155,6 +1283,7 @@ bool load_embedded() {
     if (net.size == 0) return false;
     MemoryBuffer buf(net.data, net.size);
     std::istream f(&buf);
+    g_mix_path.clear();
 #ifdef LUMINEX_EMBED_NAME
     return load_stream(f, std::string("built-in ") + LUMINEX_EMBED_NAME);   // the built-in file's own name
 #else

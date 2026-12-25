@@ -37,6 +37,12 @@ bool load_embedded();
 
 bool has_embedded();
 
+// LAB: a network file may end with lessons, what short trainings of the network's own children changed in it (an LMIX
+// section, nnue.cpp's mix_lessons). A load adds each lesson by an amount of its own for each of MIX_PARTS parts of the
+// network, 1024 for the whole of it.
+inline constexpr int MIX_LESSONS = 5, MIX_PARTS = 10;
+extern int mix_amount[MIX_LESSONS][MIX_PARTS];
+
 // The last load's report ("info string NNUE evaluation using ..." and its
 // warnings), returned once, empty after that or with no net loaded. The UCI
 // layer prints it at the next command that uses the net, as clients such as
