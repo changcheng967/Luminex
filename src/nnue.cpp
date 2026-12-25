@@ -898,7 +898,7 @@ static bool mix_lessons(long at, int NI, int rows, size_t T, const std::vector<R
     const auto rounded = [](auto s, int shift) { return (s + (decltype(s)(1) << (shift - 1))) >> shift; };
     for (size_t p = 0; p < 3; ++p)
         for (size_t i = psq / 3 * p, end = psq / 3 * (p + 1), n = 0; i < end; i += n) {
-            n = std::min(size_t(1) << 20, end - i);
+            n = std::min(size_t(1) << 16, end - i);
             if (!gather(i, n, int(p))) continue;
             int16_t* const w = ft_w.data() + i;
             for (size_t j = 0; j < n; ++j) w[j] = int16_t(std::clamp(w[j] + rounded(sum[j], SP), -32767, 32767));
@@ -915,19 +915,23 @@ static bool mix_lessons(long at, int NI, int rows, size_t T, const std::vector<R
         ft_b[l] = float(ft_b_i32[l]) / FT_WSCALE;
     }
     const int places = v5rel::n_places(), attacks = v5rel::n_rows();
-    for (const RowSpan& s : spans) {
-        if (!gather(psq + 4 * L1 + size_t(s.first) * T, size_t(s.rows) * T, s.part)) continue;
-        const auto add = [&](int place, int row) {
-            int8_t* const w = g_rel_w.data() + size_t(place) * T;
-            const int32_t* const c = sum.data() + size_t(row - s.first) * T;
-            for (size_t j = 0; j < T; ++j) w[j] = int8_t(std::clamp(w[j] + rounded(c[j], SR), -127, 127));
-        };
-        if (s.first == 0) {   // the rows that have places of their own
-            for (int place = 0; place < places; ++place)
-                if (const int r = v5rel::file_row(place); r >= 0) add(place, r);
-        } else
-            for (int r = s.first; r < s.first + s.rows; ++r) add(places + r - attacks, r);
-    }
+    std::vector<std::pair<int, int>> stands(size_t(attacks), {-1, -1});   // the places of v5rel's rows, one or two for each
+    for (int place = 0; place < places; ++place)
+        if (const int r = v5rel::file_row(place); r >= 0) (stands[size_t(r)].first < 0 ? stands[size_t(r)].first : stands[size_t(r)].second) = place;
+    for (const RowSpan& s : spans)
+        for (int from = s.first, n = 0; from < s.first + s.rows; from += n) {
+            n = std::min(256, s.first + s.rows - from);
+            if (!gather(psq + 4 * L1 + size_t(from) * T, size_t(n) * T, s.part)) break;
+            for (int r = from; r < from + n; ++r) {
+                const int32_t* const c = sum.data() + size_t(r - from) * T;
+                const auto [one, two] = r < attacks ? stands[size_t(r)] : std::pair(places + r - attacks, -1);
+                for (const int place : {one, two}) {
+                    if (place < 0) continue;
+                    int8_t* const w = g_rel_w.data() + size_t(place) * T;
+                    for (size_t j = 0; j < T; ++j) w[j] = int8_t(std::clamp(w[j] + rounded(c[j], SR), -127, 127));
+                }
+            }
+        }
     std::vector<float> x(tail);
     for (int q = 0; q < g_buckets; ++q) {
         const int part = q < 3 ? 7 : q < 6 ? 8 : 9;
