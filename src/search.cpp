@@ -593,8 +593,8 @@ inline void prefetch_rows(const Position& pos, Color us, const int16_t* const* r
 // The reply tables' lesson where a switch of ideas-engines, B, changes how they learn. SharedDecay: an entry gives back a
 // share of what the rows of the line say together, their mean, and not of its own value. So a row that lags behind the
 // others catches up, and one that says more than they do falls. Known from PlentyChess (Yoshie2000), Stormphrax (Ciekce),
-// Hobbes (Dan Kelsey) and Tarnished. ChainReply: a lesson weighs a fifth more where all rows say that the move is good, and
-// a fifth less where none does. Known from Stockfish (FauziAkram and Daniel Samek, 2026)
+// Hobbes (Dan Kelsey) and Tarnished (Anik Patel). ChainReply: a lesson weighs a fifth more where all rows say that the move
+// is good, and a fifth less where none does. Known from Stockfish (FauziAkram and Daniel Samek, 2026)
 static void teach_replies(const Stack* ss, bool in_check, int pt, int to, int one_ply_step, int two_ply_step) {
     const SPSAParams& sp = SPSAParams::get();
     int16_t* entries[4];
@@ -2352,7 +2352,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // has wider margins there, and Viridithas (Cosmo Bobak) skips nothing by these rules
             if (pv_node) left += own_side(sp.pv_judge);
             // A node in check has no eval, and a known win's is no scale for a margin. FirstQuiet: the first quiet move of a
-            // node is not judged by it either, as in Obsidian (gab8192)
+            // node is not judged by it either, as in Obsidian (Gabriele Lombardo)
             const bool eval_tells = !pos.is_check() && std::abs(int(eval)) < VALUE_KNOWN_WIN
                                  && !(is_quiet && quiet_count == 0 && own_on(sp.first_quiet)) && !spares_futility;
             if (m.is_capture() || gives_chk) {
@@ -2369,9 +2369,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     return false;
                 }
                 // What two switches add to the loss that the test below allows. TakeSeeSquare: it grows with the square of the
-                // depth, level with today's at depth 4, as in Viridithas (Cosmo Bobak), Alexandria and PlentyChess
-                // (Yoshie2000). SeeHistoryTake: the history counts twice, which is nearer to Tarnished, Calvin and Caipora, or
-                // not at all
+                // depth, level with today's at depth 4, as in Viridithas (Cosmo Bobak), Alexandria (Zuppa, CJ and others) and
+                // PlentyChess (Yoshie2000). SeeHistoryTake: the history counts twice, which is nearer to Tarnished (Anik
+                // Patel) and Calvin (Dan Kelsey), or not at all
                 const int more = (own_on(sp.take_see_square) ? CAPTURE_EXCHANGE * depth * (depth - 4) / 4 : 0)
                                + own_side(sp.see_history_take) * CAPTURE_EXCHANGE_HIST * cap_hist / 1024;
                 // A capture or a quiet check goes when it loses more by exchange than its depth and history allow. Not
@@ -2404,9 +2404,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     }
                 }
                 // What two switches add to the loss that the exchange test below allows, which stays at 0 or more. QuietSeeLine:
-                // it grows in a straight line, level with today's at depth 4, as in Viridithas (Cosmo Bobak), Alexandria and
-                // Tarnished. SeeHistoryQuiet: it is larger the better the move's odds are, by half a pawn at most, or smaller.
-                // Reckless, Tarnished and Calvin have their histories there
+                // it grows in a straight line, level with today's at depth 4, as in Viridithas (Cosmo Bobak) and Alexandria
+                // (Zuppa, CJ and others). SeeHistoryQuiet: it is larger the better the move's odds are, by half a pawn at most,
+                // or smaller. Reckless (Arseniy Surkov), Tarnished (Anik Patel) and Calvin have their histories there
                 const int straight = std::max(left, 0);
                 int more = own_on(sp.quiet_see_line) ? QUIET_EXCHANGE * straight * (4 - straight) : 0;
                 if (const int side = own_side(sp.see_history_quiet)) {
@@ -2505,8 +2505,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 if (own_side(sp.lands_bad) && !loses_nothing && (attacked & to) && !pos.see_ge(m, VALUE_ZERO))
                     r += own_side(sp.lands_bad) * LMR_PLY;
                 // ContestSquare: half a ply more on a square that both sides attack. A piece attacks the square it goes to
-                // itself, and a pawn needs another one beside it. The other way round is the rule of Zoomies, which looks
-                // deeper there. Not before the quiet moves' order has found what the other side attacks
+                // itself, and a pawn needs another one beside it. The other way round is the rule of Zoomies (Angelo Wolff),
+                // which looks deeper there. Not before the quiet moves' order has found what the other side attacks
                 if (own_side(sp.contest_square) && attacked != BB_ALL && (attacked & to)
                     && (kind != PAWN || (pawn_attacks_bb(Color(stm ^ 1), m.to()) & pos.pieces(stm, PAWN))))
                     r += own_side(sp.contest_square) * 512;
@@ -2637,16 +2637,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 g_stats.lmr_researches++;
                 look_beat = true;
                 // SecondByDepth: both margins grow with the depth, by two centipawns and by one a ply, as in Obsidian
-                // (gab8192), Stormphrax (Ciekce), Viridithas (Cosmo Bobak) and Berserk (Jay Honnold)
+                // (Gabriele Lombardo), Stormphrax (Ciekce), Viridithas (Cosmo Bobak) and Berserk (Jay Honnold)
                 const bool by_depth = own_on(sp.second_by_depth);
                 const int deeper = by_depth ? 35 + 2 * full_depth : RESEARCH_DEEPER;
                 const int shallower = by_depth ? full_depth : RESEARCH_SHALLOWER;
                 const int r_depth = full_depth
                                   + (new_depth < full_depth && value > best_value + deeper ? 1 : 0)
                                   - (value < best_value + shallower ? 1 : 0);
-                // SkipSecond: a PV node goes straight to its open window below, whatever the value, as in Zoomies. PlentyChess
-                // (Yoshie2000) does so only where its own hash entry is far deeper and says that the node fails low, which
-                // hardly ever holds in ours
+                // SkipSecond: a PV node goes straight to its open window below, whatever the value, as in Zoomies (Angelo
+                // Wolff). PlentyChess (Yoshie2000) does so only where its own hash entry is far deeper and says that the node
+                // fails low, which hardly ever holds in ours
                 const bool spared = pv_node && own_on(sp.skip_second) && r_depth > new_depth && new_depth < full_depth;
                 // Not at a depth the reduced search already ran, and not after one
                 // that was not shallower than the full depth. The flag keeps the
@@ -2711,15 +2711,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         // The lessons of ideas-engines, B, from a move's searches. LookReply: the second search of a reduced quiet move
         // teaches the reply tables of the reductions as well, half the bonus of a cutoff at its depth where it beat beta and as
-        // much off where it fell back to alpha. Known from Berserk (Jay Honnold), Obsidian (gab8192), Viridithas (Cosmo Bobak)
-        // and Stormphrax (Ciekce)
+        // much off where it fell back to alpha. Known from Berserk (Jay Honnold), Obsidian (Gabriele Lombardo), Viridithas
+        // (Cosmo Bobak) and Stormphrax (Ciekce)
         if (look_answer != 0 && is_quiet && own_on(sp.look_reply)) {
             const int size = std::clamp(BONUS_PLY * std::abs(look_answer) - BONUS_OFFSET, 0, BONUS_MAX) * REPLY_STEP / 100;
             const int step = look_answer > 0 ? size : -size;
             teach_quiet(worker, ss, pos.is_check(), mover, m, 0, step / 2, step / 3);
         }
         // LookBonus: one that beat alpha in its reduced search earns there whatever the second one says, a fixed step as in
-        // Stockfish. PlentyChess (Yoshie2000) has it too
+        // Stockfish, where the idea is Stefan Geschwentner's (2019). PlentyChess (Yoshie2000) has it too
         if (look_beat && is_quiet && own_on(sp.look_bonus)) teach_quiet(worker, ss, pos.is_check(), mover, m, 0, 350, 240);
         // SquareVoices: the two squares learn what the other tables leave unsaid
         if (is_quiet && own_on(sp.square_voices)) {
@@ -2799,10 +2799,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 const int fail_depth = learn_depth + (all_node && own_on(sp.malus_depth) ? 1 : 0);
                 int penalty = std::clamp(PENALTY_PLY * fail_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
                 // ManyPayLess: three percent less for each move that failed, 20 moves at the most, as in Reckless (Arseniy
-                // Surkov) and in Stockfish in 2025
+                // Surkov) and in Stockfish in 2025 (Nonlinear2)
                 if (own_on(sp.many_pay_less)) penalty = penalty * (100 - 3 * std::min(moves_played_before, 20)) / 100;
                 // FirstRefuted: the quiet move that led here pays in the reply tables, if it was its node's first guess beside
-                // the hash move, two thirds of what one that failed at this node would. Known from Stockfish
+                // the hash move, two thirds of what one that failed at this node would. Known from Stockfish (VoyagerOne, 2015)
                 if ((ss - 1)->first_guess && own_on(sp.first_refuted) && !left_out) {
                     const int step = -(penalty * PENALTY_MAIN / 100) * 2 / 3;
                     teach_quiet(worker, ss - 1, (ss - 1)->forced_ply_count > 0, (ss - 1)->moved_piece, (ss - 1)->current_move, 0,
@@ -2916,8 +2916,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             } else if (bad_cap_count < 64
                        && ((own_on(sp.under_last) && m.is_promotion() && m.promotion_type() != QUEEN)
                            || (own_on(sp.queen_trade) && m.is_capture() && even_queen_trade(pos, m)))) {
-                // UnderLast: a promotion to less than a queen waits behind the losing captures, as in Obsidian (gab8192).
-                // QueenTrade: a trade of queens that wins nothing waits among them, as in Zoomies
+                // UnderLast: a promotion to less than a queen waits behind the losing captures, as in Obsidian (Gabriele
+                // Lombardo). QueenTrade: a trade of queens that wins nothing waits among them, as in Zoomies (Angelo Wolff)
                 bad_captures[bad_cap_count].move = m;
                 bad_captures[bad_cap_count].value = m.is_promotion() ? -1000000 + int(m.promotion_type()) : piece_value[QUEEN] * 9;
                 bad_cap_count++;
@@ -2942,7 +2942,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     }
                     score = -2;  // Skip in this phase
                 }
-                // VictimMore: the worth of the pieces counts twice against the history, which is nearer to Stockfish, or half
+                // VictimMore: the worth of the pieces counts twice against the history, or half. In Stockfish it weighs about
+                // three times as much as in ours (VoyagerOne, 2022)
                 if (const int side = own_side(sp.victim_more)) {
                     const int more = side > 0 ? mvv_lva : -mvv_lva / 2;
                     if (score != -2) score += more;
