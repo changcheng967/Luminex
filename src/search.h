@@ -27,7 +27,8 @@ struct ReplyRows {
 // What speaks for a quiet move: its entry in each of the tables that hold log odds. Where the line has no such move it is
 // an entry that always holds 0 (no_replies), so that a sum has nothing to ask
 struct Voices {
-    static constexpr int COUNT = 8;   // main, the replies one, two, three, four and six plies back, pawns, low-ply
+    // Main, the replies one, two, three, four and six plies back, pawns, low-ply, our own pieces
+    static constexpr int COUNT = 9;
     int16_t* entry[COUNT] = {};
     bool speaks = false;   // whether they are current_move's and the next node's static eval may teach them
     bool apart = false;    // whether no two of them can be the same entry (rows_apart)

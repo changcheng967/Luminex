@@ -208,6 +208,7 @@ struct CorrectionTable {
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
 constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
+constexpr int OWN_ROWS = 8192;            // and the placements of a side's king and pieces, by those of theirs
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
 // The key's low bits choose the slot and its high half tells the position, as in
@@ -250,6 +251,7 @@ struct SearchWorker {
     // stand on large pages, since each node reads rows far apart in them.
     LargeArray<ReplyRows> replies;         // 9 MiB
     LargeArray<PieceToHistory> pawn_odds;  // 12 MiB
+    LargeArray<PieceToHistory> own_odds;   // 12 MiB
     // The other tables that hold log odds, which start at 0 (teach_voices):
     // by the side to move and the move's squares, at plies 1 to 3 (index 0
     // unused, emptied before every search), and what the node itself says.
@@ -270,6 +272,7 @@ struct SearchWorker {
     SearchWorker() {
         replies.reset(REPLY_ROWS);
         pawn_odds.reset(PAWN_ROWS);
+        own_odds.reset(OWN_ROWS);
     }
 };
 
@@ -510,11 +513,11 @@ inline int combined_history(const QuietHistory& h) {
     return h.main + h.one_ply * EVASION_ONE_PLY / 100 + h.two_ply * EVASION_TWO_PLY / 100;
 }
 
-// Loads ahead what the quiet moves of the side to move can read of six rows: two cache lines, a half of the board each,
+// Loads ahead what the quiet moves of the side to move can read of seven rows: two cache lines, a half of the board each,
 // for every type of piece that it has, and of the king's the half that he can enter
 inline void prefetch_rows(const Position& pos, Color us, const int16_t* const* rows) {
     const auto load = [&](PieceType pt, int square) {
-        for (int i = 0; i < 6; ++i) __builtin_prefetch(rows[i] + int(pt) * 64 + square);
+        for (int i = 0; i < 7; ++i) __builtin_prefetch(rows[i] + int(pt) * 64 + square);
     };
     for (const PieceType pt : {PAWN, KNIGHT, BISHOP, ROOK, QUEEN})
         if (pos.pieces(us, pt)) load(pt, 0), load(pt, 32);
@@ -553,7 +556,8 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
 // that learns inside a search from its own chance is known from Go: Rosin (2011), Graf and Platzner (2015), Cazenave
 // (2020). PlentyChess, Viridithas and Stormphrax draw a history's step toward the sum of all. The lesson of the static
 // eval (Guenther Demetz, 2020), the replies two to six plies back (loco-loco, 2016, Michael Chaly, 2019 and 2023) and
-// the pawn structure (Michael Chaly, 2023) are Stockfish's
+// the pawn structure (Michael Chaly, 2023) are Stockfish's. The table by our own king and pieces is ours: a move that
+// worked while they stood so will often work again while they stand so
 
 // The chance that goes with log odds in 65536ths of a unit, in 4096ths
 static const std::array<int16_t, 1024> chance_table = [] {
@@ -566,9 +570,18 @@ inline int chance(int odds) { return chance_table[std::clamp((odds >> 10) + 512,
 // The log odds that a sum of entries stands for, in 65536ths of a unit
 inline int odds_of(int sum) { return int(int64_t(sum) * 65536 / ODDS); }
 
-// Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose pawn structure has pawn_row, and
-// returns their sum. A move's place in a row is the type of its piece times 64 plus the square it enters
-inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, Piece pc, Move m, Voices& v) {
+// The two rows that a position finds for its quiet moves: by its pawn structure, and by the side to move's king and pieces
+inline PieceToHistory& pawn_row_of(SearchWorker* w, const Position& pos) {
+    return w->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
+}
+inline PieceToHistory& own_row_of(SearchWorker* w, const Position& pos) {
+    return w->own_odds[uint32_t(pos.nonpawn_key(pos.side_to_move())) & (OWN_ROWS - 1)];
+}
+
+// Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose position has the rows pawn_row
+// and own_row, and returns their sum. A move's place in a row is the type of its piece times 64 plus the square it enters
+inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, PieceToHistory& own_row, Piece pc,
+                       Move m, Voices& v) {
     const int to = int(m.to()), place = int(piece_kind(pc)) * 64 + to, of_piece = int(pc) * 64 + to;
     int sum = 0;
     const auto add = [&](int i, int16_t* e) {
@@ -584,6 +597,7 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(6, &pawn_row[0][0] + of_piece);
     add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
                                         : &no_replies.two_ply_odds[0][0] + place);
+    add(8, &own_row[0][0] + of_piece);
     return sum;
 }
 
@@ -616,9 +630,17 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
 // 0, so it stays within ODDS_LIMIT
 inline void teach_voices(const Voices& v, int error, int weight) {
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
+    const auto teach = [&](int i) {
+        if (is_silent(v.entry[i])) return;
+        const int lessons = *v.entry[i] & 15, value = *v.entry[i] >> 4;
+        const int64_t rate = int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000;
+        const int step = int((int64_t(error) * weight * EARLY_WEIGHT[lessons] * rate + (int64_t(1) << 33)) >> 34);
+        *v.entry[i] = int16_t((value + step - value * std::abs(step) / LIMIT) * 16 + std::min(lessons + 1, 15));
+    };
 #if defined(__AVX2__)
-    // Eight entries at once, where no two of them are the same. The weights by the lessons fit a byte each, the rates by
-    // them 24 bits, and a product below 2^24 has the same quotient in floating point once its fraction is cut off
+    // The first eight entries at once, where no two of them are the same, and the last one by itself. The weights by the
+    // lessons fit a byte each, the rates by them 24 bits, and a product below 2^24 has the same quotient in floating point
+    // once its fraction is cut off
     if (v.apart) {
         static constexpr auto RATE = [](int i) { return int(int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000); };
         static constexpr auto EARLY = [](int n) { return char(EARLY_WEIGHT[n]); };
@@ -648,17 +670,13 @@ inline void teach_voices(const Voices& v, int error, int weight) {
             if (!is_silent(v.entry[I])) *v.entry[I] = int16_t(_mm_extract_epi16(packed, I));
         };
         [&]<int... I>(std::integer_sequence<int, I...>) { (write.template operator()<I>(), ...); }(
-            std::make_integer_sequence<int, Voices::COUNT>());
+            std::make_integer_sequence<int, 8>());
+        static_assert(Voices::COUNT == 9);
+        teach(8);
         return;
     }
 #endif
-    for (int i = 0; i < Voices::COUNT; ++i) {
-        if (is_silent(v.entry[i])) continue;
-        const int lessons = *v.entry[i] & 15, value = *v.entry[i] >> 4;
-        const int64_t rate = int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000;
-        const int step = int((int64_t(error) * weight * EARLY_WEIGHT[lessons] * rate + (int64_t(1) << 33)) >> 34);
-        *v.entry[i] = int16_t((value + step - value * std::abs(step) / LIMIT) * 16 + std::min(lessons + 1, 15));
-    }
+    for (int i = 0; i < Voices::COUNT; ++i) teach(i);
 }
 constexpr int LEAST_ERROR = LESSON_LEAST * 4096 / 1000;
 
@@ -675,13 +693,17 @@ struct NodeVoices {
     int sum() const { return *entry[0] + *entry[1] + *entry[2] + *entry[3] + *entry[4]; }
 };
 
+// What the lesson of a search weighs where so many plies were left, in 64ths
+inline int lesson_weight(bool beat_alpha, int depth) {
+    const int weight = 64 * (100 + LESSON_PLY * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
+    return beat_alpha ? weight * LESSON_SUCCESS / 100 : weight;
+}
+
 // The lesson of a search: whether the move of v beat alpha, searched where so many plies were left
 inline void teach_by_search(const Voices& v, const NodeVoices& node, bool beat_alpha, int depth) {
     const int error = (beat_alpha ? 4096 : 0) - chance(odds_of(v.sum()) + node.sum());
     for (int32_t* entry : node.entry) *entry += error * 16 * LESSON_NODE / 1000;
-    if (std::abs(error) < LEAST_ERROR) return;
-    const int weight = 64 * (100 + LESSON_PLY * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
-    teach_voices(v, error, beat_alpha ? weight * LESSON_SUCCESS / 100 : weight);
+    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, lesson_weight(beat_alpha, depth));
 }
 
 inline Value eval_cached(const Position& pos) {
@@ -1072,7 +1094,7 @@ static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
 // the one that its two squares find, and by the type of the piece that moves the squares that a lesser piece attacks
 // and those from which it gives check
 struct QuietScores {
-    const int16_t* rows[7];
+    const int16_t* rows[8];
     const int16_t* by_squares;
     Bitboard lesser[6];
     Bitboard checks[6];
@@ -1622,12 +1644,19 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     if (bound_cuts && tt_depth >= asked) {
         g_stats.tt_cutoffs++;
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
-        // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
+        // are Stockfish's too), the reply tables a seventh as much as the main one. The tables that order the quiet moves
+        // hear of it as of a search that beat alpha, or they would never hear of a move that is not searched any more
+        // (Lucas Braesch in Stockfish, 2013). Not in a singular test
         if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out) {
+            const Piece mover = pos.piece_on(tt_move.from());
             const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
             const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
-            teach_quiet(worker, ss, pos.is_check(), pos.piece_on(tt_move.from()), tt_move, bonus, reply_bonus,
-                        reply_bonus);
+            teach_quiet(worker, ss, pos.is_check(), mover, tt_move, bonus, reply_bonus, reply_bonus);
+            Voices v;
+            v.apart = rows_apart(ss);
+            const int error = 4096 - chance(odds_of(find_voices(worker, ss, pawn_row_of(worker, pos),
+                                                                own_row_of(worker, pos), mover, tt_move, v)));
+            if (error >= LEAST_ERROR) teach_voices(v, error, lesson_weight(true, depth));
         }
         return tt_value;
     }
@@ -2037,7 +2066,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
     const QuietRows rows(worker, ss, stm);
-    PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
+    PieceToHistory& pawn_row = pawn_row_of(worker, pos);
+    PieceToHistory& own_row = own_row_of(worker, pos);
     ss->voices.apart = rows_apart(ss);
 
     // What the node says of the chance of its quiet moves, but for the parts that the move decides (node_voices). A null
@@ -2121,7 +2151,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         const Piece mover = pos.piece_on(m.from());
         const bool gives_chk = gives_check(m);
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
-        const int odds = is_quiet ? find_voices(worker, ss, pawn_row, mover, m, ss->voices) : 0;
+        const int odds = is_quiet ? find_voices(worker, ss, pawn_row, own_row, mover, m, ss->voices) : 0;
         const QuietHistory history = is_quiet ? quiet_history(rows, piece_kind(mover), m) : QuietHistory{};
         const int cap_hist = m.is_capture()
                            ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
@@ -2324,6 +2354,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // that was not shallower than the full depth. The flag keeps the
                 // child from its internal iterative reduction
                 if (r_depth > new_depth && new_depth < full_depth) {
+                    // A quiet move that beat alpha in its reduced search stood too far back, whatever this search says, so
+                    // its tables hear of that one too (Stefan Geschwentner in Stockfish, 2019)
+                    if (is_quiet) teach_by_search(ss->voices, node_voices, true, new_depth);
                     (ss + 1)->re_search = true;
                     value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, !cut_node);
                     (ss + 1)->re_search = false;
@@ -2404,14 +2437,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 ss->cutoff_count += pv_node || ext_count < 2 ? 1 : 0;
 
                 // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth
-                // one higher where the static eval did not foresee the cutoff, is larger for the hash move and grows
-                // with the moves that failed. The penalty is far larger, and falls by a tenth with each failed quiet
-                // move. The quiet moves pay only where a quiet move cuts, since a capture that cuts says nothing of
-                // which quiet move was right. The reply tables learn about seven times slower than the main one. The
-                // shape and the rates are Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and
-                // KazApps (2025), the falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda
-                // (2026)
-                const int learn_depth = depth + (!pos.is_check() && eval <= value ? 1 : 0);
+                // one higher where the static eval did not foresee the cutoff, and one higher again where the value beats
+                // beta clearly, as in many engines. It is larger for the hash move and grows with the moves that failed.
+                // The penalty is far larger, and falls by a twentieth with each failed quiet move. The quiet moves pay
+                // only where a quiet move cuts, since a capture that cuts says nothing of which quiet move was right. The
+                // reply tables learn about seven times slower than the main one. The shape and the rates are Stockfish's,
+                // in these tables' units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty by
+                // Michael Chaly (2025) and the higher depth by Shreeyans Dodda (2026)
+                const int learn_depth = depth + (!pos.is_check() && eval <= value ? 1 : 0)
+                                      + (value >= beta + BONUS_CLEAR ? 1 : 0);
                 int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX)
                           + (m == tt_move ? BONUS_HASH_MOVE : 0);
                 bonus += bonus * moves_played_before / BONUS_FAILED;
@@ -2596,8 +2630,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     if (!quiet_moves_done()) {
         g_stats.pmg_quiet_generated++;
         // The rows of the tables that order the quiet moves, beside the one by the move's squares: what is known of the
-        // replies one, two, three, four and six plies back, the side to move's half of the pawn structure's row, and at
-        // plies 1 to 3 the low-ply table's. The first six load while the moves are generated
+        // replies one, two, three, four and six plies back, the side to move's half of the pawn structure's row and of its
+        // own pieces', and at plies 1 to 3 the low-ply table's. The first seven load while the moves are generated
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
         const bool low_ply = ss->ply >= 1 && ss->ply <= 3;
         QuietScores scores;
@@ -2607,7 +2641,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         scores.rows[3] = replies_to(ss, 4).two_ply_odds[0];
         scores.rows[4] = replies_to(ss, 6).two_ply_odds[0];
         scores.rows[5] = pawn_row[our_pawn];
-        scores.rows[6] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
+        scores.rows[6] = own_row[our_pawn];
+        scores.rows[7] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
         prefetch_rows(pos, stm, scores.rows);
 
         // Nineteen lists of twenty have at most so many moves. They are looked at in one length, with the lowest score in
@@ -2643,8 +2678,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         scores.hash_move = tt_move;
         std::copy_n(check_squares->from, 6, scores.checks);
         ScoredMove* to_check[MAX_MOVES];
-        ScoredMove** const to_check_end = low_ply ? score_quiets<7>(scores, quiets, quiet_end, to_check)
-                                                  : score_quiets<6>(scores, quiets, quiet_end, to_check);
+        ScoredMove** const to_check_end = low_ply ? score_quiets<8>(scores, quiets, quiet_end, to_check)
+                                                  : score_quiets<7>(scores, quiets, quiet_end, to_check);
         const Bitboard leaves = (pos.pieces(stm, KNIGHT, BISHOP) & lesser[KNIGHT]) | (pos.pieces(stm, ROOK) & lesser[ROOK])
                               | (pos.pieces(stm, QUEEN) & lesser[QUEEN]);
         if (leaves)
@@ -3946,6 +3981,7 @@ void clear_search_history() {
         std::memset(w->capture_history, 0, sizeof(w->capture_history));
         std::memset(w->replies.data(), 0, w->replies.size() * sizeof(ReplyRows));
         std::memset(w->pawn_odds.data(), 0, w->pawn_odds.size() * sizeof(PieceToHistory));
+        std::memset(w->own_odds.data(), 0, w->own_odds.size() * sizeof(PieceToHistory));
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
         w->node_odds = NodeOdds();

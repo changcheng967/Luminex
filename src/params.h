@@ -115,10 +115,11 @@ inline constexpr int BONUS_PLY = 133;             // bonus for each ply of depth
 inline constexpr int BONUS_OFFSET = 85;           // taken off it, points
 inline constexpr int BONUS_MAX = 1379;            // the most the two give, points
 inline constexpr int BONUS_HASH_MOVE = 378;       // added when the hash move cut, points
-inline constexpr int BONUS_FAILED = 256;          // one part in this many more for each move that failed before
-inline constexpr int PENALTY_PLY = 968;           // penalty for each ply of depth, points
-inline constexpr int PENALTY_OFFSET = 235;        // taken off it, points
-inline constexpr int PENALTY_MAX = 2244;          // the most the two give, points
+inline constexpr int BONUS_CLEAR = 60;            // a cutoff this far above beta counts as a ply deeper, centipawns
+inline constexpr int BONUS_FAILED = 206;          // one part in this many more for each move that failed before
+inline constexpr int PENALTY_PLY = 1129;          // penalty for each ply of depth, points
+inline constexpr int PENALTY_OFFSET = 294;        // taken off it, points
+inline constexpr int PENALTY_MAX = 2035;          // the most the two give, points
 // What each table takes of the two
 inline constexpr int BONUS_MAIN = 201;            // main history, percent of the bonus
 inline constexpr int BONUS_ONE_PLY = 29;          // one-ply reply table, percent of the bonus
@@ -170,8 +171,8 @@ inline constexpr int HELD_CAPTURE = 1300;         // capture history when that m
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
-// and six plies back, pawns, low-ply
-inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 40, 70, 70};
+// and six plies back, pawns, low-ply, our own pieces
+inline constexpr int LESSON_RATE[9] = {34, 110, 85, 92, 63, 44, 58, 70, 70};
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
