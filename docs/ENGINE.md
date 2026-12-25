@@ -88,13 +88,14 @@ A node can end before it searches a move. These rules are tried in this order:
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
 | Razoring | Near the leaves the eval is far below alpha, and a quiescence search agrees |
-| Null move | Passing still beats beta, and the side to move has a piece besides pawns |
+| Null move | At an expected cut node passing still beats beta, and the side to move has a piece besides pawns |
 | ProbCut | A capture beats beta by a margin in a shallower search |
+| Small ProbCut | The hash table holds a bound far above beta from up to four plies less |
 
 On the principal variation only mate distance and the endgame tables apply. The
-last four rules need a static eval, so a node in check skips them. Reverse
-futility and razoring read the value of the hash table in its place where the
-bound says more than the static eval.
+four rules from reverse futility to ProbCut need a static eval, so a node in
+check skips them. Reverse futility and razoring read the value of the hash table
+in its place where the bound says more than the static eval.
 
 ### Skipping a move
 
@@ -125,10 +126,12 @@ A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
 kind of move costs about the same number of misses for the nodes it saves.
 
-A node without a hash move is searched a ply shallower, so a hash entry of that
-depth ends it too. On the principal variation a shallower search finds a hash
-move first, and once a move has raised alpha there, the other moves are searched
-shallower.
+A node without a hash move is searched a ply shallower. A node whose move was
+reduced a lot gets a ply back when the opponent stands no worse than before, and
+one where the last two evals add up to much loses a ply. The hash table is asked
+for the depth that is left after these. On the principal variation a shallower
+search finds a hash move first, and once a move has raised alpha there, the other
+moves are searched shallower. The root reduces its late moves by their rank.
 
 ### Extensions
 
@@ -157,8 +160,8 @@ brought no cutoff.
 A quiet move's score is its chance to beat alpha, as the tables below see it.
 Leaving the attack of a lesser piece and giving check add to it, and entering
 such an attack takes the same off. Away from the leaves it also counts how much
-the move changes the static eval. The child's eval comes from its hash entry,
-and at greater depth a child without one is evaluated.
+the move changes the static eval. The child's eval comes from its hash entry or
+from the cache of evals, and at greater depth a child without one is evaluated.
 
 ### What the search remembers of moves
 
@@ -191,7 +194,8 @@ the opponent's move that led there gains. Captures have a history of their own,
 by piece, square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
-tables take about 22 MB a thread.
+tables take about 22 MB a thread. They keep what they know from one search to
+the next, all but the low ply table.
 
 ### Correction history
 
@@ -207,12 +211,13 @@ itself.
 
 ### Quiescence search
 
-At the end of a line only captures are searched, filtered by exchange, and at
-most two of them besides promotions, checks and recaptures. The first two plies
-then add the quiet checks that lose nothing by exchange. In check,
-every evasion is searched. When the static eval already reaches beta, the node
-returns the value halfway between the two. The value of the hash table takes the
-place of the static eval here where its bound says more.
+At the end of a line only captures are searched, filtered by exchange. Besides
+promotions, checks and recaptures at most two are, and none whose victim and a
+margin do not lift the eval to alpha. The first two plies then add the quiet
+checks that lose nothing by exchange. In check, every evasion is searched. When
+the static eval already reaches beta, the node returns the value halfway between
+the two. The value of the hash table takes the place of the static eval here
+where its bound says more.
 
 ### Endgame tables
 
@@ -490,9 +495,10 @@ other engines. This section lists the ideas.
 - The HalfKAv2_hm features, and a tail chosen by the number of men
 - How moves are skipped and reduced
 - What the histories are told apart by, and what is added to order quiet moves
-- The singular test and its hash entry, null move verification, ProbCut and
+- The singular test and its hash entry, null moves at expected cut nodes and
+  their verification, ProbCut with what it leaves in the hash table, and
   razoring
-- How many captures the quiescence search tries
+- Which captures the quiescence search tries
 - The choice of the hash entry that a new one replaces
 - The value returned between beta and the eval
 - The ranking of root moves by the endgame tables

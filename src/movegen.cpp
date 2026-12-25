@@ -22,9 +22,18 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
         reach = more_than_one(pos.checkers()) ? BB_EMPTY : between_bb(ksq, lsb(pos.checkers())) | pos.checkers();
 
     const auto add = [&](Square from, Square to, uint16_t flags) { (list++)->move = Move(from, to, flags); };
+    // The quiet moves are written four at a time and the list then grows by their number, since no processor can guess how
+    // many a piece has. What stands beyond that number is written over later or lies past the end of the list
     const auto add_all = [&](Square from, Bitboard takes, Bitboard steps) {
         if constexpr (CAPTURES) while (takes) add(from, pop_lsb(takes), MF_CAPTURE);
-        if constexpr (QUIETS) while (steps) add(from, pop_lsb(steps), MF_QUIET);
+        if constexpr (QUIETS) {
+            ScoredMove* at = list;
+            list += popcount(steps);
+            do {
+                for (int i = 0; i < 4; ++i, ++at, steps &= steps - 1)
+                    at->move = Move(uint16_t(int(from) << 6 | (std::countr_zero(steps) & 63) | MF_QUIET));
+            } while (steps);
+        }
     };
 
     // Pawns, those that can move at all. An en passant capture may answer a check from beside its destination, so it

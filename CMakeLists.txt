@@ -191,15 +191,33 @@ else()
     endif()
 endif()
 
+# How clang lays out the hot code, which is larger than a processor's cache for
+# code. A profile, from LUMINEX_PGO below or from OpenBench's client, tells it
+# what is hot. Hot call sites are inlined no more than an inline hint allows
+# (LLVM's default is 3000), which beat full PGO on every CPU of GitHub's runners
+# measured. The blocks of a function follow the ext-TSP algorithm (Newell and
+# Pupyrev 2020), which LLVM has and leaves off: more jumps fall through to the
+# next block. Together 1.008 times as fast on the EPYC 7702. The compile takes
+# both options, and so does the LTO link, where the linker is clang's.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND (HAS_LLD OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    foreach(_lux_layout -hot-callsite-threshold=325 -enable-ext-tsp-block-placement=1)
+        add_compile_options("SHELL:-mllvm ${_lux_layout}")
+        # The Windows build has no LTO link: clang-cl ignores /GL. clang++ for
+        # the MSVC ABI (Ninja) links with lld-link, which takes an option as one
+        # argument, -mllvm:<option>; in two it drops both with a warning
+        if(CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC" AND NOT MSVC)
+            add_link_options("LINKER:-mllvm:${_lux_layout}")
+        elseif(NOT MSVC)
+            add_link_options("LINKER:-mllvm,${_lux_layout}")
+        endif()
+    endforeach()
+endif()
+
 # Profile-guided optimization, as the release binaries are built (build.yml):
 # "generate" builds an instrumented binary, whose runs (ci.sh pgo-train) write
 # what they executed to LLVM_PROFILE_FILE; a .profdata file, llvm-profdata's
-# merge of those runs, builds with that profile. Hot call sites are inlined no
-# more than an inline hint allows (-hot-callsite-threshold=325, LLVM's default
-# 3000), at the compile and in the LTO link, which lld runs: that keeps the
-# hot code small, and beat full PGO on every CPU of GitHub's runners measured.
-# Clang and clang-cl only. Empty, the default and OpenBench's build, builds
-# without a profile.
+# merge of those runs, builds with that profile. Clang and clang-cl only.
+# Empty, the default and OpenBench's build, builds without a profile.
 set(LUMINEX_PGO "" CACHE STRING "Profile-guided optimization: empty (none), generate (an instrumented build) or a .profdata file")
 if(LUMINEX_PGO)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -227,15 +245,7 @@ if(LUMINEX_PGO)
             message(FATAL_ERROR "LUMINEX_PGO: ${_lux_prof} does not exist")
         endif()
         add_compile_options("-fprofile-instr-use=${_lux_prof}" -Wno-profile-instr-unprofiled
-                            -Wno-profile-instr-out-of-date "SHELL:-mllvm -hot-callsite-threshold=325")
-        # The Windows build has no LTO link: clang-cl ignores /GL. clang++ for
-        # the MSVC ABI (Ninja) links with lld-link, which takes the option as
-        # one argument, -mllvm:<option>; in two it drops both with a warning
-        if(CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC" AND NOT MSVC)
-            add_link_options("LINKER:-mllvm:-hot-callsite-threshold=325")
-        elseif(NOT MSVC)
-            add_link_options("LINKER:-mllvm,-hot-callsite-threshold=325")
-        endif()
+                            -Wno-profile-instr-out-of-date)
         message(STATUS "Profile-guided build with ${_lux_prof}")
     endif()
 endif()
