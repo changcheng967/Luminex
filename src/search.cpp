@@ -265,13 +265,13 @@ struct SearchWorker {
     // threads, and the TT already shares evals between threads. It keeps its
     // entries from one search to the next (clear_search_history clears it).
     EvalCacheEntry eval_cache[EVAL_CACHE_SIZE] = {};
-    // Ply below which null moves are banned while a null-move verification
-    // search is running (0 = no ban)
-    int nmp_disabled_ply = 0;
     // For the switches of ideas-engines: two more tables of corrections, by the last moves (CorrMove and CorrFour), and what
     // the last score of the root adds to the evals of each side (Optimism)
     CorrectionTable move_corrections[2];
     int lean[2] = {0, 0};
+    // Ply below which null moves are banned while a null-move verification
+    // search is running (0 = no ban)
+    int nmp_disabled_ply = 0;
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -2727,13 +2727,13 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             best_move_found = m;
 
             if (value > alpha) {
-                alpha = value;
                 // RaiseStores: what a PV node knows once a move raised alpha goes to the hash table at once, and not only
                 // when its last move is searched, for the lines below that come back to it. Known from Reckless (Arseniy
                 // Surkov)
                 if (own_on(sw.raise_stores) && value < beta && m != tt_move
                     && TT.should_store(tte, found, depth + sp.tt_store_slack))
                     tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
+                alpha = value;
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
                 if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
