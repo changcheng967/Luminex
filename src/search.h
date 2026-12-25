@@ -68,6 +68,7 @@ public:
     // hash move
     int record = 0;
     bool first_guess = false;
+    Bitboard guarded = 0;   // TakeDefended: the squares that the other side attacks at this node, none where the switch is off
     Voices voices;   // of the quiet move that the node looks at
 };
 
