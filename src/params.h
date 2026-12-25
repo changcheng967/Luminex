@@ -260,6 +260,19 @@ struct SPSAParams {
     // is less deep the further the eval stands above beta, or deeper. The capture of the hash entry goes first. The exchange
     // has to win ten sixteenths of what the eval lacks to the bar, not all of it
     int pc_hash_gate = 0, pc_cut_only = 0, pc_eval_depth = 0, pc_hash_first = 0, pc_see_share = 0;
+    // The hash move and the singular test. Below its depths a hash move goes a ply deeper where the eval lies well under
+    // alpha. What a hash move with rivals loses at cut nodes and what it loses where its value beats beta change places. A
+    // multi-cut costs the hash move in the tables. The margin is larger for a hash move with a good record, or smaller. No
+    // test far from the root. The second ply only off the PV, the third only for a quiet move
+    int low_ext = 0, neg_swap = 0, mcut_malus = 0, sing_history = 0, sing_ply_cap = 0, double_gate = 0;
+    // The correction of the eval. None where the hash entry has a move. A cut by a capture teaches it nothing. The table by
+    // the pawns stands apart for boards without a queen. One more table by the moves one and four plies back, and one by the
+    // piece and the square of the last move
+    int hash_no_corr = 0, corr_quiet_only = 0, corr_queen = 0, corr_four = 0, corr_move = 0;
+    // The root. The eval leans toward the side that the root's last score favours, or away from it. The window starts small
+    // and grows with the square of the last score. After a fail high its lower end follows. After a fail low its upper end
+    // goes three quarters of the way down, or one quarter, in place of half. The depth falls from the first fail high on
+    int optimism = 0, asp_square = 0, asp_narrow = 0, asp_three = 0, root_drop_first = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -359,6 +372,22 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"PcEvalDepth",     &SPSAParams::pc_eval_depth,    -100,   100},
     {"PcHashFirst",     &SPSAParams::pc_hash_first,    -100,   100},
     {"PcSeeShare",      &SPSAParams::pc_see_share,     -100,   100},
+    {"LowExt",          &SPSAParams::low_ext,          -100,   100},
+    {"NegSwap",         &SPSAParams::neg_swap,         -100,   100},
+    {"McutMalus",       &SPSAParams::mcut_malus,       -100,   100},
+    {"SingHistory",     &SPSAParams::sing_history,     -100,   100},
+    {"SingPlyCap",      &SPSAParams::sing_ply_cap,     -100,   100},
+    {"DoubleGate",      &SPSAParams::double_gate,      -100,   100},
+    {"HashNoCorr",      &SPSAParams::hash_no_corr,     -100,   100},
+    {"CorrQuietOnly",   &SPSAParams::corr_quiet_only,  -100,   100},
+    {"CorrQueen",       &SPSAParams::corr_queen,       -100,   100},
+    {"CorrFour",        &SPSAParams::corr_four,        -100,   100},
+    {"CorrMove",        &SPSAParams::corr_move,        -100,   100},
+    {"Optimism",        &SPSAParams::optimism,         -100,   100},
+    {"AspSquare",       &SPSAParams::asp_square,       -100,   100},
+    {"AspNarrow",       &SPSAParams::asp_narrow,       -100,   100},
+    {"AspThree",        &SPSAParams::asp_three,        -100,   100},
+    {"RootDropFirst",   &SPSAParams::root_drop_first,  -100,   100},
     // The end of that block
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
