@@ -1186,6 +1186,38 @@ static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
     return list;
 }
 
+// Whether a lesser piece of the other side attacks a piece of the side to move: a pawn any piece, a knight or bishop a rook
+// or queen, a rook the queen. Seen from our own pieces, which are fewer to ask (ideas-engines, B: HighEval and RootEval)
+static bool attacked_by_lesser(const Position& pos) {
+    const Color us = pos.side_to_move(), them = Color(us ^ 1);
+    const Bitboard occ = pos.pieces(), pieces = pos.pieces(us) & ~pos.pieces(us, PAWN) & ~pos.pieces(us, KING);
+    if (pieces & pawn_attacks_bb(them, pos.pieces(them, PAWN))) return true;
+    for (Bitboard b = pos.pieces(us, ROOK, QUEEN); b;) {
+        const Square s = pop_lsb(b);
+        if ((knight_attacks_bb(s) & pos.pieces(them, KNIGHT)) || (bishop_attacks_bb(s, occ) & pos.pieces(them, BISHOP)))
+            return true;
+    }
+    for (Bitboard b = pos.pieces(us, QUEEN); b;)
+        if (rook_attacks_bb(pop_lsb(b), occ) & pos.pieces(them, ROOK)) return true;
+    return false;
+}
+
+// Whether a square is an outpost for us: on our fourth to sixth rank, held by a pawn of ours, and no pawn of the other side
+// can ever attack it (ideas-engines, B: Outpost)
+static bool is_outpost(const Position& pos, Color us, Square s) {
+    const Color them = Color(us ^ 1);
+    const Rank rank = relative_rank(us, s);
+    if (rank < RANK_4 || rank > RANK_6 || !(pawn_attacks_bb(them, s) & pos.pieces(us, PAWN))) return false;
+    const Bitboard file = file_bb(file_of(s)), beside = shift_e(file) | shift_w(file);
+    const Bitboard ahead = us == WHITE ? BB_ALL << (8 * (rank_of(s) + 1)) : BB_ALL >> (8 * (8 - rank_of(s)));
+    return !(beside & ahead & pos.pieces(them, PAWN));
+}
+
+// A trade of queens that wins less than a pawn and a half (ideas-engines, B: QueenTrade)
+static bool even_queen_trade(const Position& pos, Move m) {
+    return pos.piece_type_on(m.from()) == QUEEN && pos.piece_type_on(m.to()) == QUEEN && !pos.see_ge(m, Value(150));
+}
+
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
@@ -2063,6 +2095,20 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const int gap_eval = pos.is_check() ? ss->static_eval : eval;   // in check the one carried from two plies back
     const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + (on_pv ? RANK_ON_PV : 0);
     const int rank_slope = improving ? 512 : 512 + RANK_NOT_IMPROVING;   // of the logarithms' product, 512ths
+    // What ideas-engines, B, adds to the reduction of all the node's moves, both parts from Clover (Luca Metehau). A ply where
+    // no lesser piece attacks one of ours and the eval stands far above beta (HighEval) or, at a node of the root's side, far
+    // above the root's (RootEval). And where the node does not improve a steeper slope of the logarithms' product if its
+    // eval has fallen by more than a pawn in two plies (Worsening)
+    int calm_part = 0, worse_slope = 0;
+    if ((own_side(sp.high_eval) || own_side(sp.root_eval)) && !pos.is_check() && !known_eg) {
+        const bool high = refined_eval > beta + 230;
+        const bool above_root = root_eval_known && ss->ply % 2 == 1 && eval > worker->stack[0].static_eval + 150;
+        if ((high || above_root) && !attacked_by_lesser(pos))
+            calm_part = ((high ? own_side(sp.high_eval) : 0) + (above_root ? own_side(sp.root_eval) : 0)) * LMR_PLY;
+    }
+    if (own_side(sp.worsening) && !improving && !pos.is_check() && ss->ply >= 2 - root_reach
+        && eval < (ss - 2)->static_eval - 105)
+        worse_slope = own_side(sp.worsening) * RANK_NOT_IMPROVING * 3 / 4;
     // By how many nodes at the children's ply have cut, three and more alike
     const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
@@ -2162,6 +2208,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                            ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[std::min(moves_met, 255)];
         const int rank_reduction = log_product * rank_slope / 512 + rank_node_part;
+        bool loses_nothing = false;   // whether the exchange test of the pruning has found that (LandsBad)
 
         // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
@@ -2218,6 +2265,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     --places;
                     return false;
                 }
+                loses_nothing = plies == 0;
             }
         }
 
@@ -2293,6 +2341,26 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 r += ((is_quiet ? own_side(sp.cut_quiet) : 0) + (improving ? 0 : own_side(sp.pair_cut_worse))
                       + (m.is_capture() ? own_side(sp.pair_cut_take) : 0) + (gives_chk ? own_side(sp.pair_check_cut) : 0)) * 512;
             if (deep_entry && ttPv) r += own_side(sp.pair_pv_deep) * 512;
+            r += calm_part + log_product * worse_slope / 512;   // HighEval, RootEval and Worsening (above)
+            if (is_quiet) {
+                const Bitboard to = square_bb(m.to());
+                const PieceType kind = piece_kind(mover);
+                // LandsBad: a ply more where the piece is lost by exchange on its new square, as in Hobbes (Dan Kelsey, 2025).
+                // The exchange test of the pruning may have said already that it is not
+                if (own_side(sp.lands_bad) && !loses_nothing && (attacked & to) && !pos.see_ge(m, VALUE_ZERO))
+                    r += own_side(sp.lands_bad) * LMR_PLY;
+                // ContestSquare: half a ply more on a square that both sides attack. A piece attacks the square it goes to
+                // itself, and a pawn needs another one beside it. The other way round is the rule of Zoomies, which looks
+                // deeper there. Not before the quiet moves' order has found what the other side attacks
+                if (own_side(sp.contest_square) && attacked != BB_ALL && (attacked & to)
+                    && (kind != PAWN || (pawn_attacks_bb(Color(stm ^ 1), m.to()) & pos.pieces(stm, PAWN))))
+                    r += own_side(sp.contest_square) * 512;
+                // Outpost: a ply less for a knight or bishop that lands on one, as in Zoomies. Triumviratus has it in its order
+                if (own_side(sp.outpost) && (kind == KNIGHT || kind == BISHOP) && is_outpost(pos, stm, m.to()))
+                    r -= own_side(sp.outpost) * LMR_PLY;
+            }
+            // QueenTrade: a ply more for a trade of queens that wins nothing, as in Zoomies
+            if (own_on(sp.queen_trade) && captured_pt == QUEEN && m != tt_move && even_queen_trade(pos, m)) r += LMR_PLY;
             if (is_quiet) {
                 r -= (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
                    * LMR_HISTORY / 100;
@@ -2311,6 +2379,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 r -= std::clamp((std::abs(int(last->value()) - int(last->eval())) - LMR_UNREST_USUAL) * LMR_UNREST,
                                 LMR_UNREST_MIN, LMR_UNREST_MAX);
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
+            // AllShrink: that last part twice, or not at all. It is Stockfish's (Stefan Geschwentner, 2025)
+            if (all_node)
+                r += own_side(sp.all_shrink) * r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET + LMR_ALL_NODE);
             // ParentGap: a fifth of a ply more where the parent was reduced by over half a ply more than this move is, as in
             // Reckless (Arseniy Surkov)
             if (parent_reduction * LMR_PLY > r + 512) r += own_side(sp.parent_gap) * 200;
@@ -2327,7 +2398,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
                 if (tt_move == MOVE_NONE && !left_out) r += LMR_FIRST_NO_HASH;
-                new_depth -= (r > LMR_FIRST ? 1 : 0) + (r > LMR_FIRST + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
+                // FullTrim: up to depth 4 three fifths of the sum are enough for it, as in Stockfish in 2025 (Jost Triller), or
+                // it never loses one
+                const int trim = own_side(sp.full_trim);
+                const int bar = trim > 0 && depth <= 4 ? LMR_FIRST * 3 / 5 : LMR_FIRST;
+                if (trim >= 0)
+                    new_depth -= (r > bar ? 1 : 0) + (r > bar + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
             }
         }
 
@@ -2596,7 +2672,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, Value(-(CAPTURE_LOSS[captured] + CAPTURE_LOSS_HIST * cap_hist / 1024)))) {
+                // QueenTrade: a trade of queens that wins nothing waits with the losing captures, as in Zoomies
+                const bool waits = captured == QUEEN && own_on(sp.queen_trade) && even_queen_trade(pos, m);
+                if (!waits && pos.see_ge(m, Value(-(CAPTURE_LOSS[captured] + CAPTURE_LOSS_HIST * cap_hist / 1024)))) {
                     score = 1500000 + mvv_lva + cap_hist;
                 } else {
                     // Bad capture: deferred (losing_captures)

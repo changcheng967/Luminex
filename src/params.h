@@ -308,6 +308,17 @@ struct SPSAParams {
     // node that is not improving, a cut node and a capture, an entry from the PV that is as deep as the node, a cut node and
     // a check
     int cut_quiet = 0, pair_cut_worse = 0, pair_cut_take = 0, pair_pv_deep = 0, pair_check_cut = 0;
+    // A quiet move whose piece is lost by exchange on its new square goes less deep, or deeper. So do all moves where the eval
+    // stands far above beta and nothing of ours is attacked by a lesser piece, and at nodes of the root's side where it
+    // stands far above the root's. Three steps in place of improving or not, the third more reduction where the eval has
+    // fallen far, or less
+    int lands_bad = 0, high_eval = 0, root_eval = 0, worsening = 0;
+    // A quiet move to a square that both sides attack goes less deep, or deeper. A knight or bishop that lands on an outpost
+    // is reduced less, or more. A trade of queens that wins nothing comes after the quiet moves and goes a ply less deep
+    int contest_square = 0, outpost = 0, queen_trade = 0;
+    // What expected all nodes add to a reduction counts twice, or not at all. The first move of a node off the PV loses a ply
+    // from a smaller sum on up to depth 4, or never one
+    int all_shrink = 0, full_trim = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -348,6 +359,15 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"PairCutTake",     &SPSAParams::pair_cut_take,    -100,   100},
     {"PairPvDeep",      &SPSAParams::pair_pv_deep,     -100,   100},
     {"PairCheckCut",    &SPSAParams::pair_check_cut,   -100,   100},
+    {"LandsBad",        &SPSAParams::lands_bad,        -100,   100},
+    {"HighEval",        &SPSAParams::high_eval,        -100,   100},
+    {"RootEval",        &SPSAParams::root_eval,        -100,   100},
+    {"Worsening",       &SPSAParams::worsening,        -100,   100},
+    {"ContestSquare",   &SPSAParams::contest_square,   -100,   100},
+    {"Outpost",         &SPSAParams::outpost,          -100,   100},
+    {"QueenTrade",      &SPSAParams::queen_trade,      -100,   100},
+    {"AllShrink",       &SPSAParams::all_shrink,       -100,   100},
+    {"FullTrim",        &SPSAParams::full_trim,        -100,   100},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
