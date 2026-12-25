@@ -1,6 +1,7 @@
 #pragma once
 
 #include "largepages.h"
+#include "params.h"
 
 // =====================================================================================================================
 // The transposition table
@@ -86,8 +87,13 @@ public:
     // replacement victim was already chosen by probe). On a same-key hit keep
     // the old entry unless this search is at least as deep or the entry is
     // from an older search.
-    bool should_store(const TTEntry* tte, bool found, Depth d) const {
-        return !found || d >= tte->depth() || (tte->gen_bound & 0xFC) != generation8;
+    // StoreErodes of ideas-engines: an entry of depth 5 or more that is no exact value loses a ply each time that a store is
+    // refused for its sake, so that what the search asks now can take its place one day. Known from Stockfish and Calvin
+    // (Dan Kelsey)
+    bool should_store(TTEntry* tte, bool found, Depth d) const {
+        if (!found || d >= tte->depth() || (tte->gen_bound & 0xFC) != generation8) return true;
+        if (own_on(SPSAParams::get().store_erodes) && tte->depth() >= 5 && tte->bound() != BOUND_EXACT) --tte->depth_;
+        return false;
     }
 
     uint8_t generation() const { return generation8; }

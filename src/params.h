@@ -235,6 +235,32 @@ struct SPSAParams {
 
     static constexpr int COUNT = 6;  // fields read from and written to spsa_params.txt
 
+    // -----------------------------------------------------------------------------------------------------------------
+    // THE BLOCK OF ideas-engines, A (tests only, never merged as it is)
+    // -----------------------------------------------------------------------------------------------------------------
+    // Ideas of other engines for whole nodes, the hash table and the root. Each is a switch, off at 0, and with all of them
+    // at 0 the search is the one without this block. On at 50 and above, and where a line says "or" the other way round at
+    // -50 and below (own_side). search.cpp explains each one where it acts, by its name, and says whose idea it is
+    //
+    // The hash table. Its key takes in the clock of the 50-move rule. A lower bound that beats beta by little has to be a ply
+    // deeper to cut. A cutoff by it costs the quiet move that led there. A raised alpha is stored at once. A store that is
+    // refused takes a ply off the deeper entry. A stand pat leaves its eval. A hash move that a rival beats loses its place
+    int clock_key = 0, hash_band = 0, hash_cut_malus = 0, raise_stores = 0, store_erodes = 0, stand_stores = 0,
+        rival_clears = 0;
+    // Reverse futility and razoring. The margin bends with the depth, smaller up to depth 3 and larger from 5 on, or the
+    // other way. It is wider where a lesser piece attacks one of ours, or tighter. Razoring goes on to depth 7, or ends at
+    // depth 2. Where its captures search finds alpha in reach, the node goes on a ply less deep
+    int rfp_curve = 0, rfp_threat = 0, razor_reach = 0, razor_trim = 0;
+    // The null move. Its bar falls with the depth, or rises. It is lower where the nodes a ply below have hardly cut, or
+    // higher. A pass goes a ply less deep where the hash table says nothing of the position, or a ply deeper. From depth 10
+    // on a pass that cuts is not believed, the node goes on five plies less deep. The eval may take six plies off a pass in
+    // place of three, or two at the most
+    int null_slope = 0, null_replies = 0, null_blind = 0, null_shallow = 0, null_eval_cap = 0;
+    // ProbCut. None where a hash entry that is deep enough stays below its bar. None but at expected cut nodes. Its search
+    // is less deep the further the eval stands above beta, or deeper. The capture of the hash entry goes first. The exchange
+    // has to win ten sixteenths of what the eval lacks to the bar, not all of it
+    int pc_hash_gate = 0, pc_cut_only = 0, pc_eval_depth = 0, pc_hash_first = 0, pc_see_share = 0;
+
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
     // ProbCut: rbeta = beta + probcut_margin
@@ -311,6 +337,29 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"RfpCoeff",        &SPSAParams::rev_fut_coeff,      30,   160},
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
+    // The block of ideas-engines, A
+    {"ClockKey",        &SPSAParams::clock_key,        -100,   100},
+    {"HashBand",        &SPSAParams::hash_band,        -100,   100},
+    {"HashCutMalus",    &SPSAParams::hash_cut_malus,   -100,   100},
+    {"RaiseStores",     &SPSAParams::raise_stores,     -100,   100},
+    {"StoreErodes",     &SPSAParams::store_erodes,     -100,   100},
+    {"StandStores",     &SPSAParams::stand_stores,     -100,   100},
+    {"RivalClears",     &SPSAParams::rival_clears,     -100,   100},
+    {"RfpCurve",        &SPSAParams::rfp_curve,        -100,   100},
+    {"RfpThreat",       &SPSAParams::rfp_threat,       -100,   100},
+    {"RazorReach",      &SPSAParams::razor_reach,      -100,   100},
+    {"RazorTrim",       &SPSAParams::razor_trim,       -100,   100},
+    {"NullSlope",       &SPSAParams::null_slope,       -100,   100},
+    {"NullReplies",     &SPSAParams::null_replies,     -100,   100},
+    {"NullBlind",       &SPSAParams::null_blind,       -100,   100},
+    {"NullShallow",     &SPSAParams::null_shallow,     -100,   100},
+    {"NullEvalCap",     &SPSAParams::null_eval_cap,    -100,   100},
+    {"PcHashGate",      &SPSAParams::pc_hash_gate,     -100,   100},
+    {"PcCutOnly",       &SPSAParams::pc_cut_only,      -100,   100},
+    {"PcEvalDepth",     &SPSAParams::pc_eval_depth,    -100,   100},
+    {"PcHashFirst",     &SPSAParams::pc_hash_first,    -100,   100},
+    {"PcSeeShare",      &SPSAParams::pc_see_share,     -100,   100},
+    // The end of that block
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
     {"NmpDepthDiv",     &SPSAParams::nmp_depth_div,     150,   800},
@@ -324,6 +373,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
+
+// What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off
+constexpr bool own_on(int option) { return option >= 50; }
+constexpr int own_side(int option) { return option >= 50 ? 1 : option <= -50 ? -1 : 0; }
 
 // A default outside its own range makes the match runners refuse the engine
 // before the first move, so such a table does not compile.

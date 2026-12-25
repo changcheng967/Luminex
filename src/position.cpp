@@ -469,7 +469,7 @@ bool Position::do_move(Move m) {
             key ^= Zobrist::en_passant[file_of(passed)];
         }
     }
-    TT.prefetch(key);
+    TT.prefetch(key ^ clock_part(st.halfmove_clock));
 
     st.key = key;
     st.pawn_key = pawns;
@@ -563,7 +563,7 @@ void Position::do_null_move() {
     if (nnue::loaded()) nnue::copy_for_null(*this);
 
     side_to_move_ = Color(side_to_move_ ^ 1);
-    TT.prefetch(st.key);  // as in do_move: the child's probe then hits the cache
+    TT.prefetch(table_key());  // as in do_move: the child's probe then hits the cache
 
     // checkers and block_checkers copied above describe the OLD side to
     // move, but legal()'s fast path trusts them for the new one and would accept

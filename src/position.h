@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bitboard.h"
+#include "params.h"
 
 // =====================================================================================================================
 // The position
@@ -77,6 +78,9 @@ public:
 
     Key key() const;
     Key key_after(Move m) const;   // the key m leads to, nearly: for prefetching the child's hash entry
+    // The two keys as the hash table knows them, which are the same but for ClockKey of ideas-engines
+    Key table_key() const;
+    Key table_key_after(Move m) const;
     Key pawn_key() const;
     Key nonpawn_key(Color c) const;
     Key minor_key() const;
@@ -189,6 +193,20 @@ inline Key Position::key_after(Move m) const {
     const Square from = m.from(), to = m.to();
     const Key* const mover = Zobrist::psq[board[from]];
     return st_->next_key ^ mover[from] ^ mover[to] ^ Zobrist::psq[board[to]][to];
+}
+
+// ClockKey of ideas-engines: the hash table tells a position apart by the clock of the 50-move rule too, in steps of eight
+// plies from the 16th on, since the same board is worth less the nearer that draw comes. Repetitions go by the plain key.
+// Known from Reckless (Arseniy Surkov), Hobbes (Dan Kelsey), Halogen and PlentyChess (Yoshie2000)
+inline Key clock_part(int halfmoves) {
+    if (!own_on(SPSAParams::get().clock_key) || halfmoves < 16) return 0;
+    return Key(halfmoves / 8 - 1) * 0xD6E8FEB86659FD93ULL;
+}
+inline Key Position::table_key() const { return st_->key ^ clock_part(st_->halfmove_clock); }
+inline Key Position::table_key_after(Move m) const {
+    const Piece mover = board[m.from()];
+    const bool starts_clock = mover == WHITE_PAWN || mover == BLACK_PAWN || board[m.to()] != NO_PIECE;
+    return key_after(m) ^ clock_part(starts_clock ? 0 : st_->halfmove_clock + 1);
 }
 
 void init_zobrist();

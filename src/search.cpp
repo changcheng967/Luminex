@@ -1228,12 +1228,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // TT probe. An entry of depth 0 or more is at least as deep as qsearch.
     bool tt_found = false;
-    TTEntry* tte = TT.probe(pos.key(), tt_found);
+    TTEntry* tte = TT.probe(pos.table_key(), tt_found);
     // Read the slot once: helper threads may rewrite it at any moment, so
     // fields read at different times could mix two positions. The node uses
     // this copy, checked against the key again, and keeps tte only to store.
     const TTEntry tt_entry = *tte;
-    tt_found = tt_found && tt_entry.key32 == uint32_t(pos.key() >> 32);
+    tt_found = tt_found && tt_entry.key32 == uint32_t(pos.table_key() >> 32);
     Value tt_value = tt_found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     Move tt_move = MOVE_NONE;
     bool in_check = pos.is_check();
@@ -1305,6 +1305,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // known-win scores). The shape is Stockfish's (sf_18)
         if (eval >= beta) {
             g_stats.qs_stand_pat_cutoffs++;
+            // StandStores: a position that the hash table does not know leaves its static eval there without a bound, for its
+            // next visit and for the order of the quiet moves above it. Known from Stockfish, where it keeps the eval alone
+            // since Linmiao Xu (2026)
+            if (!tt_found && own_on(SPSAParams::get().stand_stores))
+                tte->save(pos.table_key(), tt_eval_store, false, BOUND_NONE, 0, MOVE_NONE, tt_eval_store, TT.generation());
             if (std::abs(int(eval)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
                 return Value((int(eval) + int(beta)) / 2);
             return beta;
@@ -1393,7 +1398,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (!pos.legal(it->move, true)) {
             continue;
         }
-        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
+        TT.prefetch(pos.table_key_after(it->move));   // loads during the exchange test below
 
         // Skip captures that fail the SEE threshold (never promotions or
         // evasions). The threshold falls with depth, tolerating worse captures.
@@ -1442,7 +1447,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // it: keep both, so the next visit cuts on the bound or tries that
             // move first.
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-                tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
+                tte->save(pos.table_key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
                           it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
             }
             return value;  // fail-soft
@@ -1479,7 +1484,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             pos.undo_move(m);
             if (value >= beta) {
                 if (TT.should_store(tte, tt_found, 0))
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
+                    tte->save(pos.table_key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
                               TT.generation());
                 return value;  // fail-soft
             }
@@ -1500,7 +1505,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // should_store keeps deeper entries. The cutoffs above stored their own
     // lower bounds, so this value is below beta: an upper bound.
     if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-        tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
+        tte->save(pos.table_key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
                   MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
     }
 
@@ -1519,10 +1524,28 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     return int(deeper) - int(shallower & !deeper);
 }
 
+// Whether a lesser piece of the other side attacks a knight, a bishop, a rook or the queen of the side to move (RfpThreat of
+// ideas-engines). Looked up from the cheapest attacker on, so most positions are answered by the pawns
+inline bool under_lesser_attack(const Position& pos) {
+    const Color us = pos.side_to_move(), them = Color(us ^ 1);
+    const Bitboard queens = pos.pieces(us, QUEEN), heavy = queens | pos.pieces(us, ROOK), occ = pos.pieces();
+    if (pawn_attacks_bb(them, pos.pieces(them, PAWN)) & (heavy | pos.pieces(us, KNIGHT, BISHOP))) return true;
+    if (!heavy) return false;
+    for (Bitboard b = pos.pieces(them, KNIGHT); b;)
+        if (knight_attacks_bb(pop_lsb(b)) & heavy) return true;
+    for (Bitboard b = pos.pieces(them, BISHOP); b;)
+        if (bishop_attacks_bb(pop_lsb(b), occ) & heavy) return true;
+    if (queens)
+        for (Bitboard b = pos.pieces(them, ROOK); b;)
+            if (rook_attacks_bb(pop_lsb(b), occ) & queens) return true;
+    return false;
+}
+
 // Main search function (internal worker)
 [[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
     Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
+    const SPSAParams& sw = SPSAParams::get();   // the switches of ideas-engines, the first of them asked before sp stands
 
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
@@ -1588,7 +1611,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // of the other moves comes first there. Stockfish had such an entry up to
     // version 8 (Joona Kiiski, 2009)
     const Move left_out = ss->excluded_move;
-    const uint64_t node_key = left_out ? pos.key() ^ uint64_t(left_out.raw()) * 0x9E3779B97F4A7C15ULL : pos.key();
+    const uint64_t node_key = left_out ? pos.table_key() ^ uint64_t(left_out.raw()) * 0x9E3779B97F4A7C15ULL : pos.table_key();
     bool found;
     g_stats.tt_probes++;
     TTEntry* tte = TT.probe(node_key, found);
@@ -1642,7 +1665,21 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
     }
 
-    if (bound_cuts && tt_depth >= asked) {
+    // HashBand: a lower bound that beats beta by 65 or less has to be a ply deeper to end the node, since a deeper search
+    // turns such a verdict the soonest. The band is Caissa's (Michal Witanowski), in our units
+    const bool in_band = own_on(sw.hash_band) && !left_out && tt_value >= beta && tt_value <= beta + 65;
+
+    if (bound_cuts && tt_depth >= asked + int(in_band)) {
+        // HashCutMalus: the quiet move that led here, if it was among the first three that its node searched, pays in the
+        // reply tables of the reductions as one that failed before a cutoff at this depth. A cutoff by the hash table says
+        // as much against it as one by a search. Known from Stockfish, Obsidian (gab8192), Alexandria and Astra
+        const Move led_here = (ss - 1)->current_move;
+        if (own_on(sw.hash_cut_malus) && tt_value >= beta && !left_out && !ss->revisit && (ss - 1)->moved_piece != NO_PIECE
+            && (ss - 1)->move_count <= 3 && !led_here.is_capture() && !led_here.is_promotion()) {
+            const int step = -(std::clamp(PENALTY_PLY * depth - PENALTY_OFFSET, 0, PENALTY_MAX) * PENALTY_MAIN / 100);
+            teach_quiet(worker, ss - 1, (ss - 1)->forced_ply_count > 0, (ss - 1)->moved_piece, led_here, 0,
+                        step * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100, step * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
+        }
         g_stats.tt_cutoffs++;
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. The tables that order the quiet
@@ -1682,7 +1719,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                                                                                   : Value(VALUE_DRAW + wdl);
                 const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
                 if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound,
+                    tte->save(pos.table_key(), value_to_tt(value, ss->ply), ttPv, bound,
                               std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE, TT.generation());
                     return value;
                 }
@@ -1808,7 +1845,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // and the null move skip it too, since pruning there shortcuts the measurement
     // it exists to make
     if (!pv_node && !pos.is_check() && depth <= 11 && !ss->excluded_move) {
-        int rev_margin = sp.rev_fut_coeff * depth
+        // RfpCurve: the margin bends with the depth and stands as today at depth 4, up to 12 smaller before it and 96 larger
+        // at depth 8, or the other way round. Stormphrax (Ciekce) has a part by the square of the depth
+        const int bend = own_side(sw.rfp_curve) * 3 * depth * (depth - 4);
+        int rev_margin = sp.rev_fut_coeff * depth + bend
                        + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
                        + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0)
                        - (found ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
@@ -1816,19 +1856,36 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // The doubt is asked for only where it can decide, and it says nothing where the hash value stands for the eval
         if (refined_eval == eval && !known_eg && cuts(rev_margin - DOUBT_MAX))
             rev_margin -= std::clamp((correction_doubt(pos) - DOUBT_USUAL) * DOUBT_WEIGHT, DOUBT_MIN, DOUBT_MAX);
+        // RfpThreat: the margin is 50 wider where a lesser piece attacks one of ours, or 50 tighter, looked at only where that
+        // can decide. Halogen (Kieren Pearson) widens it so, Caissa and Viridithas give up a part for improving there
+        if (const int side = own_side(sw.rfp_threat);
+            side != 0 && cuts(rev_margin + std::min(0, side * 50)) && under_lesser_attack(pos))
+            rev_margin += side * 50;
         if (cuts(rev_margin)) {
             g_stats.rev_futility_prunes++;
             // The static eval stays in the hash table where the node had no entry,
             // for its next visit and for the order of the quiet moves above it.
             // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
             if (!found)
-                tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
+                tte->save(pos.table_key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
             return refined_eval;
         }
     }
 
+    // RazorReach: razoring goes on from depth 4 to depth 7, its margin in a straight line of 320 a ply, or it ends at depth 2
+    // already (below). Viridithas (Cosmo Bobak) and Stockfish razor in a straight line at every depth
+    if (own_on(sw.razor_reach) && !pv_node && !pos.is_check() && depth >= 5 && depth <= 7 && !ss->excluded_move
+        && std::abs(int(alpha)) < VALUE_KNOWN_WIN
+        && refined_eval + sp.razor_base + 16 * sp.razor_coeff + 320 * (depth - 4) < alpha) {
+        const Value below = qsearch(pos, ss, alpha - 1, alpha, 0);
+        if (below < alpha) {
+            g_stats.razoring_prunes++;
+            return below;
+        }
+    }
+
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
-    if (!pv_node && !pos.is_check() && depth <= 4) {
+    if (!pv_node && !pos.is_check() && depth <= (own_side(sw.razor_reach) < 0 ? 2 : 4)) {
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
         if (refined_eval + razor_margin < alpha) {
             // qsearch fail-high against the (alpha-1, alpha) window returns
@@ -1838,6 +1895,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 g_stats.razoring_prunes++;
                 return qsearch_value;  // Confirmed losing, prune
             }
+            // RazorTrim: the captures bring the node back to alpha, but it is still a poor one, so at depths 2 and 3 it goes
+            // on a ply less deep. Known from Halogen (Kieren Pearson)
+            if (own_on(sw.razor_trim) && (depth == 2 || depth == 3)) depth--;
         }
     }
 
@@ -1848,12 +1908,18 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // sides' pieces) still sizes R and the verification. Null moves that have cut
     // beside this node, under the same parent, lower its bar, as in Stockfish (2026).
     int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
+    // NullSlope: the bar falls by 10 a ply from 40 more at depth 2 to 40 less at depth 10, or rises so. Stormphrax (Ciekce),
+    // Stockfish and Reckless lower theirs with the depth. NullReplies: it is 20 lower where fewer than two of the nodes a ply
+    // below have cut lately, since the opponent finds no answers there, or 20 higher. Known from Caissa (Michal Witanowski)
+    // and Reckless. The two may take it below beta
+    const int null_lean = own_side(sw.null_slope) * std::clamp((6 - depth) * 10, -40, 40)
+                        - own_side(sw.null_replies) * ((ss + 1)->cutoff_count < 2 ? 20 : 0);
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     const int null_bar = std::max(0, (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)
                                      - NULL_CUT_BAR * ss->null_cuts);
     bool null_move_ok = cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
-                          eval >= beta + null_bar &&
+                          eval >= beta + null_bar + null_lean &&
                           !ss->excluded_move &&
                           (ss - 1)->current_move != MOVE_NULL &&
                           ss->ply >= worker->nmp_disabled_ply;
@@ -1871,7 +1937,13 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         pos.do_null_move();
 
         int margin = std::max(int(eval) - int(beta), 0);
-        int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, 3);
+        // NullEvalCap: an eval far above beta takes up to six plies off the pass in place of three, or two at the most. In
+        // Stockfish it may take half the plies from the root (Joost VandeVondele, 2026)
+        const int eval_cap = own_side(sw.null_eval_cap) > 0 ? 6 : own_side(sw.null_eval_cap) < 0 ? 2 : 3;
+        int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, eval_cap);
+        // NullBlind: a ply more where the hash table knows no bound of the position, from depth 4 on, or a ply less. Known
+        // from Alexandria (Zuppa, CJ and others)
+        if (depth >= 4 && tt_bound_probed == 0) R += own_side(sw.null_blind);
 
         if (piece_count < 4) R -= 1;
 
@@ -1888,7 +1960,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // Verification: same position, nulls banned for the first
             // 3/4 of the remaining depth. High depth always verifies, and low
             // piece counts verify early (zugzwang-prone endgames).
-            if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
+            // NullShallow: from depth 10 on the pass proves nothing by itself. The node goes on with all its other rules and
+            // its moves, five plies less deep, and nothing is searched twice. Known from Caissa (Michal Witanowski)
+            if (own_on(sw.null_shallow) && depth >= 10) {
+                depth -= 5;
+            } else if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
                 int saved_disable_ply = worker->nmp_disabled_ply;
                 worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
                 ss->revisit = true;
@@ -1917,10 +1993,27 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
         Value see_threshold = Value(std::max(int(rbeta - eval), 0));
+        // PcSeeShare: ten sixteenths of that are enough, since the captures search below tells the rest. Known from Obsidian
+        // (Gabriele Lombardo)
+        if (own_on(sw.pc_see_share)) see_threshold = Value(see_threshold * 10 / 16);
+        // PcEvalDepth: the search below the capture is a ply less deep for each 210 that the eval stands above beta, up to
+        // three, and a ply deeper where it stands 210 below, or the other way round. Known from Stockfish (Jost Triller,
+        // 2025)
+        rdepth = std::max(-1, rdepth - own_side(sw.pc_eval_depth) * std::clamp((int(eval) - int(beta)) / 210, -1, 3));
+        // PcHashGate: no capture is tried where a hash entry as deep as ProbCut's own answer has a value below its bar. Known
+        // from Stormphrax, Integral, Berserk (Jay Honnold) and Obsidian. PcCutOnly: none but at expected cut nodes, for a
+        // node that shall fail low has no such capture. Known from Viridithas (Cosmo Bobak) and Reckless
+        const bool hopeless = (own_on(sw.pc_hash_gate) && tt_bound_probed != 0 && tt_depth > rdepth && tt_value < rbeta)
+                           || (own_on(sw.pc_cut_only) && !cut_node);
 
         MoveStorage<MAX_MOVES> probcut_storage;
         ScoredMove* const probcut_moves = probcut_storage.data();
-        ScoredMove* probcut_end = generate<MOVES_CAPTURES>(pos, probcut_moves);
+        ScoredMove* probcut_end = hopeless ? probcut_moves : generate<MOVES_CAPTURES>(pos, probcut_moves);
+        // PcHashFirst: the capture of the hash entry goes before the others, which come as they are generated. Known from
+        // Obsidian (Gabriele Lombardo)
+        if (own_on(sw.pc_hash_first) && tt_move != MOVE_NONE)
+            for (ScoredMove* it = probcut_moves; it != probcut_end; ++it)
+                if (it->move == tt_move) { std::rotate(probcut_moves, it, it + 1); break; }
 
         for (ScoredMove* it = probcut_moves; it != probcut_end; ++it) {
             if (stop.load(std::memory_order_relaxed)) break;
@@ -1952,7 +2045,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // The bound and the capture stay in the hash table, a ply deeper than
                 // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
                 if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
+                    tte->save(pos.table_key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
                               TT.generation());
                 return value;
             }
@@ -1992,7 +2085,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         ss->revisit = true;
         search_worker(pos, ss, alpha, beta, depth - 2, false);
         ss->revisit = false;
-        TTEntry* iid_tte = TT.probe(pos.key(), found);
+        TTEntry* iid_tte = TT.probe(pos.table_key(), found);
         if (found) {
             Move iid_move = iid_tte->move();
             if (iid_move && iid_move.from() < SQUARE_NONE && iid_move.to() < SQUARE_NONE && pos.legal(iid_move)) {
@@ -2043,6 +2136,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         } else if (singular_value >= beta) {
             // Multi-cut: other moves beat beta too
             return singular_value;
+        } else if (own_on(sw.rival_clears) && singular_value > tt_value) {
+            // RivalClears: a rival came out better than the hash value itself, so the hash move is the first no longer. It
+            // comes where its own record puts it, may be pruned there and is reduced as any other. Known from Reckless
+            // (Arseniy Surkov)
+            tt_move = MOVE_NONE;
         } else if (tt_value >= beta) {
             // Not singular but expected to beat beta: a negative extension
             singular_extension = -2;
@@ -2144,7 +2242,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (((may_be_illegal & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true)) return false;
         ++moves_met;
         ++places;
-        const Key after = pos.key_after(m);
+        const Key after = pos.table_key_after(m);
         TT.prefetch(after);   // the child's hash entry loads during the pruning tests below
 
         // What the pruning rules and the reduction read of the move, once for all of them: whether it gives check, its
@@ -2428,6 +2526,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
             if (value > alpha) {
                 alpha = value;
+                // RaiseStores: what a PV node knows once a move raised alpha goes to the hash table at once, and not only
+                // when its last move is searched, for the lines below that come back to it. Known from Reckless (Arseniy
+                // Surkov)
+                if (own_on(sw.raise_stores) && value < beta && m != tt_move
+                    && TT.should_store(tte, found, depth + sp.tt_store_slack))
+                    tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
                 if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
@@ -2707,9 +2811,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (eo_peek)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if (it->move != tt_move && !it->move.is_castling()) {
-                    const Key after = pos.key_after(it->move);
-                    TT.prefetch(after);
-                    prefetch_eval_cache(after);
+                    TT.prefetch(pos.table_key_after(it->move));
+                    prefetch_eval_cache(pos.key_after(it->move));
                 }
         if (eval_order || eo_hash_only) {
             int eval_ordered = 0;
@@ -2718,9 +2821,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 if (m == tt_move || !pos.legal(m, true)) continue;
                 Value child = VALUE_INFINITE;
                 if (eo_peek && !m.is_castling()) {
-                    const Key after = pos.key_after(m);
-                    if (const TTEntry* ce = TT.peek(after)) child = ce->eval();
-                    if (child == VALUE_INFINITE) child = peek_eval_cache(after);
+                    if (const TTEntry* ce = TT.peek(pos.table_key_after(m))) child = ce->eval();
+                    if (child == VALUE_INFINITE) child = peek_eval_cache(pos.key_after(m));
                 }
                 if (child == VALUE_INFINITE && eval_order && pos.do_move(m)) {
                     child = eval_cached_raw(pos);
@@ -3535,9 +3637,9 @@ Move search(Position& pos, const SearchBudget& request) {
         // Save root position to TT for PV extraction
         if (depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
             bool root_found;
-            TTEntry* root_tte = TT.probe(pos.key(), root_found);
+            TTEntry* root_tte = TT.probe(pos.table_key(), root_found);
             if (TT.should_store(root_tte, root_found, root_depth))
-                root_tte->save(pos.key(), depth_best_value, true, BOUND_EXACT,
+                root_tte->save(pos.table_key(), depth_best_value, true, BOUND_EXACT,
                                root_depth, depth_best_move, VALUE_INFINITE, TT.generation());
         }
 
@@ -3935,7 +4037,7 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
 
     for (int i = 0; i < 64 - pv_count; ++i) {
         bool found;
-        TTEntry* pv_tte = TT.probe(pv_pos.key(), found);
+        TTEntry* pv_tte = TT.probe(pv_pos.table_key(), found);
         if (!found || pv_tte->move() == MOVE_NONE) break;
 
         Move m = pv_tte->move();
