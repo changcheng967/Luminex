@@ -100,6 +100,7 @@ of every run.
 Luminex is licensed under the [GNU General Public License v3.0](LICENSE), and
 its networks (the `.nnue` files attached to releases and the one built into
 every binary) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+The copyright notices are in [NOTICE](NOTICE).
 
 - Some foundational code derives from
   [Stockfish](https://github.com/official-stockfish/Stockfish) (copyright the
