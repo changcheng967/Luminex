@@ -191,7 +191,7 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     if (best_move != MOVE_NONE) {
         if (pos_copy.do_move(best_move)) {
             bool found;
-            TTEntry* tte = TT.probe(pos_copy.key(), found);
+            TTEntry* tte = TT.probe(pos_copy.table_key(), found);
             if (found && tte->move() != MOVE_NONE) {
                 // The TT move may come from a colliding position: print it only
                 // if it is a legal reply here.

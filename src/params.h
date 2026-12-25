@@ -235,6 +235,69 @@ struct SPSAParams {
 
     static constexpr int COUNT = 6;  // fields read from and written to spsa_params.txt
 
+    // -----------------------------------------------------------------------------------------------------------------
+    // THE BLOCK OF ideas-engines, A (tests only, never merged as it is)
+    // -----------------------------------------------------------------------------------------------------------------
+    // Ideas of other engines for whole nodes, the hash table and the root. Each is a switch, off at 0, and with all of them
+    // at 0 the search is the one without this block. On at 50 and above, and where a line says "or" the other way round at
+    // -50 and below (own_side). search.cpp explains each one where it acts, by its name, and says whose idea it is
+    //
+    // The hash table. Its key takes in the clock of the 50-move rule. A lower bound that beats beta by little has to be a ply
+    // deeper to cut. A cutoff by it costs the quiet move that led there. A raised alpha is stored at once. A store that is
+    // refused takes a ply off the deeper entry. A stand pat leaves its eval. A hash move that a rival beats loses its place
+    int clock_key = 0, hash_band = 0, hash_cut_malus = 0, raise_stores = 0, store_erodes = 0, stand_stores = 0,
+        rival_clears = 0;
+    // Reverse futility and razoring. The margin bends with the depth, smaller up to depth 3 and larger from 5 on, or the
+    // other way. It is wider where a lesser piece attacks one of ours, or tighter. Razoring goes on to depth 7, or ends at
+    // depth 2. Where its captures search finds alpha in reach, the node goes on a ply less deep
+    int rfp_curve = 0, rfp_threat = 0, razor_reach = 0, razor_trim = 0;
+    // The null move. Its bar falls with the depth, or rises. It is lower where the nodes a ply below have hardly cut, or
+    // higher. A pass goes a ply less deep where the hash table says nothing of the position, or a ply deeper. From depth 10
+    // on a pass that cuts is not believed, the node goes on five plies less deep. The eval may take half the plies from the
+    // root off a pass in place of three, or one at the most
+    int null_slope = 0, null_replies = 0, null_blind = 0, null_shallow = 0, null_eval_cap = 0;
+    // ProbCut. None where a hash entry that is deep enough stays below its bar. None but at expected cut nodes. Its search
+    // is less deep the further the eval stands above beta, or deeper. The capture of the hash entry goes first. The exchange
+    // has to win ten sixteenths of what the eval lacks to the bar, not all of it
+    int pc_hash_gate = 0, pc_cut_only = 0, pc_eval_depth = 0, pc_hash_first = 0, pc_see_share = 0;
+    // The hash move and the singular test. Below its depths a hash move goes a ply deeper where the eval lies well under
+    // alpha. What a hash move with rivals loses at cut nodes and what it loses where its value beats beta change places. A
+    // multi-cut costs the hash move in the tables. The margin is larger for a hash move with a good record, or smaller. No
+    // test far from the root. The second ply only off the PV, the third only for a quiet move
+    int low_ext = 0, neg_swap = 0, mcut_malus = 0, sing_history = 0, sing_ply_cap = 0, double_gate = 0;
+    // The correction of the eval. None where the hash entry has a move. A cut by a capture teaches it nothing. The table by
+    // the pawns stands apart for boards without a queen. One more table by the moves one and four plies back, and one by the
+    // piece and the square of the last move
+    int hash_no_corr = 0, corr_quiet_only = 0, corr_queen = 0, corr_four = 0, corr_move = 0;
+    // The root. The eval leans toward the side that the root's last score favours, or away from it. The window starts small
+    // and grows with the square of the last score. After a fail high its lower end follows. After a fail low its upper end
+    // goes three quarters of the way down, or one quarter, in place of half. The depth falls from the first fail high on
+    int optimism = 0, asp_square = 0, asp_narrow = 0, asp_three = 0, root_drop_first = 0;
+    // More of the same kinds, met in the same engines. Every new node leaves its eval in the hash table at once. A cutoff by
+    // the hash table teaches its move only after one of the first three moves. An entry that is deep enough but whose bound
+    // is of no use gives a shallow node a ply, or takes one
+    int eval_stores = 0, hash_cut_early = 0, misfit_ply = 0;
+    // Reverse futility in check, by the hash value. None where a quiet hash move has a poor record. No null move where the
+    // hash entry says that the node stays below beta, and none where the singular test comes. The null move's bar is higher
+    // where the entry came from the PV, or lower. A pass goes a ply less deep where the side to move improves, or a ply deeper
+    int rfp_in_check = 0, rfp_hash_move = 0, null_hash_gate = 0, null_no_sing = 0, null_pv = 0, null_better = 0;
+    // The bar of the small ProbCut from the hash entry rises with the depth, or falls. ProbCut only where the eval reaches
+    // beta. The second and the third ply of the singular test come sooner the larger the correction of the eval is, or later.
+    // A multi-cut says a value drawn toward beta
+    int small_pc_slope = 0, pc_above_beta = 0, double_corr = 0, mcut_draw = 0;
+    // Up to depth 4 a hash bound does not end a node that is expected to do the opposite. ProbCut from depth 3 on, or from
+    // depth 5. Its bar rises with the depth, or falls
+    int hash_label = 0, pc_from = 0, pc_slope = 0;
+    // The margin of reverse futility is smaller the more the eval has improved, or larger. Wider where the correction has
+    // raised the eval and tighter where it has lowered it, or the other way. Wider the better the record of the move that
+    // led here is, or tighter. The bar of the null move is higher with few men on the board and lower with many, or the other
+    // way. The bar of the small ProbCut is higher the more plies its entry is short, or lower
+    int rfp_gain = 0, rfp_raised = 0, rfp_record = 0, null_men = 0, small_pc_gap = 0;
+    // A store that is refused leaves its move in the entry, or only where the entry has none. Razoring believes its captures
+    // search whatever it says. A hash move with rivals loses three plies in both cases. A hash move at low depth goes two
+    // plies deeper where the eval lies far under alpha, and one from depth 5 to 7 where its entry is too shallow for the test
+    int move_stores = 0, razor_sure = 0, neg_both = 0, low_ext_two = 0, shallow_ext = 0;
+
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
     // ProbCut: rbeta = beta + probcut_margin
@@ -384,6 +447,71 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"RfpCoeff",        &SPSAParams::rev_fut_coeff,      30,   160},
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
+    // The block of ideas-engines, A
+    {"ClockKey",        &SPSAParams::clock_key,        -100,   100},
+    {"HashBand",        &SPSAParams::hash_band,        -100,   100},
+    {"HashCutMalus",    &SPSAParams::hash_cut_malus,   -100,   100},
+    {"RaiseStores",     &SPSAParams::raise_stores,     -100,   100},
+    {"StoreErodes",     &SPSAParams::store_erodes,     -100,   100},
+    {"StandStores",     &SPSAParams::stand_stores,     -100,   100},
+    {"RivalClears",     &SPSAParams::rival_clears,     -100,   100},
+    {"RfpCurve",        &SPSAParams::rfp_curve,        -100,   100},
+    {"RfpThreat",       &SPSAParams::rfp_threat,       -100,   100},
+    {"RazorReach",      &SPSAParams::razor_reach,      -100,   100},
+    {"RazorTrim",       &SPSAParams::razor_trim,       -100,   100},
+    {"NullSlope",       &SPSAParams::null_slope,       -100,   100},
+    {"NullReplies",     &SPSAParams::null_replies,     -100,   100},
+    {"NullBlind",       &SPSAParams::null_blind,       -100,   100},
+    {"NullShallow",     &SPSAParams::null_shallow,     -100,   100},
+    {"NullEvalCap",     &SPSAParams::null_eval_cap,    -100,   100},
+    {"PcHashGate",      &SPSAParams::pc_hash_gate,     -100,   100},
+    {"PcCutOnly",       &SPSAParams::pc_cut_only,      -100,   100},
+    {"PcEvalDepth",     &SPSAParams::pc_eval_depth,    -100,   100},
+    {"PcHashFirst",     &SPSAParams::pc_hash_first,    -100,   100},
+    {"PcSeeShare",      &SPSAParams::pc_see_share,     -100,   100},
+    {"LowExt",          &SPSAParams::low_ext,          -100,   100},
+    {"NegSwap",         &SPSAParams::neg_swap,         -100,   100},
+    {"McutMalus",       &SPSAParams::mcut_malus,       -100,   100},
+    {"SingHistory",     &SPSAParams::sing_history,     -100,   100},
+    {"SingPlyCap",      &SPSAParams::sing_ply_cap,     -100,   100},
+    {"DoubleGate",      &SPSAParams::double_gate,      -100,   100},
+    {"HashNoCorr",      &SPSAParams::hash_no_corr,     -100,   100},
+    {"CorrQuietOnly",   &SPSAParams::corr_quiet_only,  -100,   100},
+    {"CorrQueen",       &SPSAParams::corr_queen,       -100,   100},
+    {"CorrFour",        &SPSAParams::corr_four,        -100,   100},
+    {"CorrMove",        &SPSAParams::corr_move,        -100,   100},
+    {"Optimism",        &SPSAParams::optimism,         -100,   100},
+    {"AspSquare",       &SPSAParams::asp_square,       -100,   100},
+    {"AspNarrow",       &SPSAParams::asp_narrow,       -100,   100},
+    {"AspThree",        &SPSAParams::asp_three,        -100,   100},
+    {"RootDropFirst",   &SPSAParams::root_drop_first,  -100,   100},
+    {"EvalStores",      &SPSAParams::eval_stores,      -100,   100},
+    {"HashCutEarly",    &SPSAParams::hash_cut_early,   -100,   100},
+    {"MisfitPly",       &SPSAParams::misfit_ply,       -100,   100},
+    {"RfpInCheck",      &SPSAParams::rfp_in_check,     -100,   100},
+    {"RfpHashMove",     &SPSAParams::rfp_hash_move,    -100,   100},
+    {"NullHashGate",    &SPSAParams::null_hash_gate,   -100,   100},
+    {"NullNoSing",      &SPSAParams::null_no_sing,     -100,   100},
+    {"NullPv",          &SPSAParams::null_pv,          -100,   100},
+    {"NullBetter",      &SPSAParams::null_better,      -100,   100},
+    {"SmallPcSlope",    &SPSAParams::small_pc_slope,   -100,   100},
+    {"PcAboveBeta",     &SPSAParams::pc_above_beta,    -100,   100},
+    {"DoubleCorr",      &SPSAParams::double_corr,      -100,   100},
+    {"McutDraw",        &SPSAParams::mcut_draw,        -100,   100},
+    {"HashLabel",       &SPSAParams::hash_label,       -100,   100},
+    {"PcFrom",          &SPSAParams::pc_from,          -100,   100},
+    {"PcSlope",         &SPSAParams::pc_slope,         -100,   100},
+    {"RfpGain",         &SPSAParams::rfp_gain,         -100,   100},
+    {"RfpRaised",       &SPSAParams::rfp_raised,       -100,   100},
+    {"RfpRecord",       &SPSAParams::rfp_record,       -100,   100},
+    {"NullMen",         &SPSAParams::null_men,         -100,   100},
+    {"SmallPcGap",      &SPSAParams::small_pc_gap,     -100,   100},
+    {"MoveStores",      &SPSAParams::move_stores,      -100,   100},
+    {"RazorSure",       &SPSAParams::razor_sure,       -100,   100},
+    {"NegBoth",         &SPSAParams::neg_both,         -100,   100},
+    {"LowExtTwo",       &SPSAParams::low_ext_two,      -100,   100},
+    {"ShallowExt",      &SPSAParams::shallow_ext,      -100,   100},
+    // The end of that block
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
     {"NmpDepthDiv",     &SPSAParams::nmp_depth_div,     150,   800},

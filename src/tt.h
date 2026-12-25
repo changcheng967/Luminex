@@ -1,6 +1,7 @@
 #pragma once
 
 #include "largepages.h"
+#include "params.h"
 
 // =====================================================================================================================
 // The transposition table
@@ -86,8 +87,22 @@ public:
     // replacement victim was already chosen by probe). On a same-key hit keep
     // the old entry unless this search is at least as deep or the entry is
     // from an older search.
-    bool should_store(const TTEntry* tte, bool found, Depth d) const {
-        return !found || d >= tte->depth() || (tte->gen_bound & 0xFC) != generation8;
+    // StoreErodes of ideas-engines: an entry of depth 5 or more that is no exact value loses a ply each time that a store is
+    // refused for its sake, so that what the search asks now can take its place one day. Known from Stockfish and Calvin
+    // (Dan Kelsey)
+    bool should_store(TTEntry* tte, bool found, Depth d) const {
+        if (!found || d >= tte->depth() || (tte->gen_bound & 0xFC) != generation8) return true;
+        if (own_on(SPSAParams::get().store_erodes) && tte->depth() >= 5 && tte->bound() != BOUND_EXACT) --tte->depth_;
+        return false;
+    }
+
+    // MoveStores of ideas-engines: a result whose store is refused leaves its move in the deeper entry all the same, or only
+    // where that has none. The entry keeps its value and its depth. The first form is known from Stockfish, Reckless,
+    // PlentyChess and Obsidian
+    void keep_move(TTEntry* tte, uint64_t key, Move m) const {
+        const int side = own_side(SPSAParams::get().move_stores);
+        if (side != 0 && m != MOVE_NONE && tte->key32 == uint32_t(key >> 32) && (side > 0 || tte->move() == MOVE_NONE))
+            tte->move16 = m.raw();
     }
 
     uint8_t generation() const { return generation8; }
