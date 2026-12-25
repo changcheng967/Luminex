@@ -37,7 +37,7 @@ inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of
 
 // The late move count: no quiet move is searched once the node has met this many legal moves and the square of its
 // depth more, or half of that when it is not improving
-inline constexpr int LATE_COUNT = 6;              // moves
+inline constexpr int LATE_COUNT = 4;              // moves
 inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
 inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
 
@@ -88,14 +88,14 @@ inline constexpr int LMR_CAPTURE_HIST = 68;       // taken off for 1024 points o
 inline constexpr int LMR_HISTORY = 100;           // weight of those four, percent
 inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken off for the piece a capture takes
 inline constexpr int LMR_VICTIM_WEIGHT = 100;     // weight of that, percent
-inline constexpr int LMR_ALPHA_GAP = 737;         // added for each centipawn the eval lies below alpha, hundredths
-inline constexpr int LMR_GAP_MIN = -38, LMR_GAP_MAX = 70;   // that gap counts between these, centipawns
+inline constexpr int LMR_ALPHA_GAP = 984;         // added for each centipawn the eval lies below alpha, hundredths
+inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts between these, centipawns
 inline constexpr int LMR_UNREST = 4;              // taken off for each centipawn from the move's last value to its eval
 inline constexpr int LMR_UNREST_USUAL = 80;       // beyond so many
 inline constexpr int LMR_UNREST_MIN = -256, LMR_UNREST_MAX = 768;   // the least and the most that gives
-inline constexpr int LMR_ALL_NODE = 117;          // an all node adds the sum times this over the divisor that follows
-inline constexpr int LMR_ALL_PLY = 239;           // that divisor for each ply of depth
-inline constexpr int LMR_ALL_OFFSET = 259;        // and what is added to it
+inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
+inline constexpr int LMR_ALL_PLY = 256;           // that divisor for each ply of depth
+inline constexpr int LMR_ALL_OFFSET = 286;        // and what is added to it
 inline constexpr int LMR_DEEPER = 2;              // the most a move is searched deeper, plies
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
@@ -116,10 +116,10 @@ inline constexpr int BONUS_OFFSET = 85;           // taken off it, points
 inline constexpr int BONUS_MAX = 1379;            // the most the two give, points
 inline constexpr int BONUS_HASH_MOVE = 378;       // added when the hash move cut, points
 inline constexpr int BONUS_CLEAR = 60;            // a cutoff this far above beta counts as a ply deeper, centipawns
-inline constexpr int BONUS_FAILED = 206;          // one part in this many more for each move that failed before
-inline constexpr int PENALTY_PLY = 1129;          // penalty for each ply of depth, points
-inline constexpr int PENALTY_OFFSET = 294;        // taken off it, points
-inline constexpr int PENALTY_MAX = 2035;          // the most the two give, points
+inline constexpr int BONUS_FAILED = 256;          // one part in this many more for each move that failed before
+inline constexpr int PENALTY_PLY = 968;           // penalty for each ply of depth, points
+inline constexpr int PENALTY_OFFSET = 235;        // taken off it, points
+inline constexpr int PENALTY_MAX = 2244;          // the most the two give, points
 // What each table takes of the two
 inline constexpr int BONUS_MAIN = 201;            // main history, percent of the bonus
 inline constexpr int BONUS_ONE_PLY = 29;          // one-ply reply table, percent of the bonus
@@ -172,7 +172,7 @@ inline constexpr int ODDS = 7040;                 // points of an entry for one 
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
 // and six plies back, pawns, low-ply, our own pieces
-inline constexpr int LESSON_RATE[9] = {34, 110, 85, 92, 63, 44, 58, 70, 70};
+inline constexpr int LESSON_RATE[9] = {25, 110, 80, 80, 50, 40, 70, 70, 70};
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
@@ -190,8 +190,8 @@ inline constexpr int LESSON_EVAL_OFFSET = 88;     // added to it, centipawns
 // attack of a lesser one, taken off for one that enters it, a fixed amount for a direct check, and the static eval
 inline constexpr int ORDER_LESSER[6] = {0, 790, 830, 1290, 2560, 0};   // thousandths of a unit, pawn to king
 inline constexpr int ORDER_CHECK = 1010;          // for one that loses at most ORDER_CHECK_LOSS, thousandths of a unit
-inline constexpr int ORDER_CHECK_LOSS = 79;       // by exchange, centipawns
-inline constexpr int ORDER_EVAL_CP = 62;          // for a centipawn that the move adds to the eval, points of an entry
+inline constexpr int ORDER_CHECK_LOSS = 30;       // by exchange, centipawns
+inline constexpr int ORDER_EVAL_CP = 70;          // for a centipawn that the move adds to the eval, points of an entry
 // A capture that loses more than this by exchange comes after the quiet moves whose score is at least ORDER_LAST
 inline constexpr int CAPTURE_LOSS[6] = {32, 121, 128, 198, 395, 0};   // by the piece it takes, centipawns
 inline constexpr int CAPTURE_LOSS_HIST = 15;      // more of it for 1024 points of capture history, centipawns

@@ -1799,7 +1799,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const bool ending = popcount(pos.pieces()) <= 12;
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
-    // tighter, and in an ending 18 tighter. A position without a hash entry has
+    // tighter, and in an ending 30 tighter. A position without a hash entry has
     // not said yet that its eval is not enough, so there it is tighter by the
     // depth (Michael Chaly in Stockfish, 2023). Two parts are ours: it is tighter
     // at the last ply where the node is expected to cut, and the more so the less
@@ -1810,7 +1810,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     if (!pv_node && !pos.is_check() && depth <= 11 && !ss->excluded_move) {
         int rev_margin = sp.rev_fut_coeff * depth
                        + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
-                       + (queens_on ? sp.queens_rfp : 0) + (ending ? -18 : 0)
+                       + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0)
                        - (found ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
         const auto cuts = [&](int margin) { return refined_eval - std::max(0, margin) >= beta; };
         // The doubt is asked for only where it can decide, and it says nothing where the hash value stands for the eval
@@ -2441,9 +2441,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth
                 // one higher where the static eval did not foresee the cutoff, and one higher again where the value
                 // beats beta clearly, as in many engines. It is larger for the hash move and grows with the moves that
-                // failed. The penalty is far larger, and falls by a twentieth with each failed quiet move. The quiet
-                // moves pay only where a quiet move cuts, since a capture that cuts says nothing of which quiet move
-                // was right. The reply tables learn about seven times slower than the main one. The shape and the
+                // failed. The penalty is far larger, and falls by a tenth with each failed quiet move. The quiet moves
+                // pay only where a quiet move cuts, since a capture that cuts says nothing of which quiet move was
+                // right. The reply tables learn about seven times slower than the main one. The shape and the
                 // rates are Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and KazApps (2025),
                 // the falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda (2026)
                 const int learn_depth = depth + (!pos.is_check() && eval <= value ? 1 : 0)
