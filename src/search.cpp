@@ -2168,12 +2168,12 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         asked -= plies_unguided(asked);
     }
     // Who asks decides how deep the answer has to be (KeepSing, KeepNull, KeepProb, KeepLook, KeepSecond, KeepDeep, KeepFar,
-    // ours): a question that only helps another search may take one that is a ply short, or none but one a ply deeper
+    // ours): a question that only helps another search may take one that is a ply short, or none but one a ply deeper. Whether
+    // this is the first search of a reduced move is noted here, since the hindsight rule reads the reduction once
+    const bool after_pass = (ss - 1)->current_move == MOVE_NULL, in_look = !after_pass && (ss - 1)->reduction >= 1;
     if (bound_cuts) {
-        const Stack* const parent = ss - 1;
-        const bool after_pass = parent->current_move == MOVE_NULL;
         asked -= own_side(sp.keep_sing) * int(bool(left_out)) + own_side(sp.keep_null) * int(after_pass)
-               + own_side(sp.keep_prob) * int(ss->by_probcut) + own_side(sp.keep_look) * int(!after_pass && parent->reduction >= 1)
+               + own_side(sp.keep_prob) * int(ss->by_probcut) + own_side(sp.keep_look) * int(in_look)
                + own_side(sp.keep_second) * int(ss->re_search) + own_side(sp.keep_deep) * int(depth >= 9)
                + own_side(sp.keep_far) * int(std::abs(int(tt_value) - int(beta)) >= 150);
     }
@@ -2886,8 +2886,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             // raises the node's depth here too.
             depth++;
             singular_extension--;
-        } else if (singular_value >= beta + (own_on(sp.look_mcut) && (ss - 1)->reduction >= 1
-                                             && (ss - 1)->current_move != MOVE_NULL ? 20 : 0)) {
+        } else if (singular_value >= beta + (own_on(sp.look_mcut) && in_look ? 20 : 0)) {
             // Multi-cut: other moves beat beta too. LookMcut: by 20 in the first search of a reduced move, whose failure
             // nobody looks at again
             // McutMalus: the hash move pays for it in the tables as one that failed before a cutoff in a search as deep as
@@ -3141,7 +3140,6 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         if (may_prune() && !m.is_promotion()) {
             // LookPrune: a quarter ply less in the first search of a reduced move, whose good answer is looked at again and whose
             // bad one is not, or a quarter ply more
-            const bool in_look = (ss - 1)->reduction >= 1 && (ss - 1)->current_move != MOVE_NULL;
             int left = depth - 1 - (rank_reduction + own_side(sp.look_prune) * (in_look ? LMR_PLY / 4 : 0)) / LMR_PLY;
             // PvJudge: at a PV node as at a ply deeper, so less is skipped, or as at a ply less deep. PlentyChess (Yoshie2000)
             // has wider margins there, and Viridithas (Cosmo Bobak) skips nothing by these rules
