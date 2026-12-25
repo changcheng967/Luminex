@@ -1357,6 +1357,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (!pos.legal(it->move, true)) {
             continue;
         }
+        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
 
         // Skip captures that fail the SEE threshold (never promotions or
         // evasions). The threshold falls with depth, tolerating worse captures.
@@ -1380,7 +1381,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        TT.prefetch(pos.key_after(it->move));
         note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
 
         if (!pos.do_move(it->move)) {
