@@ -171,8 +171,8 @@ inline constexpr int HELD_CAPTURE = 1300;         // capture history when that m
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
-// and six plies back, pawns, low-ply, our own pieces
-inline constexpr int LESSON_RATE[9] = {25, 110, 80, 80, 50, 40, 70, 70, 70};
+// and six plies back, pawns, low-ply, our own pieces, and for ideas-own both kings and the material
+inline constexpr int LESSON_RATE[11] = {25, 110, 80, 80, 50, 40, 70, 70, 70, 60, 60};
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
@@ -328,6 +328,106 @@ struct SPSAParams {
     // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
     // positive: a higher bar)
     int queens_rfp = -24, queens_pc = 83;
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // THE BLOCK OF ideas-own (tests only, never merged as it is)
+    // -----------------------------------------------------------------------------------------------------------------
+    // Each is one small idea of our own, off at 0, and with all of them at 0 the search is the one without this block. On at
+    // 50 and above, and where a line says "or" the other way round at -50 and below (own_side). search.cpp explains each
+    // one where it acts, by its name
+    //
+    // The late move count: a quarter longer at expected all nodes, or shorter. A quarter shorter at expected cut nodes, or
+    // longer. A quarter shorter where the position has no hash entry, or longer. Longer the further the eval stands above
+    // alpha and shorter below it, or the other way. Longer in endings and shorter with many men, or the other way. Longer
+    // where the opponent's last move has not helped him and shorter where it has, or the other way
+    int count_all = 0, count_cut = 0, count_unseen = 0, count_gap = 0, count_phase = 0, count_worse = 0;
+    // Its places: a quiet check takes none, a capture put back for its exchange takes none, a capture that is dropped none
+    int check_no_place = 0, loser_no_place = 0, drop_no_place = 0;
+    // Restless moves and nodes, whose last search ended far from their static eval. A restless move that the count drops is
+    // searched all the same, and one that futility drops has a wider margin. At a restless node all moves are reduced less,
+    // or more. The null move's bar is higher, or lower. Reverse futility's margin is wider, or tighter. The margin of the
+    // singular test is larger, or smaller. The late move count is longer, or shorter
+    int unrest_keeps = 0, unrest_fut = 0, unrest_lmr = 0, unrest_null = 0, unrest_rfp = 0, unrest_sing = 0, unrest_count = 0;
+    // Positions that the search knows little of, by an unsure correction of the eval (doubt) or for want of a hash entry
+    // (unseen). The null move's bar is lower by each of the two, or higher. Razoring's margin smaller by both, or larger.
+    // The futility margin of quiet moves smaller at a position never seen, or larger. The late move count shorter where the
+    // correction is unsure, or longer. The reduction larger at a position never seen, or smaller, and the same for a move
+    // to one. The margin of the singular test larger where the correction is unsure, or smaller. ProbCut's bar lower by
+    // each of the two, or higher
+    int doubt_null = 0, unseen_null = 0, unsure_razor = 0, unseen_fut = 0, doubt_count = 0, unseen_lmr = 0, child_unseen = 0,
+        doubt_sing = 0, doubt_prob = 0, unseen_prob = 0;
+    // The singular test: from depth 4 on, or from depth 6. Its hash entry may be five plies short, or three. Its margin is
+    // larger at low depth, or smaller. No second and third ply below depth 7. It goes a ply deeper, or a ply less deep
+    int sing_from = 0, sing_slack = 0, sing_low_wide = 0, sing_once = 0, sing_half = 0;
+    // Want of a hash move: a ply less from depth 3 on, or from depth 5, and two plies less at deep cut nodes. ProbCut: none
+    // with a quiet hash move, the small one from the hash entry before the null move, the search below the capture a ply
+    // deeper, or a ply less deep
+    int iir_from = 0, iir_two = 0, quiet_no_pc = 0, small_first = 0, prob_second = 0;
+    // What the neighbours did: null moves that failed beside this node raise its bar, or lower it, and nodes that reverse
+    // futility cut beside it make its margin smaller, or larger. A value drawn toward beta after a pass and by ProbCut, and
+    // toward alpha where every move failed low
+    int null_fails = 0, rfp_beside = 0, null_draw = 0, prob_draw = 0, low_draw = 0;
+    // A move that takes back our last one comes later, or sooner, and is reduced more, or less. The same for any move of the
+    // piece that we moved last
+    int back_order = 0, back_lmr = 0, twice_order = 0, twice_lmr = 0;
+    // Lessons for the tables that order and prune the quiet moves. A second search that takes a find back weighs almost
+    // double, or teaches nothing. A find weighs more the later the move stood, or less. A lesson of an expected cut node
+    // weighs more and one of an all node less, or the other way. The root's own moves teach. The best line teaches when an
+    // iteration ends. A quiet check that cuts in the captures search teaches. The lesson of the static eval weighs more the
+    // deeper the node, or less
+    int taken_back = 0, late_find = 0, label_lesson = 0, root_teaches = 0, pv_teaches = 0, qs_check_teaches = 0,
+        eval_lesson_deep = 0;
+    // More places to learn in. Two more tables of the quiet moves, by the parts of the board that both kings are in and by
+    // the pieces that both sides have left. The replies to the last move told apart by its two squares in place of its
+    // piece. The main history of the reductions told apart by whether the opponent attacks the two squares. A second main
+    // history there and a second capture history, both told apart by where our king and pieces stand. A sixth small table of
+    // what the node says of a quiet move, by how restless its hash entry shows it and by the men on the board
+    int king_zones = 0, material_odds = 0, reply_squares = 0, threat_main = 0, own_history = 0, take_own = 0, node_state = 0;
+    // The correction history: one more table by the material, two more by the halves of the pawn board. The low-ply table
+    // speaks to ply 5. The losing captures come in the order of what they lose. In the order of the quiet moves the value of
+    // a child's last search counts in place of its static eval
+    int corr_material = 0, corr_halves = 0, low_ply_five = 0, loser_order = 0, order_value = 0;
+    // The captures search: no quiet checks far from the root, none in answer to a null move. A cutoff says the value halfway
+    // to beta. Its margin smaller where the correction of the eval is unsure, or larger
+    int far_no_checks = 0, pass_no_checks = 0, qs_cut_half = 0, doubt_qs = 0;
+    // The late move count again: longer with a quiet hash move and shorter with one that takes something, or the other way.
+    // Longer near the root and shorter far from it, or the other way. Longer on the PV, or shorter. Longer while the best
+    // move so far falls short of alpha by little, or shorter
+    int count_hash = 0, count_root = 0, count_pv = 0, count_near = 0;
+    // Reductions: more where the correction is unsure, or less. Less where the opponent's last move has not helped him, or
+    // more. More with many men on the board and less with few, or the other way. Less in check, or more. More after a hash
+    // move that was to cut and did not, or less. More for a quiet move right after the opponent took something, or less. Less
+    // for a piece that leaves the attack of a lesser one, or more. Less for a capture of the piece that has just moved, or
+    // more. Half a ply less at the root, or more. In the rank of a quiet move the captures before it count half
+    int doubt_lmr = 0, worse_lmr = 0, phase_lmr = 0, in_check_lmr = 0, hash_fell = 0, after_take = 0, escape_lmr = 0,
+        answer_lmr = 0, root_lmr = 0, quiet_rank = 0;
+    // Margins of the quiet moves: futility and the exchange test laxer at expected all nodes and stricter at cut nodes, or the
+    // other way. The futility margin smaller where the correction is unsure, or larger, and the same for a move to a position
+    // never seen
+    int fut_label = 0, see_label = 0, doubt_fut = 0, child_new_fut = 0;
+    // Reverse futility tighter the later the opponent's move stood among his own, or wider. Wider right after he took
+    // something, or tighter. None where the hash move is quiet. The null move's bar higher where a lesser piece attacks one
+    // of ours, or lower. ProbCut tries the captures by their worth, and the one that cuts earns in its history. Where the
+    // rivals of the singular test come close to beta too, the node goes a ply less deep
+    int rfp_late = 0, rfp_take = 0, quiet_no_rfp = 0, hang_null = 0, prob_order = 0, prob_teaches = 0, rivals_shallow = 0;
+    // An entry with nothing but a static eval counts as none in reverse futility. The null move's verification with few
+    // pieces is a real search. The hash table is asked for the depth with the ply that a record gain gives back. Three
+    // captures at the first ply of the captures search. The second quiet move that is dropped ends the list, not the first.
+    // A quiet check may lose half as much by exchange, or half as much again. A singular test and a verification do not lose
+    // a ply by hindsight a second time. A cutoff teaches the correction from the value found, not from the one drawn to beta
+    int bare_entry = 0, verify_real = 0, ask_gain = 0, qs_three = 0, ends_second = 0, check_see = 0, hind_once = 0,
+        raw_miss = 0;
+    // The rules that won in TEST 1014, a step further. What a restless move has taken off its reduction: more where its last
+    // search found it better than it looks and less where worse, or the other way. Half for a capture, or half as much
+    // again. Half where that search was a captures search, or half as much again. A reduced move that leaves its side far
+    // worse than the best one so far loses a ply. Reverse futility tighter at cut nodes at the last ply but one too. A good
+    // capture may lose more at cut nodes, or less. The captures search's margin smaller at a position never seen, or larger
+    int unrest_sign = 0, unrest_takes = 0, unrest_from_qs = 0, record_loss = 0, rfp_cut_two = 0, take_bar_label = 0,
+        unseen_qs = 0;
+    // One switch takes out together the small rules that TEST 1014 found worth nothing: fresh evals in the order of the
+    // quiet moves, the replies six plies back, deepening for a hash move on the PV, delta pruning, checks first among the
+    // captures, the shuffling test, the raw eval at the captures search's last ply, its quiet checks at the first
+    int small_out = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -584,6 +684,116 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
+    // The block of ideas-own
+    {"CountAll",        &SPSAParams::count_all,        -100,   100},
+    {"CountCut",        &SPSAParams::count_cut,        -100,   100},
+    {"CountUnseen",     &SPSAParams::count_unseen,     -100,   100},
+    {"CountGap",        &SPSAParams::count_gap,        -100,   100},
+    {"CountPhase",      &SPSAParams::count_phase,      -100,   100},
+    {"CountWorse",      &SPSAParams::count_worse,      -100,   100},
+    {"CheckNoPlace",    &SPSAParams::check_no_place,   -100,   100},
+    {"LoserNoPlace",    &SPSAParams::loser_no_place,   -100,   100},
+    {"DropNoPlace",     &SPSAParams::drop_no_place,    -100,   100},
+    {"UnrestKeeps",     &SPSAParams::unrest_keeps,     -100,   100},
+    {"UnrestFut",       &SPSAParams::unrest_fut,       -100,   100},
+    {"UnrestLmr",       &SPSAParams::unrest_lmr,       -100,   100},
+    {"UnrestNull",      &SPSAParams::unrest_null,      -100,   100},
+    {"UnrestRfp",       &SPSAParams::unrest_rfp,       -100,   100},
+    {"UnrestSing",      &SPSAParams::unrest_sing,      -100,   100},
+    {"UnrestCount",     &SPSAParams::unrest_count,     -100,   100},
+    {"DoubtNull",       &SPSAParams::doubt_null,       -100,   100},
+    {"UnseenNull",      &SPSAParams::unseen_null,      -100,   100},
+    {"UnsureRazor",     &SPSAParams::unsure_razor,     -100,   100},
+    {"UnseenFut",       &SPSAParams::unseen_fut,       -100,   100},
+    {"DoubtCount",      &SPSAParams::doubt_count,      -100,   100},
+    {"UnseenLmr",       &SPSAParams::unseen_lmr,       -100,   100},
+    {"ChildUnseen",     &SPSAParams::child_unseen,     -100,   100},
+    {"DoubtSing",       &SPSAParams::doubt_sing,       -100,   100},
+    {"DoubtProb",       &SPSAParams::doubt_prob,       -100,   100},
+    {"UnseenProb",      &SPSAParams::unseen_prob,      -100,   100},
+    {"SingFrom",        &SPSAParams::sing_from,        -100,   100},
+    {"SingSlack",       &SPSAParams::sing_slack,       -100,   100},
+    {"SingLowWide",     &SPSAParams::sing_low_wide,    -100,   100},
+    {"SingOnce",        &SPSAParams::sing_once,        -100,   100},
+    {"SingHalf",        &SPSAParams::sing_half,        -100,   100},
+    {"IirFrom",         &SPSAParams::iir_from,         -100,   100},
+    {"IirTwo",          &SPSAParams::iir_two,          -100,   100},
+    {"QuietNoPc",       &SPSAParams::quiet_no_pc,      -100,   100},
+    {"SmallFirst",      &SPSAParams::small_first,      -100,   100},
+    {"ProbSecond",      &SPSAParams::prob_second,      -100,   100},
+    {"NullFails",       &SPSAParams::null_fails,       -100,   100},
+    {"RfpBeside",       &SPSAParams::rfp_beside,       -100,   100},
+    {"NullDraw",        &SPSAParams::null_draw,        -100,   100},
+    {"ProbDraw",        &SPSAParams::prob_draw,        -100,   100},
+    {"LowDraw",         &SPSAParams::low_draw,         -100,   100},
+    {"BackOrder",       &SPSAParams::back_order,       -100,   100},
+    {"BackLmr",         &SPSAParams::back_lmr,         -100,   100},
+    {"TwiceOrder",      &SPSAParams::twice_order,      -100,   100},
+    {"TwiceLmr",        &SPSAParams::twice_lmr,        -100,   100},
+    {"TakenBack",       &SPSAParams::taken_back,       -100,   100},
+    {"LateFind",        &SPSAParams::late_find,        -100,   100},
+    {"LabelLesson",     &SPSAParams::label_lesson,     -100,   100},
+    {"RootTeaches",     &SPSAParams::root_teaches,     -100,   100},
+    {"PvTeaches",       &SPSAParams::pv_teaches,       -100,   100},
+    {"QsCheckTeaches",  &SPSAParams::qs_check_teaches, -100,   100},
+    {"EvalLessonDeep",  &SPSAParams::eval_lesson_deep, -100,   100},
+    {"KingZones",       &SPSAParams::king_zones,       -100,   100},
+    {"MaterialOdds",    &SPSAParams::material_odds,    -100,   100},
+    {"ReplySquares",    &SPSAParams::reply_squares,    -100,   100},
+    {"ThreatMain",      &SPSAParams::threat_main,      -100,   100},
+    {"OwnHistory",      &SPSAParams::own_history,      -100,   100},
+    {"TakeOwn",         &SPSAParams::take_own,         -100,   100},
+    {"NodeState",       &SPSAParams::node_state,       -100,   100},
+    {"CorrMaterial",    &SPSAParams::corr_material,    -100,   100},
+    {"CorrHalves",      &SPSAParams::corr_halves,      -100,   100},
+    {"LowPlyFive",      &SPSAParams::low_ply_five,     -100,   100},
+    {"LoserOrder",      &SPSAParams::loser_order,      -100,   100},
+    {"OrderValue",      &SPSAParams::order_value,      -100,   100},
+    {"FarNoChecks",     &SPSAParams::far_no_checks,    -100,   100},
+    {"PassNoChecks",    &SPSAParams::pass_no_checks,   -100,   100},
+    {"QsCutHalf",       &SPSAParams::qs_cut_half,      -100,   100},
+    {"DoubtQs",         &SPSAParams::doubt_qs,         -100,   100},
+    {"CountHash",       &SPSAParams::count_hash,       -100,   100},
+    {"CountRoot",       &SPSAParams::count_root,       -100,   100},
+    {"CountPv",         &SPSAParams::count_pv,         -100,   100},
+    {"CountNear",       &SPSAParams::count_near,       -100,   100},
+    {"DoubtLmr",        &SPSAParams::doubt_lmr,        -100,   100},
+    {"WorseLmr",        &SPSAParams::worse_lmr,        -100,   100},
+    {"PhaseLmr",        &SPSAParams::phase_lmr,        -100,   100},
+    {"InCheckLmr",      &SPSAParams::in_check_lmr,     -100,   100},
+    {"HashFell",        &SPSAParams::hash_fell,        -100,   100},
+    {"AfterTake",       &SPSAParams::after_take,       -100,   100},
+    {"EscapeLmr",       &SPSAParams::escape_lmr,       -100,   100},
+    {"AnswerLmr",       &SPSAParams::answer_lmr,       -100,   100},
+    {"RootLmr",         &SPSAParams::root_lmr,         -100,   100},
+    {"QuietRank",       &SPSAParams::quiet_rank,       -100,   100},
+    {"FutLabel",        &SPSAParams::fut_label,        -100,   100},
+    {"SeeLabel",        &SPSAParams::see_label,        -100,   100},
+    {"DoubtFut",        &SPSAParams::doubt_fut,        -100,   100},
+    {"ChildNewFut",     &SPSAParams::child_new_fut,    -100,   100},
+    {"RfpLate",         &SPSAParams::rfp_late,         -100,   100},
+    {"RfpTake",         &SPSAParams::rfp_take,         -100,   100},
+    {"QuietNoRfp",      &SPSAParams::quiet_no_rfp,     -100,   100},
+    {"HangNull",        &SPSAParams::hang_null,        -100,   100},
+    {"ProbOrder",       &SPSAParams::prob_order,       -100,   100},
+    {"ProbTeaches",     &SPSAParams::prob_teaches,     -100,   100},
+    {"RivalsShallow",   &SPSAParams::rivals_shallow,   -100,   100},
+    {"BareEntry",       &SPSAParams::bare_entry,       -100,   100},
+    {"VerifyReal",      &SPSAParams::verify_real,      -100,   100},
+    {"AskGain",         &SPSAParams::ask_gain,         -100,   100},
+    {"QsThree",         &SPSAParams::qs_three,         -100,   100},
+    {"EndsSecond",      &SPSAParams::ends_second,      -100,   100},
+    {"CheckSee",        &SPSAParams::check_see,        -100,   100},
+    {"HindOnce",        &SPSAParams::hind_once,        -100,   100},
+    {"RawMiss",         &SPSAParams::raw_miss,         -100,   100},
+    {"UnrestSign",      &SPSAParams::unrest_sign,      -100,   100},
+    {"UnrestTakes",     &SPSAParams::unrest_takes,     -100,   100},
+    {"UnrestFromQs",    &SPSAParams::unrest_from_qs,   -100,   100},
+    {"RecordLoss",      &SPSAParams::record_loss,      -100,   100},
+    {"RfpCutTwo",       &SPSAParams::rfp_cut_two,      -100,   100},
+    {"TakeBarLabel",    &SPSAParams::take_bar_label,   -100,   100},
+    {"UnseenQs",        &SPSAParams::unseen_qs,        -100,   100},
+    {"SmallOut",        &SPSAParams::small_out,        -100,   100},
 };
 
 // What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off

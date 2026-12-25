@@ -27,15 +27,18 @@ struct ReplyRows {
 // What speaks for a quiet move: its entry in each of the tables that hold log odds. Where the line has no such move it is
 // an entry that always holds 0 (no_replies), so that a sum has nothing to ask
 struct Voices {
-    // Main, the replies one, two, three, four and six plies back, pawns, low-ply, our own pieces
-    static constexpr int COUNT = 9;
+    // Main, the replies one, two, three, four and six plies back, pawns, low-ply, our own pieces. Behind them those of
+    // ideas-own that are on, both kings' and the material's
+    static constexpr int COUNT = 11, ALWAYS = 9;
     int16_t* entry[COUNT] = {};
+    int count = ALWAYS;
     bool speaks = false;   // whether they are current_move's and the next node's static eval may teach them
     bool apart = false;    // whether no two of them can be the same entry (rows_apart)
 
     int sum() const {
         int s = 0;
-        for (const int16_t* e : entry) s += *e;
+        for (int i = 0; i < ALWAYS; ++i) s += *entry[i];
+        for (int i = ALWAYS; i < count; ++i) s += *entry[i];
         return s;
     }
 };
@@ -53,6 +56,18 @@ public:
     int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int null_cuts = 0;  // null moves that cut at this ply since the node one ply up was entered, which clears the count
+    // For the switches of ideas-own (params.h). Counted and cleared as null_cuts: the null moves that did not cut, and the
+    // nodes that reverse futility ended
+    int null_fails = 0, rfp_cuts = 0;
+    // The squares that the opponent attacks here (ThreatMain), what is known of the moves after current_move by its squares
+    // (ReplySquares), and the rows that the node finds by both kings (KingZones), by the material (MaterialOdds) and by where
+    // our king and pieces stand, of captures (TakeOwn) and of quiet moves (OwnHistory). None where the switch is off
+    Bitboard attacked = 0;
+    int16_t* squares_row = nullptr;
+    int16_t* zone_row = nullptr;
+    int16_t* material_row = nullptr;
+    int16_t* take_row = nullptr;
+    int16_t* own_history_row = nullptr;
     static constexpr int NO_GAIN = -1000000;
     int best_gain = NO_GAIN;  // the most that a reduced move of this node has changed the static eval in our favour
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
