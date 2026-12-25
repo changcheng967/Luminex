@@ -1779,8 +1779,11 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // HashBand: a lower bound that beats beta by 65 or less has to be a ply deeper to end the node, since a deeper search
     // turns such a verdict the soonest. The band is Caissa's (Michal Witanowski), in our units
     const bool in_band = own_on(sw.hash_band) && !left_out && tt_value >= beta && tt_value <= beta + 65;
+    // HashLabel: up to depth 4 a bound does not end a node that is expected to do the opposite, for near the leaves the
+    // search itself costs little and may tell why. Known from Stockfish, and from Reckless and Astra to depth 5
+    const bool off_label = own_on(sw.hash_label) && !left_out && depth <= 4 && cut_node != (tt_value >= beta);
 
-    if (bound_cuts && tt_depth >= asked + int(in_band)) {
+    if (bound_cuts && tt_depth >= asked + int(in_band) && !off_label) {
         // HashCutMalus: the quiet move that led here, if it was among the first three that its node searched, pays in the
         // reply tables of the reductions as one that failed before a cutoff at this depth. A cutoff by the hash table says
         // as much against it as one by a search. Known from Stockfish, Obsidian (Gabriele Lombardo), Alexandria and Astra
@@ -2146,8 +2149,8 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
 
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
-    // higher.
-    if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
+    // higher. PcFrom: from depth 3 on, as in Stockfish, Viridithas and Astra, or from depth 5, as in Obsidian and Caissa
+    if (!pv_node && depth >= 4 - own_side(sw.pc_from) && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
         Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0), VALUE_INFINITE - 200);
         int rdepth = depth - 5;
 

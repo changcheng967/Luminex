@@ -285,6 +285,9 @@ struct SPSAParams {
     // beta. The second and the third ply of the singular test come sooner the larger the correction of the eval is, or later.
     // A multi-cut says a value drawn toward beta
     int small_pc_slope = 0, pc_above_beta = 0, double_corr = 0, mcut_draw = 0;
+    // Up to depth 4 a hash bound does not end a node that is expected to do the opposite. ProbCut from depth 3 on, or from
+    // depth 5
+    int hash_label = 0, pc_from = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -413,6 +416,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"PcAboveBeta",     &SPSAParams::pc_above_beta,    -100,   100},
     {"DoubleCorr",      &SPSAParams::double_corr,      -100,   100},
     {"McutDraw",        &SPSAParams::mcut_draw,        -100,   100},
+    {"HashLabel",       &SPSAParams::hash_label,       -100,   100},
+    {"PcFrom",          &SPSAParams::pc_from,          -100,   100},
     // The end of that block
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
