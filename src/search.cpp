@@ -1886,11 +1886,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 own_eval = Value((tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200))
                                  * (200 - pos.halfmove_clock()) / 200);
             asked += hindsight(ss - 1, depth, own_eval);
-            // AskGain: and after the ply that a record gain of the static eval gives back (below too)
-            const Stack* const parent = ss - 1;
-            if (own_on(sp.ask_gain) && parent->reduction >= 1 && !parent->excluded_move && parent->forced_ply_count == 0
-                && parent->best_gain != Stack::NO_GAIN
-                && -(int(own_eval) + int(parent->static_eval)) > parent->best_gain) asked++;
+            // AskGain: and after the ply that a record gain of the static eval gives back (below too), and always after the
+            // one that RecordLoss takes off
+            if (const Stack* const parent = ss - 1;
+                (own_on(sp.ask_gain) || own_on(sp.record_loss)) && parent->reduction >= 1 && !parent->excluded_move
+                && parent->forced_ply_count == 0 && parent->best_gain != Stack::NO_GAIN) {
+                const int gain = -(int(own_eval) + int(parent->static_eval));
+                if (own_on(sp.ask_gain) && gain > parent->best_gain) asked++;
+                if (own_on(sp.record_loss) && gain < parent->best_gain - 200 && depth >= 2) asked--;
+            }
         }
         asked -= plies_unguided(asked);
     }
