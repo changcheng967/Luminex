@@ -253,8 +253,8 @@ struct SPSAParams {
     int rfp_curve = 0, rfp_threat = 0, razor_reach = 0, razor_trim = 0;
     // The null move. Its bar falls with the depth, or rises. It is lower where the nodes a ply below have hardly cut, or
     // higher. A pass goes a ply less deep where the hash table says nothing of the position, or a ply deeper. From depth 10
-    // on a pass that cuts is not believed, the node goes on five plies less deep. The eval may take six plies off a pass in
-    // place of three, or two at the most
+    // on a pass that cuts is not believed, the node goes on five plies less deep. The eval may take half the plies from the
+    // root off a pass in place of three, or one at the most
     int null_slope = 0, null_replies = 0, null_blind = 0, null_shallow = 0, null_eval_cap = 0;
     // ProbCut. None where a hash entry that is deep enough stays below its bar. None but at expected cut nodes. Its search
     // is less deep the further the eval stands above beta, or deeper. The capture of the hash entry goes first. The exchange

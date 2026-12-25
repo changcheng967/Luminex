@@ -2092,9 +2092,11 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         pos.do_null_move();
 
         int margin = std::max(int(eval) - int(beta), 0);
-        // NullEvalCap: an eval far above beta takes up to six plies off the pass in place of three, or two at the most. In
-        // Stockfish it may take half the plies from the root (Joost VandeVondele, 2026)
-        const int eval_cap = own_side(sw.null_eval_cap) > 0 ? 6 : own_side(sw.null_eval_cap) < 0 ? 2 : 3;
+        // NullEvalCap: what an eval far above beta takes off the pass may reach half the plies from the root in place of
+        // three, up to six, so near the root it takes less. Known from Stockfish (Joost VandeVondele, 2026). Or one ply at
+        // the most everywhere
+        const int cap_side = own_side(sw.null_eval_cap);
+        const int eval_cap = cap_side > 0 ? std::min(ss->ply / 2, 6) : cap_side < 0 ? 1 : 3;
         int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, eval_cap);
         // NullBlind: a ply more where the hash table knows no bound of the position, from depth 4 on, or a ply less. Known
         // from Alexandria (Zuppa, CJ and others)
