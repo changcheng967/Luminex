@@ -1357,7 +1357,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (!pos.legal(it->move, true)) {
             continue;
         }
-        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
 
         // Skip captures that fail the SEE threshold (never promotions or
         // evasions). The threshold falls with depth, tolerating worse captures.
@@ -1381,6 +1380,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
+        TT.prefetch(pos.key_after(it->move));
         note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
 
         if (!pos.do_move(it->move)) {
@@ -3820,15 +3820,15 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
     // what fastchess reports as "PV continues after fifty-move rule". The walk
     // itself runs on unchanged, because its TT probes refresh entry ages and
     // stopping it early would change later searches.
-    Position pv_pos = pos;
-    Move pv_moves[64];
+    static thread_local const std::unique_ptr<Position> walk = std::make_unique<Position>();
+    Position& pv_pos = *walk;
+    pv_pos.set_from(pos);
     int pv_count = 0;
     uint64_t pv_keys[64];
     bool pv_game_over = false;
 
     if (seed_move != MOVE_NONE) {
         pv_keys[0] = pv_pos.key();
-        pv_moves[0] = seed_move;
         pv_count = 1;
         std::format_to(std::back_inserter(line), " {}", seed_move);
         pv_pos.do_move(seed_move);
@@ -3850,16 +3850,10 @@ void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, 
         }
         if (pv_count < 0) break;
 
-        pv_keys[pv_count] = pv_pos.key();
-        pv_moves[pv_count++] = m;
+        pv_keys[pv_count++] = pv_pos.key();
         if (!pv_game_over) std::format_to(std::back_inserter(line), " {}", m);
         if (!pv_pos.do_move(m)) break;
         if (!pv_game_over) pv_game_over = pv_pos.is_draw();
-    }
-
-    // Undo PV moves to restore position
-    for (int i = pv_count - 1; i >= 0; --i) {
-        pv_pos.undo_move(pv_moves[i]);
     }
 
     line += "\n";

@@ -345,6 +345,21 @@ Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
          | (bishop_attacks_bb(s, occupied) & (pieces(BISHOP) | pieces(QUEEN)));
 }
 
+void Position::set_from(const Position& other) {
+    std::copy_n(other.pieces_by_type, int(ALL_PIECES), pieces_by_type);
+    std::copy_n(other.pieces_by_color, int(NO_COLOR), pieces_by_color);
+    std::copy_n(other.board, int(SQUARE_NONE), board);
+    std::copy_n(other.king_square, int(NO_COLOR), king_square);
+    side_to_move_ = other.side_to_move_;
+    game_ply_ = other.game_ply_;
+    st_ply = other.st_ply;
+    state_stack[st_ply] = *other.st_;
+    st_ = &state_stack[st_ply];
+    std::copy_n(other.position_history, other.history_size, position_history);
+    history_size = other.history_size;
+    root_history_size_ = other.root_history_size_;
+}
+
 // The checks on the side to move's king and the pieces that keep others off, from the king's own lines. The first
 // piece on each line: an enemy slider of the line's kind there gives check. Behind it, by x-ray (the first pieces
 // lifted), such a slider makes the first piece, of either colour, a blocker (block_checkers). The enemy king never
