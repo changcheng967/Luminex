@@ -2000,7 +2000,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     const int penalty = std::clamp(PENALTY_PLY * depth - PENALTY_OFFSET, 0, PENALTY_MAX);
     if (m.is_capture()) {
         const PieceType victim = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
-        history_step(w->capture_history[int(mover)][int(m.to())][int(victim)], -(penalty * PENALTY_CAPTURE / 100));
+        teach_capture(w, ss, mover, m, victim, -(penalty * PENALTY_CAPTURE / 100));
     } else if (!m.is_promotion()) {
         const int step = -(penalty * PENALTY_MAIN / 100);
         teach_quiet(w, ss, pos.is_check(), mover, m, step, step * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100,
@@ -2432,7 +2432,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
                 const QuietHistory quiet = quiet_history(rows, piece_kind(mover), led_here);
                 record = quiet.main + quiet.one_ply + quiet.two_ply;
             } else if (victim != PT_NONE)
-                record = worker->capture_history[int(mover)][int(led_here.to())][int(victim)];
+                record = capture_points(worker, ss - 1, mover, led_here, victim);
             rev_margin += side * std::clamp(record / 400, -60, 60);
         }
         // RfpThreat: the margin is 50 wider where a lesser piece attacks one of ours, or 50 tighter, looked at only where that
@@ -2830,7 +2830,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             const Piece mover = pos.piece_on(tt_move.from());
             const PieceType victim = tt_move.is_en_passant() ? PAWN : pos.piece_type_on(tt_move.to());
             const QuietHistory quiet = quiet_history(QuietRows(worker, ss, stm), piece_type_of(mover), tt_move);
-            const int record = tt_move.is_capture() ? worker->capture_history[int(mover)][int(tt_move.to())][int(victim)]
+            const int record = tt_move.is_capture() ? capture_points(worker, ss, mover, tt_move, victim)
                                                     : quiet.main + quiet.one_ply + quiet.two_ply;
             const int most = depth * sp._singular_margin / 320 - 1;
             sBeta -= side * std::clamp(record / 1024, -most, most);
