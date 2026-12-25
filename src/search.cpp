@@ -1907,6 +1907,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     Value best_value = -VALUE_INFINITE;   // it also takes the bounds that quiet moves pruned by futility claim
     int moves_played = 0;
     int moves_met = 0;   // the legal moves met, pruned ones too: a move's rank
+    int places = 0;      // how many of them took a place in the late move count
 
     // Track quiet moves for history gravity (penalizing non-cutoff moves)
     Move quiets_searched[64];
@@ -2032,9 +2033,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
     // Late move pruning: no quiet move is searched once the node has met this many legal moves. Not in check. A node
     // that has reached the count stays past it, since the moves met and the best value only grow and a raised alpha
-    // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017)
+    // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017). Two things in it are
+    // ours. The count is a quarter longer at depths 1 and 2, where its last moves still bring more than they cost, and a
+    // quarter shorter below, where hardly one in a hundred of them beats alpha. And a quiet move that the exchange test
+    // drops takes no place in it, for it had no try
     auto quiet_moves_done = [&]() -> bool {
-        return !pos.is_check() && may_prune() && moves_met >= (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+        const int percent = depth <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP;
+        return !pos.is_check() && may_prune()
+            && places >= (LATE_COUNT + depth * depth) * percent / (improving ? 100 : 200);
     };
 
     // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
@@ -2068,6 +2074,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // Generated moves are pseudo-legal already, and most need no further look
         if (((may_be_illegal & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true)) return false;
         ++moves_met;
+        ++places;
         TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
 
         // What the pruning rules and the reduction read of the move, once for all of them: whether it gives check, its
@@ -2134,6 +2141,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 if (((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from())))
                     && !pos.see_ge(m, Value(-QUIET_EXCHANGE * plies * plies))) {
                     g_stats.futility_prunes++;
+                    --places;
                     return false;
                 }
             }
@@ -2425,8 +2433,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     }
 
     // ========================================
-    // PHASE 2: Good captures + promotions (SEE >= -70)
-    // Bad captures (SEE < -70) deferred to Phase 4 (after quiets)
+    // PHASE 2: Good captures + promotions
+    // Captures that lose too much by exchange are deferred until after the quiet moves
     // ========================================
     MoveStorage<64> bad_storage;
     ScoredMove* const bad_captures = bad_storage.data();
@@ -2443,7 +2451,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         Square cap_opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
 
         // Score captures: MVV-LVA + SEE classification + check bonus
-        // Separate good (SEE >= -70) from bad (SEE < -70)
+        // What a good one may lose by exchange follows the piece it takes and its history, as in Stockfish (VoyagerOne,
+        // 2022, and Stefan Geschwentner, 2024)
         static constexpr int piece_value[] = {100, 320, 330, 500, 900, 20000, 0};
         for (ScoredMove* it = captures; it != cap_end; ++it) {
             Move m = it->move;
@@ -2460,10 +2469,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, Value(-70))) {
+                if (pos.see_ge(m, Value(-(CAPTURE_LOSS[captured] + CAPTURE_LOSS_HIST * cap_hist / 1024)))) {
                     score = 1500000 + mvv_lva + cap_hist;
                 } else {
-                    // Bad capture: defer to Phase 4 (after quiets)
+                    // Bad capture: deferred (losing_captures)
                     if (bad_cap_count < 64) {
                         bad_captures[bad_cap_count].move = m;
                         bad_captures[bad_cap_count].value = mvv_lva + cap_hist / 2;
@@ -2513,6 +2522,21 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             }
         }
     }
+
+    // Searches the deferred captures, the best first. Returns true on a beta cutoff
+    bool losing_done = false;
+    auto losing_captures = [&]() -> bool {
+        losing_done = true;
+        for (int i = 0; i < bad_cap_count; ++i) {
+            if (stop.load(std::memory_order_relaxed)) break;
+            int best = i;
+            for (int j = i + 1; j < bad_cap_count; ++j)
+                if (bad_captures[j].value > bad_captures[best].value) best = j;
+            std::swap(bad_captures[i], bad_captures[best]);
+            if (search_move(bad_captures[i].move, false) && !stop.load(std::memory_order_relaxed)) return true;
+        }
+        return false;
+    };
 
     // PHASE 3: Quiet moves (only if no cutoff from good captures, and not once
     // late move pruning's count is reached)
@@ -2632,10 +2656,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
             // Pick best remaining
             std::swap(*it, is_short ? *best_scored<SHORT_LIST>(quiets, quiets + SHORT_LIST) : *best_scored(it, quiet_end));
+            const int score = it->value;
             it->value = NOTHING_HERE;
 
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
+
+            // Quiet moves with bad odds come after the losing captures (mstembera in Stockfish, 2024)
+            if (score < ORDER_LAST && !losing_done && losing_captures()) return best_value;
 
             if (search_move(it->move, true)) {
                 if (!stop.load(std::memory_order_relaxed)) {
@@ -2648,31 +2676,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     }
 
     // ========================================
-    // PHASE 4: Bad captures (SEE < -70), deferred from Phase 2
+    // PHASE 4: The captures deferred from Phase 2, unless a quiet move with bad odds has called them
     // Search after quiets: many will be pruned by cutoffs from earlier phases
     // ========================================
-    for (int i = 0; i < bad_cap_count; ++i) {
-        if (stop.load(std::memory_order_relaxed)) break;
-
-        // Pick best remaining bad capture
-        {
-            int best_idx = i;
-            for (int j = i + 1; j < bad_cap_count; ++j) {
-                if (bad_captures[j].value > bad_captures[best_idx].value) best_idx = j;
-            }
-            if (best_idx != i) {
-                ScoredMove tmp = bad_captures[i];
-                bad_captures[i] = bad_captures[best_idx];
-                bad_captures[best_idx] = tmp;
-            }
-        }
-
-        if (search_move(bad_captures[i].move, false)) {
-            if (!stop.load(std::memory_order_relaxed)) {
-                return best_value;
-            }
-        }
-    }
+    if (!losing_done && losing_captures()) return best_value;
 
     // Checkmate/stalemate detection: only when NO legal moves exist
     if (moves_met == 0 && !stop.load(std::memory_order_relaxed)) {

@@ -26,7 +26,9 @@ inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of
 
 // The late move count: no quiet move is searched once the node has met this many legal moves and the square of its
 // depth more, or half of that when it is not improving
-inline constexpr int LATE_COUNT = 4;              // moves
+inline constexpr int LATE_COUNT = 6;              // moves
+inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
+inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
 
 // Pruning a quiet move by its log odds, by futility and by exchange
 inline constexpr int QUIET_ODDS_FLOOR = 1000;     // how far below 0 they may lie at depth 0, thousandths of a unit
@@ -173,8 +175,13 @@ inline constexpr int LESSON_EVAL_OFFSET = 88;     // added to it, centipawns
 // attack of a lesser one, taken off for one that enters it, a fixed amount for a direct check, and the static eval
 inline constexpr int ORDER_LESSER[6] = {0, 790, 830, 1290, 2560, 0};   // thousandths of a unit, pawn to king
 inline constexpr int ORDER_CHECK = 1010;          // for one that loses at most ORDER_CHECK_LOSS, thousandths of a unit
-inline constexpr int ORDER_CHECK_LOSS = 30;       // by exchange, centipawns
-inline constexpr int ORDER_EVAL_CP = 70;          // for a centipawn that the move adds to the eval, points of an entry
+inline constexpr int ORDER_CHECK_LOSS = 79;       // by exchange, centipawns
+inline constexpr int ORDER_EVAL_CP = 62;          // for a centipawn that the move adds to the eval, points of an entry
+// A capture that loses more than this by exchange comes after the quiet moves, but before those with a score below the last
+// line
+inline constexpr int CAPTURE_LOSS[6] = {32, 121, 128, 198, 395, 0};   // by the piece it takes, centipawns
+inline constexpr int CAPTURE_LOSS_HIST = 15;      // more of it for 1024 points of capture history, centipawns
+inline constexpr int ORDER_LAST = -5600;          // points of an entry
 // In check, where qsearch orders its evasions, the main history and beside it
 inline constexpr int EVASION_ONE_PLY = 209;       // weight of the one-ply reply table, percent
 inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply table, percent
