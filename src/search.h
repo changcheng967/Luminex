@@ -84,6 +84,7 @@ public:
     int record = 0;
     bool first_guess = false;
     bool by_probcut = false;   // KeepProb: set by the parent around the search below ProbCut's capture
+    bool near_only = false;    // FarDeep: the replies three, four and six plies back stay silent at this node (own_row_of)
     Bitboard guarded = 0;   // TakeDefended: the squares that the other side attacks at this node, none where the switch is off
     Voices voices;   // of the quiet move that the node looks at
 };

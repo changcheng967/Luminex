@@ -438,6 +438,15 @@ struct SPSAParams {
     // After a pass no capture is a recapture. In the first search of a reduced move a multi-cut has to beat beta by 20, and
     // its own moves are pruned a quarter ply sooner, or later. After a pass reverse futility 20 tighter, or wider
     int research_label = 0, soft_label = 0, double_quiet = 0, recap_null = 0, look_mcut = 0, look_prune = 0, trial_rfp = 0;
+    // Knock-outs, each takes one of the 18 rules out that TEST 1014 chose at 40 ms a move, to see which of them hold in
+    // longer games. With all of them on the search is the one before the 18
+    int ko_count_tilt = 0, ko_child_unrest = 0, ko_doubt_rfp = 0, ko_sing_lower = 0, ko_rfp_unseen = 0, ko_rfp_last_cut = 0,
+        ko_look_teaches = 0, ko_worst_quiets = 0, ko_soft_cut = 0, ko_pv_hash_ply = 0, ko_own_force = 0, ko_clear_cut = 0,
+        ko_take_bar = 0, ko_null_cuts = 0, ko_hash_teaches = 0, ko_record_gain = 0, ko_see_no_place = 0, ko_hash_age = 0;
+    // What the tables of the quiet moves cost in memory, ours. Our own pieces' table speaks from depth 3 on alone, or has a
+    // quarter of its rows. A hash move that ends its node teaches the tables from depth 3 on alone. The replies three, four
+    // and six plies back speak from depth 3 on alone
+    int own_deep = 0, own_few = 0, hash_teach_deep = 0, far_deep = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -817,6 +826,28 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"LookMcut",        &SPSAParams::look_mcut,        -100,   100},
     {"LookPrune",       &SPSAParams::look_prune,       -100,   100},
     {"TrialRfp",        &SPSAParams::trial_rfp,        -100,   100},
+    {"KoCountTilt",     &SPSAParams::ko_count_tilt,    -100,   100},
+    {"KoChildUnrest",   &SPSAParams::ko_child_unrest,  -100,   100},
+    {"KoDoubtRfp",      &SPSAParams::ko_doubt_rfp,     -100,   100},
+    {"KoSingLower",     &SPSAParams::ko_sing_lower,    -100,   100},
+    {"KoRfpUnseen",     &SPSAParams::ko_rfp_unseen,    -100,   100},
+    {"KoRfpLastCut",    &SPSAParams::ko_rfp_last_cut,  -100,   100},
+    {"KoLookTeaches",   &SPSAParams::ko_look_teaches,  -100,   100},
+    {"KoWorstQuiets",   &SPSAParams::ko_worst_quiets,  -100,   100},
+    {"KoSoftCut",       &SPSAParams::ko_soft_cut,      -100,   100},
+    {"KoPvHashPly",     &SPSAParams::ko_pv_hash_ply,   -100,   100},
+    {"KoOwnForce",      &SPSAParams::ko_own_force,     -100,   100},
+    {"KoClearCut",      &SPSAParams::ko_clear_cut,     -100,   100},
+    {"KoTakeBar",       &SPSAParams::ko_take_bar,      -100,   100},
+    {"KoNullCuts",      &SPSAParams::ko_null_cuts,     -100,   100},
+    {"KoHashTeaches",   &SPSAParams::ko_hash_teaches,  -100,   100},
+    {"KoRecordGain",    &SPSAParams::ko_record_gain,   -100,   100},
+    {"KoSeeNoPlace",    &SPSAParams::ko_see_no_place,  -100,   100},
+    {"KoHashAge",       &SPSAParams::ko_hash_age,      -100,   100},
+    {"OwnDeep",         &SPSAParams::own_deep,         -100,   100},
+    {"OwnFew",          &SPSAParams::own_few,          -100,   100},
+    {"HashTeachDeep",   &SPSAParams::hash_teach_deep,  -100,   100},
+    {"FarDeep",         &SPSAParams::far_deep,         -100,   100},
 };
 
 // What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off

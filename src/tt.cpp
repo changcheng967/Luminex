@@ -81,7 +81,7 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
         // an old entry drops out of both the cutoff check and the replacement ranking.
         // The clamp at 127 (depth 0) keeps it from reading as an empty slot.
         if (entry->search_id_ != search_id8) {
-            int age = int(uint8_t(search_id8 - entry->search_id_));
+            int age = int(uint8_t(search_id8 - entry->search_id_)) * (own_on(SPSAParams::get().ko_hash_age) ? 2 : 1);
             entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - age));
             entry->search_id_ = search_id8;
         }
