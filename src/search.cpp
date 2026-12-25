@@ -1747,16 +1747,16 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
 
+    // HashNoCorr: the eval gets no correction where the hash entry has a move, since a search of the position itself has
+    // said more by then than the tables know of others like it. Known from Calvin (Dan Kelsey)
+    const bool uncorrected = own_on(sw.hash_no_corr) && (tt_move != MOVE_NONE || left_out);
+
     // No hash cutoff near the 50-move draw: a bound proven with more clock left
     // does not transfer
     const bool bounds_hold = pos.halfmove_clock() < 88;
     // Whether the bound would end this node if the entry is deep enough
     const bool bound_cuts = !pv_node && bounds_hold
                          && (tt_bound_probed & (tt_value >= beta ? BOUND_LOWER : BOUND_UPPER));
-
-    // HashNoCorr: the eval gets no correction where the hash entry has a move, since a search of the position itself has
-    // said more by then than the tables know of others like it. Known from Calvin (Dan Kelsey)
-    const bool uncorrected = own_on(sw.hash_no_corr) && (tt_move != MOVE_NONE || left_out);
 
     // The entry is asked for the depth that the node would really be searched at,
     // after the ply of the hindsight rule and the one that it loses for want of a
@@ -1796,19 +1796,19 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         // are Stockfish's too), the reply tables a seventh as much as the main one. The tables that order the quiet
         // moves hear of it as of a search that beat alpha, since a move that is not searched any more tells them
         // nothing else (Lucas Braesch in Stockfish, 2013). Not in a singular test
-        // HashCutEarly: and only after one of the first three moves of the parent, for behind the later ones a cutoff is what
-        // everyone expects. Known from Reckless (Arseniy Surkov)
-        const bool expected = own_on(sw.hash_cut_early) && (ss - 1)->move_count >= 4;
-        if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out && !expected) {
+        if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out) {
             const Piece mover = pos.piece_on(tt_move.from());
-            const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
+            // HashCutEarly: it teaches only after one of the first three moves of the parent, for behind the later ones a
+            // cutoff is what everyone expects. Known from Reckless (Arseniy Surkov)
+            const bool expected = own_on(sw.hash_cut_early) && (ss - 1)->move_count >= 4;
+            const int bonus = expected ? 0 : std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
             const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
             teach_quiet(worker, ss, pos.is_check(), mover, tt_move, bonus, reply_bonus, reply_bonus);
             Voices v;
             v.apart = rows_apart(ss);
             const int error = 4096 - chance(odds_of(find_voices(worker, ss, pawn_row_of(worker, pos),
                                                                 own_row_of(worker, pos), mover, tt_move, v)));
-            if (error >= LEAST_ERROR) teach_voices(v, error, lesson_weight(true, depth));
+            if (error >= LEAST_ERROR && !expected) teach_voices(v, error, lesson_weight(true, depth));
         }
         return tt_value;
     }
@@ -1963,6 +1963,9 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // Tunable search constants (SPSAParams, luminex.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
+    // RfpCurve: the margin of reverse futility bends with the depth and stands as today at depth 4, up to 12 smaller before
+    // it and 96 larger at depth 8, or the other way round. Stormphrax (Ciekce) has a part by the square of the depth
+    const int rfp_bend = own_side(sw.rfp_curve) * 3 * depth * (depth - 4);
     // An ending: 12 men or fewer, kings and pawns counted
     const bool ending = popcount(pos.pieces()) <= 12;
 
@@ -1976,11 +1979,8 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
     // and the null move skip it too, since pruning there shortcuts the measurement
     // it exists to make
     if (!pv_node && !pos.is_check() && depth <= 11 && !ss->excluded_move) {
-        // RfpCurve: the margin bends with the depth and stands as today at depth 4, up to 12 smaller before it and 96 larger
-        // at depth 8, or the other way round. Stormphrax (Ciekce) has a part by the square of the depth
-        const int bend = own_side(sw.rfp_curve) * 3 * depth * (depth - 4);
-        int rev_margin = sp.rev_fut_coeff * depth + bend
-                       + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
+        int rev_margin = sp.rev_fut_coeff * depth
+                       + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving) + rfp_bend
                        + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0)
                        - (found ? 0 : RFP_UNSEEN * depth) - (depth == 1 && cut_node ? RFP_LAST_CUT : 0);
         const auto cuts = [&](int margin) { return refined_eval - std::max(0, margin) >= beta; };
@@ -2111,18 +2111,18 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
 
-        if (null_value >= beta) {
+        if (null_value >= beta && own_on(sw.null_shallow) && depth >= 10) {
+            // NullShallow: from depth 10 on the pass proves nothing by itself. The node goes on with all its other rules and
+            // its moves, five plies less deep, and nothing is searched twice. Known from Caissa (Michal Witanowski)
+            depth -= 5;
+        } else if (null_value >= beta) {
             // Distrust mate and table-win scores from null move
             if (null_value >= VALUE_TB_WIN_IN_MAX_PLY) null_value = beta;
 
             // Verification: same position, nulls banned for the first
             // 3/4 of the remaining depth. High depth always verifies, and low
             // piece counts verify early (zugzwang-prone endgames).
-            // NullShallow: from depth 10 on the pass proves nothing by itself. The node goes on with all its other rules and
-            // its moves, five plies less deep, and nothing is searched twice. Known from Caissa (Michal Witanowski)
-            if (own_on(sw.null_shallow) && depth >= 10) {
-                depth -= 5;
-            } else if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
+            if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
                 int saved_disable_ply = worker->nmp_disabled_ply;
                 worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
                 ss->revisit = true;
@@ -2300,7 +2300,7 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             // DoubleGate: not at a node whose entry came from the PV, and the third ply for a quiet hash move alone. Known
             // from Obsidian (Gabriele Lombardo) and Integral, whose test runs at PV nodes too
             // DoubleCorr: both margins are smaller by an eighth of the correction of the eval, whose size tells how badly the
-            // eval knows the position, or larger. Known from Stockfish (Shawn Xu), Reckless, Stormphrax and Coda
+            // eval knows the position, or larger. Known from Stockfish (Viren6, 2025), Reckless, Stormphrax and Coda
             const int unsure = own_side(sw.double_corr) * std::abs(correction) / 8;
             if (singular_value < sBeta - depth * sp.dext_margin / 16 + unsure && !(own_on(sw.double_gate) && ttPv)) {
                 singular_extension = 2;
@@ -2333,11 +2333,13 @@ inline void charge_move(SearchWorker* w, const Position& pos, const Stack* ss, M
             tt_move = MOVE_NONE;
         } else if (tt_value >= beta) {
             // Not singular but expected to beat beta: a negative extension
-            // NegSwap: three plies here and two at the other cut nodes, as in Obsidian, Stormphrax and Integral
-            singular_extension = own_on(sw.neg_swap) ? -3 : -2;
+            singular_extension = -2;
         } else if (cut_node) {
-            singular_extension = own_on(sw.neg_swap) ? -2 : -3;
+            singular_extension = -3;
         }
+        // NegSwap: three plies where the hash value beats beta and two at the other cut nodes, as in Obsidian, Stormphrax,
+        // PlentyChess and Integral
+        if (own_on(sw.neg_swap) && singular_extension <= -2) singular_extension = -5 - singular_extension;
     } else if (own_on(sw.low_ext) && depth < 5 && !pv_node && !left_out && !pos.is_check() && tt_move != MOVE_NONE
                && (tt_bound_probed & BOUND_LOWER) && std::abs(int(tt_value)) < VALUE_KNOWN_WIN && !is_shuffling
                && eval <= alpha - 20) {
