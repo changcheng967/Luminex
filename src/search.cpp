@@ -2002,6 +2002,13 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // SoftBar: the margin differs from node to node by up to 12 a ply. At a hard bar sister nodes with nearly the same
         // eval are all judged alike and are wrong together, and here some of them are looked at all the same. Ours
         if (own_on(sp.soft_bar)) own_margin += (int(pos.key() >> 40 & 31) - 16) * std::min(depth, 3) * 3 / 4;
+        // RfpFar: the margin is up to 12 a ply wider far from the root and tighter near it. The late move count gained 4 Elo
+        // when it let more moves through far from the root and fewer near it. Ours
+        if (own_on(sp.rfp_far))
+            own_margin -= std::clamp((iter_depth - 2 * ss->ply) * 25 / iter_depth, -12, 12) * std::min(depth, 3);
+        // HashBar: the margin is 30 smaller where a bound of the hash table, and not the static eval, says how high the node
+        // stands. Just inside the margin 97 in 100 of those hold at depth 1 and 86 of the others. Counted in our searches
+        if (own_on(sp.hash_bar) && refined_eval > eval) own_margin -= 30;
         // RfpLabel: the margin is 25 wider at an expected all node and 5 tighter at a cut node, or the other way. Just inside
         // it 61 of 100 nodes of depth 1 end at beta or above at the first and 87 at the others, yet both have one margin
         own_margin += own_side(sp.rfp_label) * (cut_node ? -5 : 25);
@@ -2417,9 +2424,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // needs much may have to give something up. SeeKing: twice as much on a square beside their king, where most sound
     // sacrifices fall. SeeStays: the worth that the piece loses where it stands counts as lost already. SeeSteep: it grows
     // with the cube of the plies, level at four, since a straight line lost 13 Elo to today's square. SeeFloor: 60 more at
-    // any depth, or 60 less. All ours
+    // any depth, or 60 less. SeeFar and SeeUnseen: two fifths more far from the root and as much less near it, and two fifths
+    // more at a position that the hash table does not know, as the late move count won it at both places. All ours
     const bool own_sees = own_on(sp.edge_see) || own_side(sp.see_need) || own_on(sp.see_king) || own_on(sp.see_stays)
-                       || own_on(sp.see_steep) || own_side(sp.see_floor);
+                       || own_on(sp.see_steep) || own_side(sp.see_floor) || own_on(sp.see_far) || own_on(sp.see_unseen);
     auto quiet_may_lose = [&](int plies, Move m) -> int {
         int may_lose = quiet_exchange * plies * plies / 10;
         if (!own_sees) return may_lose;
@@ -2430,6 +2438,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         if (own_on(sp.edge_see)) share += edges.see[label] / 4096;
         if (const int side = own_side(sp.see_need)) share += side * std::clamp((int(alpha) - gap_eval) / 4, -40, 40);
         if (own_on(sp.see_king) && (king_ring & square_bb(m.to()))) share += 100;
+        if (own_on(sp.see_far)) share -= std::clamp((iter_depth - 2 * ss->ply) * 50 / iter_depth, -40, 40);
+        if (own_on(sp.see_unseen) && !found && !left_out) share += 40;
         const bool lost_there = own_on(sp.see_stays) && (hanging & square_bb(m.from()));
         return may_lose * share / 100 + (lost_there ? LOST_THERE[pos.piece_type_on(m.from())] : 0);
     };

@@ -296,6 +296,10 @@ struct SPSAParams {
     // first. In the captures search a leaf of the first kind may lose by exchange and one of the second has to win
     int razor_label = 0, rfp_label = 0, prob_label = 0, sing_label = 0, take_fut_label = 0, odds_label = 0,
         check_ext_label = 0, hind_label = 0, qs_see_label = 0;
+    // What a quiet move may lose by exchange is more far from the root and less near it, and more at a position that the hash
+    // table does not know. Reverse futility wider far from the root and tighter near it, and tighter where a hash bound says
+    // how high the node stands
+    int see_far = 0, see_unseen = 0, rfp_far = 0, hash_bar = 0;
     // Reverse futility by a fitted chance that the node ends at beta or above, in place of one margin a depth. The bars of
     // the null move and of ProbCut lower the later the opponent's move stood in his list. A null move at expected all nodes
     // too where the eval lies well above beta
@@ -414,6 +418,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CheckExtLabel",   &SPSAParams::check_ext_label,  -100,   100},
     {"HindLabel",       &SPSAParams::hind_label,       -100,   100},
     {"QsSeeLabel",      &SPSAParams::qs_see_label,     -100,   100},
+    {"SeeFar",          &SPSAParams::see_far,          -100,   100},
+    {"SeeUnseen",       &SPSAParams::see_unseen,       -100,   100},
+    {"RfpFar",          &SPSAParams::rfp_far,          -100,   100},
+    {"HashBar",         &SPSAParams::hash_bar,         -100,   100},
     {"RfpChance",       &SPSAParams::rfp_chance,       -100,   100},
     {"LateNull",        &SPSAParams::late_null,        -100,   100},
     {"LateProb",        &SPSAParams::late_prob,        -100,   100},
