@@ -56,8 +56,8 @@ public:
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
     // iterative reduction
     bool re_search = false;
-    // Set by the node only around the searches it runs at this same entry, the null move's verification and internal
-    // iterative deepening, which must not teach the opponent's move its eval change again
+    // Set by the node only around the null move's verification, a search that it runs at this same entry, which must not
+    // teach the opponent's move its eval change again
     bool revisit = false;
     Voices voices;   // of the quiet move that the node looks at
 };
