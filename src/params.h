@@ -225,7 +225,7 @@ struct SPSAParams {
     // The table for the first plies is out. Evasions come in the order of the log odds. Quiet checks in the captures
     // search have to stand above the usual log odds of such checks. Where a quiet move leaves us by the static eval of its
     // child decides in place of the hindsight rule. One law by the depth of the hash entry gives a singular move its plies.
-    // The last one sets all six at once
+    // The last one sets all of them at once but the first, which has won its place in the night to 2026-12-26
     int small_out = 0, low_ply_out = 0, evasion_odds = 0, qs_check_odds = 0, stand_for = 0, sing_law = 0, own_parts = 0;
     // Effort. A hash entry keeps the size of the search behind it. The entry with the smallest one is overwritten. A move
     // whose last search was dear for its depth is reduced less, or more
@@ -238,10 +238,11 @@ struct SPSAParams {
     // leaves, which learn five times as fast. By what it has to do with the piece that the opponent has just moved, and
     // with the one that we moved last. By our most valuable piece in danger and the move
     int focus_to = 0, focus_from = 0, answer_class = 0, plan_class = 0, threat_square = 0;
-    // The builder's own additions. A quiet move that loses by exchange is found out when its turn comes and goes back. A
-    // move that its child's hash entry answered teaches a quarter, or double. A move refuted by the capture of another
-    // piece teaches half, or half as much more. A leaf that tried nothing takes no place in the hash table. The evals that
-    // the order of the quiet moves asks for teach the tables, also of the moves that are never searched
+    // The builder's own additions. A quiet move that loses by exchange is found out when its turn comes and goes back, or
+    // only at expected cut nodes. A move that its child's hash entry answered teaches a quarter, or double. A move refuted
+    // by the capture of another piece teaches half, or half as much more. A leaf that tried nothing takes no place in the
+    // hash table. The evals that the order of the quiet moves asks for teach the tables, also of the moves that are never
+    // searched
     int loser_later = 0, old_news = 0, blame_less = 0, tiny_out = 0, seen_evals = 0;
     // Five more small tables beside the voices: the replies told apart by blocks of four squares, the moves below each move
     // of the root, what a move shares with the hash move, and whether it opens or closes a line of our own pieces. And the
@@ -267,8 +268,8 @@ struct SPSAParams {
     // More of ours in the place of borrowed parts. The reductions stop reading the three older histories. A check comes
     // earlier by what the tables have learned of checks. What a move is worth that enters or leaves the attack of a lesser
     // piece is learned, not fixed. Or LoserLater alone looks after the moves that enter one. A quiet move that loses by
-    // exchange is reduced more, or less
-    int hist_out = 0, check_for = 0, lesser_for = 0, loser_for = 0, gift_lmr = 0;
+    // exchange is reduced more, or less. Or more at expected cut nodes and less at expected all nodes, or the other way
+    int hist_out = 0, check_for = 0, lesser_for = 0, loser_for = 0, gift_lmr = 0, gift_label = 0;
     // Borrowed rules that nobody has asked yet. After a move raised alpha at a PV node the others lose plies by how far it
     // rose, not two always. The cuts at the child's ply give way to the nodes that the moves so far took. The small
     // ProbCut goes. The lesson for the opponent's move that held goes. The second search always has the full depth
@@ -390,6 +391,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"LesserFor",       &SPSAParams::lesser_for,       -100,   100},
     {"LoserFor",        &SPSAParams::loser_for,        -100,   100},
     {"GiftLmr",         &SPSAParams::gift_lmr,         -100,   100},
+    {"GiftLabel",       &SPSAParams::gift_label,       -100,   100},
     {"RaiseSize",       &SPSAParams::raise_size,       -100,   100},
     {"CutoffsFor",      &SPSAParams::cutoffs_for,      -100,   100},
     {"SmallPcOut",      &SPSAParams::small_pc_out,     -100,   100},
@@ -425,7 +427,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
 constexpr bool own_on(int option) { return option >= 50; }
 constexpr int own_side(int option) { return option >= 50 ? 1 : option <= -50 ? -1 : 0; }
 
-// Whether a part of own-tables stands in for a borrowed one: by its own switch, or by OwnParts with the five others
+// Whether a part of own-tables stands in for a borrowed one: by its own switch, or by OwnParts with the four others
 inline bool own_part(int SPSAParams::* part) {
     const SPSAParams& sp = SPSAParams::get();
     return own_on(sp.*part) || own_on(sp.own_parts);

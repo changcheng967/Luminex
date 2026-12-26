@@ -337,9 +337,9 @@ struct SearchWorker {
     uint8_t gave[12][64] = {};
     // How far a quiet move usually falls short of alpha by the best of the same piece before it, in 2^16ths of a centipawn
     RunningMean usual_gap;
-    // What the older histories usually take off a reduction, by the node's depth, and what GiftLmr usually adds, both in
-    // 2^16ths of its units. And what the cuts at the child's ply usually add (CutoffsFor)
-    RunningMean usual_told[16], usual_gift, usual_cuts[16];
+    // What the older histories usually take off a reduction, by the node's depth, and what a losing exchange usually adds, by
+    // its label, both in 2^16ths of its units. And what the cuts at the child's ply usually add (CutoffsFor)
+    RunningMean usual_told[16], usual_gift[3], usual_cuts[16];
     VoiceWeights voice_weights;
     Costs costs;
     FactOdds fact_odds;
@@ -2781,12 +2781,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 }
                 // GiftLmr, ours: of the moves whose eval looks good but that lose something by exchange one in twenty beats
                 // alpha, of the others every second one. So such a quiet move loses three quarters of a ply more, or less,
-                // and the usual sum of it comes off all quiet moves
-                if (const int side = own_side(sp.gift_lmr)) {
+                // and the usual sum of it comes off all quiet moves. GiftLabel, ours: more at an expected cut node, which its
+                // parent checks, and less at an expected all node, which is believed, or the other way round. The exchange
+                // test by that label won 13 between its two ends (SeeLabel, TEST 1055)
+                if (sp.gift_lmr | sp.gift_label) {
                     const bool gives = ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from())))
                                     && !pos.see_ge(m, VALUE_ZERO);
-                    worker->usual_gift.hear(gives ? 768 << 16 : 0, 4096);
-                    more += side * ((gives ? 768 : 0) - int(worker->usual_gift.mean >> 16));
+                    RunningMean& usual = worker->usual_gift[own_label];
+                    usual.hear(gives ? 768 << 16 : 0, 4096);
+                    more += (own_side(sp.gift_lmr) + own_side(sp.gift_label) * (cut_node ? 1 : all_node ? -1 : 0))
+                          * ((gives ? 768 : 0) - int(usual.mean >> 16));
                 }
                 return more;
             }();
@@ -3359,9 +3363,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // LoserLater, ours: what a move loses by exchange tells much of its fate, but to ask it of every move is dear. So a
         // move is asked when its turn comes, and one that loses something goes back into the list by two and a half units of
         // the log odds in all, a pawn's by 1.2. The mark of an asked move is a bit that no place uses. With LoserFor it does
-        // so in place of the fixed amount for entering a lesser piece's attack
+        // so in place of the fixed amount for entering a lesser piece's attack. Turned round LoserLater acts at expected cut
+        // nodes alone, since where every move is expected to fail the losing ones deserve more looks (SeeLabel, TEST 1055)
         constexpr uint16_t ASKED = 1 << 15;
-        const bool sends_back = own_on(sp.loser_later) || own_on(sp.loser_for);
+        const bool sends_back = own_on(sp.loser_later) || own_on(sp.loser_for) || (cut_node && own_side(sp.loser_later) < 0);
         const auto goes_back = [&](ScoredMove& sm) -> bool {
             const Bitboard from = square_bb(sm.move.from()), to = square_bb(sm.move.to());
             if ((sm.place & ASKED) || sm.move == tt_move || !((attacked & to) | (on_open_lines & from))) return false;
@@ -3768,14 +3773,14 @@ static void begin_worker_search(SearchWorker* w) {
     own.speaks = own.tables || sp.voice_weights != 0;
     own.costs = (sp.cost_order | sp.cost_lmr | sp.cost_takes | sp.hard_lesson | sp.hard_node | sp.cutoffs_for) != 0;
     own.effort = (sp.effort_keep | sp.effort_lmr | sp.effort_ext | sp.effort_store | sp.cost_order) != 0;
-    own.reduces = (sp.cost_lmr | sp.effort_lmr | sp.held_move | sp.hard_node | sp.cutoffs_for | sp.hist_out | sp.gift_lmr | sp.piece_gap
-                   | sp.held_low) != 0;
+    own.reduces = (sp.cost_lmr | sp.effort_lmr | sp.held_move | sp.hard_node | sp.cutoffs_for | sp.hist_out | sp.gift_lmr
+                   | sp.gift_label | sp.piece_gap | sp.held_low) != 0;
     own.teaches = own.costs || (sp.focus_take | sp.their_best | sp.mind_change | sp.old_news | sp.blame_less | sp.budget_count
                                 | sp.piece_gap) != 0;
     own.takes = (sp.cost_takes | sp.save_take | sp.focus_take | sp.take_memory) != 0;
     own.remembers = own_on(sp.loss_memory);
     own.orders = own.speaks || own.remembers || (sp.lesser_for | sp.loser_for | sp.check_for) != 0;
-    own.small_out = own_part(&SPSAParams::small_out);
+    own.small_out = own_on(sp.small_out);
     own.stand_for = own_part(&SPSAParams::stand_for);
     own.low_plies = own_part(&SPSAParams::low_ply_out) ? 0 : 3;
 }
@@ -4444,7 +4449,7 @@ void clear_search_history() {
         std::memset(w->gave, 0, sizeof(w->gave));
         w->usual_gap = RunningMean();
         std::fill_n(w->usual_told, 16, RunningMean());
-        w->usual_gift = RunningMean();
+        std::fill_n(w->usual_gift, 3, RunningMean());
         std::fill_n(w->usual_cuts, 16, RunningMean());
         w->voice_weights = VoiceWeights();
         w->costs = Costs();
