@@ -259,6 +259,9 @@ struct SearchWorker {
     // Ply below which null moves are banned while a null-move verification
     // search is running (0 = no ban)
     int nmp_disabled_ply = 0;
+    // The block of own-tables. The usual log odds of a quiet check in the captures search, in 16ths of a point
+    // (QsCheckOdds)
+    int usual_check = 0;
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -414,6 +417,13 @@ static const std::array<int, 256> log_table = [] {
     return t;
 }();
 
+// The base 2 logarithm in 64ths, a straight line between the powers of two
+constexpr int log2_64(uint32_t x) {
+    const int octave = std::bit_width(x) - 1;
+    return 64 * octave + int((uint64_t(x) << 6) >> octave) - 64;
+}
+static_assert(log2_64(1) == 0 && log2_64(2) == 64 && log2_64(3) == 96 && log2_64(4) == 128);
+
 // The main history entry of a move by piece pc
 inline int16_t& main_history(SearchWorker* w, Piece pc, Move m) {
     return w->history[int(color_of_piece(pc))][int(m.from())][int(m.to())];
@@ -528,10 +538,15 @@ inline int chance(int odds) { return chance_table[std::clamp((odds >> 10) + 512,
 // The log odds that a sum of entries stands for, in 65536ths of a unit
 inline int odds_of(int sum) { return int(int64_t(sum) * 65536 / ODDS); }
 
+// Whether the low-ply table speaks at a ply. LowPlyOut takes it out
+inline bool is_low_ply(int ply) { return ply >= 1 && ply <= 3 && !own_part(&SPSAParams::low_ply_out); }
+
 // Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose pawn structure has pawn_row, and
-// returns their sum. A move's place in a row is the type of its piece times 64 plus the square it enters
+// returns their sum. A move's place in a row is the type of its piece times 64 plus the square it enters. SmallOut takes
+// out the replies six plies back
 inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, Piece pc, Move m, Voices& v) {
     const int to = int(m.to()), place = int(piece_kind(pc)) * 64 + to, of_piece = int(pc) * 64 + to;
+    int16_t* const silent = &no_replies.two_ply_odds[0][0] + place;
     int sum = 0;
     const auto add = [&](int i, int16_t* e) {
         v.entry[i] = e;
@@ -542,10 +557,9 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(2, &replies_to(ss, 2).two_ply_odds[0][0] + place);
     add(3, &replies_to(ss, 3).one_ply_odds[0][0] + place);
     add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
-    add(5, &replies_to(ss, 6).two_ply_odds[0][0] + place);
+    add(5, own_part(&SPSAParams::small_out) ? silent : &replies_to(ss, 6).two_ply_odds[0][0] + place);
     add(6, &pawn_row[0][0] + of_piece);
-    add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
-                                        : &no_replies.two_ply_odds[0][0] + place);
+    add(7, is_low_ply(ss->ply) ? &w->low_ply_odds[ss->ply][0][0] + of_piece : silent);
     return sum;
 }
 
@@ -660,6 +674,16 @@ inline Value eval_cached(const Position& pos) {
 // uncorrected eval, and every read adds the current correction
 inline Value eval_cached_raw(const Position& pos) {
     return cached_evaluate(pos, false);
+}
+
+// The static eval of a node about to be searched, from its side to move and not in check: its hash entry's, or the eval
+// cache's, which keeps a fresh one for the node itself. So the network is asked once
+inline Value eval_ahead(const Position& pos) {
+    Value known;
+    if (known_endgame(pos, known)) return known;
+    const TTEntry* const entry = TT.peek(pos.key());
+    const Value raw = entry && entry->eval() != VALUE_INFINITE ? entry->eval() : eval_cached_raw(pos);
+    return Value(raw + std::clamp(get_total_correction(pos), -200, 200));
 }
 
 // The root's static eval, built as search_worker's prologue builds any node's (the cached evaluation plus the
@@ -1146,8 +1170,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
         return evaluate(pos, true);
     }
+    // SmallOut: eight small rules together that TEST 1014 found worth nothing go, each where it says so. Here the raw eval
+    // at the last ply gives way to the corrected one that other leaves return
     if (depth < -4 && !pos.is_check()) {
-        return evaluate(pos, true);
+        return own_part(&SPSAParams::small_out) ? eval_cached(pos) : evaluate(pos, true);
     }
 
     if (stop.load(std::memory_order_relaxed)) {
@@ -1253,8 +1279,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Delta pruning: if best possible capture can't raise alpha, skip captures.
     // No capture can lift the node above eval + delta, which is the bound it
-    // returns
-    if (!in_check) {
+    // returns. SmallOut takes it out
+    if (!in_check && !own_part(&SPSAParams::small_out)) {
         Value delta = 200 + QUEEN_VALUE;  // Assume best case: can capture a queen
         if (eval + delta < alpha) return Value(eval + delta);
     }
@@ -1289,9 +1315,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
     } else {
         // Evasions: the TT move, then captures by MVV-LVA, then the rest by
-        // history
+        // history. EvasionOdds, ours: the rest by the log odds that order the
+        // quiet moves everywhere else, in place of the three older histories
         static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
         const QuietRows rows(worker, ss, pos.side_to_move());
+        const bool by_odds = own_part(&SPSAParams::evasion_odds);
         for (ScoredMove* it = moves; it != end; ++it) {
             const Move m = it->move;
             if (m == tt_move)
@@ -1301,7 +1329,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 it->value = 2000000 + pv[captured] * 10 - pv[pos.piece_type_on(m.from())];
             } else if (m.is_promotion())
                 it->value = 1900000;
-            else
+            else if (by_odds) {
+                Voices v;
+                it->value = find_voices(worker, ss, worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)],
+                                        pos.piece_on(m.from()), m, v);
+            } else
                 it->value = combined_history(quiet_history(rows, pos.piece_type_on(m.from()), m));
         }
     }
@@ -1389,13 +1421,23 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // searched (the chessprogramming wiki's checks in quiescence). Its child is
     // in check and searches its evasions. The moves come straight from the enemy
     // king's square, so finding them costs little. The capture list's storage
-    // is reused.
-    if (!in_check && (depth == 0 || depth == -1) && !stop.load(std::memory_order_relaxed)) {
+    // is reused. SmallOut takes out those of the first ply
+    if (!in_check && ((depth == 0 && !own_part(&SPSAParams::small_out)) || depth == -1)
+        && !stop.load(std::memory_order_relaxed)) {
         end = gen_quiet_checks(pos, moves);
         for (ScoredMove* it = moves; it != end; ++it) {
             const Move m = it->move;
             if (!pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
                 continue;
+            // QsCheckOdds, ours: a check whose log odds lie below those of the usual check here is left out. So the rule
+            // finds its own bar, as a running mean
+            if (own_part(&SPSAParams::qs_check_odds)) {
+                Voices v;
+                const int says = find_voices(worker, ss, worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)],
+                                             pos.piece_on(m.from()), m, v);
+                worker->usual_check += (says * 16 - worker->usual_check) / 256;
+                if (says * 16 < worker->usual_check) continue;
+            }
             note_move(worker, ss, false, m, pos.piece_on(m.from()));
             if (!pos.do_move(m)) {
                 continue;   // refused, and the position is unchanged: nothing to undo
@@ -1439,8 +1481,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 // parent reduced 3 or more while the opponent is not worsening was likely
 // reduced too far, so add a ply. Otherwise a high sum of both plies' evals takes
 // one off, whether or not the parent was reduced, but not where it was searched
-// deeper than its depth.
+// deeper than its depth. With StandFor the parent looks at this eval itself, when
+// it reduces the move, and nothing is mended here.
 inline int hindsight(const Stack* parent, Depth depth, Value eval) {
+    if (own_part(&SPSAParams::stand_for)) return 0;
     // Summed up without a jump, which the processor would guess wrong too often
     const bool deeper = (parent->reduction >= 3) & (eval <= -parent->static_eval);
     const bool shallower = (parent->reduction >= 0) & (depth >= 2) & (eval + parent->static_eval > 195);
@@ -1867,8 +1911,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     PieceType capturesSearched_cap[64];
     int capturesSearched_count = 0;
 
-    // Internal iterative deepening: a PV node without a TT move finds one
-    if (pv_node && tt_move == MOVE_NONE && depth >= 4) {
+    // Internal iterative deepening: a PV node without a TT move finds one. SmallOut takes it out
+    if (pv_node && tt_move == MOVE_NONE && depth >= 4 && !own_part(&SPSAParams::small_out)) {
         ss->revisit = true;
         search_worker(pos, ss, alpha, beta, depth - 2, false);
         ss->revisit = false;
@@ -1884,9 +1928,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
     // Don't extend shuffling moves. (ss - 4) is the root's entry at ply 3,
-    // which holds the root move
+    // which holds the root move. SmallOut takes it out
     bool is_shuffling = false;
-    if (ss->ply >= 3 && !tt_move.is_capture() &&
+    if (ss->ply >= 3 && !tt_move.is_capture() && !own_part(&SPSAParams::small_out) &&
         (ss - 2)->moved_piece != NO_PIECE && (ss - 4)->moved_piece != NO_PIECE) {
         is_shuffling = tt_move.from() == (ss - 2)->current_move.to() &&
                        (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
@@ -1906,8 +1950,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta) {
             singular_extension = 1;
-            // Two plies when the rivals fail well below the singular bound
-            if (singular_value < sBeta - depth * sp.dext_margin / 16) {
+            if (own_part(&SPSAParams::sing_law)) {
+                // SingLaw, ours: one law in place of the two margins below. A ply, one more for each doubling of the depth
+                // and the rivals' miss together over the depth, and a quarter less for each ply that the hash entry is
+                // deeper than seven. A shallow entry says that the position is searched much deeper than ever before, so
+                // the line is new, and a deep one was extended the same way an iteration ago
+                const int miss = int(sBeta) - int(singular_value), entry = std::min(int(tt_depth), int(depth));
+                singular_extension = std::clamp((64 + log2_64(uint32_t(depth + miss - 1)) - log2_64(uint32_t(depth))
+                                                 - 16 * (entry - 7)) >> 6, 0, 4);
+            } else if (singular_value < sBeta - depth * sp.dext_margin / 16) {
+                // Two plies when the rivals fail well below the singular bound
                 singular_extension = 2;
                 // Three when they fail by more than three plies' worth (depth * 48 / 16)
                 if (singular_value < sBeta - depth * 48 / 16)
@@ -1917,8 +1969,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // extension drops by one so its depth stays, unless an extension
             // cap clipped it or the forcing-line extension applies. Stockfish
             // raises the node's depth here too.
-            depth++;
-            singular_extension--;
+            if (singular_extension > 0) {
+                depth++;
+                singular_extension--;
+            }
         } else if (singular_value >= beta) {
             // Multi-cut: other moves beat beta too
             return singular_value;
@@ -2121,8 +2175,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // the root's depth by Joost VandeVondele (2026). The chessprogramming wiki describes the product of logarithms
         const bool reduced = depth >= 2 && moves_played > 0;
         Depth new_depth = full_depth;
+        int r = 0, most = 0;   // the sum, and how many plies past full_depth it may lead (StandFor needs both again)
         if (reduced || (depth >= 2 && !pv_node)) {
-            int r = rank_reduction + lmr_node_part - LMR_RANK * moves_met;
+            r = rank_reduction + lmr_node_part - LMR_RANK * moves_met;
             // On the PV less again where the hash value beats alpha and where its search was as deep as this one
             if (on_pv)
                 r -= (tt_bound_probed != 0 && tt_value > alpha ? LMR_HASH_ABOVE : 0)
@@ -2148,7 +2203,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // The plies added share the three of the extensions and end at twice the iteration's depth and at the
                 // path cap, so no line grows without end
                 const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
-                const int most = may_deepen ? std::clamp(3 - ext_count, 0, LMR_DEEPER) : 0;
+                most = may_deepen ? std::clamp(3 - ext_count, 0, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
@@ -2179,6 +2234,19 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             return false;
         }
         prefetch_eval_cache(pos.key());
+
+        // StandFor, ours, in place of the hindsight rule: where a quiet move leaves us by the static eval of the position it
+        // makes, against alpha, half a ply for 100 centipawns and a ply at the most. Above alpha it loses less, below it
+        // more, but not at an expected cut node. The search of the move asks for that eval anyway
+        if (reduced && is_quiet && depth >= 4 && own_part(&SPSAParams::stand_for) && !pos.is_check()
+            && std::abs(int(alpha)) < VALUE_KNOWN_WIN) {
+            const int above = -int(eval_ahead(pos)) - int(alpha) + 20;
+            if (above > 0 || !cut_node) {
+                r -= 512 * std::clamp(above, -200, 200) / 100;
+                new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
+                ss->reduction = full_depth - new_depth;
+            }
+        }
 
         Value value;
         if (reduced) {
@@ -2409,7 +2477,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     } else if (attacker == KNIGHT) {
                         gives_chk = (knight_attacks_bb(m.to()) & square_bb(cap_opp_ksq)) != 0;
                     }
-                    if (gives_chk) score += 200000;
+                    if (gives_chk && !own_part(&SPSAParams::small_out)) score += 200000;   // SmallOut takes it out
                 }
             }
             it->value = score;
@@ -2451,13 +2519,13 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // replies one, two, three, four and six plies back, the side to move's half of the pawn structure's row, and at
         // plies 1 to 3 the low-ply table's. The first six load while the moves are generated
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
-        const bool low_ply = ss->ply >= 1 && ss->ply <= 3;
+        const bool low_ply = is_low_ply(ss->ply);
         QuietScores scores;
         scores.rows[0] = replies_to(ss, 1).one_ply_odds[0];
         scores.rows[1] = replies_to(ss, 2).two_ply_odds[0];
         scores.rows[2] = replies_to(ss, 3).one_ply_odds[0];
         scores.rows[3] = replies_to(ss, 4).two_ply_odds[0];
-        scores.rows[4] = replies_to(ss, 6).two_ply_odds[0];
+        scores.rows[4] = own_part(&SPSAParams::small_out) ? no_replies.two_ply_odds[0] : replies_to(ss, 6).two_ply_odds[0];
         scores.rows[5] = pawn_row[our_pawn];
         scores.rows[6] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
         prefetch_rows(pos, stm, scores.rows);
@@ -2514,7 +2582,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // two: a fresh eval costs more there than the order gains. key_after
         // misses a new en passant square, lost castling rights and castling, and
         // a child in check keeps no eval, so those children give none.
-        const bool eval_order = order_depth >= 11 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE;
+        // SmallOut takes out the fresh evals, and from depth 9 on the known ones stay
+        const bool eval_order = order_depth >= 11 && !own_part(&SPSAParams::small_out) && !pos.is_check() && !known_eg
+                             && tt_store_eval != VALUE_INFINITE;
         const bool eo_hash_only = !eval_order && order_depth >= 9 && nnue::enabled() && !pos.is_check() && !known_eg
                                   && tt_store_eval != VALUE_INFINITE;
         const bool eo_peek = (eval_order && nnue::enabled()) || eo_hash_only;
@@ -3589,6 +3659,7 @@ void clear_search_history() {
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
         w->node_odds = NodeOdds();
+        w->usual_check = 0;
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };

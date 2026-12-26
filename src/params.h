@@ -214,6 +214,20 @@ struct SPSAParams {
 
     static constexpr int COUNT = 6;  // fields read from spsa_params.txt
 
+    // -----------------------------------------------------------------------------------------------------------------
+    // THE BLOCK OF own-tables (tests only, never merged as it is)
+    // -----------------------------------------------------------------------------------------------------------------
+    // Each is one design of our own, off at 0, and with all of them at 0 the search is the one without this block. On at
+    // 50 and above, and where a line says "or" the other way round at -50 and below (own_side). search.cpp explains each
+    // one where it acts, by its name
+    //
+    // Borrowed parts go, or give way to something of ours. Eight small rules that were worth nothing one by one are out.
+    // The table for the first plies is out. Evasions come in the order of the log odds. Quiet checks in the captures
+    // search have to stand above the usual log odds of such checks. Where a quiet move leaves us by the static eval of its
+    // child decides in place of the hindsight rule. One law by the depth of the hash entry gives a singular move its plies.
+    // The last one sets all six at once
+    int small_out = 0, low_ply_out = 0, evasion_odds = 0, qs_check_odds = 0, stand_for = 0, sing_law = 0, own_parts = 0;
+
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
     // ProbCut: rbeta = beta + probcut_margin
@@ -274,6 +288,15 @@ struct SPSAOption {
 };
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
+    // The block of own-tables
+    {"SmallOut",        &SPSAParams::small_out,        -100,   100},
+    {"LowPlyOut",       &SPSAParams::low_ply_out,      -100,   100},
+    {"EvasionOdds",     &SPSAParams::evasion_odds,     -100,   100},
+    {"QsCheckOdds",     &SPSAParams::qs_check_odds,    -100,   100},
+    {"StandFor",        &SPSAParams::stand_for,        -100,   100},
+    {"SingLaw",         &SPSAParams::sing_law,         -100,   100},
+    {"OwnParts",        &SPSAParams::own_parts,        -100,   100},
+    // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
     {"RazorCoeff",      &SPSAParams::razor_coeff,        30,   120},
@@ -293,6 +316,16 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
+
+// What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off
+constexpr bool own_on(int option) { return option >= 50; }
+constexpr int own_side(int option) { return option >= 50 ? 1 : option <= -50 ? -1 : 0; }
+
+// Whether a part of own-tables stands in for a borrowed one: by its own switch, or by OwnParts with the five others
+inline bool own_part(int SPSAParams::* part) {
+    const SPSAParams& sp = SPSAParams::get();
+    return own_on(sp.*part) || own_on(sp.own_parts);
+}
 
 // A default outside its own range makes the match runners refuse the engine
 // before the first move, so such a table does not compile.
