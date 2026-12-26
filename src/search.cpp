@@ -241,6 +241,16 @@ struct Costs {
     int more(const TTEntry& e) const { return (e.effort() * 256 - effort[std::clamp(e.depth(), 0, 63)]) / 16; }
 };
 
+// The block of own-tables: small tables that speak for a quiet move beside the voices, in 65536ths of a unit of the log odds.
+// They join its order and its pruning and learn from the same error, each at a rate of its own (find_facts)
+struct FactOdds {
+    int32_t to[2][64] = {};      // FocusTo: the side to move and the square it enters
+    int32_t from[2][64] = {};    // FocusFrom: and the square it leaves
+    int32_t answer[6][5] = {};   // AnswerClass: the piece that moves, and what the move has to do with the opponent's last one
+    int32_t plan[6][5] = {};     // PlanClass: the same with our own last one
+    int32_t threat[64][12][64] = {};   // ThreatSquare: the square of our piece in danger, the piece that moves and where to
+};
+
 // Per-thread search state for lazy SMP
 struct SearchWorker {
     // The search stack, whose entries before the root's hold no move ever: the nodes near the root find them where they
@@ -278,6 +288,7 @@ struct SearchWorker {
     // (QsCheckOdds)
     int usual_check = 0;
     Costs costs;
+    FactOdds fact_odds;
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -698,10 +709,139 @@ struct NodeVoices {
     int sum() const { return *entry[0] + *entry[1] + *entry[2] + *entry[3] + *entry[4]; }
 };
 
+// What the small tables of own-tables say of one move: an entry of each that is on, and how far it moves for a whole error,
+// thousandths of a unit. Without a switch there is none
+struct Facts {
+    int32_t* entry[8];
+    int rate[8];
+    int count = 0;
+    void add(int32_t& e, int r) {
+        entry[count] = &e;
+        rate[count++] = r;
+    }
+    int sum() const {
+        int s = 0;
+        for (int i = 0; i < count; ++i) s += *entry[i];
+        return s;
+    }
+    // The sum in points, as the voices have it
+    int points() const { return int(int64_t(sum()) * ODDS / 65536); }
+    void learn(int error) const {
+        for (int i = 0; i < count; ++i) *entry[i] += error * 16 * rate[i] / 1000;
+    }
+};
+
+// The squares from which a piece of each type of color c attacks square s, or guards it
+inline void seen_from(const Position& pos, Color c, Square s, Bitboard (&from)[6]) {
+    const Bitboard occ = pos.pieces(), across = bishop_attacks_bb(s, occ), along = rook_attacks_bb(s, occ);
+    from[PAWN] |= pawn_attacks_bb(~c, s);
+    from[KNIGHT] |= knight_attacks_bb(s);
+    from[BISHOP] |= across;
+    from[ROOK] |= along;
+    from[QUEEN] |= across | along;
+    from[KING] |= king_attacks_bb(s);
+}
+
+// The piece that one of the last two moves brought to a square, as the quiet moves of the side to move see it: what it
+// attacks, from where each kind of piece sees it, and from where the pieces of the side to move or of the other that it
+// attacks, with the lines to them
+struct LastMoved {
+    bool stands = false;   // whether there is such a piece
+    Square at = SQUARE_NONE;
+    Bitboard reach = 0, lines = 0;
+    Bitboard sees_it[6] = {}, sees_targets[6] = {};
+
+    LastMoved(const Position& pos, Move last, Color owner) {
+        if (last == MOVE_NONE || last == MOVE_NULL || !(pos.pieces(owner) & square_bb(last.to()))) return;
+        stands = true;
+        at = last.to();
+        const Bitboard occ = pos.pieces();
+        switch (pos.piece_type_on(at)) {
+            case PAWN: reach = pawn_attacks_bb(owner, at); break;
+            case KNIGHT: reach = knight_attacks_bb(at); break;
+            case BISHOP: reach = bishop_attacks_bb(at, occ); break;
+            case ROOK: reach = rook_attacks_bb(at, occ); break;
+            case QUEEN: reach = queen_attacks_bb(at, occ); break;
+            default: reach = king_attacks_bb(at);
+        }
+        const Color us = pos.side_to_move();
+        seen_from(pos, us, at, sees_it);
+        for (Bitboard targets = reach & pos.pieces(~owner); targets;) {
+            const Square target = pop_lsb(targets);
+            seen_from(pos, us, target, sees_targets);
+            lines |= between_bb(at, target);
+        }
+    }
+
+    // AnswerClass, for the opponent's piece: the move takes aim at it, leaves its attack, guards what it attacks, steps
+    // into its line, or none of these
+    int answer(PieceType pt, Move m) const {
+        const Bitboard to = square_bb(m.to());
+        return sees_it[pt] & to ? 1 : (reach & square_bb(m.from())) && !(reach & to) ? 2 : sees_targets[pt] & to ? 3 : lines & to ? 4 : 0;
+    }
+    // PlanClass, for our own: the same piece goes on, or another one guards it, aims at what it attacks, goes where it
+    // attacks, or none of these
+    int plan(PieceType pt, Move m) const {
+        const Bitboard to = square_bb(m.to());
+        return m.from() == at ? 1 : sees_it[pt] & to ? 2 : sees_targets[pt] & to ? 3 : reach & to ? 4 : 0;
+    }
+};
+
+// ThreatSquare: where the side to move's most valuable piece in danger stands. In check that is the king, else the first
+// from the queen down that a lesser piece attacks or that is attacked and has no guard, SQUARE_NONE for none
+inline Square piece_in_danger(const Position& pos) {
+    const Color us = pos.side_to_move();
+    if (pos.is_check()) return pos.king_sq(us);
+    const Bitboard ours = pos.pieces(us), minors = pos.pieces(KNIGHT) | pos.pieces(BISHOP);
+    Bitboard lesser = pos.pieces(PAWN) | minors | pos.pieces(ROOK);
+    for (const PieceType pt : {QUEEN, ROOK, BISHOP, KNIGHT}) {
+        if (pt == ROOK) lesser = pos.pieces(PAWN) | minors;
+        if (pt == BISHOP) lesser = pos.pieces(PAWN);
+        for (Bitboard b = pos.pieces(us, pt); b;) {
+            const Square s = pop_lsb(b);
+            const Bitboard seen = pos.attackers_to(s);
+            if ((seen & ~ours) && ((seen & ~ours & lesser) || !(seen & ours))) return s;
+        }
+    }
+    return SQUARE_NONE;
+}
+
+// What a node knows for the small tables, worked out once, at its first quiet move
+struct NodeFacts {
+    LastMoved theirs, ours;
+    int32_t (*threat)[64];   // the table's part for our piece in danger, null for none
+
+    NodeFacts(const Position& pos, const Stack* ss, FactOdds& odds, const SPSAParams& sp)
+        : theirs(pos, own_on(sp.answer_class) ? (ss - 1)->current_move : MOVE_NONE, ~pos.side_to_move()),
+          ours(pos, own_on(sp.plan_class) ? (ss - 2)->current_move : MOVE_NONE, pos.side_to_move()), threat(nullptr) {
+        if (!own_on(sp.threat_square)) return;
+        if (const Square s = piece_in_danger(pos); s != SQUARE_NONE) threat = odds.threat[int(s)];
+    }
+};
+
+// Finds the entries of the small tables that speak for the quiet move m by piece pc
+inline Facts find_facts(FactOdds& odds, const NodeFacts& node, Piece pc, Move m) {
+    const SPSAParams& sp = SPSAParams::get();
+    const int us = int(piece_color(pc));
+    const PieceType pt = piece_kind(pc);
+    Facts facts;
+    // FocusTo and FocusFrom, ours: the big tables need many lessons before they speak. A table with one entry a square
+    // learns at once and says where things happen now
+    if (own_on(sp.focus_to)) facts.add(odds.to[us][int(m.to())], 125);
+    if (own_on(sp.focus_from)) facts.add(odds.from[us][int(m.from())], 125);
+    // AnswerClass and PlanClass, ours: what a move has to do with the last one is known at a move's first visit
+    if (own_on(sp.answer_class) && node.theirs.stands) facts.add(odds.answer[pt][node.theirs.answer(pt, m)], 30);
+    if (own_on(sp.plan_class) && node.ours.stands) facts.add(odds.plan[pt][node.ours.plan(pt, m)], 30);
+    // ThreatSquare, ours: which moves answer a threat is learned, where a fixed bonus only knows moving away
+    if (node.threat) facts.add(node.threat[int(pc)][int(m.to())], 110);
+    return facts;
+}
+
 // The lesson of a search: whether the move of v beat alpha, searched where so many plies were left
-inline void teach_by_search(const Voices& v, const NodeVoices& node, bool beat_alpha, int depth) {
-    const int error = (beat_alpha ? 4096 : 0) - chance(odds_of(v.sum()) + node.sum());
+inline void teach_by_search(const Voices& v, const NodeVoices& node, const Facts& facts, bool beat_alpha, int depth) {
+    const int error = (beat_alpha ? 4096 : 0) - chance(odds_of(v.sum()) + node.sum() + facts.sum());
     for (int32_t* entry : node.entry) *entry += error * 16 * LESSON_NODE / 1000;
+    facts.learn(error);
     if (std::abs(error) < LEAST_ERROR) return;
     const int weight = 64 * (100 + LESSON_PLY * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
     teach_voices(v, error, beat_alpha ? weight * LESSON_SUCCESS / 100 : weight);
@@ -2077,6 +2217,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         return check_squares->gives_check(pos, m);
     };
 
+    // The small tables of own-tables: whether one is on, and what the node knows for them, worked out at the first question
+    const bool has_facts = (sp.focus_to | sp.focus_from | sp.answer_class | sp.plan_class | sp.threat_square) != 0;
+    std::optional<NodeFacts> node_facts;
+    auto facts_of = [&](Piece pc, Move m) -> Facts {
+        if (!node_facts) node_facts.emplace(pos, ss, worker->fact_odds, sp);
+        return find_facts(worker->fact_odds, *node_facts, pc, m);
+    };
+
     // A move may be pruned once a searched one is not lost, and while the side to move has a piece. With king and pawns
     // alone every move may matter (zugzwang)
     auto may_prune = [&]() -> bool {
@@ -2136,7 +2284,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         const Piece mover = pos.piece_on(m.from());
         const bool gives_chk = gives_check(m);
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
-        const int odds = is_quiet ? find_voices(worker, ss, pawn_row, mover, m, ss->voices) : 0;
+        int odds = is_quiet ? find_voices(worker, ss, pawn_row, mover, m, ss->voices) : 0;
+        Facts facts;
+        if (has_facts && is_quiet) {
+            facts = facts_of(mover, m);
+            odds += facts.points();
+        }
         const QuietHistory history = is_quiet ? quiet_history(rows, piece_kind(mover), m) : QuietHistory{};
         const int cap_hist = m.is_capture()
                            ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
@@ -2384,7 +2537,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         pos.undo_move(m);
 
-        if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
+        if (is_quiet) teach_by_search(ss->voices, node_voices, facts, value > alpha, depth);
         if ((sp.cost_order | sp.cost_lmr | sp.cost_takes) && !pv_node)
             learn_cost(is_quiet, mover, m, new_depth, local_nodes - nodes_until);
         if (by_budget) places_16 += places_taken(depth, moves_played == 0, local_nodes - nodes_until) - 16;
@@ -2649,6 +2802,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
                 (*it)->value += ORDER_CHECK * ODDS / 1000;
+        if (has_facts)
+            for (ScoredMove* it = quiets; it != quiet_end; ++it)
+                if (it->move != tt_move) it->value += facts_of(pos.piece_on(it->move.from()), it->move).points();
 
         // Eval-change ordering: a quiet move's change of the raw static eval
         // (the child's, from our side, less the node's) joins its score,
@@ -3751,6 +3907,7 @@ void clear_search_history() {
         w->node_odds = NodeOdds();
         w->usual_check = 0;
         w->costs = Costs();
+        std::memset(&w->fact_odds, 0, sizeof(w->fact_odds));
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };

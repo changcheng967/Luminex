@@ -234,6 +234,10 @@ struct SPSAParams {
     // first. Dear moves are reduced more, or less. Cheap captures come first at expected cut nodes. The quiet moves end
     // once the tries have cost so many nodes, not after so many moves
     int cost_order = 0, cost_lmr = 0, cost_takes = 0, budget_count = 0;
+    // Small tables of log odds that speak for a quiet move beside the big ones. By the square it enters, and by the one it
+    // leaves, which learn five times as fast. By what it has to do with the piece that the opponent has just moved, and
+    // with the one that we moved last. By our most valuable piece in danger and the move
+    int focus_to = 0, focus_from = 0, answer_class = 0, plan_class = 0, threat_square = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -309,6 +313,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CostLmr",         &SPSAParams::cost_lmr,         -100,   100},
     {"CostTakes",       &SPSAParams::cost_takes,       -100,   100},
     {"BudgetCount",     &SPSAParams::budget_count,     -100,   100},
+    {"FocusTo",         &SPSAParams::focus_to,         -100,   100},
+    {"FocusFrom",       &SPSAParams::focus_from,       -100,   100},
+    {"AnswerClass",     &SPSAParams::answer_class,     -100,   100},
+    {"PlanClass",       &SPSAParams::plan_class,       -100,   100},
+    {"ThreatSquare",    &SPSAParams::threat_square,    -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
