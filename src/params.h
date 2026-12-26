@@ -17,15 +17,11 @@ namespace luminex {
 // search.cpp explains each rule where it acts.
 
 // Reverse futility: what is taken off its margin, which stands with the options at the end of this file
-inline constexpr int RFP_UNSEEN = 16;             // for each ply of depth where there is no hash entry, centipawns
 inline constexpr int RFP_LAST_CUT = 24;           // at depth 1 where the node is expected to cut, centipawns
 // And for the doubt of the correction, which is the usual size of its error in centipawns
 inline constexpr int DOUBT_USUAL = 33;            // the doubt for which nothing is taken off, centipawns
 inline constexpr int DOUBT_WEIGHT = 3;            // what each centipawn beyond it takes off, centipawns
 inline constexpr int DOUBT_MIN = -20, DOUBT_MAX = 40;   // the least and the most that gives, centipawns
-
-// The null move: what each one that cut beside the node, under the same parent, takes off its bar
-inline constexpr int NULL_CUT_BAR = 39;           // centipawns
 
 // The rank reduction: what a move's rank among the node's legal moves and the node itself ask for. Pruning judges a
 // move at the depth it leaves, and the whole reduction starts from it
@@ -115,7 +111,6 @@ inline constexpr int BONUS_PLY = 133;             // bonus for each ply of depth
 inline constexpr int BONUS_OFFSET = 85;           // taken off it, points
 inline constexpr int BONUS_MAX = 1379;            // the most the two give, points
 inline constexpr int BONUS_HASH_MOVE = 378;       // added when the hash move cut, points
-inline constexpr int BONUS_CLEAR = 60;            // a cutoff this far above beta counts as a ply deeper, centipawns
 inline constexpr int BONUS_FAILED = 256;          // one part in this many more for each move that failed before
 inline constexpr int PENALTY_PLY = 968;           // penalty for each ply of depth, points
 inline constexpr int PENALTY_OFFSET = 235;        // taken off it, points
@@ -192,10 +187,6 @@ inline constexpr int ORDER_LESSER[6] = {0, 790, 830, 1290, 2560, 0};   // thousa
 inline constexpr int ORDER_CHECK = 1010;          // for one that loses at most ORDER_CHECK_LOSS, thousandths of a unit
 inline constexpr int ORDER_CHECK_LOSS = 30;       // by exchange, centipawns
 inline constexpr int ORDER_EVAL_CP = 70;          // for a centipawn that the move adds to the eval, points of an entry
-// A capture that loses more than this by exchange comes after the quiet moves whose score is at least ORDER_LAST
-inline constexpr int CAPTURE_LOSS[6] = {32, 121, 128, 198, 395, 0};   // by the piece it takes, centipawns
-inline constexpr int CAPTURE_LOSS_HIST = 15;      // more of it for 1024 points of capture history, centipawns
-inline constexpr int ORDER_LAST = -5600;          // points of an entry
 // In check, where qsearch orders its evasions, the main history and beside it
 inline constexpr int EVASION_ONE_PLY = 209;       // weight of the one-ply reply table, percent
 inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply table, percent
