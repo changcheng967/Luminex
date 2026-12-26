@@ -226,23 +226,35 @@ struct NodeOdds {
     }
 };
 
-// The block of own-tables: what searches cost, as base 2 logarithms of their nodes in 16384ths (256 times 64ths). The usual
-// values and the moves' own are running means that learn from every search
+// The block of own-tables: a running mean that is quick at first. The n-th value counts one part in n, until n reaches the
+// number of parts asked for. hear returns how far the value lies above the mean before it, 0 for the first one
+struct RunningMean {
+    int64_t mean = 0;
+    int seen = 0;
+    int hear(int64_t value, int parts) {
+        const int64_t above = seen == 0 ? 0 : value - mean;
+        if (seen < parts) ++seen;
+        mean += (value - mean) / seen;
+        return int(above);
+    }
+};
+
+// What searches cost, as base 2 logarithms of their nodes in 16384ths (256 times 64ths)
 struct Costs {
-    int32_t effort[2][64] = {};    // of the search behind a hash entry, by whether it is a lower bound, since a cut takes far
+    RunningMean effort[2][64];     // of the search behind a hash entry, by whether it is a lower bound, since a cut takes far
                                    // fewer nodes, and by its depth, in 512ths of a doubling
-    int32_t of_depth[64] = {};     // of a move's search, by the depth of the first one
+    RunningMean of_depth[64];      // of a move's search, by the depth of the first one
     int32_t of_move[2][12][64] = {};   // how much more than usual a move costs: captures and quiet moves apart, by piece and square
     int64_t of_place[16][2] = {};  // the nodes that count as one place of the late move count, in 256ths, by the node's
                                    // depth and whether a move was searched before (BudgetCount)
-    int32_t of_leaf_ply[8] = {};   // of a capture's search in the captures search, by the ply there (QsCost)
+    RunningMean of_leaf_ply[8];    // of a capture's search in the captures search, by the ply there (QsCost)
     int32_t of_leaf[12][64] = {};  // and how much more than usual such a capture costs, by piece and square
 
     // How dear a move has been against the usual one of its depth, in 64ths of a doubling
     int more(bool is_quiet, Piece pc, Move m) const { return of_move[is_quiet][int(pc)][int(m.to())] / 256; }
     // The same of the search that a hash entry stands for
     int more(const TTEntry& e) const {
-        return (e.effort() * 256 - effort[e.bound() == BOUND_LOWER][std::clamp(e.depth(), 0, 63)]) / 8;
+        return (e.effort() * 256 - int(effort[e.bound() == BOUND_LOWER][std::clamp(e.depth(), 0, 63)].mean)) / 8;
     }
 };
 
@@ -311,7 +323,7 @@ struct SearchWorker {
     // (QsCheckOdds)
     int usual_check = 0;
     // The usual size of a change of the static eval, lately and over a long time (EvalUnit)
-    int64_t change_lately = 0, change_always = 0;
+    RunningMean change_lately, change_always;
     // How often captures on a square beat alpha against all captures, in 4096ths, by the side to move, and how often all of
     // them do, in 2^20ths (FocusTake)
     int take_works[2][64] = {}, takes_work = 1 << 18;
@@ -487,21 +499,16 @@ inline int note_effort(uint64_t nodes_before, Depth depth, Bound bound) {
     const SPSAParams& sp = SPSAParams::get();
     if (!(sp.effort_keep | sp.effort_lmr | sp.effort_ext | sp.effort_store | sp.cost_order)) return 0;
     const int effort = effort_of(local_nodes - nodes_before);
-    int32_t& usual = worker->costs.effort[bound == BOUND_LOWER][std::clamp(depth, 0, 63)];
-    usual += (effort * 256 - usual) / 64;
+    worker->costs.effort[bound == BOUND_LOWER][std::clamp(depth, 0, 63)].hear(effort * 256, 64);
     return effort;
 }
 
-// What the search of a move cost teaches the usual cost at its depth, and what this move costs beside that. Returns how much
-// more than usual this search took, in 64ths of a doubling
-inline int learn_cost(bool is_quiet, Piece pc, Move m, Depth first_depth, uint64_t spent) {
-    Costs& costs = worker->costs;
+// What the search of a move took teaches the usual cost of such searches, and what this move costs beside that. Returns how
+// much more than usual it took, in 64ths of a doubling
+inline int learn_cost(RunningMean& usual, int32_t& own, uint64_t spent) {
     const int size = 256 * log2_64(uint32_t(std::clamp<uint64_t>(spent, 1, std::numeric_limits<uint32_t>::max())));
-    int32_t& usual = costs.of_depth[std::clamp(first_depth, 0, 63)];
-    int32_t& own = costs.of_move[is_quiet][int(pc)][int(m.to())];
-    const int more = size - usual;
+    const int more = usual.hear(size, 256);
     own += (more - own) / 32;
-    usual += more / 256;
     return more / 256;
 }
 
@@ -732,13 +739,12 @@ constexpr int LEAST_ERROR = LESSON_LEAST * 4096 / 1000;
 // EvalUnit, ours: a change of the static eval against the usual size of such changes lately, by the size that they had over a
 // long time. So a quiet position, where every move changes little, teaches as much as a sharp one
 inline int in_usual_size(int change) {
-    int64_t& lately = worker->change_lately;   // both in 2^20ths of a centipawn
-    int64_t& always = worker->change_always;
+    RunningMean& lately = worker->change_lately;   // both in 2^20ths of a centipawn
+    RunningMean& always = worker->change_always;
     const int64_t size = int64_t(std::min(std::abs(change), 300)) << 20;
-    if (always == 0) lately = always = std::max<int64_t>(size, 1 << 20);
-    lately += (size - lately) / 1024;
-    always += (size - always) / 65536;
-    return int(change * std::clamp<int64_t>(1024 * always / std::max<int64_t>(lately, 1), 512, 2048) / 1024);
+    lately.hear(size, 1024);
+    always.hear(size, 65536);
+    return int(change * std::clamp<int64_t>(1024 * always.mean / std::max<int64_t>(lately.mean, 1), 512, 2048) / 1024);
 }
 
 // The lesson of the static eval, by the change that the move of v made to it, seen from the side that moved
@@ -823,7 +829,8 @@ struct LastMoved {
     // into its line, or none of these
     int answer(PieceType pt, Move m) const {
         const Bitboard to = square_bb(m.to());
-        return sees_it[pt] & to ? 1 : (reach & square_bb(m.from())) && !(reach & to) ? 2 : sees_targets[pt] & to ? 3 : lines & to ? 4 : 0;
+        const bool leaves = (reach & square_bb(m.from())) && !(reach & to);
+        return sees_it[pt] & to ? 1 : leaves ? 2 : sees_targets[pt] & to ? 3 : lines & to ? 4 : 0;
     }
     // PlanClass, for our own: the same piece goes on, or another one guards it, aims at what it attacks, goes where it
     // attacks, or none of these
@@ -1745,14 +1752,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         pos.undo_move(it->move);
 
         // QsCost learns what the capture took, against the usual at this ply of the captures search
-        if (by_cost) {
-            Costs& costs = worker->costs;
-            const int size = 256 * log2_64(uint32_t(std::clamp<uint64_t>(local_nodes - nodes_until, 1, 1 << 30)));
-            int32_t& usual = costs.of_leaf_ply[std::clamp(-depth, 0, 7)];
-            int32_t& own = costs.of_leaf[int(pos.piece_on(it->move.from()))][int(it->move.to())];
-            own += (size - usual - own) / 32;
-            usual += (size - usual) / 256;
-        }
+        if (by_cost)
+            learn_cost(worker->costs.of_leaf_ply[std::clamp(-depth, 0, 7)],
+                       worker->costs.of_leaf[int(pos.piece_on(it->move.from()))][int(it->move.to())], local_nodes - nodes_until);
 
         // EvasionTeach, ours: most checks are met here, at the ends of the lines, and what an evasion was worth teaches the
         // tables by half a lesson. What the node says of its chance is taken from nodes in check at depth 1
@@ -2782,7 +2784,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         // How dear the move was, in 64ths of a doubling above the usual nodes at its depth
         const bool counts_cost = (sp.cost_order | sp.cost_lmr | sp.cost_takes | sp.hard_lesson | sp.hard_node) && !pv_node;
-        const int dear = counts_cost ? learn_cost(is_quiet, mover, m, new_depth, local_nodes - nodes_until) : 0;
+        const int dear = counts_cost ? learn_cost(worker->costs.of_depth[std::clamp(new_depth, 0, 63)],
+                                                  worker->costs.of_move[is_quiet][int(mover)][int(m.to())],
+                                                  local_nodes - nodes_until) : 0;
         dear_so_far += std::clamp(dear, -192, 192);
         // FocusTake: whether this capture worked, for the square it went to
         if (own_on(sp.focus_take) && m.is_capture()) {
@@ -3003,7 +3007,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     if (own_on(sp.focus_take)) score += 2 * worker->take_works[int(stm)][int(m.to())];
                     // TakeMemory, ours: what the last search of this very capture said against today's alpha counts as so
                     // much more or less of its victim, up to three pawns either way
-                    if (own_on(sp.take_memory) && order_depth >= 5 && std::abs(int(alpha)) < VALUE_KNOWN_WIN)
+                    if (own_on(sp.take_memory) && order_depth >= 3 && std::abs(int(alpha)) < VALUE_KNOWN_WIN)
                         if (const TTEntry* last = TT.peek(pos.key_after(m)); last && std::abs(last->value()) < VALUE_KNOWN_WIN) {
                             const int above = -int(last->value()) - int(alpha);
                             if (last->bound() & (above > 0 ? BOUND_UPPER : BOUND_LOWER))
@@ -4244,7 +4248,7 @@ void clear_search_history() {
         std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
         w->node_odds = NodeOdds();
         w->usual_check = 0;
-        w->change_lately = w->change_always = 0;
+        w->change_lately = w->change_always = RunningMean();
         std::memset(w->take_works, 0, sizeof(w->take_works));
         w->takes_work = 1 << 18;
         w->usual_held = 0;
