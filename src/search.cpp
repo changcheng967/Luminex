@@ -34,6 +34,7 @@ std::atomic<bool> stop;
 int root_depth;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
+static thread_local int draw_lean = 0;   // what a draw is worth less to the root's side, centipawns (DRAW_LEAN)
 // The root's static eval sits in stack[0], the root's entry, so the improving and worsening tests of plies 0 to 3
 // can reach back to it. False when the root is in check.
 static thread_local bool root_eval_known = false;
@@ -592,7 +593,7 @@ inline void teach_voices(const Voices& v, int error, int weight) {
         const __m256i early = _mm256_shuffle_epi8(
             _mm256_broadcastsi128_si256(_mm_setr_epi8(EARLY(0), EARLY(1), EARLY(2), EARLY(3), EARLY(4), EARLY(5), EARLY(6),
                                                       EARLY(7), EARLY(8), EARLY(9), EARLY(10), EARLY(11), EARLY(12), EARLY(13),
-                                                      EARLY(14), EARLY(15))),
+                                                      EARLY(14), char(LESSON_FULL))),
             _mm256_or_si256(lessons, _mm256_set1_epi32(int(0x80808000))));
         const __m256i rate = _mm256_mullo_epi32(early, _mm256_setr_epi32(RATE(0), RATE(1), RATE(2), RATE(3), RATE(4),
                                                                          RATE(5), RATE(6), RATE(7)));
@@ -618,17 +619,19 @@ inline void teach_voices(const Voices& v, int error, int weight) {
         if (is_silent(v.entry[i])) continue;
         const int lessons = *v.entry[i] & 15, value = *v.entry[i] >> 4;
         const int64_t rate = int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000;
-        const int step = int((int64_t(error) * weight * EARLY_WEIGHT[lessons] * rate + (int64_t(1) << 33)) >> 34);
+        const int early = lessons == 15 ? LESSON_FULL : EARLY_WEIGHT[lessons];
+        const int step = int((int64_t(error) * weight * early * rate + (int64_t(1) << 33)) >> 34);
         *v.entry[i] = int16_t((value + step - value * std::abs(step) / LIMIT) * 16 + std::min(lessons + 1, 15));
     }
 }
 constexpr int LEAST_ERROR = LESSON_LEAST * 4096 / 1000;
 
 // The lesson of the static eval, by the change that the move of v made to it, seen from the side that moved
-inline void teach_by_eval(const Voices& v, int change) {
+inline void teach_by_eval(const Voices& v, int change, int depth) {
     const int error = chance(std::clamp(change + LESSON_EVAL_OFFSET, -1000, 1000) * 65536 / LESSON_EVAL_UNIT)
                     - chance(odds_of(v.sum()));
-    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * LESSON_EVAL / 100);
+    const int share = 100 + EVAL_LESSON_DEEP * std::min(depth, 10);
+    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * LESSON_EVAL / 100 * share / 100);
 }
 
 // What the node says of one move beside the moves' tables: an entry of each of its small tables
@@ -1167,14 +1170,14 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     if (pos.is_draw()) {
         Value draw_noise = (local_nodes & 2) - 1;
-        const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
+        const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 + draw_lean : -(params.contempt / 2 + draw_lean));
         // A draw returns its own value (contempt and noise) even at or below
         // alpha, so the bound its parent gets is the draw's, not alpha
         return draw_value;
     }
     if (COMING_DRAW >= 50 && alpha < VALUE_DRAW && can_repeat(pos, ss)) {
         const int ours = int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? 1 : -1;
-        alpha = std::max(alpha, Value(VALUE_DRAW + int(local_nodes & 2) - 1 - ours * (params.contempt / 2)));
+        alpha = std::max(alpha, Value(VALUE_DRAW + int(local_nodes & 2) - 1 - ours * (params.contempt / 2 + draw_lean)));
         if (alpha >= beta) return alpha;
     }
 
@@ -1470,7 +1473,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
     if (pos.is_draw()) {
         Value draw_noise = (local_nodes & 2) - 1;
-        const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
+        const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 + draw_lean : -(params.contempt / 2 + draw_lean));
         // A draw returns its own value (contempt and noise) even at or below
         // alpha, so the bound its parent gets is the draw's, not alpha
         return draw_value;
@@ -1497,7 +1500,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     beta = std::min(Value(VALUE_MATE - ss->ply - 1), beta);
     if (depth > 0 && COMING_DRAW >= 50 && alpha < VALUE_DRAW && can_repeat(pos, ss)) {
         const int ours = int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? 1 : -1;
-        alpha = std::max(alpha, Value(VALUE_DRAW + int(local_nodes & 2) - 1 - ours * (params.contempt / 2)));
+        alpha = std::max(alpha, Value(VALUE_DRAW + int(local_nodes & 2) - 1 - ours * (params.contempt / 2 + draw_lean)));
     }
     if (alpha >= beta) {
         return alpha;
@@ -1562,7 +1565,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // it had stored itself when it was asked again at the same depth. The two
     // matter to an entry of the node's depth or up to two plies less
     Depth asked = depth;
-    if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2) {
+    if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2 - IIR_TWO) {
         if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
             // The eval as the node will have it, neither corrected nor damped in a known endgame
             Value own_eval;
@@ -1571,11 +1574,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                                  * (200 - pos.halfmove_clock()) / 200);
             asked += hindsight(ss - 1, depth, own_eval);
         }
-        if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
+        if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked -= 1 + (cut_node && asked >= 8 ? IIR_TWO : 0);
     }
     // Who asks decides too, and both parts are ours. From depth 9 on an answer has to be a ply deeper, for a wrong one
     // costs the most there. A singular test, which only asks whether the node has another move, takes one a ply short
-    asked += int(depth >= KEEP_DEEP_FROM) + int(depth >= KEEP_DEEP_TWO) - (left_out ? KEEP_SING : 0);
+    asked += int(depth >= KEEP_DEEP_FROM) + int(depth >= KEEP_DEEP_TWO) - (left_out ? KEEP_SING : 0)
+           - ((ss - 1)->current_move == MOVE_NULL ? KEEP_NULL : 0) - (ss->by_probcut ? KEEP_PROB : 0);
 
     if (bound_cuts && tt_depth >= asked) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
@@ -1672,7 +1676,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         const Move prev_move = (ss - 1)->current_move;
         const Piece prev_pc = (ss - 1)->moved_piece;
         const int change = -(int(eval) + int((ss - 1)->static_eval));
-        if ((ss - 1)->voices.speaks) teach_by_eval((ss - 1)->voices, change);
+        if ((ss - 1)->voices.speaks) teach_by_eval((ss - 1)->voices, change, depth);
         if (prev_move != MOVE_NONE && prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion())
             history_step(main_history(worker, prev_pc, prev_move),
                          (EVAL_CHANGE_CP * std::clamp(change, EVAL_CHANGE_MIN, EVAL_CHANGE_MAX) + EVAL_CHANGE_OFFSET)
@@ -1702,7 +1706,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // move only because its reduced search failed low and stored none. Nor in a
     // singular test: the node has a hash move, the one left out
     if (!pv_node && tt_move == MOVE_NONE && !left_out && depth >= 4 && !ss->re_search) {
-        depth--;
+        depth -= 1 + (cut_node && depth >= 8 ? IIR_TWO : 0);
     }
 
     // Tunable search constants (SPSAParams, params.h). The move lambdas below use them too
@@ -1837,8 +1841,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // The capture must hold in qsearch first: one whose exchange does not
             // reach ProbCut's beta there is not worth the reduced search
             Value value = -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0);
-            if (value >= rbeta)
+            if (value >= rbeta) {
+                (ss + 1)->by_probcut = true;
                 value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
+                (ss + 1)->by_probcut = false;
+            }
 
             pos.undo_move(m);
 
@@ -1935,7 +1942,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // By how many nodes at the children's ply have cut, three and more alike
     const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
-    const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100
+    // UNREST_LMR: less for every move where the node's last search ended far from its static eval
+    const int restless = UNREST_LMR == 0 || !found || left_out || tt_bound_probed == 0 || tt_entry.eval() == VALUE_INFINITE
+                         || std::abs(int(tt_entry.value())) >= VALUE_KNOWN_WIN ? 0
+                       : std::clamp(std::abs(int(tt_entry.value()) - int(tt_entry.eval())) - 80, -40, 160);
+    const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100 - UNREST_LMR * restless
                             - (on_pv ? LMR_ON_PV + (pv_node ? LMR_PV_NODE : 0) : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
@@ -1982,10 +1993,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // not know, and far from the root
     const int late_share = 100 + (all_node ? LATE_COUNT_ALL : 0) + (!found && !left_out ? LATE_COUNT_UNSEEN : 0)
                          - std::clamp((iter_depth - 2 * ss->ply) * (LATE_COUNT_FAR * 5 / 4) / iter_depth, -LATE_COUNT_FAR,
-                                      LATE_COUNT_FAR);
+                                      LATE_COUNT_FAR)
+                         - (opponent_worsening ? COUNT_WORSE : -COUNT_WORSE);
     auto quiet_moves_done = [&]() -> bool {
         const int moves_100 = (LATE_COUNT + depth * depth) * (depth <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP);
-        return !pos.is_check() && may_prune() && moves_met >= moves_100 * late_share / (improving ? 10000 : 20000);
+        const int share = std::min(late_share - COUNT_NEAR * (best_value > alpha - 30 ? 20 : -10), 180);
+        return !pos.is_check() && may_prune() && moves_met >= moves_100 * share / (improving ? 10000 : 20000);
     };
 
     // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
@@ -2143,6 +2156,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             if (is_quiet) {
                 r -= (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
                    * LMR_HISTORY / 100;
+                r -= (ss - 1)->current_move.is_capture() ? AFTER_TAKE : 0;
                 // How far the eval falls short of alpha
                 if (std::abs(int(alpha)) < VALUE_TB_WIN_IN_MAX_PLY)
                     r += LMR_ALPHA_GAP * std::clamp(int(alpha) - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
@@ -2590,7 +2604,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (pos.is_check()) {
             return -VALUE_MATE + ss->ply;
         }
-        return VALUE_DRAW - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
+        return VALUE_DRAW - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 + draw_lean : -(params.contempt / 2 + draw_lean));
     }
 
     // No legal move could be made (do_move refuses one when its state stack is full): the eval, never -INFINITE
@@ -2767,6 +2781,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                                     Value alpha, Value beta, int aspiration_delta) {
     RootIteration r;
     int fail_high_streak = 0;
+    // DRAW_LEAN, dynamic contempt as the chess programming wiki tells it: the better the root's side stands, the less a
+    // draw is worth to it. The middle of the window is the last iteration's score
+    const int middle = alpha > -VALUE_INFINITE && beta < VALUE_INFINITE ? (int(alpha) + int(beta)) / 2 : 0;
+    draw_lean = DRAW_LEAN * middle / (std::abs(middle) + 150);
     iter_depth = depth;
     sel_depth = 0;
     while (true) {

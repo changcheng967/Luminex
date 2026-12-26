@@ -23,6 +23,16 @@ inline int KEEP_SING = 0;               // a hash answer to a singular test may 
 inline int KEEP_DEEP_FROM = 99;         // from this depth on a hash answer has to be a ply deeper
 inline int KEEP_DEEP_TWO = 99;          // and from this one on two plies
 inline int COMING_DRAW = 0;             // on at 50 and above: a node that can repeat at once is worth a draw at least
+inline int DRAW_LEAN = 0;               // the most that the root's score takes off a draw, centipawns
+// Rules of TEST 1055 that leaned to one side, asked once more by themselves
+inline int KEEP_NULL = 0, KEEP_PROB = 0;   // a hash answer after a pass and below ProbCut's capture may be so many short
+inline int IIR_TWO = 0;                 // more plies off for want of a hash move at a cut node of depth 8 and more
+inline int UNREST_LMR = 0;              // off the reduction for each centipawn that the node's last search moved its eval
+inline int EVAL_LESSON_DEEP = 0;        // more weight of the static eval's lesson for each ply of depth, percent
+inline int COUNT_WORSE = 0;             // the late count longer where the opponent's last move helped him, percent
+inline int COUNT_NEAR = 0;              // the late count shorter where the best move came near alpha: 1 is on
+inline int LESSON_FULL = 64;            // weight of a lesson for an entry that has had 15 and more, 64ths
+inline int AFTER_TAKE = 0;              // off the reduction of a quiet move right after a capture
 // Older rules that go where the number is 50 and above: the quiet checks of the captures search, the extension of a
 // check that wins material, the ply for the other moves of a singular node, the tighter margin of an ending, the half
 // way of standing pat, the extension of a long line of checks, the order by known evals, the extension of a recapture
@@ -86,7 +96,7 @@ inline constexpr int LMR_HASH_DEEP = 834;         // taken off there too where t
 inline constexpr int LMR_HASH_DEEP_CUT = 1077;    // and more of that at a cut node
 inline constexpr int LMR_CUT = 2712;              // added at a cut node
 inline constexpr int LMR_CUT_NO_HASH = 877;       // added at a cut node without a hash move
-inline constexpr int LMR_HASH_CAPTURE = 1057;     // added when the hash move is a capture
+inline int LMR_HASH_CAPTURE = 1057;     // added when the hash move is a capture
 inline constexpr int LMR_CUTOFFS_2 = 257;         // added once two nodes at the child's ply have cut
 inline constexpr int LMR_CUTOFFS_3 = 408;         // added there too once three have
 inline int LMR_CUTOFFS_ALL = 368;       // added there too at an all node
@@ -103,7 +113,7 @@ inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts b
 inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
 inline constexpr int LMR_ALL_PLY = 256;           // that divisor for each ply of depth
 inline constexpr int LMR_ALL_OFFSET = 286;        // and what is added to it
-inline constexpr int LMR_DEEPER = 2;              // the most a move is searched deeper, plies
+inline int LMR_DEEPER = 2;              // the most a move is searched deeper, plies
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
 inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a hash move
@@ -208,7 +218,7 @@ inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its six tab
 inline constexpr int CORRECTION_LESSON_MAX = 200; // the most of a miss that a lesson takes, centipawns
 inline constexpr int CORRECTION_NEW = 350;        // the variance of an entry never taught, square centipawns
 inline int CORRECTION_NOISE_CUT = 825;  // the variance of what a cut says, square centipawns
-inline constexpr int CORRECTION_NOISE_LOW = 850;  // of what a node that failed low says
+inline int CORRECTION_NOISE_LOW = 850;  // of what a node that failed low says
 inline constexpr int CORRECTION_NOISE_TAKE = 12000; // of what a cut by a capture says
 inline constexpr int CORRECTION_DRIFT = 5;        // what a lesson adds to an entry's variance, 16ths of a square centipawn
 inline constexpr int CORRECTION_LEAK = 150;       // what an entry gives back of its value beside a lesson's miss, percent
