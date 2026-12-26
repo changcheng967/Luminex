@@ -256,8 +256,14 @@ struct SPSAParams {
     // futility's, the late move count, the futility of quiet moves, the null move's and razoring's. The last switch lets
     // all of them learn four times as fast and acts only beside another one
     int edge_rfp = 0, edge_count = 0, edge_fut = 0, edge_null = 0, edge_razor = 0, edge_fast = 0;
-    // The same for ProbCut's bar, for the futility of captures, and for that of the captures search
-    int edge_prob = 0, edge_take = 0, edge_qs = 0;
+    // The same for ProbCut's bar, for the futility of captures, and for that of the captures search. For what a quiet move or
+    // a quiet check may lose by exchange, and for what a capture may
+    int edge_prob = 0, edge_take = 0, edge_qs = 0, edge_see = 0, edge_see_take = 0;
+    // The exchange tests again. What a capture may lose is more at expected all nodes and less at cut nodes, or the other
+    // way, and the same for a quiet check. A quiet move may lose more the further the eval lies below alpha, or less. It may
+    // lose twice as much beside their king. What a piece loses where it stands counts as lost already. Pinned pieces take no
+    // part in the exchange
+    int take_see_label = 0, check_see_label = 0, see_need = 0, see_king = 0, see_stays = 0, see_pins = 0;
     //
     // Noise is no gain. Static evals are rounded to steps of 4, or of 10. A new best move has to beat the old one by more
     // than 3, at the root or at a PV node
@@ -348,6 +354,14 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"EdgeProb",        &SPSAParams::edge_prob,        -100,   100},
     {"EdgeTake",        &SPSAParams::edge_take,        -100,   100},
     {"EdgeQs",          &SPSAParams::edge_qs,          -100,   100},
+    {"EdgeSee",         &SPSAParams::edge_see,         -100,   100},
+    {"EdgeSeeTake",     &SPSAParams::edge_see_take,    -100,   100},
+    {"TakeSeeLabel",    &SPSAParams::take_see_label,   -100,   100},
+    {"CheckSeeLabel",   &SPSAParams::check_see_label,  -100,   100},
+    {"SeeNeed",         &SPSAParams::see_need,         -100,   100},
+    {"SeeKing",         &SPSAParams::see_king,         -100,   100},
+    {"SeeStays",        &SPSAParams::see_stays,        -100,   100},
+    {"SeePins",         &SPSAParams::see_pins,         -100,   100},
     {"GrainEval",      &SPSAParams::grain_eval,       -100,   100},
     {"GrainMore",       &SPSAParams::grain_more,       -100,   100},
     {"EnoughRoot",      &SPSAParams::enough_root,      -100,   100},

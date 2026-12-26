@@ -91,7 +91,8 @@ public:
     void do_null_move();
     void undo_null_move();
 
-    bool see_ge(Move m, Value threshold = VALUE_ZERO) const;
+    // absent: pieces that take no part, though they stand in the way as before (SeePins)
+    bool see_ge(Move m, Value threshold = VALUE_ZERO, Bitboard absent = 0) const;
 
     bool legal(Move m, bool skip_pseudo = false) const;
     bool pseudo_legal(const Move m) const;

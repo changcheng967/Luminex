@@ -250,6 +250,8 @@ struct Edges {
     int32_t prob[2] = {};         // centipawns, at expected all and cut nodes
     int32_t take[3] = {};         // centipawns, by all, cut and PV node
     int32_t qs = 0;               // centipawns
+    int32_t see[3] = {};          // percent of what a quiet move may lose by exchange, by all, cut and PV node
+    int32_t see_check[3] = {}, see_take[3] = {};   // centipawns a ply that a quiet check may lose, and a capture
 };
 // The usual shares in 4096ths, by the node's label (all, cut, PV) and the depth from 1, the last for all above
 static constexpr int RFP_USUAL[2][8] = {{2483, 3396, 3524, 3736, 3849, 3880, 3941, 3921},    // cases up to 24 inside
@@ -265,6 +267,13 @@ static constexpr int RAZOR_USUAL[2][4] = {{3600, 3804, 3980, 4060}, {1999, 2185,
 static constexpr int PROB_USUAL[2][3] = {{3617, 3539, 3277}, {4005, 4024, 4052}};            // up to 40 short, depth 4, 7, 10 on
 static constexpr int TAKE_USUAL[3][4] = {{176, 165, 82, 22}, {661, 606, 343, 116}, {205, 164, 151, 56}};   // up to 40 inside
 static constexpr int QS_USUAL[2] = {247, 317};                                               // up to 40 inside, at depth 0 and below
+// Moves that a ply less of depth would have dropped for their exchange: quiet ones, quiet checks and captures. Not counted
+// yet: quiet moves have the middle of the shares at the late count and at futility's bar, since the same share pays wherever
+// a quiet move is dropped, and the other two have the captures' at their futility bar
+static constexpr int SEE_USUAL[3][10] = {{70, 52, 25, 10, 7, 4, 3, 3, 2, 1}, {202, 137, 56, 24, 14, 9, 6, 4, 2, 1},
+                                         {190, 96, 75, 29, 13, 12, 7, 4, 2, 1}};
+static constexpr int SEE_CHECK_USUAL[3][4] = {{176, 165, 82, 22}, {661, 606, 343, 116}, {205, 164, 151, 56}};
+static constexpr int SEE_TAKE_USUAL[3][4] = {{176, 165, 82, 22}, {661, 606, 343, 116}, {205, 164, 151, 56}};
 
 // One lesson: a case that ended as the rule would have claimed, or did not. A whole error moves the edge by `rate` of its
 // unit, and it stays within the two limits
@@ -2259,6 +2268,42 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // works them out
     Bitboard attacked = BB_ALL, on_open_lines = BB_ALL;
 
+    // What the switches of own-edges make of the exchange tests at this node. Where nobody looks again at what is dropped, at
+    // an expected all node, a test may be laxer than at a cut node: 86,000 of our games put 13 Elo between the two ways of
+    // the quiet moves' test. TakeSeeLabel and CheckSeeLabel ask the same of captures and of quiet checks. Ours
+    const int by_label = all_node ? 50 : cut_node ? -40 : 0;
+    const int take_see_share = 100 + own_side(sp.take_see_label) * by_label;
+    const int check_see_share = 100 + own_side(sp.check_see_label) * by_label;
+    // SeeKing and SeeStays: the squares beside their king, and our pieces that a lesser one attacks (known once the quiet
+    // moves are ordered)
+    const Bitboard king_ring = king_attacks_bb(pos.king_sq(Color(stm ^ 1)));
+    Bitboard hanging = 0;
+    // SeePins: the pinned pieces of both sides with the lines that they are held on, found before the quiet moves are ordered
+    struct { Bitboard piece, line; } pins[16];
+    int pins_count = 0;
+    auto pinned_off = [&](Square to) -> Bitboard {
+        Bitboard held = 0;
+        for (int i = 0; i < pins_count; ++i)
+            if (!(pins[i].line & square_bb(to))) held |= pins[i].piece;
+        return held;
+    };
+    // What a quiet move may lose by exchange where so many plies are left. EdgeSee: the share of it holds its own place.
+    // SeeNeed: more where the eval lies far below alpha and less where it lies above, or the other way, since a node that
+    // needs much may have to give something up. SeeKing: twice as much on a square beside their king, where most sound
+    // sacrifices fall. SeeStays: the worth that the piece loses where it stands counts as lost already. All ours
+    const bool own_sees = own_on(sp.edge_see) || own_side(sp.see_need) || own_on(sp.see_king) || own_on(sp.see_stays);
+    auto quiet_may_lose = [&](int plies, Move m) -> int {
+        const int may_lose = QUIET_EXCHANGE * plies * plies;
+        if (!own_sees) return may_lose;
+        static constexpr int LOST_THERE[6] = {0, 230, 230, 170, 500, 0};   // by the cheapest piece that can attack it so
+        int share = 100;
+        if (own_on(sp.edge_see)) share += edges.see[label] / 4096;
+        if (const int side = own_side(sp.see_need)) share += side * std::clamp((int(alpha) - gap_eval) / 4, -40, 40);
+        if (own_on(sp.see_king) && (king_ring & square_bb(m.to()))) share += 100;
+        const bool lost_there = own_on(sp.see_stays) && (hanging & square_bb(m.from()));
+        return may_lose * share / 100 + (lost_there ? LOST_THERE[pos.piece_type_on(m.from())] : 0);
+    };
+
     // Searches one move. Returns true on a beta cutoff
     auto search_move = [&](Move m, bool is_quiet) -> bool {
         if (stop.load(std::memory_order_relaxed)) return false;
@@ -2299,6 +2344,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                              && may_prune() && moves_met >= late_count() - 1;
         const int asked_depth = depth;
         bool near_fut = false, near_take = false;
+        enum { NEAR_NONE, NEAR_QUIET, NEAR_CHECK, NEAR_TAKE } near_see = NEAR_NONE;   // EdgeSee, EdgeSeeTake
 
         // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
@@ -2321,9 +2367,17 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
                 const PieceType pt = piece_type_of(mover);
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
-                if (!may_stalemate
-                    && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024))))
-                    return false;
+                // EdgeSee for a quiet check and EdgeSeeTake for a capture: what a ply of depth lets it lose holds its place
+                const bool see_edge = own_on(m.is_capture() ? sp.edge_see_take : sp.edge_see);
+                const int per_ply = CAPTURE_EXCHANGE
+                                  + (see_edge ? (m.is_capture() ? edges.see_take : edges.see_check)[label] / 4096 : 0);
+                const int may_lose = (per_ply * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024)
+                                   * (m.is_capture() ? take_see_share : check_see_share) / 100;
+                if (!may_stalemate) {
+                    if (!pos.see_ge(m, Value(-may_lose))) return false;
+                    if (see_edge && teaches_edges && !pos.see_ge(m, Value(per_ply - may_lose)))
+                        near_see = m.is_capture() ? NEAR_TAKE : NEAR_CHECK;
+                }
             } else {
                 // Any other quiet move goes when its log odds are too bad for the depth
                 if (odds * 1000 < -(QUIET_ODDS_FLOOR + QUIET_ODDS_FLOOR_PLY * depth) * ODDS) {
@@ -2347,9 +2401,13 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 // And when it loses more by exchange than that depth allows. Nothing can take it where the square it enters
                 // is not attacked and no slider looks through the one it leaves
                 const int plies = std::max(left, 0);
-                if (((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from())))
-                    && !pos.see_ge(m, Value(-QUIET_EXCHANGE * plies * plies)))
-                    return false;
+                if ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from()))) {
+                    const Bitboard absent = pins_count ? pinned_off(m.to()) : 0;
+                    if (!pos.see_ge(m, Value(-quiet_may_lose(plies, m)), absent)) return false;
+                    if (own_on(sp.edge_see) && teaches_edges && plies > 0
+                        && !pos.see_ge(m, Value(-quiet_may_lose(plies - 1, m)), absent))
+                        near_see = NEAR_QUIET;
+                }
             }
         }
 
@@ -2563,6 +2621,13 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             teach_edge(edges.fut, FUT_USUAL[label][std::min(asked_depth, 10) - 1], value > alpha, 10, -60, 60);
         if (near_take)
             teach_edge(edges.take[label], TAKE_USUAL[label][std::min(asked_depth, 4) - 1], value > alpha, 6, -60, 60);
+        // A move that a ply less would have dropped for its exchange teaches by whether it beats alpha
+        if (near_see == NEAR_QUIET)
+            teach_edge(edges.see[label], SEE_USUAL[label][std::min(asked_depth, 10) - 1], value > alpha, 5, -50, 100);
+        else if (near_see == NEAR_CHECK)
+            teach_edge(edges.see_check[label], SEE_CHECK_USUAL[label][std::min(asked_depth, 4) - 1], value > alpha, 3, -40, 40);
+        else if (near_see == NEAR_TAKE)
+            teach_edge(edges.see_take[label], SEE_TAKE_USUAL[label][std::min(asked_depth, 4) - 1], value > alpha, 3, -40, 40);
 
         int moves_played_before = moves_played;
         moves_played++;
@@ -2813,6 +2878,21 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                                                   : score_quiets<6>(scores, quiets, quiet_end, to_check);
         const Bitboard leaves = (pos.pieces(stm, KNIGHT, BISHOP) & lesser[KNIGHT]) | (pos.pieces(stm, ROOK) & lesser[ROOK])
                               | (pos.pieces(stm, QUEEN) & lesser[QUEEN]);
+        hanging = leaves;
+        // SeePins: a pinned piece takes no part in the exchange on a square off its line, which the simple form of the test
+        // leaves out (the chessprogramming wiki's static exchange evaluation)
+        if (own_on(sp.see_pins))
+            for (const Color side : {stm, them}) {
+                const Square king = pos.king_sq(side);
+                Bitboard behind = (rook_attacks_bb(king) & pos.pieces(Color(side ^ 1), ROOK, QUEEN))
+                                | (bishop_attacks_bb(king) & pos.pieces(Color(side ^ 1), BISHOP, QUEEN));
+                while (behind && pins_count < 16) {
+                    const Square slider = pop_lsb(behind);
+                    const Bitboard line = between_bb(king, slider), held = line & occ;
+                    if (held && !more_than_one(held) && (held & pos.pieces(side)))
+                        pins[pins_count++] = {held, line | square_bb(slider)};
+                }
+            }
         if (leaves)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if ((leaves & square_bb(it->move.from())) && it->move != tt_move)

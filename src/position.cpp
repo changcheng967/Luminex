@@ -658,7 +658,7 @@ void Position::assert_consistency([[maybe_unused]] const char* location) {
 // its claim when it can lose that piece outright, or when nothing can take it. Else the other side takes, and claims
 // the opposite. Attacks are looked up only as far as the least valuable piece, with the pieces that took lifted off,
 // so the lines behind them open by themselves.
-bool Position::see_ge(Move m, Value threshold) const {
+bool Position::see_ge(Move m, Value threshold, Bitboard absent) const {
     static constexpr Value PIECE_VALUE[KING + 1] = {PAWN_VALUE, KNIGHT_VALUE, BISHOP_VALUE, ROOK_VALUE, QUEEN_VALUE, 0};
     const Square from = m.from(), to = m.to();
     const PieceType victim = m.is_en_passant() ? PAWN : piece_type_on(to);
@@ -681,7 +681,7 @@ bool Position::see_ge(Move m, Value threshold) const {
     Color side = us;   // whose piece stands on the square
     do {
         const Color taker = Color(side ^ 1);
-        const Bitboard own = pieces(taker) & occ;
+        const Bitboard own = pieces(taker) & occ & ~absent;
         PieceType kind;
         Bitboard with;   // the taker's pieces of its least valuable kind that attacks the square
         if ((with = pawn_attacks_bb(side, to) & own & pieces(PAWN))) kind = PAWN;
@@ -695,7 +695,7 @@ bool Position::see_ge(Move m, Value threshold) const {
                 else if ((with = (diagonal | straight) & own & pieces(QUEEN))) kind = QUEEN;
                 else {
                     // The king takes last, and only where the other side has nothing left that attacks the square
-                    const Bitboard other = pieces(side) & occ;
+                    const Bitboard other = pieces(side) & occ & ~absent;
                     const bool king_takes = (king_attacks_bb(to) & own & pieces(KING))
                         && !(other & ((pawn_attacks_bb(taker, to) & pieces(PAWN)) | (knight_attacks_bb(to) & pieces(KNIGHT))
                                       | (king_attacks_bb(to) & pieces(KING)) | (diagonal & (pieces(BISHOP) | pieces(QUEEN)))
