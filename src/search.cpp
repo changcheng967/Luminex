@@ -281,6 +281,23 @@ struct Mood {
     int size() const { return std::clamp((now - game) / ((game + 5 * 65536) / 100), -100, 100); }
 };
 
+// YieldLmr, ours: how often reduced moves have beaten alpha lately, against what is usual for the node's label and depth. The
+// usual shares are counted in our own searches (Edges says how). The excess is a running mean over about 1,024 such moves
+struct Yield {
+    int sum[3] = {};   // by the label (all, cut, PV), 65536ths times 1,024
+    void note(int label, int depth, bool beat_alpha) {
+        static constexpr int USUAL[3][14] = {{170, 113, 75, 65, 54, 45, 39, 36, 32, 26, 23, 18, 15, 10},   // 4096ths, from depth 2
+                                             {693, 532, 372, 331, 287, 242, 161, 156, 136, 122, 118, 105, 94, 109},
+                                             {300, 258, 172, 140, 119, 100, 85, 78, 138, 114, 50, 39, 29, 21}};
+        sum[label] += (beat_alpha ? 65536 : 0) - 16 * USUAL[label][std::clamp(depth, 2, 15) - 2] - sum[label] / 1024;
+    }
+    // What it is worth in 1024ths of a ply: half a ply for twice the usual share
+    int plies(int label) const {
+        static constexpr int MEAN[3] = {983, 5898, 1966};   // the mean of the usual shares, 65536ths
+        return std::clamp(sum[label] / 2 / MEAN[label], -400, 400);
+    }
+};
+
 // Per-thread search state for lazy SMP
 struct SearchWorker {
     // The search stack, whose entries before the root's hold no move ever: the nodes near the root find them where they
@@ -321,6 +338,7 @@ struct SearchWorker {
     // and the last jump of this search
     int jump_up = 6 * 256, jump_down = 6 * 256, last_jump = 0;
     Mood mood;
+    Yield yield;
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -1828,6 +1846,9 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         if (const int side = own_side(sp.first_wide); side && cut_node && (ss - 1)->move_count == 1)
             own_margin += side * 20 * std::min(depth, 3);
         if (const int side = own_side(sp.mood_margin)) own_margin += side * worker->mood.size() * std::min(depth, 3) / 5;
+        // SoftBar: the margin differs from node to node by up to 12 a ply. At a hard bar sister nodes with nearly the same
+        // eval are all judged alike and are wrong together, and here some of them are looked at all the same. Ours
+        if (own_on(sp.soft_bar)) own_margin += (int(pos.key() >> 40 & 31) - 16) * std::min(depth, 3) * 3 / 4;
         const bool edge_holds = own_on(sp.edge_rfp) && !pv_node && !pos.is_check() && depth <= 11;
         if (edge_holds) own_margin -= edges.rfp[cut_node][std::min(depth, 4) - 1] / 4096;
         const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
@@ -1851,6 +1872,9 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
     if (!pv_node && !pos.is_check() && depth <= 4) {
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
+        // RazorLabel: of the nodes just not razored 88 in 100 fail low at expected all nodes and 49 at cut nodes, however far
+        // below alpha they stand, so razoring starts sooner at the first and later at the others. Counted in our own searches
+        if (own_on(sp.razor_label)) razor_margin += cut_node ? 100 : -100;
         // EdgeRazor: a node that is just not razored, by up to 40, teaches the margin by how it ends (search_worker)
         if (own_on(sp.edge_razor)) {
             razor_margin -= edges.razor[cut_node] / 4096;
@@ -2135,8 +2159,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // EdgeCount: up to depth 10 the count grows by the part that its edge says, or shrinks, by a half of itself at most
     const int label = pv_node ? 2 : cut_node ? 1 : 0;
     auto count_edge = [&]() -> int32_t& { return edges.count[label][improving][std::min(depth, 3) - 1]; };
+    // AuditCount: one node in 32, by its key, looks at three moves more. A rule that feeds the tables it reads stops looking
+    // where they say no, and only a look can tell them otherwise. Ours
+    const int audit = own_on(sp.audit_count) && (pos.key() >> 48 & 31) == 0 ? 3 : 0;
     auto late_count = [&]() -> int {
-        const int count = (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+        const int count = (LATE_COUNT + depth * depth) / (improving ? 1 : 2) + audit;
         if (!own_on(sp.edge_count) || depth > 10) return count;
         constexpr int WHOLE = 100 * 4096;
         return (count * (WHOLE + count_edge()) + WHOLE / 2) / WHOLE;
@@ -2176,7 +2203,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // Generated moves are pseudo-legal already, and most need no further look
         if (((may_be_illegal & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true)) return false;
         ++moves_met;
-        TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
+        const Key child_key = pos.key_after(m);
+        TT.prefetch(child_key);   // the child's hash entry loads during the pruning tests below
 
         // What the pruning rules and the reduction read of the move, once for all of them: whether it gives check, its
         // log odds or its history, and in 1024ths of a ply what its rank and the node alone take off its depth
@@ -2312,6 +2340,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
             if (const int side = own_side(sp.sister_lmr)) r -= side * std::clamp(wildness(ss) * 8, -256, 512);
             if (const int side = own_side(sp.mood_lmr)) r -= side * worker->mood.size() * 4;
+            if (const int side = own_side(sp.yield_lmr)) r -= side * worker->yield.plies(label);
+            // PlyByKey: a reduction of 2.7 plies is 3 for seven of ten moves and 2 for the others, by the child's key, where the
+            // cut to whole plies makes 2 of them all. In the mean as many plies as before, and the parts count. Ours
+            if (own_on(sp.ply_by_key) && reduced) r += int(child_key >> 36 & 1023) - 512;
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
@@ -2374,6 +2406,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 pos.undo_move(m);
                 return false;
             }
+            if (own_side(sp.yield_lmr) && teaches_edges) worker->yield.note(label, depth, value > alpha);
             // A reduced move that beats alpha is searched again unreduced
             // with a zero window. Its depth follows the reduced score: far
             // above the current best earns a ply more, barely above it a
@@ -3838,6 +3871,7 @@ void clear_search_history() {
         w->edges = Edges();
         w->jump_up = w->jump_down = 6 * 256;
         w->mood = Mood();
+        w->yield = Yield();
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };

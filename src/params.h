@@ -268,6 +268,14 @@ struct SPSAParams {
     // The mood of the position: how far the static evals have been wrong lately, against the game so far. The worse, the
     // wider the margin of reverse futility, or the tighter, and the less a move is reduced, or the more
     int mood_margin = 0, mood_lmr = 0;
+    // Where reduced moves have beaten alpha more often lately than such moves do, moves are reduced less, or more
+    int yield_lmr = 0;
+    // Razoring starts sooner at expected all nodes and later at cut nodes
+    int razor_label = 0;
+    // Chance in place of a hard bar, by the position's key so that a node is always judged alike. The margin of reverse
+    // futility differs from node to node. The part of a ply in a reduction is a whole ply for that part of the moves. One
+    // node in 32 looks at three moves more than the late move count lets it, so that the tables hear of such moves
+    int soft_bar = 0, ply_by_key = 0, audit_count = 0;
     // The other moves of a node say how far evals can be trusted here. After wild ones the margin of reverse futility is
     // wider and after calm ones tighter, or the other way. Among wild ones a move is reduced less and among calm ones more,
     // or the other way. The margin is wider at a cut node that its parent's first move led to, or tighter
@@ -338,6 +346,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AspBack",         &SPSAParams::asp_back,         -100,   100},
     {"MoodMargin",      &SPSAParams::mood_margin,      -100,   100},
     {"MoodLmr",         &SPSAParams::mood_lmr,         -100,   100},
+    {"YieldLmr",        &SPSAParams::yield_lmr,        -100,   100},
+    {"RazorLabel",      &SPSAParams::razor_label,      -100,   100},
+    {"SoftBar",         &SPSAParams::soft_bar,         -100,   100},
+    {"PlyByKey",        &SPSAParams::ply_by_key,       -100,   100},
+    {"AuditCount",      &SPSAParams::audit_count,      -100,   100},
     {"SisterWild",      &SPSAParams::sister_wild,      -100,   100},
     {"SisterLmr",       &SPSAParams::sister_lmr,       -100,   100},
     {"FirstWide",       &SPSAParams::first_wide,       -100,   100},
