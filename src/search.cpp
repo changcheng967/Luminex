@@ -837,14 +837,16 @@ inline Facts find_facts(FactOdds& odds, const NodeFacts& node, Piece pc, Move m)
     return facts;
 }
 
-// The lesson of a search: whether the move of v beat alpha, searched where so many plies were left
-inline void teach_by_search(const Voices& v, const NodeVoices& node, const Facts& facts, bool beat_alpha, int depth) {
+// The lesson of a search: whether the move of v beat alpha, searched where so many plies were left. It counts so many
+// percent for the voices
+inline void teach_by_search(const Voices& v, const NodeVoices& node, const Facts& facts, bool beat_alpha, int depth,
+                            int percent) {
     const int error = (beat_alpha ? 4096 : 0) - chance(odds_of(v.sum()) + node.sum() + facts.sum());
     for (int32_t* entry : node.entry) *entry += error * 16 * LESSON_NODE / 1000;
     facts.learn(error);
     if (std::abs(error) < LEAST_ERROR) return;
     const int weight = 64 * (100 + LESSON_PLY * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
-    teach_voices(v, error, beat_alpha ? weight * LESSON_SUCCESS / 100 : weight);
+    teach_voices(v, error, (beat_alpha ? weight * LESSON_SUCCESS / 100 : weight) * percent / 100);
 }
 
 inline Value eval_cached(const Position& pos) {
@@ -1338,6 +1340,8 @@ static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
 
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
+    ss->refuter = MOVE_NONE;
+    ss->by_hash = false;
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
         return evaluate(pos, true);
@@ -1402,8 +1406,15 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Mate-range values need repetition context qsearch cannot verify,
         // so cutoffs are restricted to bounded non-mate scores
         if (tt_entry.depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
-            if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
-            if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
+            if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) {
+                ss->refuter = tt_move;
+                ss->by_hash = true;
+                return tt_value;
+            }
+            if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) {
+                ss->by_hash = true;
+                return tt_value;
+            }
         }
     }
 
@@ -1592,6 +1603,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // A cutoff proves a lower bound and names the move that proved
             // it: keep both, so the next visit cuts on the bound or tries that
             // move first.
+            ss->refuter = it->move;
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
                 tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
                           it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation(),
@@ -1640,6 +1652,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
             pos.undo_move(m);
             if (value >= beta) {
+                ss->refuter = m;
                 if (TT.should_store(tte, tt_found, 0))
                     tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
                               TT.generation(), note_effort(nodes_before, 0));
@@ -1658,6 +1671,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // should_store keeps deeper entries. The cutoffs above stored their own
     // lower bounds, so this value is below beta: an upper bound.
+    // TinyOut, ours: an entry is worth the search that it spares. A leaf that tried nothing took one node, and its eval is in
+    // the eval cache, so it takes no other entry's place
+    if (own_on(SPSAParams::get().tiny_out) && !tt_found && local_nodes - nodes_before == 1) return best_value;
     if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
         tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
                   MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation(),
@@ -1683,6 +1699,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
 // Main search function (internal worker)
 [[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
+    ss->refuter = MOVE_NONE;
+    ss->by_hash = false;
     Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
 
@@ -1808,6 +1826,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             teach_quiet(worker, ss, pos.is_check(), pos.piece_on(tt_move.from()), tt_move, bonus, reply_bonus,
                         reply_bonus);
         }
+        if (tt_value >= beta) ss->refuter = tt_move;
+        ss->by_hash = true;
         return tt_value;
     }
 
@@ -2065,6 +2085,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             pos.undo_move(m);
 
             if (value >= rbeta) {
+                ss->refuter = m;
                 // The bound and the capture stay in the hash table, a ply deeper than
                 // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
                 if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
@@ -2080,8 +2101,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024)
     const Value far_above = Value(beta + 337);
     if (!pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4
-        && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN)
+        && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN) {
+        ss->refuter = tt_move;
         return far_above;
+    }
 
     // ================================================================
     // Staged move generation: the TT move, then captures and promotions,
@@ -2224,6 +2247,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (!node_facts) node_facts.emplace(pos, ss, worker->fact_odds, sp);
         return find_facts(worker->fact_odds, *node_facts, pc, m);
     };
+
+    bool evals_taught = false;   // whether the static evals of all children have taught already (SeenEvals)
 
     // A move may be pruned once a searched one is not lost, and while the side to move has a piece. With king and pawns
     // alone every move may matter (zugzwang)
@@ -2436,7 +2461,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // The child reads the move, its piece, its place among the moves searched and its reduction (the hindsight
         // rule), which leaves the extensions out and is below 0 for a move searched deeper
         note_move(worker, ss, pos.is_check(), m, mover);
-        ss->voices.speaks = is_quiet && !m.is_promotion();
+        ss->voices.speaks = is_quiet && !m.is_promotion() && !evals_taught;
         ss->move_count = moves_played + 1;
         ss->reduction = reduced ? full_depth - new_depth : 0;
 
@@ -2537,7 +2562,18 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         pos.undo_move(m);
 
-        if (is_quiet) teach_by_search(ss->voices, node_voices, facts, value > alpha, depth);
+        if (is_quiet) {
+            int percent = 100;   // what the lesson weighs for the moves' tables
+            // OldNews, ours: where the child's hash entry gave the answer, the tables learned it when that entry was made. So
+            // it teaches a quarter now, or double
+            if (const int side = own_side(sp.old_news); side && (ss + 1)->by_hash) percent = side > 0 ? 25 : 200;
+            // BlameLess, ours: a move that the capture of another piece refutes is not to blame, any move that leaves that
+            // piece alone had failed. So it learns half, or half as much more
+            if (const int side = own_side(sp.blame_less); side && value <= alpha)
+                if (const Move r = (ss + 1)->refuter; r.is_capture() && !r.is_en_passant() && r.to() != m.to())
+                    percent += side > 0 ? -percent / 2 : percent / 2;
+            teach_by_search(ss->voices, node_voices, facts, value > alpha, depth, percent);
+        }
         if ((sp.cost_order | sp.cost_lmr | sp.cost_takes) && !pv_node)
             learn_cost(is_quiet, mover, m, new_depth, local_nodes - nodes_until);
         if (by_budget) places_16 += places_taken(depth, moves_played == 0, local_nodes - nodes_until) - 16;
@@ -2571,6 +2607,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     depth -= RAISED_PLIES;
 
                 if (value >= beta) {
+                ss->refuter = m;
                 // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more
                 ss->cutoff_count += pv_node || ext_count < 2 ? 1 : 0;
 
@@ -2845,8 +2882,17 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 if (child != VALUE_INFINITE) {
                     ++eval_ordered;
                     it->value += ORDER_EVAL_CP * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                    // SeenEvals, ours: the tables hear of the evals of all children here, not only of those that are searched.
+                    // An order learned from the moves that it tried itself keeps its blind spots
+                    if (eval_order && own_on(sp.seen_evals)) {
+                        Voices v;
+                        find_voices(worker, ss, pawn_row, pos.piece_on(m.from()), m, v);
+                        v.apart = ss->voices.apart;
+                        teach_by_eval(v, -int(child) - int(tt_store_eval));
+                    }
                 }
             }
+            evals_taught = eval_order && own_on(sp.seen_evals);
         }
 
         // CostOrder, ours: where one good move is enough, boxes that cost something to open are best opened by their chance
@@ -2862,6 +2908,21 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 it->value -= more * ODDS * 7 / 640;   // a doubling is 0.7 units of the log odds
             }
 
+        // LoserLater, ours: what a move loses by exchange tells much of its fate, but to ask it of every move is dear. So a
+        // move is asked when its turn comes, and one that loses something goes back into the list by two and a half units of
+        // the log odds in all, a pawn's by 1.2. The mark of an asked move is a bit that no place uses
+        constexpr uint16_t ASKED = 1 << 15;
+        const bool sends_back = own_on(sp.loser_later);
+        const auto goes_back = [&](ScoredMove& sm) -> bool {
+            const Bitboard from = square_bb(sm.move.from()), to = square_bb(sm.move.to());
+            if ((sm.place & ASKED) || sm.move == tt_move || !((attacked & to) | (on_open_lines & from))) return false;
+            const int kind = sm.place >> 6;
+            sm.place |= ASKED;
+            if (kind == KING || pos.see_ge(sm.move, VALUE_ZERO)) return false;
+            sm.value -= (kind == PAWN ? 1200 : std::max(0, 2500 - (lesser[kind] & to ? ORDER_LESSER[kind] : 0))) * ODDS / 1000;
+            return true;
+        };
+
         // Pick-best through quiets
         const bool is_short = quiet_end - quiets <= SHORT_LIST;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
@@ -2870,7 +2931,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             if (quiet_moves_done()) break;
 
             // Pick best remaining
-            std::swap(*it, is_short ? *best_scored<SHORT_LIST>(quiets, quiets + SHORT_LIST) : *best_scored(it, quiet_end));
+            do std::swap(*it, is_short ? *best_scored<SHORT_LIST>(quiets, quiets + SHORT_LIST) : *best_scored(it, quiet_end));
+            while (sends_back && goes_back(*it));
             it->value = NOTHING_HERE;
 
             // Skip TT move (already searched in Phase 1)

@@ -238,6 +238,11 @@ struct SPSAParams {
     // leaves, which learn five times as fast. By what it has to do with the piece that the opponent has just moved, and
     // with the one that we moved last. By our most valuable piece in danger and the move
     int focus_to = 0, focus_from = 0, answer_class = 0, plan_class = 0, threat_square = 0;
+    // The builder's own additions. A quiet move that loses by exchange is found out when its turn comes and goes back. A
+    // move that its child's hash entry answered teaches a quarter, or double. A move refuted by the capture of another
+    // piece teaches half, or half as much more. A leaf that tried nothing takes no place in the hash table. The evals that
+    // the order of the quiet moves asks for teach the tables, also of the moves that are never searched
+    int loser_later = 0, old_news = 0, blame_less = 0, tiny_out = 0, seen_evals = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -318,6 +323,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AnswerClass",     &SPSAParams::answer_class,     -100,   100},
     {"PlanClass",       &SPSAParams::plan_class,       -100,   100},
     {"ThreatSquare",    &SPSAParams::threat_square,    -100,   100},
+    {"LoserLater",      &SPSAParams::loser_later,      -100,   100},
+    {"OldNews",         &SPSAParams::old_news,         -100,   100},
+    {"BlameLess",       &SPSAParams::blame_less,       -100,   100},
+    {"TinyOut",         &SPSAParams::tiny_out,         -100,   100},
+    {"SeenEvals",       &SPSAParams::seen_evals,       -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

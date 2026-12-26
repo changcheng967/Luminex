@@ -60,6 +60,10 @@ public:
     // iterative deepening, which must not teach the opponent's move its eval change again
     bool revisit = false;
     Voices voices;   // of the quiet move that the node looks at
+    // The block of own-tables: the move by which the last search of this entry beat beta, if one did, and whether its hash
+    // entry alone answered
+    Move refuter = MOVE_NONE;
+    bool by_hash = false;
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the
