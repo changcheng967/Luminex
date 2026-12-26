@@ -729,7 +729,6 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
 // 0, so it stays within ODDS_LIMIT
 inline void teach_voices(const Voices& v, int error, int weight) {
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
-    weight = weight * LESSON_PACE / 100;
 #if defined(__AVX2__)
     // Eight entries at once, where no two of them are the same. The weights by the lessons fit a byte each, the rates by
     // them 24 bits, and a product below 2^24 has the same quotient in floating point once its fraction is cut off
@@ -1837,12 +1836,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         }
         if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked -= late_iir ? 2 : 1;
     }
-    // Who asks decides too, and both parts are ours. From depth 9 on an answer has to be a ply deeper, for a wrong one
-    // costs the most there. A singular test, which only asks whether the node has another move, takes one a ply short
-    asked += int(depth >= 9) - int(bool(left_out));
-
-    // KeepLadder: one ply more again from depth 13 on, two from depth 17 on, and so on. The deeper the node, the more of the
-    // line hangs on one old answer, and in games a ply more from depth 9 on beat a ply less. Ours
+    // KeepLadder: an entry has to be a ply deeper from depth 13 on, two from depth 17 on, and so on. The deeper the node, the
+    // more of the line hangs on one old answer, and in games a ply more from depth 9 on beat a ply less. Ours
     if (own_on(SPSAParams::get().keep_ladder) && depth >= 13) asked += (depth - 9) / 4;
 
     if (bound_cuts && tt_depth >= asked) {
@@ -2250,11 +2245,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         const int label_share = 100 + own_side(sp.sing_label) * (cut_node ? 25 : -25);
         Value sBeta = Value(std::min(tt_value, beta) - depth * (sp._singular_margin * label_share / 100) / 320);
         ss->excluded_move = tt_move;
-        // The verification searches this same node without its hash move, so it keeps the node's own label. It goes a ply
-        // less deep than half the depth would ask
-        // SingThird: a third of the depth in place of that. In games a ply less deep beat a ply deeper, and the deeper the
+        // The verification searches this same node without its hash move, so it keeps the node's own label
+        // SingThird: a third of the depth in place of a half. In games a ply less deep beat a ply deeper, and the deeper the
         // node, the more a test at half the depth costs. Ours
-        const Depth test_depth = own_on(sp.sing_third) ? (depth - 1) / 3 : (depth - 3) / 2;
+        const Depth test_depth = (depth - 1) / (own_on(sp.sing_third) ? 3 : 2);
         Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, test_depth, cut_node);
         ss->excluded_move = MOVE_NONE;
         // SingTells: the test says how good the other moves are too. At a cut node whose rivals all failed it they beat alpha
@@ -2349,13 +2343,19 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
 
     // Late move pruning: no quiet move is searched once the node has met this many legal moves. Not in check. A node
     // that has reached the count stays past it, since the moves met and the best value only grow and a raised alpha
-    // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017). Two things in it are
-    // ours. The count is a quarter longer at depths 1 and 2, where its last moves still bring more than they cost, and
-    // a quarter shorter below, where hardly one in a hundred of them beats alpha. And it is longer where a dropped move
-    // is missed the soonest: at an expected all node, where nobody looks again, at a position that the hash table does
-    // not know, and far from the root
-    const int late_share = 100 + (all_node ? LATE_COUNT_ALL : 0) + (!found && !left_out ? LATE_COUNT_UNSEEN : 0)
-                         - std::clamp((iter_depth - 2 * ss->ply) * 25 / iter_depth, -LATE_COUNT_FAR, LATE_COUNT_FAR);
+    // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017). One thing in it is
+    // ours: the count is a quarter longer at depths 1 and 2, where its last moves still bring more than they cost, and
+    // a quarter shorter below, where hardly one in a hundred of them beats alpha
+    static constexpr auto MOST_MOVES = [] {   // by whether the node improves and its depth
+        std::array<std::array<int16_t, 64>, 2> t{};
+        for (int n = 0; n < 64; ++n) {
+            const int moves_100 = (LATE_COUNT + n * n) * (n <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP);
+            t[0][n] = int16_t(moves_100 / 200);
+            t[1][n] = int16_t(moves_100 / 100);
+        }
+        return t;
+    }();
+    static_assert(MOST_MOVES[0][63] > MAX_MOVES);   // so a deeper node has no limit either
     // EdgeCount: up to depth 10 the count grows by the part that its edge says, or shrinks, by a half of itself at most. It
     // never falls below two moves, since a list of one has no case left to teach it
     const int label = pv_node ? 2 : cut_node ? 1 : 0;
@@ -2368,8 +2368,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // nearly always holds a refutation, so there the list may be worth looking at to its end. Ours
     const int place_share = 100 + own_side(sp.count_place) * (cut_node ? 10 * (late_doublings(ss) - 3 * 128) / 256 : 0);
     auto late_count = [&]() -> int {
-        const int moves_100 = (LATE_COUNT + depth * depth) * (depth <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP);
-        const int count = (moves_100 * late_share / (improving ? 10000 : 20000) * place_share + 50) / 100 + audit;
+        const int count = (MOST_MOVES[improving][std::min(depth, 63)] * place_share + 50) / 100 + audit;
         if (!own_on(sp.edge_count) || depth > 10) return count;
         constexpr int WHOLE = 100 * 4096;
         return std::max(2, (count * (WHOLE + count_edge()) + WHOLE / 2) / WHOLE);
@@ -2516,7 +2515,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
                 // EdgeSee for a quiet check and EdgeSeeTake for a capture: what a ply of depth lets it lose holds its place
                 const bool see_edge = own_on(m.is_capture() ? sp.edge_see_take : sp.edge_see);
-                const int per_ply = (is_quiet ? CHECK_EXCHANGE : CAPTURE_EXCHANGE)
+                const int per_ply = CAPTURE_EXCHANGE
                                   + (see_edge ? (m.is_capture() ? edges.see_take : edges.see_check)[label] / 4096 : 0);
                 const int may_lose = (per_ply * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024)
                                    * (m.is_capture() ? take_see_share : check_see_share) / 100;
