@@ -21,13 +21,13 @@ struct ReplyRows {
     int16_t two_ply[6][64];       // its own side's moves two, four and six plies after it
     // In log odds, for the order and for pruning
     int16_t one_ply_odds[6][64];  // the other side's moves one and three plies after it
-    int16_t two_ply_odds[6][64];  // its own side's moves two, four and six plies after it
+    int16_t two_ply_odds[6][64];  // its own side's moves two and four plies after it
 };
 
 // What speaks for a quiet move: its entry in each of the tables that hold log odds. Where the line has no such move it is
 // an entry that always holds 0 (no_replies), so that a sum has nothing to ask
 struct Voices {
-    static constexpr int COUNT = 8;   // main, the replies one, two, three, four and six plies back, pawns, low-ply
+    static constexpr int COUNT = 8;   // main, the replies one, two, three and four plies back, pawns, our pieces, low-ply
     int16_t* entry[COUNT] = {};
     bool speaks = false;   // whether they are current_move's and the next node's static eval may teach them
     bool apart = false;    // whether no two of them can be the same entry (rows_apart)
@@ -56,8 +56,8 @@ public:
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
     // iterative reduction
     bool re_search = false;
-    // Set by the node only around the searches it runs at this same entry, the null move's verification and internal
-    // iterative deepening, which must not teach the opponent's move its eval change again
+    // Set by the node only around the null move's verification, a search that it runs at this same entry, which must not
+    // teach the opponent's move its eval change again
     bool revisit = false;
     Voices voices;   // of the quiet move that the node looks at
 };
