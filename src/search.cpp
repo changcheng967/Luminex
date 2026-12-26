@@ -229,7 +229,8 @@ struct NodeOdds {
 // The block of own-tables: what searches cost, as base 2 logarithms of their nodes in 16384ths (256 times 64ths). The usual
 // values and the moves' own are running means that learn from every search
 struct Costs {
-    int32_t effort[64] = {};       // of the search behind a hash entry, by its depth, in 512ths of a doubling
+    int32_t effort[2][64] = {};    // of the search behind a hash entry, by whether it is a lower bound, since a cut takes far
+                                   // fewer nodes, and by its depth, in 512ths of a doubling
     int32_t of_depth[64] = {};     // of a move's search, by the depth of the first one
     int32_t of_move[2][12][64] = {};   // how much more than usual a move costs: captures and quiet moves apart, by piece and square
     int64_t of_place[16][2] = {};  // the nodes that count as one place of the late move count, in 256ths, by the node's
@@ -238,7 +239,9 @@ struct Costs {
     // How dear a move has been against the usual one of its depth, in 64ths of a doubling
     int more(bool is_quiet, Piece pc, Move m) const { return of_move[is_quiet][int(pc)][int(m.to())] / 256; }
     // The same of the search that a hash entry stands for
-    int more(const TTEntry& e) const { return (e.effort() * 256 - effort[std::clamp(e.depth(), 0, 63)]) / 8; }
+    int more(const TTEntry& e) const {
+        return (e.effort() * 256 - effort[e.bound() == BOUND_LOWER][std::clamp(e.depth(), 0, 63)]) / 8;
+    }
 };
 
 // The block of own-tables: small tables that speak for a quiet move beside the voices, in 65536ths of a unit of the log odds.
@@ -304,6 +307,7 @@ struct SearchWorker {
     int64_t change_lately = 0, change_always = 0;
     // How often captures on a square beat alpha against all captures, in 4096ths, by the side to move (FocusTake)
     int take_works[2][64] = {}, takes_work = 1024;
+    int usual_held = 0;   // how often the moves of the hash entries have held, in 65536ths (HeldMove)
     VoiceWeights voice_weights;
     Costs costs;
     FactOdds fact_odds;
@@ -471,11 +475,11 @@ static_assert(log2_64(1) == 0 && log2_64(2) == 64 && log2_64(3) == 96 && log2_64
 
 // The block of own-tables: the size of the search that ends at a store, for its hash entry. The usual size at that depth
 // learns it. Where no switch reads them nothing is counted
-inline int note_effort(uint64_t nodes_before, Depth depth) {
+inline int note_effort(uint64_t nodes_before, Depth depth, Bound bound) {
     const SPSAParams& sp = SPSAParams::get();
     if (!(sp.effort_keep | sp.effort_lmr | sp.effort_ext | sp.effort_store | sp.cost_order)) return 0;
     const int effort = effort_of(local_nodes - nodes_before);
-    int32_t& usual = worker->costs.effort[std::clamp(depth, 0, 63)];
+    int32_t& usual = worker->costs.effort[bound == BOUND_LOWER][std::clamp(depth, 0, 63)];
     usual += (effort * 256 - usual) / 64;
     return effort;
 }
@@ -1732,7 +1736,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
                 tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
                           it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation(),
-                          note_effort(nodes_before, 0));
+                          note_effort(nodes_before, 0, BOUND_LOWER));
             }
             return value;  // fail-soft
         }
@@ -1780,7 +1784,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 ss->refuter = m;
                 if (TT.should_store(tte, tt_found, 0))
                     tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
-                              TT.generation(), note_effort(nodes_before, 0));
+                              TT.generation(), note_effort(nodes_before, 0, BOUND_LOWER));
                 return value;  // fail-soft
             }
             if (value > best_value) {
@@ -1802,7 +1806,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
         tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
                   MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation(),
-                  note_effort(nodes_before, 0));
+                  note_effort(nodes_before, 0, BOUND_UPPER));
     }
 
     return best_value;
@@ -1913,7 +1917,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // The bound as probed: the cutoff and the singular test read this, not the
     // slot, which the null move or ProbCut may have overwritten since
     const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
-    const int times_held = found ? tt_entry.held() : 0;   // how often its move has come back (HeldMove)
+    // How often its move has come back, in 65536ths, against the usual number of such entries (HeldMove)
+    int held_more = 0;
+    if (found && tt_entry.move() && own_side(SPSAParams::get().held_move)) {
+        held_more = tt_entry.held() * 65536 - worker->usual_held;
+        worker->usual_held += held_more / 256;
+    }
 
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
@@ -2230,7 +2239,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
                 if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
                     tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
-                              TT.generation(), note_effort(nodes_before, rdepth + 1));
+                              TT.generation(), note_effort(nodes_before, rdepth + 1, BOUND_LOWER));
                 return value;
             }
         }
@@ -2604,10 +2613,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 if (const TTEntry* last = TT.peek(child_key); last && last->bound() != BOUND_NONE)
                     r -= side * std::clamp(4 * worker->costs.more(*last), -512, 512);
             // HeldMove, ours: a hash move that several searches of this position have found again has beaten the others as
-            // often, so they are reduced more beside it, by up to a third of a ply, and less beside a new one, or the other
-            // way round
+            // often, so they are reduced more beside it, by 0.16 plies each time, and less beside a new one, or the other way
+            // round. The usual number is taken off, so the reductions stay the same in the mean
             if (const int side = own_side(sp.held_move); side && tt_move != MOVE_NONE && m != tt_move)
-                r += side * 160 * (times_held - 1);
+                r += side * 160 * held_more / 65536;
             // HardNode, ours: where the moves so far took more nodes to refute than usual the node is on the edge, so the
             // next ones lose a quarter ply less for each doubling, or more. As EffortCut it read +2.3 +- 2.1 in TEST 715
             if (const int side = own_side(sp.hard_node))
@@ -2837,7 +2846,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
                 if (!stop.load(std::memory_order_relaxed)
                     && TT.should_store(tte, found, depth + sp.tt_store_slack)) {
-                    const int effort = note_effort(nodes_before, depth);
+                    const int effort = note_effort(nodes_before, depth, BOUND_LOWER);
                     if (!old_one_stays(effort))
                         tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval,
                                   TT.generation(), effort);
@@ -3204,7 +3213,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // failed least is noise. It stores none, so the entry keeps the move an
         // earlier search found (TTEntry::save preserves it).
         if (TT.should_store(tte, found, depth + sp.tt_store_slack)) {
-            const int effort = note_effort(nodes_before, depth);
+            const int effort = note_effort(nodes_before, depth, bound);
             if (!old_one_stays(effort))
                 tte->save(node_key, value_to_tt(best_value, ss->ply), pv_node, bound, depth,
                           bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation(), effort);
@@ -4177,6 +4186,7 @@ void clear_search_history() {
         w->change_lately = w->change_always = 0;
         std::memset(w->take_works, 0, sizeof(w->take_works));
         w->takes_work = 1024;
+        w->usual_held = 0;
         w->voice_weights = VoiceWeights();
         w->costs = Costs();
         std::memset(&w->fact_odds, 0, sizeof(w->fact_odds));
