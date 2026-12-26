@@ -260,9 +260,8 @@ exit 1
 #   avxvnni     vpdpbusd in its VEX form, which objdump prints as {vex}
 #   avx2        vpmaddubsw on ymm (the dense layers)
 #   base        paddw or psubw without the VEX v prefix (the SSE2 accumulator)
-# The accumulator wraps instead of saturating since PR #106. In the universal
-# build (gcc 16) every zmm vpaddw/vpsubw comes from the two AVX-512 kernel
-# files and every legacy paddw/psubw from nnue_k_base.
+# In the universal build every zmm vpaddw/vpsubw comes from the two AVX-512
+# kernel files and every legacy paddw/psubw from nnue_k_base.
 #   dotprod     sdot (NEON), and ARM's base level adds its products by sadalp
 # Counting all ymm use would not work on Windows, where the C++ runtime links
 # in its own CPU-dispatched AVX2 string routines.
@@ -790,7 +789,7 @@ fi
   echo
   echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline), the Linux ARM one those for CPUs with and without the dot product, and each runs the best the CPU supports. The \`info string\` that reports the network names it. Each binary is about $size MB, the network included."
   echo
-  echo "The binaries are profile-guided: compiled with a profile of their own search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7 and i9 X-series 7000 and 9000 models), a build of your own may be faster: [Download]($url#download) in the README has the three commands."
+  echo "The binaries are profile-guided: compiled with a profile of their own search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7 and i9 X-series 7000 and 9000 models), a build of your own may be faster: [Build]($url#build) in the README has the commands."
   echo
   echo "## Reporting a result or a bug"
   echo
@@ -895,18 +894,8 @@ done
 # > search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs
 # > (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7
 # > and i9 X-series 7000 and 9000 models), a build of your own may be faster:
-# > [Download](https://github.com/changcheng967/Luminex#download) in the README
-# > has the three commands.
-#
-# The first release with these binaries says, under Downloads, that the old
-# x86-64 assets are gone, since the README told users with fast CPUs to take
-# `-modern`:
-#
-# > **One x86-64 download per OS now.** The `-modern`, `-glibc235` and
-# > `-glibc235-modern` binaries are retired. If you used `-modern`, take
-# > `luminex-linux-x86-64` or `luminex-windows-x86-64.exe`: it picks the
-# > AVX2 or AVX-512 kernels `-modern` had by itself, and AVX-VNNI on CPUs
-# > such as Arrow Lake.
+# > [Build](https://github.com/changcheng967/Luminex#build) in the README has
+# > the commands.
 #
 # Needs is what the binary needs from the system: glibc and libstdc++ on Linux
 # (nothing on ARM, where it is static), any runtime to install on Windows, the
