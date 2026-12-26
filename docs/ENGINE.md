@@ -109,7 +109,9 @@ moves are reduced by. Promotions are never skipped.
 
 - No further quiet move is searched after a number of legal moves that grows
   with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
-  smaller below, which is ours.
+  smaller below. It is also larger where the node is expected to fail low, at a
+  position that the hash table does not know, and far from the root. All of that
+  is ours.
 - A quiet move is skipped when its tables give it too small a chance to beat
   alpha for the depth.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
@@ -136,9 +138,10 @@ kind of move costs about the same number of misses for the nodes it saves.
 A node without a hash move is searched a ply shallower. A node whose move was
 reduced a lot gets a ply back when the opponent stands no worse than before, and
 one where the last two evals add up to much loses a ply. The hash table is asked
-for the depth that is left after these. Once a move has raised alpha on the
-principal variation, the other moves there are searched shallower. The root
-reduces its late moves by their rank.
+for the depth that is left after these, from depth 9 on for a ply more, and in a
+singular test for a ply less. The last two are ours. Once a move has raised alpha
+on the principal variation, the other moves there are searched shallower. The
+root reduces its late moves by their rank.
 
 ### Extensions
 
