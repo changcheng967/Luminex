@@ -314,7 +314,7 @@ struct SPSAParams {
     // The correction of the static eval counts for a quarter more, or less. One that raises the eval counts for three
     // quarters, or one that lowers it. Two plies less for want of a hash move at an expected cut node that a late move led to
     int corr_full = 0, corr_sign = 0, late_iir = 0;
-    // From depth 9 on a hash entry has to be deeper than asked, by a ply more every four plies. The singular test at a third
+    // From depth 13 on a hash entry has to be deeper still, by a ply more every four plies. The singular test at a third
     // of the depth. What a quiet move may lose by exchange grows with the cube of the plies left, or it is 60 more at any
     // depth, or 60 less. A captures search where every move failed low says a value halfway to alpha. The late move count
     // longer at an expected cut node the later the opponent's move stood in his list, or shorter
