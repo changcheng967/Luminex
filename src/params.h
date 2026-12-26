@@ -286,6 +286,12 @@ struct SPSAParams {
     // captures may gain by that and none falls back. A losing capture comes when no quiet move left has a better chance.
     // Or all of them do by one chance for the label and the depth. And all captures come in the order of their chances
     int take_worth = 0, take_turn = 0, quiet_tail = 0, take_for = 0;
+    // The pace at which the tables of the quiet moves learn (set_pace explains each one): of all lessons, of the tables that
+    // look far back, of the entries with many lessons, of what the search says against what the static eval says, of moves
+    // that beat alpha, of deep lessons, of entries that are pushed the same way again, of entries that this search has not
+    // touched yet, of the count that says how sure an entry is, and of the node's small tables
+    int pace_all = 0, pace_far = 0, pace_mature = 0, pace_source = 0, pace_finds = 0, pace_deep = 0, pace_sign = 0,
+        pace_old = 0, pace_sure = 0, pace_node = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -412,6 +418,16 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TakeTurn",        &SPSAParams::take_turn,        -100,   100},
     {"QuietTail",       &SPSAParams::quiet_tail,       -100,   100},
     {"TakeFor",         &SPSAParams::take_for,         -100,   100},
+    {"PaceAll",         &SPSAParams::pace_all,         -100,   100},
+    {"PaceFar",         &SPSAParams::pace_far,         -100,   100},
+    {"PaceMature",      &SPSAParams::pace_mature,      -100,   100},
+    {"PaceSource",      &SPSAParams::pace_source,      -100,   100},
+    {"PaceFinds",       &SPSAParams::pace_finds,       -100,   100},
+    {"PaceDeep",        &SPSAParams::pace_deep,        -100,   100},
+    {"PaceSign",        &SPSAParams::pace_sign,        -100,   100},
+    {"PaceOld",         &SPSAParams::pace_old,         -100,   100},
+    {"PaceSure",        &SPSAParams::pace_sure,        -100,   100},
+    {"PaceNode",        &SPSAParams::pace_node,        -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

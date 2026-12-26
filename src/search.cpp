@@ -290,6 +290,18 @@ struct VoiceWeights {
     VoiceWeights() { std::fill_n(&of[0][0][0], 3 * 5 * Voices::COUNT, int32_t(ONE)); }
 };
 
+// The pace of the lessons, set before every search from the switches named Pace (set_pace, teach_at_pace)
+struct Pace {
+    alignas(32) int32_t rate[Voices::COUNT] = {};   // of each table, as teach_voices counts it
+    alignas(16) uint8_t early[16] = {};             // the weight by the lessons that an entry has had, in 64ths. With marks
+                                                    // the first eight are for an entry whose mark differs
+    int find = 64, fail = 64, eval = 64;            // of a move that beat alpha, one that did not, and the static eval, in 64ths
+    int ply = LESSON_PLY;                           // more for each ply of depth, percent
+    int node = LESSON_NODE;                         // of the node's small tables, thousandths of a unit
+    bool by_sign = false, by_search = false;        // what an entry marks: the way of its last lesson, or in which search it was
+    bool by_worth = false;                          // whether a lesson counts only where its outcome was open
+};
+
 // Ours: the chance that a capture beats alpha, learned as the quiet moves learn theirs and on the same scale, by small tables
 // of log odds in 65536ths of a unit that add up. So the two can be held against each other (TakeWorth, TakeTurn, TakeFor)
 struct TakeOdds {
@@ -361,6 +373,7 @@ struct SearchWorker {
     Costs costs;
     FactOdds fact_odds;
     TakeOdds take_odds;
+    Pace pace;
     // Which kinds of its switches are on in this search (begin_worker_search), so that a node asks one question a kind: what
     // joins the log odds of a quiet move, small tables among it, a reduction, the lesson of a search, what counts costs or
     // efforts, and the order of the captures and of the quiet moves. And three parts that every quiet move meets
@@ -368,6 +381,7 @@ struct SearchWorker {
         bool speaks = false, tables = false, reduces = false, teaches = false, costs = false, effort = false;
         bool takes = false, orders = false;
         bool take_odds = false, by_turns = false;   // the chances of the captures are learned, and losing ones have a turn
+        bool pace = false;   // the lessons have a pace of their own
         bool small_out = false, stand_for = false, remembers = false;
         int low_plies = 3;   // the low-ply table speaks from ply 1 to here, and LowPlyOut takes it out
     } own;
@@ -730,10 +744,105 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
     return t;
 }();
 
+// The pace of the lessons, ours. In the night to 2026-12-26 all lessons at three halves of today's pace won 5 Elo against two
+// thirds of it, and at three halves against a half for the entries with many lessons alone 2.5. So where does the pace
+// matter? Each switch moves it for one part, and where it can it takes from the other part what it gives
+static void set_pace(Pace& pace) {
+    constexpr int VALUE_UNIT = ODDS / 16;
+    const SPSAParams& sp = SPSAParams::get();
+    const auto turned = [](int option, int up, int down) {   // 64ths: up where it is on, down where it is turned round
+        const int side = own_side(option);
+        return side > 0 ? up : side < 0 ? down : 64;
+    };
+    pace = Pace();
+    // PaceAll: every lesson at three halves of the pace, or at nine quarters. PaceFar: the replies three plies back and more
+    // and the pawns faster, main and the last two replies slower, or the other way
+    for (int i = 0; i < Voices::COUNT; ++i)
+        pace.rate[i] = int(int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000 * turned(sp.pace_all, 96, 144) / 64
+                           * (i < 3 ? turned(sp.pace_far, 48, 85) : turned(sp.pace_far, 85, 48)) / 64);
+    // PaceMature: the entries with the full count of lessons faster, or all others
+    for (int n = 0; n < 16; ++n)
+        pace.early[n] = uint8_t(std::min(EARLY_WEIGHT[n] * (n == 15 ? turned(sp.pace_mature, 96, 64) : turned(sp.pace_mature, 64, 96))
+                                         / 64, 255));
+    // PaceSign: an entry that is pushed the same way again lags behind and learns faster, one that is pushed back slower, or
+    // the other way (Jacobs, 1988, for neural networks). PaceOld: an entry that no lesson of this search has touched learns
+    // the first one faster. Either keeps a mark in the fourth bit of the count, which then goes on every second time
+    pace.by_sign = own_side(sp.pace_sign) != 0;
+    pace.by_search = !pace.by_sign && own_on(sp.pace_old);
+    if (pace.by_sign || pace.by_search) {
+        const std::array<int, 16> all = std::to_array<int, 16>({pace.early[0], pace.early[2], pace.early[4], pace.early[6],
+            pace.early[8], pace.early[10], pace.early[12], pace.early[15], pace.early[0], pace.early[2], pace.early[4],
+            pace.early[6], pace.early[8], pace.early[10], pace.early[12], pace.early[15]});
+        const int differs = pace.by_sign ? turned(sp.pace_sign, 48, 85) : 128, same = pace.by_sign ? turned(sp.pace_sign, 85, 48) : 64;
+        for (int n = 0; n < 16; ++n) pace.early[n] = uint8_t(std::min(all[n] * (n < 8 ? differs : same) / 64, 255));
+    }
+    // PaceSource: the lessons of the search faster and those of the static eval slower, or the other way. PaceFinds: moves
+    // that beat alpha teach faster and the others slower, or the other way
+    pace.eval = turned(sp.pace_source, 48, 85);
+    pace.find = turned(sp.pace_source, 85, 48) * turned(sp.pace_finds, 85, 48) / 64;
+    pace.fail = turned(sp.pace_source, 85, 48) * turned(sp.pace_finds, 48, 85) / 64;
+    // PaceDeep: a lesson weighs twice as much more for each ply of depth, or no more
+    pace.ply = own_side(sp.pace_deep) > 0 ? 2 * LESSON_PLY : own_side(sp.pace_deep) < 0 ? 0 : LESSON_PLY;
+    // PaceNode: the small tables of what the node says at twice their pace, or at half of it
+    pace.node = LESSON_NODE * turned(sp.pace_node, 128, 32) / 64;
+    // PaceSure: the count of an entry's lessons goes on only where the outcome was open, between one in seven and six in
+    // seven. What was expected made no entry surer
+    pace.by_worth = own_on(sp.pace_sure);
+}
+
+// teach_voices at that pace
+[[gnu::noinline]] static void teach_at_pace(const Voices& v, int error, int weight, bool from_search) {
+    constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
+    const Pace& pace = worker->pace;
+    weight = std::min(weight * (!from_search ? pace.eval : error > 0 ? pace.find : pace.fail) / 64, 1 << 10);
+    const bool marks = pace.by_sign || pace.by_search;
+    const int mark = (pace.by_sign ? error > 0 : TT.search_id() & 1) && marks ? 8 : 0, flip = marks ? mark ^ 8 : 0;
+    const int most = marks ? 7 : 15, size = std::abs(error);
+    const int more = (!pace.by_worth || size * (4096 - size) >= 4096 * 4096 / 8) && !(marks && (local_nodes & 1)) ? 1 : 0;
+#if defined(__AVX2__)
+    if (v.apart) {
+        const __m256i entries = _mm256_cvtepi16_epi32(_mm_setr_epi16(*v.entry[0], *v.entry[1], *v.entry[2], *v.entry[3],
+                                                                     *v.entry[4], *v.entry[5], *v.entry[6], *v.entry[7]));
+        const __m256i low = _mm256_and_si256(entries, _mm256_set1_epi32(15)), value = _mm256_srai_epi32(entries, 4);
+        const __m256i early = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(pace.early))),
+            _mm256_or_si256(_mm256_xor_si256(low, _mm256_set1_epi32(flip)), _mm256_set1_epi32(int(0x80808000))));
+        const __m256i rate = _mm256_mullo_epi32(early, _mm256_load_si256(reinterpret_cast<const __m256i*>(pace.rate)));
+        const __m256i push = _mm256_set1_epi32(error * weight), half = _mm256_set1_epi64x(int64_t(1) << 33);
+        const __m256i even = _mm256_add_epi64(_mm256_mul_epi32(rate, push), half);
+        const __m256i odd = _mm256_add_epi64(_mm256_mul_epi32(_mm256_srli_epi64(rate, 32), push), half);
+        const __m256i whole = _mm256_srai_epi32(_mm256_blend_epi32(_mm256_srli_epi64(even, 32), odd, 0xAA), 2);
+        // No step is larger than LIMIT, so no weight carries an entry over it
+        const __m256i step = _mm256_max_epi32(_mm256_min_epi32(whole, _mm256_set1_epi32(LIMIT)), _mm256_set1_epi32(-LIMIT));
+        const __m256i fade = _mm256_cvttps_epi32(
+            _mm256_div_ps(_mm256_cvtepi32_ps(_mm256_mullo_epi32(value, _mm256_abs_epi32(step))), _mm256_set1_ps(LIMIT)));
+        const __m256i full = _mm256_set1_epi32(most);
+        const __m256i count = _mm256_min_epi32(_mm256_add_epi32(_mm256_and_si256(low, full), _mm256_set1_epi32(more)), full);
+        const __m256i taught = _mm256_or_si256(_mm256_slli_epi32(_mm256_add_epi32(value, _mm256_sub_epi32(step, fade)), 4),
+                                               _mm256_or_si256(count, _mm256_set1_epi32(mark)));
+        const __m128i packed = _mm_packs_epi32(_mm256_castsi256_si128(taught), _mm256_extracti128_si256(taught, 1));
+        const auto write = [&]<int I>() {
+            if (!is_silent(v.entry[I])) *v.entry[I] = int16_t(_mm_extract_epi16(packed, I));
+        };
+        [&]<int... I>(std::integer_sequence<int, I...>) { (write.template operator()<I>(), ...); }(
+            std::make_integer_sequence<int, Voices::COUNT>());
+        return;
+    }
+#endif
+    for (int i = 0; i < Voices::COUNT; ++i) {
+        if (is_silent(v.entry[i])) continue;
+        const int low = *v.entry[i] & 15, value = *v.entry[i] >> 4;
+        const int64_t whole = (int64_t(error) * weight * pace.early[low ^ flip] * pace.rate[i] + (int64_t(1) << 33)) >> 34;
+        const int step = int(std::clamp<int64_t>(whole, -LIMIT, LIMIT));
+        *v.entry[i] = int16_t((value + step - value * std::abs(step) / LIMIT) * 16 + (std::min((low & most) + more, most) | mark));
+    }
+}
+
 // Every entry of v moves by its table's rate times the error, which is in 4096ths and weighs so many 64ths. An entry
 // keeps the count of its lessons, up to 15, in its low four bits, and gives up more of its value the further it is from
 // 0, so it stays within ODDS_LIMIT
-inline void teach_voices(const Voices& v, int error, int weight) {
+inline void teach_voices(const Voices& v, int error, int weight, bool from_search) {
+    if (worker->own.pace) return teach_at_pace(v, error, weight, from_search);
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
 #if defined(__AVX2__)
     // Eight entries at once, where no two of them are the same. The weights by the lessons fit a byte each, the rates by
@@ -797,7 +906,7 @@ inline void teach_by_eval(const Voices& v, int change) {
     if (own_on(SPSAParams::get().eval_unit)) change = in_usual_size(change);
     const int error = chance(std::clamp(change + LESSON_EVAL_OFFSET, -1000, 1000) * 65536 / LESSON_EVAL_UNIT)
                     - chance(odds_of(v.sum()));
-    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * LESSON_EVAL / 100);
+    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * LESSON_EVAL / 100, false);
 }
 
 // What the node says of one move beside the moves' tables: an entry of each of its small tables
@@ -1100,10 +1209,12 @@ inline int error_of(const Voices& v, const NodeVoices& node, MoreOdds more, bool
 // percent for the voices
 inline void teach_by_search(const Voices& v, const NodeVoices& node, MoreOdds more, bool beat_alpha, int depth, int percent) {
     const int error = error_of(v, node, more, beat_alpha);
-    for (int32_t* entry : node.entry) *entry += error * 16 * LESSON_NODE / 1000;
+    const Pace& pace = worker->pace;
+    for (int32_t* entry : node.entry) *entry += error * 16 * pace.node / 1000;
     if (std::abs(error) < LEAST_ERROR) return;
-    const int weight = 64 * (100 + LESSON_PLY * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
-    teach_voices(v, error, (beat_alpha ? weight * LESSON_SUCCESS / 100 : weight) * percent / 100);
+    const int weight = 64 * (100 + pace.ply * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
+    // No switch carries a lesson over what an entry can take
+    teach_voices(v, error, std::min((beat_alpha ? weight * LESSON_SUCCESS / 100 : weight) * percent / 100, 700), true);
 }
 
 // EvasionTeach, ours: most checks are met in the captures search, at the ends of the lines, and what a quiet evasion was worth
@@ -1114,7 +1225,7 @@ inline void teach_by_search(const Voices& v, const NodeVoices& node, MoreOdds mo
     const int says = find_voices_here(pos, ss, m, v);
     const int error = (beat_alpha ? 4096 : 0) - chance(odds_of(says) + worker->node_odds.place[3][0][std::min(searched, 3)]);
     v.apart = rows_apart(ss);
-    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 32);
+    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 32, true);
 }
 
 inline Value eval_cached(const Position& pos) {
@@ -3877,6 +3988,9 @@ static void begin_worker_search(SearchWorker* w) {
     own.by_turns = own_on(sp.take_turn) || own_on(sp.quiet_tail) || own_side(sp.take_worth) != 0;
     own.teaches = own.costs || own.take_odds || (sp.focus_take | sp.their_best | sp.mind_change | sp.old_news | sp.blame_less
                                                  | sp.budget_count | sp.piece_gap) != 0;
+    own.pace = (sp.pace_all | sp.pace_far | sp.pace_mature | sp.pace_sign | sp.pace_old | sp.pace_source | sp.pace_finds
+                | sp.pace_sure) != 0;
+    set_pace(w->pace);
     own.takes = (sp.cost_takes | sp.save_take | sp.focus_take | sp.take_memory) != 0;
     own.remembers = own_on(sp.loss_memory);
     own.orders = own.speaks || own.remembers || (sp.lesser_for | sp.loser_for | sp.check_for) != 0;
