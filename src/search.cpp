@@ -1125,6 +1125,15 @@ static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
     return list;
 }
 
+// ComingDraw: whether the side to move can repeat a position at once. The opponent has just taken his last move back, and
+// taking back ours leads to the position before both. So the node is worth a draw at least, and a search that asks for
+// less can end. The rule is known (Marcel van Kervinck's thesis on Rookie, 2004, which finds every such move by a table
+// of keys), this form without a table is ours
+inline bool can_repeat(const Position& pos, const Stack* ss) {
+    const Move ours = (ss - 2)->current_move;
+    return ss->ply >= 4 && ours && ours != MOVE_NULL && !ours.is_castling() && pos.returns_by(Move(ours.to(), ours.from()));
+}
+
 // Quiescence search
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
@@ -1162,6 +1171,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // A draw returns its own value (contempt and noise) even at or below
         // alpha, so the bound its parent gets is the draw's, not alpha
         return draw_value;
+    }
+    if (COMING_DRAW >= 50 && alpha < VALUE_DRAW && can_repeat(pos, ss)) {
+        const int ours = int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? 1 : -1;
+        alpha = std::max(alpha, Value(VALUE_DRAW + int(local_nodes & 2) - 1 - ours * (params.contempt / 2)));
+        if (alpha >= beta) return alpha;
     }
 
     // TT probe. An entry of depth 0 or more is at least as deep as qsearch.
@@ -1481,6 +1495,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // Mate distance pruning
     alpha = std::max(Value(-VALUE_MATE + ss->ply), alpha);
     beta = std::min(Value(VALUE_MATE - ss->ply - 1), beta);
+    if (depth > 0 && COMING_DRAW >= 50 && alpha < VALUE_DRAW && can_repeat(pos, ss)) {
+        const int ours = int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? 1 : -1;
+        alpha = std::max(alpha, Value(VALUE_DRAW + int(local_nodes & 2) - 1 - ours * (params.contempt / 2)));
+    }
     if (alpha >= beta) {
         return alpha;
     }

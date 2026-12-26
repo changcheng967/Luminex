@@ -21,6 +21,7 @@ inline int LOW_DRAW = 2;                // a node that failed low is drawn towar
 inline int SINGULAR_LESS = 3;           // the singular test has half of the depth less so many, plies
 inline int KEEP_DEEP_FROM = 9;          // from this depth on a hash answer has to be a ply deeper
 inline int KEEP_DEEP_TWO = 99;          // and from this one on two plies
+inline int COMING_DRAW = 0;             // on at 50 and above: a node that can repeat at once is worth a draw at least
 // Older rules that go where the number is 50 and above: the quiet checks of the captures search, the extension of a
 // check that wins material, the ply for the other moves of a singular node, the tighter margin of an ending, the half
 // way of standing pat, the extension of a long line of checks, the order by known evals, the extension of a recapture
