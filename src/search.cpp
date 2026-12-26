@@ -1664,7 +1664,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     int moves_searched = 0;
 
     // Captures by MVV-LVA, the TT move first
-    const bool by_cost = own_on(SPSAParams::get().qs_cost) && !in_check;
+    const int by_cost = in_check ? 0 : own_side(SPSAParams::get().qs_cost);
     if (!in_check) {
         for (ScoredMove* it = moves; it != end; ++it) {
             static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
@@ -1674,9 +1674,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 it->value = pv[captured] * 10 - pv[attacker];
                 if (it->move.is_promotion()) it->value += pv[it->move.promotion_type()];
                 // QsCost, ours: the captures search holds more than a third of all nodes, and where one capture is enough the
-                // best order goes by chance over cost. So one that takes twice the usual nodes counts two pawns less
+                // best order goes by chance over cost. So one that takes twice the usual nodes counts two pawns less, or more
                 if (by_cost)
-                    it->value -= 31 * (worker->costs.of_leaf[int(pos.piece_on(it->move.from()))][int(it->move.to())] / 256);
+                    it->value -= by_cost * 31
+                               * (worker->costs.of_leaf[int(pos.piece_on(it->move.from()))][int(it->move.to())] / 256);
             } else {
                 // Quiet queen promotion: ordered by its material gain (Q - P),
                 // between a pawn capturing a queen and one capturing a rook
@@ -1772,8 +1773,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         pos.undo_move(it->move);
 
-        // QsCost learns what the capture took, against the usual at this ply of the captures search
-        if (by_cost)
+        // QsCost learns what it took to refute the capture, against the usual at this ply of the captures search
+        if (by_cost && value <= alpha)
             learn_cost(worker->costs.of_leaf_ply[std::clamp(-depth, 0, 7)],
                        worker->costs.of_leaf[int(pos.piece_on(it->move.from()))][int(it->move.to())], local_nodes - nodes_until);
 
@@ -2820,8 +2821,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         pos.undo_move(m);
 
-        // How dear the move was, in 64ths of a doubling above the usual nodes at its depth
-        const bool counts_cost = (sp.cost_order | sp.cost_lmr | sp.cost_takes | sp.hard_lesson | sp.hard_node) && !pv_node;
+        // How dear the move was to refute, in 64ths of a doubling above the usual nodes at its depth. A move that beats alpha
+        // is searched again and says nothing of that
+        const bool counts_cost = (sp.cost_order | sp.cost_lmr | sp.cost_takes | sp.hard_lesson | sp.hard_node) && !pv_node
+                              && value <= alpha;
         const int dear = counts_cost ? learn_cost(worker->costs.of_depth[std::clamp(new_depth, 0, 63)],
                                                   worker->costs.of_move[is_quiet][int(mover)][int(m.to())],
                                                   local_nodes - nodes_until) : 0;
@@ -3037,8 +3040,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     }
                     if (gives_chk && !own_part(&SPSAParams::small_out)) score += 200000;   // SmallOut takes it out
                     // CostTakes, ours: as CostOrder does for the quiet moves, a capture that costs twice the usual comes
-                    // later at an expected cut node, by two pawns of its victim's worth
-                    if (cut_node && own_on(sp.cost_takes)) score -= 31 * worker->costs.more(false, pos.piece_on(m.from()), m);
+                    // later at an expected cut node, by two pawns of its victim's worth, or earlier
+                    if (const int side = own_side(sp.cost_takes); side && cut_node)
+                        score -= side * 31 * worker->costs.more(false, pos.piece_on(m.from()), m);
                     if (threats & square_bb(m.to())) score += 5 * piece_value[pos.piece_type_on(in_danger)];   // SaveTake
                     // FocusTake, ours: where captures work now is learned at once by one entry a square. A square where one
                     // in four more of them works is worth two pawns of the victim
@@ -3225,15 +3229,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         // CostOrder, ours: where one good move is enough, boxes that cost something to open are best opened by their chance
         // over their cost (Weitzman, 1979), which takes the logarithm of the cost off the log odds. The cost is what moves of
-        // this piece to this square take, or by half what the very same move took, where its hash entry is known already
-        if (cut_node && own_on(sp.cost_order))
+        // this piece to this square take, or by half what the very same move took, where its hash entry is known already. Or
+        // the other way round, since what is dear to refute is also nearer to a good move
+        if (const int side = own_side(sp.cost_order); side && cut_node)
             for (ScoredMove* it = quiets; it != quiet_end; ++it) {
                 const Move m = it->move;
                 if (m == tt_move) continue;
                 const TTEntry* last = eo_peek && !m.is_castling() ? TT.peek(pos.key_after(m)) : nullptr;
                 const int more = last && last->bound() != BOUND_NONE ? std::clamp(worker->costs.more(*last), -192, 192) / 2
                                                                      : worker->costs.more(true, pos.piece_on(m.from()), m);
-                it->value -= more * ODDS * 7 / 640;   // a doubling is 0.7 units of the log odds
+                it->value -= side * more * ODDS * 7 / 640;   // a doubling is 0.7 units of the log odds
             }
 
         // LoserLater, ours: what a move loses by exchange tells much of its fate, but to ask it of every move is dear. So a

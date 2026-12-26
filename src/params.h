@@ -231,8 +231,8 @@ struct SPSAParams {
     // whose last search was dear for its depth is reduced less, or more
     int effort_keep = 0, effort_lmr = 0;
     // What a move costs, learned by its piece and the square it enters. At expected cut nodes cheap quiet moves come
-    // first. Dear moves are reduced more, or less. Cheap captures come first at expected cut nodes. The quiet moves end
-    // once the tries have cost so many nodes, not after so many moves
+    // first, or dear ones. Dear moves are reduced more, or less. Cheap captures come first at expected cut nodes, or dear
+    // ones. The quiet moves end once the tries have cost so many nodes, not after so many moves
     int cost_order = 0, cost_lmr = 0, cost_takes = 0, budget_count = 0;
     // Small tables of log odds that speak for a quiet move beside the big ones. By the square it enters, and by the one it
     // leaves, which learn five times as fast. By what it has to do with the piece that the opponent has just moved, and
@@ -260,9 +260,9 @@ struct SPSAParams {
     // not far smaller
     int voice_weights = 0, hard_lesson = 0, hard_node = 0, focus_take = 0, effort_store = 0;
     // A quiet move that beats alpha where the hash entry had said that none does teaches double, or half. A capture is
-    // ordered by what its own last search said, from depth 3 on. The captures search tries cheap captures first. The move
-    // that we wanted to play two plies before and did not has a chance of its own, and so has a move to a square where the
-    // opponent's quiet moves work
+    // ordered by what its own last search said, from depth 3 on. The captures search tries cheap captures first, or dear
+    // ones. The move that we wanted to play two plies before and did not has a chance of its own, and so has a move to a
+    // square where the opponent's quiet moves work
     int mind_change = 0, take_memory = 0, qs_cost = 0, plan_move = 0, their_best = 0;
     // More of ours in the place of borrowed parts. The reductions stop reading the three older histories. A check comes
     // earlier by what the tables have learned of checks. What a move is worth that enters or leaves the attack of a lesser
