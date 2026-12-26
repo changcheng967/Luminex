@@ -95,11 +95,6 @@ if(MSVC)
     endif()
 
     # Instruction set: an explicit level for the CPUs the binary is meant for.
-    # This used to probe /arch:AVX512, then AVX2, then SSE4_2 and keep the newest
-    # the compiler accepted, which tests the compiler rather than the target CPU.
-    # The probe's HAS_ names never matched either, so every accepted flag was
-    # added: MSVC kept the last valid one (AVX2) and clang-cl, whose last one
-    # (SSE4_2) is not a valid x64 level, dropped them all and built for SSE2.
     # The release build is LUMINEX_DISPATCH, which takes no /arch.
     set(LUMINEX_MSVC_ARCH "AVX2" CACHE STRING "/arch level for MSVC and clang-cl: AVX512, AVX2 or SSE2 (the x64 default, no flag)")
     if(NOT LUMINEX_MSVC_ARCH MATCHES "^(AVX512|AVX2|SSE2)$")
@@ -401,11 +396,6 @@ if(LUMINEX_NATIVE AND LUMINEX_DISPATCH)
     message(FATAL_ERROR "LUMINEX_NATIVE builds for this machine, LUMINEX_DISPATCH for every CPU of its architecture: choose one")
 elseif(LUMINEX_NATIVE)
     target_compile_options(luminex PRIVATE -march=native)
-endif()
-
-# Platform specific libraries
-if(WIN32)
-    target_link_libraries(luminex PRIVATE)
 endif()
 
 # Link pthreads explicitly: glibc >= 2.34 folds it into libc so CI never

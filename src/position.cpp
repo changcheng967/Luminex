@@ -173,7 +173,7 @@ void Position::set(const std::string& fen) {
         }
     }
 
-    // En passant square. Canonical rule (same one make_move applies): keep it
+    // En passant square. Canonical rule (same one do_move applies): keep it
     // only when a pawn of the side to move can actually capture there. An
     // uncapturable square would be XORed out of the key on the next move
     // without ever having been XORed in.
@@ -224,7 +224,7 @@ void Position::set(const std::string& fen) {
         if (st_->castling_rights >> i & 1) k ^= Zobrist::castling[i];
 
     // ep_square is only ever set when capturable (see FEN parse and
-    // make_move), so its key contribution is unconditional here.
+    // do_move), so its key contribution is unconditional here.
     st_->next_key = k ^ Zobrist::side;
     if (st_->ep_square != SQUARE_NONE) {
         k ^= Zobrist::en_passant[file_of(st_->ep_square)];
@@ -796,9 +796,6 @@ bool Position::pseudo_legal(const Move m) const {
     Square from = m.from();
     Square to = m.to();
 
-    // Squares off the board (is_ok: below SQUARE_NONE = 64) are refused before board[] is read
-    if (!is_ok(from) || !is_ok(to)) return false;
-
     PieceType pt = piece_type_on(from);
 
     if (pt == PT_NONE) return false;
@@ -879,14 +876,6 @@ bool Position::pseudo_legal(const Move m) const {
     }
 
     return (attacks & square_bb(to)) != 0;
-}
-
-bool Position::capture(Move m) const {
-    return m.is_capture();
-}
-
-bool Position::capture_or_promotion(Move m) const {
-    return m.is_capture() || m.is_promotion();
 }
 
 bool Position::is_draw() const {

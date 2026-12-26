@@ -130,84 +130,6 @@ struct SearchParams {
     int tb_probe_limit = 7;
 };
 
-// A count of the search's statistics. Counting writes memory at about 120 places, most of them on every node, so only a
-// build with -DLUMINEX_STATS_BUILD counts (LUMINEX_SEARCH_STATS=1 then prints the counts after each search). In any
-// other build a count is nothing and reads 0.
-#ifdef LUMINEX_STATS_BUILD
-using StatCount = int64_t;
-#else
-struct StatCount {
-    constexpr StatCount(int64_t = 0) {}
-    constexpr void operator++(int) {}
-    constexpr void operator+=(int64_t) {}
-    constexpr operator int64_t() const { return 0; }
-};
-#endif
-
-// Search statistics for debugging
-struct SearchStats {
-    // Node counts
-    StatCount main_nodes = 0;
-    StatCount qs_nodes = 0;
-
-    // TT stats
-    StatCount tt_probes = 0;
-    StatCount tt_hits = 0;
-    StatCount tt_cutoffs = 0;
-    StatCount tt_hit_but_shallow = 0;  // TT hit but depth < current, no cutoff
-
-    // Eval cache stats
-    StatCount eval_cache_hits_main = 0;
-    StatCount eval_cache_misses_main = 0;
-    StatCount eval_cache_hits_qs = 0;
-    StatCount eval_cache_misses_qs = 0;
-
-    // Qsearch depth stats
-    StatCount qs_stand_pat_cutoffs = 0;   // eval >= beta, no captures searched
-    StatCount qs_delta_prunes = 0;        // delta pruning cutoffs
-    StatCount qs_cap_searched = 0;        // nodes where at least 1 capture was searched
-    StatCount qs_cap_cutoffs = 0;         // nodes where a capture caused cutoff
-    StatCount qs_no_moves = 0;            // nodes with no legal captures (all pruned or none)
-
-    // Pruning stats
-    StatCount null_move_prunes = 0;
-    StatCount futility_prunes = 0;
-    StatCount rev_futility_prunes = 0;
-    StatCount razoring_prunes = 0;
-    StatCount probcut_prunes = 0;
-    StatCount delta_prunes_qs = 0;
-    StatCount lmp_prunes = 0;
-    StatCount history_prunes = 0;
-
-    // LMR stats
-    StatCount lmr_total = 0;
-    StatCount lmr_researches = 0;
-
-    // Extension stats
-    StatCount singular_extensions = 0;
-    StatCount check_extensions = 0;
-    StatCount recapture_extensions = 0;
-
-    // Move ordering stats
-    StatCount captures_generated = 0;
-    StatCount captures_searched = 0;
-    StatCount quiets_generated = 0;
-    StatCount quiets_searched = 0;
-    StatCount first_move_cutoffs = 0;    // Cutoff on first non-TT move searched
-    StatCount iir_reductions = 0;
-
-    // PMG phase statistics
-    StatCount pmg_tt_cutoffs = 0;      // TT move caused cutoff
-    StatCount pmg_capture_cutoffs = 0; // Capture caused cutoff (quiets never generated)
-    StatCount pmg_quiet_generated = 0; // Had to generate quiet moves
-    StatCount pmg_quiet_cutoffs = 0;   // Quiet move caused cutoff
-};
-
-extern thread_local SearchStats g_stats;
-
-class Position;
-class TranspositionTable;
-
 // Root search
 Move search(Position& pos, const SearchBudget& request);
 
@@ -220,7 +142,7 @@ void clear_search_history();
 // The clock's lag measurement: clear on new game
 void clear_clock_lag();
 
-// Endgame tables: our reader of the Syzygy format (search.cpp)
+// Endgame tables: our reader of the Syzygy format (tbprobe.cpp)
 namespace tb {
 // Opens the tables in paths: directories separated by `;` on Windows and `:` elsewhere, while "" or "<empty>"
 // closes them all. Returns the files found. Never during a search.
@@ -245,7 +167,6 @@ extern SearchParams params;
 extern std::atomic<uint64_t> nodes;
 extern std::atomic<bool> stop;
 extern int root_depth;
-extern Value root_score;
 extern int num_threads;
 extern std::atomic<bool> ponder_mode;
 extern std::atomic<bool> ponderhit_received;
