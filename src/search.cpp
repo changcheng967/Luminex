@@ -259,6 +259,8 @@ struct SearchWorker {
     // Ply below which null moves are banned while a null-move verification
     // search is running (0 = no ban)
     int nmp_disabled_ply = 0;
+    // EffortRoot: the nodes that each root move took in the last iteration, by its two squares
+    uint64_t root_effort[64][64] = {};
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -1457,6 +1459,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     return int(deeper) - int(shallower & !deeper);
 }
 
+// SisterWild and SisterLmr: the moves of one node lead to nearly the same position, so what the search has just found for some
+// of them says how far evals can be trusted at the next one. How far the values of this node's children lay from their
+// static evals, in the mean and less what is usual, or 0 where no child has told yet. Ours
+inline int wildness(const Stack* ss) {
+    constexpr int USUAL = 50;
+    return ss->sister_count ? ss->sister_sum / ss->sister_count - USUAL : 0;
+}
+
 // Main search function (internal worker)
 [[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
     Value original_alpha = alpha;
@@ -1709,14 +1719,24 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const bool ending = popcount(pos.pieces()) <= 12;
     const bool carries = own_on(sp.carry_ply);
     if (carries) (ss + 1)->carry = ss->carry;   // CarryPly: every search below but a reduced one passes on what came
+    const bool sisters_tell = own_side(sp.sister_wild) || own_side(sp.sister_lmr);
+    if (sisters_tell) ss->sister_sum = ss->sister_count = 0;
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
     // tighter, and in an ending 30 tighter. It never falls below 0, where the
     // options could take it, so a node cuts only with its eval at beta or above.
     {
+        int own_margin = 0;
+        // SisterWild, for up to three plies
+        if (const int side = own_side(sp.sister_wild))
+            own_margin += side * std::clamp(wildness(ss - 1) / 4, -8, 16) * std::min(depth, 3);
+        // FirstWide: the first move of a node has no sisters yet. At expected cut nodes such an eval fails about twice as
+        // often as any other just inside the margin, so the margin is wider there. Counted in our own searches
+        if (const int side = own_side(sp.first_wide); side && cut_node && (ss - 1)->move_count == 1)
+            own_margin += side * 20 * std::min(depth, 3);
         const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
                                            + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
-                                           + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0));
+                                           + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0) + own_margin);
         // Not in a singular verification: ProbCut and the null move skip it too,
         // since pruning there shortcuts the measurement it exists to make
         if (!pv_node && !pos.is_check() && depth <= 11 && refined_eval - rev_margin >= beta && !ss->excluded_move) {
@@ -1942,6 +1962,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         }
     }
 
+    if (sisters_tell) ss->sister_sum = ss->sister_count = 0;   // the singular test had its own
+
     // What the rules of the move loop read of the node, once for all its moves. An eval at beta or above counts as
     // improving too, and a node whose hash entry came from a PV node still counts as on the PV
     const bool improving = ss->improving || (!pos.is_check() && eval >= beta);
@@ -2154,6 +2176,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                    + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100;
             }
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
+            if (const int side = own_side(sp.sister_lmr)) r -= side * std::clamp(wildness(ss) * 8, -256, 512);
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
@@ -2193,6 +2216,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                             &node_hash[m == tt_move ? 1 : 0],
                             &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
         }
+        if (sisters_tell) (ss + 1)->static_eval = VALUE_INFINITE;   // stays so where the child ends before its eval
 
         if (!pos.do_move(m)) {
             return false;
@@ -2272,6 +2296,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         pos.undo_move(m);
         if (value <= bar) value = std::min(value, alpha);   // not enough better counts as no better
+        // A child that ended by its own static eval says nothing of it, nor does one in check
+        if (sisters_tell && (ss + 1)->static_eval != VALUE_INFINITE && (ss + 1)->static_eval != -value
+            && (ss + 1)->forced_ply_count == 0 && std::abs(int(value)) < VALUE_KNOWN_WIN) {
+            ss->sister_sum += std::min(std::abs(int(value) + int((ss + 1)->static_eval)), 200);
+            ++ss->sister_count;
+        }
 
         if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
 
@@ -2746,9 +2776,18 @@ void finish_clock(const SearchBudget& request) {
 // thread and every helper order their roots this way.
 static void order_root_moves(const Position& pos, ScoredMove* moves, ScoredMove* end, int depth,
                              Move pv_move, const SearchWorker* w) {
+    // EffortRoot: from depth 5 on the moves after the best one come in the order of the nodes that they took in the last
+    // iteration, since a move that was hard to refute is the likeliest to be good after all. Known from the
+    // chessprogramming wiki
+    const bool by_effort = own_on(SPSAParams::get().effort_root) && depth >= 5;
     for (ScoredMove* it = moves; it != end; ++it) {
         Move m = it->move;
         int score = 0;
+        if (by_effort) {
+            constexpr int BEST = 2000000000;
+            it->value = m == pv_move ? BEST : int(std::min<uint64_t>(w->root_effort[int(m.from())][int(m.to())], BEST - 1));
+            continue;
+        }
 
         // The previous iteration's best move goes first
         if (depth > 1 && m == pv_move) {
@@ -2804,6 +2843,9 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     int fail_high_streak = 0;
     iter_depth = depth;
     sel_depth = 0;
+    const bool counts_effort = own_on(SPSAParams::get().effort_root);
+    if (counts_effort)
+        for (const ScoredMove* it = moves; it != end; ++it) worker->root_effort[int(it->move.from())][int(it->move.to())] = 0;
     while (true) {
         r.aspiration_attempts++;
         // Reset on each aspiration iteration to avoid stale values
@@ -2839,6 +2881,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             worker->stack[0].move_count = root_moves_searched + 1;
             if (!pos.do_move(it->move)) continue;
             uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
+            const uint64_t own_nodes_before = local_nodes;
 
             if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(it->move);
@@ -2896,6 +2939,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
             // Track node effort per root move
             uint64_t nodes_spent_on_move = nodes.load(std::memory_order_relaxed) - nodes_before_move;
+            if (counts_effort)
+                worker->root_effort[int(it->move.from())][int(it->move.to())] += local_nodes - own_nodes_before;
 
             if (value > r.best_value) {
                 r.best_value = value;
@@ -3363,10 +3408,15 @@ Move search(Position& pos, const SearchBudget& request) {
         }
 
         // Update overall best with this depth's result
+        bool two_steps = false;
         if (depth_best_move != MOVE_NONE) {
+            // IterTwo: where this iteration agrees with the last one on the move, and on the score within 8, the next one
+            // goes two plies deeper. Most of what the one between would say is said already. Ours
+            two_steps = own_on(SPSAParams::get().iter_two) && root_depth >= 5 && root_depth + 2 <= effective_depth
+                     && depth_best_move == best_move && std::abs(int(depth_best_value) - int(best_value)) <= 8;
             // Track best-move stability for time management
             if (depth_best_move == best_move) {
-                best_move_stability++;
+                best_move_stability += two_steps ? 2 : 1;   // the iteration left out would have held as well
             } else {
                 best_move_stability = 0;
             }
@@ -3443,6 +3493,7 @@ Move search(Position& pos, const SearchBudget& request) {
 
         // "go mate N": a finished iteration proved the mate
         if (mate_proven(depth_best_value)) break;
+        if (two_steps) ++root_depth;
     }
 
     // Fallback: if best_move is still MOVE_NONE, use the first legal move we found

@@ -257,6 +257,12 @@ struct SPSAParams {
     int grain_eval = 0, grain_more = 0, enough_root = 0, enough_pv = 0;
     // The part of a ply that a reduction cuts off goes on to the next reduction of the same line
     int carry_ply = 0;
+    // Root moves in the order of the nodes they took. A step of two plies after two iterations that agree
+    int effort_root = 0, iter_two = 0;
+    // The other moves of a node say how far evals can be trusted here. After wild ones the margin of reverse futility is
+    // wider and after calm ones tighter, or the other way. Among wild ones a move is reduced less and among calm ones more,
+    // or the other way. The margin is wider at a cut node that its parent's first move led to, or tighter
+    int sister_wild = 0, sister_lmr = 0, first_wide = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -311,6 +317,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"EnoughRoot",      &SPSAParams::enough_root,      -100,   100},
     {"EnoughPv",        &SPSAParams::enough_pv,        -100,   100},
     {"CarryPly",        &SPSAParams::carry_ply,        -100,   100},
+    {"EffortRoot",      &SPSAParams::effort_root,      -100,   100},
+    {"IterTwo",         &SPSAParams::iter_two,         -100,   100},
+    {"SisterWild",      &SPSAParams::sister_wild,      -100,   100},
+    {"SisterLmr",       &SPSAParams::sister_lmr,       -100,   100},
+    {"FirstWide",       &SPSAParams::first_wide,       -100,   100},
 };
 
 // What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off

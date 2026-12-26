@@ -62,6 +62,8 @@ public:
     Voices voices;   // of the quiet move that the node looks at
     // For the switches of own-edges
     int carry = 0;   // CarryPly: what the last reduction above this node cut off, less half a ply, 1024ths of a ply
+    // SisterWild, SisterLmr: how far the values of this node's children lay from their static evals, the sum and the count
+    int sister_sum = 0, sister_count = 0;
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the
