@@ -21,252 +21,39 @@ static_assert(feat::NPHASE == 632);
 // The values were fitted for Luminex by its own solver.
 // ============================================================
 
-// Piece values (MG, EG). These and the tables below are the defaults that
-// init_fitted_eval() overwrites with the fitted coefficients.
-static int PieceValueMG[8] = { 90, 320, 340, 500, 960, 0, 0, 0 };
-static int PieceValueEG[8] = { 100, 290, 310, 530, 940, 0, 0, 0 };
+// init_fitted_eval() fills the tables from here to the pawn hash table with the
+// fitted coefficients, and the entries that it leaves alone are zero.
+static int PieceValueMG[8], PieceValueEG[8];
 
-// ============================================================
-// PIECE-SQUARE TABLES
-// WHITE perspective, a1 = index 0, rows = ranks 1-8
-// ============================================================
+// Piece-square tables, WHITE perspective, a1 = index 0, rows = ranks 1-8.
+// BLACK's are WHITE's with the ranks mirrored (init_evaluation).
+Score PST_MG_TABLE[2][8][64], PST_EG_TABLE[2][8][64];
 
-Score PST_MG_TABLE[2][8][64] = {
-    // WHITE
-    {
-        // PAWN MG
-        {
-              0,   0,   0,   0,   0,   0,   0,   0,
-            -15,  -5,  -5,   0,   0,  -5,  -5, -15,
-            -12,  -2,   0,   5,   5,   0,  -2, -12,
-             -8,   0,   5,  15,  15,   5,   0,  -8,
-             -5,   5,  15,  25,  25,  15,   5,  -5,
-              5,  20,  35,  45,  45,  35,  20,   5,
-             50,  60,  65,  70,  70,  65,  60,  50,
-              0,   0,   0,   0,   0,   0,   0,   0
-        },
-        // KNIGHT MG
-        {
-            -70, -35, -25, -20, -20, -25, -35, -70,
-            -25, -10,   0,  10,  10,   0, -10, -25,
-            -15,   5,  15,  25,  25,  15,   5, -15,
-            -10,  10,  25,  40,  40,  25,  10, -10,
-            -10,  10,  25,  40,  40,  25,  10, -10,
-            -15,   0,  15,  20,  20,  15,   0, -15,
-            -30, -10,   5,  10,  10,   5, -10, -30,
-            -70, -30, -25, -20, -20, -25, -30, -70
-        },
-        // BISHOP MG
-        {
-            -25, -10, -15, -10, -10, -15, -10, -25,
-            -10,   5,  10,  10,  10,  10,   5, -10,
-             -5,  10,  15,  15,  15,  15,  10,  -5,
-             -5,  10,  15,  25,  25,  15,  10,  -5,
-             -5,  10,  15,  25,  25,  15,  10,  -5,
-             -5,  10,  15,  15,  15,  15,  10,  -5,
-            -15,   5,   5,  10,  10,   5,   5, -15,
-            -25, -10, -15, -10, -10, -15, -10, -25
-        },
-        // ROOK MG
-        {
-            -15,  -5,  -5,   5,   5,  -5,  -5, -15,
-            -20, -10,   0,  10,  10,   0, -10, -20,
-            -15,  -5,   0,  10,  10,   0,  -5, -15,
-            -15,  -5,   5,  15,  15,   5,  -5, -15,
-            -15,  -5,   5,  15,  15,   5,  -5, -15,
-            -10,   0,  10,  20,  20,  10,   0, -10,
-              5,  20,  25,  35,  35,  25,  20,   5,
-             10,  15,  20,  25,  25,  20,  15,  10
-        },
-        // QUEEN MG
-        {
-             -5, -10,  -5,   5,   5,  -5, -10,  -5,
-            -10,  -5,   0,  10,  10,   0,  -5, -10,
-            -10,  -5,   5,  10,  10,   5,  -5, -10,
-            -15,  -5,   0,  10,  10,   0,  -5, -15,
-            -10,   0,   5,  15,  15,   5,   0, -10,
-             -5,   5,  10,  20,  20,  10,   5,  -5,
-            -10,   0,   5,  15,  15,   5,   0, -10,
-            -10,  -5,   0,   5,   5,   0,  -5, -10
-        },
-        // KING MG
-        {
-             15,  10,  -5, -25, -25,  -5,  20,  15,
-              5,   0, -15, -30, -30, -15,   0,   5,
-            -15, -15, -20, -30, -30, -20, -15, -15,
-            -25, -20, -25, -35, -35, -25, -20, -25,
-            -30, -25, -25, -35, -35, -25, -25, -30,
-            -35, -30, -30, -40, -40, -30, -30, -35,
-            -40, -35, -30, -40, -40, -30, -35, -40,
-            -45, -40, -30, -40, -40, -30, -40, -45
-        },
-        // NONE / ALL
-        {0}, {0}
-    },
-    // BLACK (populated by init_evaluation via rank mirroring)
-    {
-        {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}
-    }
-};
+// Mobility: one value per count, so the fit can give each extra square less
+// than the one before
+static constexpr int KNIGHT_MOB_MAX = 8, BISHOP_MOB_MAX = 13, ROOK_MOB_MAX = 14, QUEEN_MOB_MAX = 27;
+static int KnightMobilityMG[KNIGHT_MOB_MAX + 1], KnightMobilityEG[KNIGHT_MOB_MAX + 1];
+static int BishopMobilityMG[BISHOP_MOB_MAX + 1], BishopMobilityEG[BISHOP_MOB_MAX + 1];
+static int RookMobilityMG[ROOK_MOB_MAX + 1], RookMobilityEG[ROOK_MOB_MAX + 1];
+static int QueenMobilityMG[QUEEN_MOB_MAX + 1], QueenMobilityEG[QUEEN_MOB_MAX + 1];
 
-Score PST_EG_TABLE[2][8][64] = {
-    // WHITE
-    {
-        // PAWN EG
-        {
-              0,   0,   0,   0,   0,   0,   0,   0,
-            -10,  -3,  -3,   0,   0,  -3,  -3, -10,
-             -5,   0,   0,   5,   5,   0,   0,  -5,
-              0,   5,   8,  15,  15,   8,   5,   0,
-             10,  15,  20,  30,  30,  20,  15,  10,
-             30,  40,  50,  65,  65,  50,  40,  30,
-             70,  80,  90, 100, 100,  90,  80,  70,
-              0,   0,   0,   0,   0,   0,   0,   0
-        },
-        // KNIGHT EG
-        {
-            -50, -25, -20, -15, -15, -20, -25, -50,
-            -20, -10,   0,   5,   5,   0, -10, -20,
-            -10,   0,  10,  15,  15,  10,   0, -10,
-            -10,   5,  15,  25,  25,  15,   5, -10,
-            -10,   5,  15,  25,  25,  15,   5, -10,
-            -10,   0,  10,  15,  15,  10,   0, -10,
-            -20, -10,   0,   5,   5,   0, -10, -20,
-            -50, -25, -20, -15, -15, -20, -25, -50
-        },
-        // BISHOP EG
-        {
-            -20, -10, -10, -10, -10, -10, -10, -20,
-            -10,   0,   5,   5,   5,   5,   0, -10,
-             -5,   5,  10,  10,  10,  10,   5,  -5,
-             -5,   5,  10,  15,  15,  10,   5,  -5,
-             -5,   5,  10,  15,  15,  10,   5,  -5,
-             -5,   5,  10,  10,  10,  10,   5,  -5,
-            -10,   0,   5,   5,   5,   5,   0, -10,
-            -20, -10, -10, -10, -10, -10, -10, -20
-        },
-        // ROOK EG
-        {
-            -10,  -5,   0,   5,   5,   0,  -5, -10,
-            -10,  -5,   5,  10,  10,   5,  -5, -10,
-             -5,   0,   5,  10,  10,   5,   0,  -5,
-             -5,   5,  10,  15,  15,  10,   5,  -5,
-              0,   5,  10,  15,  15,  10,   5,   0,
-              5,  10,  15,  20,  20,  15,  10,   5,
-             15,  25,  25,  30,  30,  25,  25,  15,
-             10,  15,  20,  25,  25,  20,  15,  10
-        },
-        // QUEEN EG
-        {
-            -10,  -5,  -5,   0,   0,  -5,  -5, -10,
-             -5,   0,   5,  10,  10,   5,   0,  -5,
-             -5,   5,  10,  15,  15,  10,   5,  -5,
-             -5,   5,  10,  20,  20,  10,   5,  -5,
-             -5,   5,  10,  20,  20,  10,   5,  -5,
-             -5,   5,  10,  15,  15,  10,   5,  -5,
-             -5,   0,   5,  10,  10,   5,   0,  -5,
-            -10,  -5,  -5,   0,   0,  -5,  -5, -10
-        },
-        // KING EG
-        {
-            -40, -25, -15,  -5,  -5, -15, -25, -40,
-            -20, -10,   0,  10,  10,   0, -10, -20,
-            -10,   0,  10,  20,  20,  10,   0, -10,
-             -5,   5,  15,  25,  25,  15,   5,  -5,
-             -5,   5,  15,  25,  25,  15,   5,  -5,
-            -10,   0,  10,  20,  20,  10,   0, -10,
-            -20, -10,   0,  10,  10,   0, -10, -20,
-            -40, -25, -15,  -5,  -5, -15, -25, -40
-        },
-        // NONE / ALL
-        {0}, {0}
-    },
-    // BLACK (populated by init_evaluation via rank mirroring)
-    {
-        {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}
-    }
-};
-
-using Score = Value;
-
-// ============================================================
-// Mobility: one value per count, so the fit can give each extra square
-// less than the one before
-// ============================================================
-
-// Knight: max 8 mobility squares
-static int KnightMobilityMG[9] = { -60, -45, -30, -15, 0, 15, 30, 45, 60 };
-static int KnightMobilityEG[9] = { -75, -57, -39, -21, -3, 15, 33, 51, 69 };
-static constexpr int KNIGHT_MOB_MAX = 8;
-
-// Bishop: max 13 mobility squares
-static int BishopMobilityMG[14] = { -48, -41, -34, -27, -20, -13, -6, 1, 8, 15, 22, 29, 36, 43 };
-static int BishopMobilityEG[14] = { -56, -47, -38, -29, -20, -11, -2, 7, 16, 25, 34, 43, 52, 61 };
-static constexpr int BISHOP_MOB_MAX = 13;
-
-// Rook: max 14 mobility squares
-static int RookMobilityMG[15] = { -38, -33, -28, -23, -18, -13, -8, -3, 2, 7, 12, 17, 22, 27, 32 };
-static int RookMobilityEG[15] = { -48, -41, -34, -27, -20, -13, -6, 1, 8, 15, 22, 29, 36, 43, 50 };
-static constexpr int ROOK_MOB_MAX = 14;
-
-// Queen: max 27 mobility squares
-static int QueenMobilityMG[28] = {
-    -28, -26, -24, -22, -20, -18, -16, -14, -12, -10, -8, -6, -4, -2,
-     0,   2,   4,   6,   8,  10,  12,  14,  16,  18,  20, 22, 24, 26
-};
-static int QueenMobilityEG[28] = {
-    -38, -35, -32, -29, -26, -23, -20, -17, -14, -11, -8, -5, -2, 1,
-      4,   7,  10,  13,  16,  19,  22,  25,  28,  31,  34, 37, 40, 43
-};
-static constexpr int QUEEN_MOB_MAX = 27;
-
-// ============================================================
 // Threats, by attacker and target: the cheaper the attacker, the larger the bonus
-// ============================================================
-
 // [target piece type]: P=0, N=1, B=2, R=3, Q=4, K=5
-// Pawn threats
-static int PawnThreatMG[6] = {  0, 35, 40, 60, 90, 0 };
-static int PawnThreatEG[6] = {  0, 40, 45, 70,100, 0 };
-
-// Knight threats
-static int KnightThreatMG[6] = { 15,  5, 20, 45, 60, 0 };
-static int KnightThreatEG[6] = { 20,  5, 25, 50, 65, 0 };
-
-// Bishop threats
-static int BishopThreatMG[6] = { 15, 20,  5, 45, 60, 0 };
-static int BishopThreatEG[6] = { 20, 25,  5, 50, 65, 0 };
-
-// Rook threats
-static int RookThreatMG[6] = { 10, 25, 25,  5, 50, 0 };
-static int RookThreatEG[6] = { 12, 30, 30,  5, 55, 0 };
-
-// Queen threats
-static int QueenThreatMG[6] = {  5, 15, 15, 15,  5, 0 };
-static int QueenThreatEG[6] = {  5, 18, 18, 18,  5, 0 };
-
-// ============================================================
-// Pawn structure constants
-// ============================================================
+static int PawnThreatMG[6], PawnThreatEG[6];
+static int KnightThreatMG[6], KnightThreatEG[6];
+static int BishopThreatMG[6], BishopThreatEG[6];
+static int RookThreatMG[6], RookThreatEG[6];
+static int QueenThreatMG[6], QueenThreatEG[6];
 
 // Phalanx bonus (side-by-side pawns on one rank), by rank
-static int PhalanxMG[8] = { 0, 5, 10, 20, 40, 80, 120, 0 };
-static int PhalanxEG[8] = { 0, 5, 15, 30, 60, 120, 180, 0 };
+static int PhalanxMG[8], PhalanxEG[8];
 
 // Candidate passed pawn bonus (has enemy pawns ahead but can push through)
 // [supported by own pawn?][rank]
-static int CandMG[2][8] = {
-    { 0, -5,  -8, -10, -12,  10, 0, 0 },   // unsupported
-    { 0, -8,  -3,   2,   8,  25, 0, 0 }    // supported
-};
-static int CandEG[2][8] = {
-    { 0,  5,  10,  20,  40,  60, 0, 0 },
-    { 0, 10,  20,  40,  70, 110, 0, 0 }
-};
+static int CandMG[2][8], CandEG[2][8];
 
 // Base passed pawn bonus (no enemy pawns ahead at all)
-static int PassedMG[8] = { 0, -8,  0, 10, 25, 50, 100, 0 };
-static int PassedEG[8] = { 0, 10, 20, 40, 70,120, 200, 0 };
+static int PassedMG[8], PassedEG[8];
 
 // ============================================================
 // Pawn hash table
@@ -1154,7 +941,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
         int quick_score = (mg_score * quick_phase + eg_score * (24 - quick_phase)) / 24;
         if (quick_score > 500 || quick_score < -500) {
             // Skip space, imbalance calc, king safety (position is decisive)
-            int sf = scale_factor(pos, eg_score);
+            int sf = scale_factor(pos);
             Score eg_scaled = eg_score * sf / 32;
             Score score = (mg_score * quick_phase + eg_scaled * (24 - quick_phase)) / 24;
             Score tempo = (15 * quick_phase + 5 * (24 - quick_phase)) / 24;
@@ -1475,7 +1262,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
     phase = std::min(24, phase);
 
     // Interpolate MG/EG with endgame scaling
-    int sf = scale_factor(pos, eg_score);
+    int sf = scale_factor(pos);
     Score eg_scaled = eg_score * sf / 32;
     Score score = (mg_score * phase + eg_scaled * (24 - phase)) / 24;
 
@@ -1489,7 +1276,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
 // ============================================================
 // Endgame scaling
 // ============================================================
-int scale_factor(const Position& pos, [[maybe_unused]] Value eg) {
+int scale_factor(const Position& pos) {
     int wp = popcount(pos.pieces(WHITE, PAWN));
     int bp = popcount(pos.pieces(BLACK, PAWN));
     int total_pawns = wp + bp;
@@ -1508,14 +1295,8 @@ int scale_factor(const Position& pos, [[maybe_unused]] Value eg) {
         Square bb_sq = lsb(pos.pieces(BLACK, BISHOP));
         bool wb_light = ((int(wb_sq) + (wb_sq / 8)) % 2) == 0;
         bool bb_light = ((int(bb_sq) + (bb_sq / 8)) % 2) == 0;
-        if (wb_light != bb_light) {
-            int piece_count = popcount(pos.pieces()) - 4;
-            if (piece_count > 0) {
-                return std::min(18 + piece_count * 2, 32);
-            } else {
-                return std::min(18 + total_pawns, 32);
-            }
-        }
+        if (wb_light != bb_light)
+            return std::min(18 + (popcount(pos.pieces()) - 4) * 2, 32);
     }
 
     // Lone queen vs multiple minor pieces
@@ -1533,9 +1314,7 @@ int scale_factor(const Position& pos, [[maybe_unused]] Value eg) {
 // Initialization: mirror PST tables for BLACK
 // ============================================================
 
-// Push the fitted coefficients (FE_MG/FE_EG) into the runtime tables. The
-// static initializers above are the pre-fit defaults. This runs first in
-// init_evaluation(), so the tables always reflect the fitted coefficients.
+// Fill the tables above from the fitted coefficients (FE_MG/FE_EG)
 static void init_fitted_eval() {
     using namespace feat;
     for (int pt = 0; pt < 5; ++pt) {
@@ -1591,100 +1370,6 @@ void init_evaluation() {
     }
 
     std::memset(pawn_table, 0, sizeof(pawn_table));
-}
-
-// Sync mutable arrays from g_params (called by tuner before each MSE computation)
-void sync_eval_params() {
-    PieceValueMG[PAWN]   = g_params[PAWN_VALUE_MG];
-    PieceValueEG[PAWN]   = g_params[PAWN_VALUE_EG];
-    PieceValueMG[KNIGHT] = g_params[KNIGHT_VALUE_MG];
-    PieceValueEG[KNIGHT] = g_params[KNIGHT_VALUE_EG];
-    PieceValueMG[BISHOP] = g_params[BISHOP_VALUE_MG];
-    PieceValueEG[BISHOP] = g_params[BISHOP_VALUE_EG];
-    PieceValueMG[ROOK]   = g_params[ROOK_VALUE_MG];
-    PieceValueEG[ROOK]   = g_params[ROOK_VALUE_EG];
-    PieceValueMG[QUEEN]  = g_params[QUEEN_VALUE_MG];
-    PieceValueEG[QUEEN]  = g_params[QUEEN_VALUE_EG];
-
-    // Mobility lookup tables
-    for (int i = 0; i < 9; i++) {
-        KnightMobilityMG[i] = g_params[KNIGHT_MOB_MG_0 + i];
-        KnightMobilityEG[i] = g_params[KNIGHT_MOB_EG_0 + i];
-    }
-    for (int i = 0; i < 14; i++) {
-        BishopMobilityMG[i] = g_params[BISHOP_MOB_MG_0 + i];
-        BishopMobilityEG[i] = g_params[BISHOP_MOB_EG_0 + i];
-    }
-    for (int i = 0; i < 15; i++) {
-        RookMobilityMG[i] = g_params[ROOK_MOB_MG_0 + i];
-        RookMobilityEG[i] = g_params[ROOK_MOB_EG_0 + i];
-    }
-    for (int i = 0; i < 28; i++) {
-        QueenMobilityMG[i] = g_params[QUEEN_MOB_MG_0 + i];
-        QueenMobilityEG[i] = g_params[QUEEN_MOB_EG_0 + i];
-    }
-}
-
-void clear_pawn_table() {
-    std::memset(pawn_table, 0, sizeof(pawn_table));
-}
-
-} // namespace luminex
-
-// =====================================================================================================================
-// The tuner parameters' values
-// =====================================================================================================================
-
-#include <cstring>
-
-namespace luminex {
-
-std::array<int, PARAM_COUNT> g_params;
-
-void init_tuner_params() {
-    // Material values
-    g_params[PAWN_VALUE_MG]   = 90;
-    g_params[PAWN_VALUE_EG]   = 100;
-    g_params[KNIGHT_VALUE_MG] = 320;
-    g_params[KNIGHT_VALUE_EG] = 290;
-    g_params[BISHOP_VALUE_MG] = 340;
-    g_params[BISHOP_VALUE_EG] = 310;
-    g_params[ROOK_VALUE_MG]   = 500;
-    g_params[ROOK_VALUE_EG]   = 530;
-    g_params[QUEEN_VALUE_MG]  = 960;
-    g_params[QUEEN_VALUE_EG]  = 940;
-
-    // Knight mobility tables
-    for (int i = 0; i < 9; i++) {
-        g_params[KNIGHT_MOB_MG_0 + i] = -60 + 15 * i;
-        g_params[KNIGHT_MOB_EG_0 + i] = -75 + 18 * i;
-    }
-
-    // Bishop mobility tables
-    for (int i = 0; i < 14; i++) {
-        g_params[BISHOP_MOB_MG_0 + i] = -48 + 7 * i;
-        g_params[BISHOP_MOB_EG_0 + i] = -56 + 9 * i;
-    }
-
-    // Rook mobility tables
-    for (int i = 0; i < 15; i++) {
-        g_params[ROOK_MOB_MG_0 + i] = -38 + 5 * i;
-        g_params[ROOK_MOB_EG_0 + i] = -48 + 7 * i;
-    }
-
-    // Queen mobility tables
-    for (int i = 0; i < 28; i++) {
-        g_params[QUEEN_MOB_MG_0 + i] = -28 + 2 * i;
-        g_params[QUEEN_MOB_EG_0 + i] = -38 + 3 * i;
-    }
-
-    // Bishop pair, rooks on open and half-open files
-    g_params[BISHOP_PAIR_MG]    = 40;
-    g_params[BISHOP_PAIR_EG]    = 100;
-    g_params[ROOK_OPEN_FILE_MG] = 25;
-    g_params[ROOK_OPEN_FILE_EG] = 40;
-    g_params[ROOK_SEMI_OPEN_MG] = 15;
-    g_params[ROOK_SEMI_OPEN_EG] = 20;
 }
 
 } // namespace luminex

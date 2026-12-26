@@ -173,7 +173,7 @@ void Position::set(const std::string& fen) {
         }
     }
 
-    // En passant square. Canonical rule (same one make_move applies): keep it
+    // En passant square. Canonical rule (same one do_move applies): keep it
     // only when a pawn of the side to move can actually capture there. An
     // uncapturable square would be XORed out of the key on the next move
     // without ever having been XORed in.
@@ -224,7 +224,7 @@ void Position::set(const std::string& fen) {
         if (st_->castling_rights >> i & 1) k ^= Zobrist::castling[i];
 
     // ep_square is only ever set when capturable (see FEN parse and
-    // make_move), so its key contribution is unconditional here.
+    // do_move), so its key contribution is unconditional here.
     st_->next_key = k ^ Zobrist::side;
     if (st_->ep_square != SQUARE_NONE) {
         k ^= Zobrist::en_passant[file_of(st_->ep_square)];
@@ -343,6 +343,21 @@ Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
          | (king_attacks_bb(s) & pieces(KING))
          | (rook_attacks_bb(s, occupied) & (pieces(ROOK) | pieces(QUEEN)))
          | (bishop_attacks_bb(s, occupied) & (pieces(BISHOP) | pieces(QUEEN)));
+}
+
+void Position::set_from(const Position& other) {
+    std::copy_n(other.pieces_by_type, int(ALL_PIECES), pieces_by_type);
+    std::copy_n(other.pieces_by_color, int(NO_COLOR), pieces_by_color);
+    std::copy_n(other.board, int(SQUARE_NONE), board);
+    std::copy_n(other.king_square, int(NO_COLOR), king_square);
+    side_to_move_ = other.side_to_move_;
+    game_ply_ = other.game_ply_;
+    st_ply = other.st_ply;
+    state_stack[st_ply] = *other.st_;
+    st_ = &state_stack[st_ply];
+    std::copy_n(other.position_history, other.history_size, position_history);
+    history_size = other.history_size;
+    root_history_size_ = other.root_history_size_;
 }
 
 // The checks on the side to move's king and the pieces that keep others off, from the king's own lines. The first
@@ -781,9 +796,6 @@ bool Position::pseudo_legal(const Move m) const {
     Square from = m.from();
     Square to = m.to();
 
-    // Squares off the board (is_ok: below SQUARE_NONE = 64) are refused before board[] is read
-    if (!is_ok(from) || !is_ok(to)) return false;
-
     PieceType pt = piece_type_on(from);
 
     if (pt == PT_NONE) return false;
@@ -864,14 +876,6 @@ bool Position::pseudo_legal(const Move m) const {
     }
 
     return (attacks & square_bb(to)) != 0;
-}
-
-bool Position::capture(Move m) const {
-    return m.is_capture();
-}
-
-bool Position::capture_or_promotion(Move m) const {
-    return m.is_capture() || m.is_promotion();
 }
 
 bool Position::is_draw() const {

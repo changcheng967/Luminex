@@ -25,12 +25,9 @@ Value evaluate(const Position& pos, bool tactical_only = false);
 bool known_endgame(const Position& pos, Value& value);
 
 // Evaluation scaling
-int scale_factor(const Position& pos, Value eg);
+int scale_factor(const Position& pos);
 
 void init_evaluation();
-
-// Sync mutable eval arrays from g_params (for tuner)
-void sync_eval_params();
 
 } // namespace luminex
 
@@ -38,9 +35,7 @@ void sync_eval_params();
 // The evaluation's feature index space
 // =====================================================================================================================
 
-// The HCE feature index space, one numbering for evaluation.cpp, its tracer and the solver,
-// so --verify can recheck the engine against any fit. MG features take the first NPHASE
-// indices, EG features the next NPHASE, and the two tempo terms end it.
+// A feature's place in FE_MG and in FE_EG
 
 namespace luminex {
 namespace feat {
@@ -124,9 +119,6 @@ constexpr int RAZOR_HANGAU   = 629;  // value = enemy-hanging-count * min(au,48)
 constexpr int RAZOR_THRAU    = 630;  // value = our-threat-count * min(au,48)/16
 constexpr int RAZOR_MATAU    = 631;  // value = clamp(npm_diff,+-400)/100 * min(au,48)/16 (sac compensation)
 constexpr int NPHASE         = 632;
-constexpr int TEMPO_MG       = 2 * NPHASE;      // value = +ph / -ph
-constexpr int TEMPO_EG       = 2 * NPHASE + 1;  // value = +(24-ph) / -(24-ph)
-constexpr int NFEAT          = 2 * NPHASE + 2;
 } // namespace feat
 } // namespace luminex
 
@@ -303,199 +295,5 @@ inline int FE_EG[632] = {
          0, /*shield_ext_r1*/      0, /*shield_ext_r2*/      0, /*shield_ext_r3*/      0, /*hole_kf*/      0, /*hole_adj*/      0, /*ks_aub8*/      0, /*ks_aub16*/      0, /*ks_aub24*/
          0, /*ks_aub32*/      0, /*ks_aub40*/      0,      0,      0,    -10,      1,      2,
 };
-
-} // namespace luminex
-
-// =====================================================================================================================
-// The evaluation's tuner parameters
-// =====================================================================================================================
-
-#include <array>
-#include <cstddef>
-
-namespace luminex {
-
-// 148 tunable parameters: material (10), mobility tables (132) and bonuses (6).
-// Mobility holds one value per count and phase rather than a linear formula.
-
-enum ParamIdx : size_t {
-    // Material values (10)
-    PAWN_VALUE_MG = 0,
-    PAWN_VALUE_EG,
-    KNIGHT_VALUE_MG,
-    KNIGHT_VALUE_EG,
-    BISHOP_VALUE_MG,
-    BISHOP_VALUE_EG,
-    ROOK_VALUE_MG,
-    ROOK_VALUE_EG,
-    QUEEN_VALUE_MG,
-    QUEEN_VALUE_EG,
-
-    // Knight mobility table MG (9 entries, mob 0-8)
-    KNIGHT_MOB_MG_0,
-    KNIGHT_MOB_MG_1,
-    KNIGHT_MOB_MG_2,
-    KNIGHT_MOB_MG_3,
-    KNIGHT_MOB_MG_4,
-    KNIGHT_MOB_MG_5,
-    KNIGHT_MOB_MG_6,
-    KNIGHT_MOB_MG_7,
-    KNIGHT_MOB_MG_8,
-
-    // Knight mobility table EG (9 entries, mob 0-8)
-    KNIGHT_MOB_EG_0,
-    KNIGHT_MOB_EG_1,
-    KNIGHT_MOB_EG_2,
-    KNIGHT_MOB_EG_3,
-    KNIGHT_MOB_EG_4,
-    KNIGHT_MOB_EG_5,
-    KNIGHT_MOB_EG_6,
-    KNIGHT_MOB_EG_7,
-    KNIGHT_MOB_EG_8,
-
-    // Bishop mobility table MG (14 entries, mob 0-13)
-    BISHOP_MOB_MG_0,
-    BISHOP_MOB_MG_1,
-    BISHOP_MOB_MG_2,
-    BISHOP_MOB_MG_3,
-    BISHOP_MOB_MG_4,
-    BISHOP_MOB_MG_5,
-    BISHOP_MOB_MG_6,
-    BISHOP_MOB_MG_7,
-    BISHOP_MOB_MG_8,
-    BISHOP_MOB_MG_9,
-    BISHOP_MOB_MG_10,
-    BISHOP_MOB_MG_11,
-    BISHOP_MOB_MG_12,
-    BISHOP_MOB_MG_13,
-
-    // Bishop mobility table EG (14 entries, mob 0-13)
-    BISHOP_MOB_EG_0,
-    BISHOP_MOB_EG_1,
-    BISHOP_MOB_EG_2,
-    BISHOP_MOB_EG_3,
-    BISHOP_MOB_EG_4,
-    BISHOP_MOB_EG_5,
-    BISHOP_MOB_EG_6,
-    BISHOP_MOB_EG_7,
-    BISHOP_MOB_EG_8,
-    BISHOP_MOB_EG_9,
-    BISHOP_MOB_EG_10,
-    BISHOP_MOB_EG_11,
-    BISHOP_MOB_EG_12,
-    BISHOP_MOB_EG_13,
-
-    // Rook mobility table MG (15 entries, mob 0-14)
-    ROOK_MOB_MG_0,
-    ROOK_MOB_MG_1,
-    ROOK_MOB_MG_2,
-    ROOK_MOB_MG_3,
-    ROOK_MOB_MG_4,
-    ROOK_MOB_MG_5,
-    ROOK_MOB_MG_6,
-    ROOK_MOB_MG_7,
-    ROOK_MOB_MG_8,
-    ROOK_MOB_MG_9,
-    ROOK_MOB_MG_10,
-    ROOK_MOB_MG_11,
-    ROOK_MOB_MG_12,
-    ROOK_MOB_MG_13,
-    ROOK_MOB_MG_14,
-
-    // Rook mobility table EG (15 entries, mob 0-14)
-    ROOK_MOB_EG_0,
-    ROOK_MOB_EG_1,
-    ROOK_MOB_EG_2,
-    ROOK_MOB_EG_3,
-    ROOK_MOB_EG_4,
-    ROOK_MOB_EG_5,
-    ROOK_MOB_EG_6,
-    ROOK_MOB_EG_7,
-    ROOK_MOB_EG_8,
-    ROOK_MOB_EG_9,
-    ROOK_MOB_EG_10,
-    ROOK_MOB_EG_11,
-    ROOK_MOB_EG_12,
-    ROOK_MOB_EG_13,
-    ROOK_MOB_EG_14,
-
-    // Queen mobility table MG (28 entries, mob 0-27)
-    QUEEN_MOB_MG_0,
-    QUEEN_MOB_MG_1,
-    QUEEN_MOB_MG_2,
-    QUEEN_MOB_MG_3,
-    QUEEN_MOB_MG_4,
-    QUEEN_MOB_MG_5,
-    QUEEN_MOB_MG_6,
-    QUEEN_MOB_MG_7,
-    QUEEN_MOB_MG_8,
-    QUEEN_MOB_MG_9,
-    QUEEN_MOB_MG_10,
-    QUEEN_MOB_MG_11,
-    QUEEN_MOB_MG_12,
-    QUEEN_MOB_MG_13,
-    QUEEN_MOB_MG_14,
-    QUEEN_MOB_MG_15,
-    QUEEN_MOB_MG_16,
-    QUEEN_MOB_MG_17,
-    QUEEN_MOB_MG_18,
-    QUEEN_MOB_MG_19,
-    QUEEN_MOB_MG_20,
-    QUEEN_MOB_MG_21,
-    QUEEN_MOB_MG_22,
-    QUEEN_MOB_MG_23,
-    QUEEN_MOB_MG_24,
-    QUEEN_MOB_MG_25,
-    QUEEN_MOB_MG_26,
-    QUEEN_MOB_MG_27,
-
-    // Queen mobility table EG (28 entries, mob 0-27)
-    QUEEN_MOB_EG_0,
-    QUEEN_MOB_EG_1,
-    QUEEN_MOB_EG_2,
-    QUEEN_MOB_EG_3,
-    QUEEN_MOB_EG_4,
-    QUEEN_MOB_EG_5,
-    QUEEN_MOB_EG_6,
-    QUEEN_MOB_EG_7,
-    QUEEN_MOB_EG_8,
-    QUEEN_MOB_EG_9,
-    QUEEN_MOB_EG_10,
-    QUEEN_MOB_EG_11,
-    QUEEN_MOB_EG_12,
-    QUEEN_MOB_EG_13,
-    QUEEN_MOB_EG_14,
-    QUEEN_MOB_EG_15,
-    QUEEN_MOB_EG_16,
-    QUEEN_MOB_EG_17,
-    QUEEN_MOB_EG_18,
-    QUEEN_MOB_EG_19,
-    QUEEN_MOB_EG_20,
-    QUEEN_MOB_EG_21,
-    QUEEN_MOB_EG_22,
-    QUEEN_MOB_EG_23,
-    QUEEN_MOB_EG_24,
-    QUEEN_MOB_EG_25,
-    QUEEN_MOB_EG_26,
-    QUEEN_MOB_EG_27,
-
-    // Bishop pair, rooks on open and half-open files (6)
-    BISHOP_PAIR_MG,
-    BISHOP_PAIR_EG,
-    ROOK_OPEN_FILE_MG,
-    ROOK_OPEN_FILE_EG,
-    ROOK_SEMI_OPEN_MG,
-    ROOK_SEMI_OPEN_EG,
-
-    PARAM_COUNT = 148
-};
-
-extern std::array<int, PARAM_COUNT> g_params;
-
-// Fill g_params with the current defaults
-void init_tuner_params();
-
-// Clear pawn hash table (for tuner between positions)
-void clear_pawn_table();
 
 } // namespace luminex

@@ -1,4 +1,7 @@
 #include "luminex.h"
+#include <bit>
+#include <cstddef>
+#include <cstring>
 
 // =====================================================================================================================
 // Move generation
@@ -21,17 +24,26 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
     if constexpr (T == MOVES_EVASIONS)
         reach = more_than_one(pos.checkers()) ? BB_EMPTY : between_bb(ksq, lsb(pos.checkers())) | pos.checkers();
 
-    const auto add = [&](Square from, Square to, uint16_t flags) { (list++)->move = Move(from, to, flags); };
+    // Writes a move and its place, which are one word
+    static_assert(offsetof(ScoredMove, move) == 0 && offsetof(ScoredMove, place) == 2
+                  && std::endian::native == std::endian::little);
+    const auto add = [&](Square from, Square to, uint16_t flags, PieceType kind = PAWN) {
+        const uint32_t both = uint32_t(kind * 64 + to) << 16 | Move(from, to, flags).raw();
+        std::memcpy(list++, &both, sizeof both);
+    };
     // The quiet moves are written four at a time and the list then grows by their number, since no processor can guess how
     // many a piece has. What stands beyond that number is written over later or lies past the end of the list
-    const auto add_all = [&](Square from, Bitboard takes, Bitboard steps) {
-        if constexpr (CAPTURES) while (takes) add(from, pop_lsb(takes), MF_CAPTURE);
+    const auto add_all = [&](PieceType kind, Square from, Bitboard takes, Bitboard steps) {
+        if constexpr (CAPTURES) while (takes) add(from, pop_lsb(takes), MF_CAPTURE, kind);
         if constexpr (QUIETS) {
+            const uint32_t to_a1 = uint32_t(kind) << 22 | uint32_t(from) << 6 | MF_QUIET;
             ScoredMove* at = list;
             list += popcount(steps);
             do {
-                for (int i = 0; i < 4; ++i, ++at, steps &= steps - 1)
-                    at->move = Move(uint16_t(int(from) << 6 | (std::countr_zero(steps) & 63) | MF_QUIET));
+                for (int i = 0; i < 4; ++i, ++at, steps &= steps - 1) {
+                    const uint32_t both = to_a1 + (std::countr_zero(steps) & 63) * 0x10001u;
+                    std::memcpy(at, &both, sizeof both);
+                }
             } while (steps);
         }
     };
@@ -43,11 +55,13 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
     const Bitboard pawn_prey = (prey & reach) | square_bb(pos.ep_square());
     const int up = us == WHITE ? 8 : -8;
     const auto back = [&](Bitboard b) { return us == WHITE ? shift_s(b) : shift_n(b); };
+    // Those that may go two squares
+    const Bitboard twice = back(empty) & back(back(empty & reach)) & (us == WHITE ? BB_RANK_2 : BB_RANK_7);
     Bitboard movers = back(QUIETS ? empty : empty & last);
     if constexpr (CAPTURES) movers |= pawn_attacks_bb(them, pawn_prey);
     for (Bitboard b = pawns & movers; b;) {
         const Square from = pop_lsb(b), to = Square(from + up);
-        if (empty & square_bb(to)) {
+        if (!CAPTURES || (empty & square_bb(to))) {
             if (last & square_bb(to)) {
                 if (reach & square_bb(to)) {
                     // A queen promotion gains material like a capture, so it is
@@ -62,8 +76,9 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
                 }
             } else if constexpr (QUIETS) {
                 if (reach & square_bb(to)) add(from, to, MF_QUIET);
-                const Square two = Square(to + up);
-                if (relative_rank(us, from) == RANK_2 && (empty & reach & square_bb(two))) add(from, two, MF_DOUBLE_PAWN);
+                // The longer step is written in any case and kept where it may be made
+                add(from, Square(to + up), MF_DOUBLE_PAWN);
+                list -= !(twice & square_bb(from));
             }
         }
         if constexpr (CAPTURES) {
@@ -86,14 +101,14 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
         for (Bitboard b = pos.pieces(us, kind); b;) {
             const Square from = pop_lsb(b);
             const Bitboard attacks = attacks_from(from) & reach;
-            add_all(from, attacks & prey, attacks & empty);
+            add_all(kind, from, attacks & prey, attacks & empty);
         }
     };
     add_kind(KNIGHT, [](Square s) { return knight_attacks_bb(s); });
     add_kind(BISHOP, [&](Square s) { return bishop_attacks_bb(s, ~empty); });
     add_kind(ROOK, [&](Square s) { return rook_attacks_bb(s, ~empty); });
     add_kind(QUEEN, [&](Square s) { return queen_attacks_bb(s, ~empty); });
-    add_all(ksq, king_attacks_bb(ksq) & prey, king_attacks_bb(ksq) & empty);
+    add_all(KING, ksq, king_attacks_bb(ksq) & prey, king_attacks_bb(ksq) & empty);
 
     // Castling, out of check, with the king and the rook on their first squares. legal() checks the path
     if constexpr (QUIETS && T != MOVES_EVASIONS) {
@@ -101,10 +116,10 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
             const Piece rook = make_piece(us, ROOK);
             if (pos.castling_allowed(us, us == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE)
                 && pos.piece_on(relative_square(us, H1)) == rook)
-                add(ksq, relative_square(us, G1), MF_CASTLING_KING);
+                add(ksq, relative_square(us, G1), MF_CASTLING_KING, KING);
             if (pos.castling_allowed(us, us == WHITE ? WHITE_QUEENSIDE : BLACK_QUEENSIDE)
                 && pos.piece_on(relative_square(us, A1)) == rook)
-                add(ksq, relative_square(us, C1), MF_CASTLING_QUEEN);
+                add(ksq, relative_square(us, C1), MF_CASTLING_QUEEN, KING);
         }
     }
 

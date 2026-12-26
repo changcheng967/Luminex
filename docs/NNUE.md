@@ -120,13 +120,13 @@ the network name in its section ([ENGINE.md](ENGINE.md#networks) explains the na
 
 ### 2. Input Features & Transformer Layer
 - **Feature Set Name**: HalfKAv2_hm + Pawn Conjunctions
-- **Input Feature Dimension**: `[24704]` minimum (T2a), `[25185]` full max if all probe-gated blocks pass
+- **Input Feature Dimension**: `[24704]` with groups 1 and 2, `[25185]` with all five
 - **Feature Breakdown**:
   1. **Feature Group 1**: King square x piece-square, both colors, horizontal mirror, 24576 indices (gen768 set unchanged)
-  2. **Feature Group 2**: Passed pawn, `24576 + side*64 + (pov==BLACK ? sq^56 : sq)`, side in {own, other} relative to the side to move. **128 indices, pooled across perspectives (no perspective multiplier: which half of the concat fires carries it), king-independent, vertical flip only, NO horizontal mirror** (rook-file vs centre-file is absolute signal). T2a.
-  3. **Feature Group 3**: Isolated pawn, same indexing as Group 2, 128 indices. Conditional (probe-gated), sequenced after T2a.
-  4. **Feature Group 4**: Doubled pawn, same indexing, 128 indices. Conditional (probe-gated).
-  5. **Feature Group 5**: King shelter, conjunction-only. Two candidate forms (225-row KS-lite vs 512-row persp x KingBuckets x class) decided by the ridge probe and slice arm. Weakest block, first to be cut.
+  2. **Feature Group 2**: Passed pawn, `24576 + side*64 + (pov==BLACK ? sq^56 : sq)`, side in {own, other} relative to the side to move. **128 indices, pooled across perspectives (no perspective multiplier: which half of the concat fires carries it), king-independent, vertical flip only, NO horizontal mirror** (rook-file vs centre-file is absolute signal).
+  3. **Feature Group 3**: Isolated pawn, same indexing as Group 2, 128 indices. Optional.
+  4. **Feature Group 4**: Doubled pawn, same indexing, 128 indices. Optional.
+  5. **Feature Group 5**: King shelter, conjunction-only, 225 indices. Optional.
 - **Perspective Symmetry**: Dual Perspective (`side-to-move` / `other-side`)
 
 ---
@@ -137,14 +137,13 @@ the network name in its section ([ENGINE.md](ENGINE.md#networks) explains the na
 - **Layer Breakdown**:
   - `Sparse Linear`: Input `[N]` to Output `[768]` | Weights: `FP<f32 file / i16 x8192 RAM>`, Bias: `f32`
   - `Activation`: SCReLU `clamp(in, 0, 1)^2` applied after stm/nstm concatenation
-- **Warm Start**: new FT columns zero-initialized, bit-identical to T0 at step 0 (verified static AND along a walked 500-move game)
 
 ---
 
 ### 4. Subnet Selection & Bucketing Logic
 - **Routing Factor**: Total piece count (men on board, kings included)
 - **Bucket Selection Logic**: `Index = min(7, (32 - piece_count) / 4)`
-- **Number of Buckets**: `8`, **conditional on the buckets-from-T0 dose-matched fork** (pre-registered: quiet val MAE <= -0.6cp confirms, > -0.3cp kills)
+- **Number of Buckets**: `8`
 - **Combined Perspective State**: Concatenated `[1536]` tensor (stm `[768]` ++ nstm `[768]`) fed into the selected Main Subnet
 
 ---
@@ -158,9 +157,6 @@ the network name in its section ([ENGINE.md](ENGINE.md#networks) explains the na
 | **L3** | Dense Linear | `[16]` | `[32]` | None | `i8 weights, scale 64` |
 | **A3** | Activation | `[32]` | `[32]` | SCReLU `clamp(in,0,1)^2` | requant `min(v>>6, 127)` |
 | **Out** | Dense Linear | `[32]` | `[1]` | None | `i8, own scale` |
-
-L2 stays 16 (widening dead on two bases). FT stays 768 (Elo ledger prices any width
-change, and slim-FT-640 is the only live width experiment, conditional, from scratch).
 
 ---
 
@@ -186,7 +182,7 @@ change, and slim-FT-640 is the only live width experiment, conditional, from scr
                                                                     ▼
                                                      SCReLU clamp(0,1)^2
                                                                     │
-                                                    (bucket routing if fork passes)
+                                                            (bucket routing)
                                                                     │
                                                                     ▼
                                                     Dense Linear [1536->16]
@@ -196,24 +192,6 @@ change, and slim-FT-640 is the only live width experiment, conditional, from scr
                                                                     ▼
                                                         [ Evaluation Output ]
 ```
-
----
-
-### Program rules (round-5b reconciliation, three-agent consensus)
-
-- **Ladder policy**: every lever forks from T0 (`luminex_sfq_full.pt`) in parallel with a
-  dose-matched control. No chaining (chaining accumulates dose the Data Law rations and
-  entangles attribution). Dose ledger: cumulative <= ~2 epochs on any shipped lineage.
-- **Gate order**: ridge probe (kill-only, <0.3% residual R^2), then 10k-position
-  featurizer-engine index diff, then zero-init bit-identity (static + walked game), then
-  DCU slice arm vs dose-matched control, then nps bench with the Elo ledger (ship iff
-  fixed-node gain >= nps loss + 10 at 1,000 games), then 300-game fixed-node book gate,
-  then C500 full run.
-- **First C500 session is recipe, not architecture**: single-variable forks from T0 at
-  matched dose (capture weight {0.1, 0, 0.6}, dose {0.65x, 2x}, loss power 2.0), anchor
-  re-run as control, judged on quiet-subset val MAE against the published run-repeat bar.
-- **Rejected permanently**: FT-1024, L2 widening, PSQT rider, and ply (layer-stack) bucketing,
-  as eval must remain a function of the position (TT and repetition consistency).
 
 ---
 
@@ -429,7 +407,7 @@ Error head (per bucket, computed only where the search reads it):
 ---
 
 ### 2. Input Features & Transformer Layer
-- **Feature Set Name**: HalfKAv2_hm + attack relations + pawn pairs (threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines, listed in the README)
+- **Feature Set Name**: HalfKAv2_hm + attack relations + pawn pairs (threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines, listed in docs/ENGINE.md)
 - **Input Feature Dimension**: `[24576]` + `[55960]` per perspective (Sparse boolean vector)
 - **Feature Breakdown**:
   1. **Feature Group 1**: King bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included. At most 32 active rows
@@ -539,7 +517,7 @@ Heads (per bucket, stored after the tails but not computed by the engine):
 ---
 
 ### 2. Input Features & Transformer Layer
-- **Feature Set Name**: HalfKAv2_hm by phase block + attack relations + pawn pairs (phase blocks: Triumviratus's input buckets by piece count, related to Stockfish's K32H3. Threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines, listed in the README)
+- **Feature Set Name**: HalfKAv2_hm by phase block + attack relations + pawn pairs (phase blocks: Triumviratus's input buckets by piece count, related to Stockfish's K32H3. Threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines, listed in docs/ENGINE.md)
 - **Input Feature Dimension**: `[73728]` + `[55960]` per perspective (Sparse boolean vector)
 - **Feature Breakdown**:
   1. **Feature Group 1**: Phase block (3, by the men on the board, kings and pawns included: block 0 for 26 or more, 1 for 13 to 25, 2 for 12 or fewer) x king bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included: feature = block x 24,576 + the HalfKAv2_hm index, the same block for both perspectives. At most 32 active rows

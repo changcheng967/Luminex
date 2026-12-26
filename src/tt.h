@@ -8,8 +8,6 @@
 
 #include <bit>
 #include <cstdint>
-#include <cstring>
-#include <vector>
 #if defined(_MSC_VER) && !defined(__SIZEOF_INT128__)
 #include <intrin.h>
 #endif
@@ -48,7 +46,6 @@ struct TTEntry {
     bool is_pv() const { return pv_flag != 0; }
     Value value() const { return Value(value_); }
     Value eval() const { return Value(eval_); }
-    uint8_t search_age(uint8_t now) const { return uint8_t(now - search_id_); }
 
     void save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g);
 };

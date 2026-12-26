@@ -8,9 +8,11 @@
 
 namespace luminex {
 
-// A generated move and the score move ordering gives it
+// A generated move and the score move ordering gives it. `place`, which generate() writes, is the type of the piece that
+// moves times 64 plus the square it enters, the move's place in every table of six types by 64 squares
 struct ScoredMove {
     Move move;
+    uint16_t place;
     Value value;
 };
 
@@ -27,20 +29,7 @@ struct MoveStorage {
     ScoredMove* data() { return reinterpret_cast<ScoredMove*>(raw); }
 };
 
-class Position;
-
 template<MoveSet T>
 ScoredMove* generate(const Position& pos, ScoredMove* moveList);
-
-inline ScoredMove* generate_legals(const Position& pos, ScoredMove* moveList) {
-    return generate<MOVES_LEGAL>(pos, moveList);
-}
-
-// Move ordering values (indexed by PieceType: PAWN=0, KNIGHT=1, ...)
-inline Value mvv_lva(PieceType victim, PieceType attacker) {
-    constexpr Value victim_score[7] = {100, 200, 300, 400, 500, 600, 0};
-    constexpr Value attacker_score[7] = {6, 5, 4, 3, 2, 1, 0};
-    return victim_score[victim] * 8 + attacker_score[attacker];
-}
 
 } // namespace luminex

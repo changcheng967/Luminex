@@ -57,9 +57,6 @@ Value evaluate(const Position& pos);
 // Whether a net is currently loaded (independent of the enabled flag).
 bool loaded();
 
-// Runtime L1 width of the loaded net (0 if none loaded).
-int l1();
-
 // Print the profiling counters (evals, updates, refreshes and their times) to stderr.
 void print_stats();
 

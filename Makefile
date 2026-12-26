@@ -31,11 +31,10 @@ endif
 # produce mismatched benches and get blacklisted. A fixed level is reproducible.
 # Override per-test if you know every worker is identical hardware.
 #
-# Arch-dependent: the OpenBench server itself is an Oracle Ampere A1 (aarch64).
-# Passing -march=x86-64-v3 there does not fail the build — CMakeLists.txt:70
-# routes it through try_add_flag(), which silently drops flags the compiler
-# rejects — so you get an unoptimised ARM binary with no warning. Pick per
-# architecture instead.
+# The level is picked by architecture, since the OpenBench server itself is an
+# aarch64 machine. CMakeLists.txt's try_add_flag() drops a flag the compiler
+# rejects without a word, so -march=x86-64-v3 there would give an unoptimised
+# ARM binary.
 UNAME_M   := $(shell uname -m)
 ifeq ($(UNAME_M),aarch64)
   MARCH   ?= armv8-a
@@ -46,15 +45,19 @@ else
   # enables:
   #   x86-64-v4 + avx512_vnni -> cascadelake (Cascade Lake+, Zen 4+)
   #   x86-64-v4 (F CD BW DQ VL) -> x86-64-v4 (Skylake-SP/X: no VNNI)
+  #   flags without avx2      -> x86-64-v2 (Westmere to Ivy Bridge)
   #   otherwise               -> x86-64-v3 (AVX2)
   # Override: MARCH=...
   CPU_FLAGS := $(shell grep -m1 '^flags' /proc/cpuinfo 2>/dev/null)
   HAS_V4    := $(and $(filter avx512f,$(CPU_FLAGS)),$(filter avx512cd,$(CPU_FLAGS)),$(filter avx512bw,$(CPU_FLAGS)),$(filter avx512dq,$(CPU_FLAGS)),$(filter avx512vl,$(CPU_FLAGS)))
   HAS_VNNI  := $(filter avx512_vnni,$(CPU_FLAGS))
+  NO_AVX2   := $(if $(CPU_FLAGS),$(if $(filter avx2,$(CPU_FLAGS)),,yes))
   ifneq ($(and $(HAS_V4),$(HAS_VNNI)),)
     MARCH   ?= cascadelake
   else ifneq ($(HAS_V4),)
     MARCH   ?= x86-64-v4
+  else ifneq ($(NO_AVX2),)
+    MARCH   ?= x86-64-v2
   else
     MARCH   ?= x86-64-v3
   endif

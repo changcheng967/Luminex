@@ -8,7 +8,6 @@
 #include <bit>       // std::byteswap, std::endian (C++23)
 #include <cstdio>    // std::fread
 #include <cstddef>   // std::size_t
-#include <cstdlib>
 #include <random>    // std::mt19937_64
 
 namespace luminex {

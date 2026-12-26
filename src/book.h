@@ -20,8 +20,6 @@ public:
     // Probe book for current position. Returns UCI move string or empty.
     std::string probe(const Position& pos);
 
-    bool is_open() const { return file_ != nullptr; }
-
 private:
     struct Entry {
         uint64_t key;

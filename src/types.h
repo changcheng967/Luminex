@@ -25,23 +25,19 @@ using Value = int32_t;  // int16_t can overflow
 using Depth = int;
 using Direction = int;
 
-// Forward declarations
-class Move;
-
 // Constants
 constexpr int MAX_PLY = 246;
 constexpr int MAX_MOVES = 512;
 
 // The move sets the generator produces: legal moves, captures and
-// promotions, quiet moves, evasions of a check, every pseudo-legal move
-// outside check, and captures and quiets together
+// promotions, quiet moves, evasions of a check, and every pseudo-legal move
+// outside check
 enum MoveSet : int {
     MOVES_LEGAL,
     MOVES_CAPTURES,
     MOVES_QUIETS,
     MOVES_EVASIONS,
-    MOVES_PSEUDO,
-    MOVES_ALL
+    MOVES_PSEUDO
 };
 
 // Piece types
@@ -155,15 +151,6 @@ public:
     constexpr uint16_t flags() const { return data_ & 0xF000; }
     constexpr uint16_t raw() const { return data_; }
 
-    static constexpr Move promotion(Square from, Square to, PieceType pt, bool isCapture = false) {
-        uint16_t promo_flag = isCapture ? 0xC000 : 0x8000;  // Base for knight promo
-        if (pt == KNIGHT) promo_flag += 0;
-        else if (pt == BISHOP) promo_flag += 0x1000;
-        else if (pt == ROOK) promo_flag += 0x2000;
-        else if (pt == QUEEN) promo_flag += 0x3000;
-        return Move(from, to, promo_flag);
-    }
-
     constexpr bool is_capture() const {
         uint16_t f = flags();
         return (f & 0xC000) == 0x4000 || (f & 0xC000) == 0xC000;  // 0x4xxx or 0xCxxx-Fxxx
@@ -202,11 +189,7 @@ static_assert(sizeof(Move) == 2, "Move should be 2 bytes");
 constexpr Move MOVE_NONE;
 constexpr Move MOVE_NULL{0x1F};  // Sentinel distinct from MOVE_NONE (0) for null moves
 
-// Depth constants
 constexpr Depth DEPTH_ZERO = 0;
-constexpr Depth DEPTH_MAX = MAX_PLY;
-constexpr Depth DEPTH_QS = -1;
-constexpr Depth DEPTH_QS_CHECKS = -2;
 
 // Value constants
 constexpr Value VALUE_ZERO = 0;
@@ -222,10 +205,6 @@ constexpr Value KNIGHT_VALUE = 330;
 constexpr Value BISHOP_VALUE = 330;
 constexpr Value ROOK_VALUE   = 500;
 constexpr Value QUEEN_VALUE  = 1000;
-
-// Piece-square table values
-constexpr Value PST_MG = 0;
-constexpr Value PST_EG = 1;
 
 // Utility functions
 constexpr Color operator~(Color c) { return static_cast<Color>(c ^ 1); }
@@ -244,14 +223,6 @@ constexpr Rank relative_rank(Color c, Rank r) {
 
 constexpr Rank relative_rank(Color c, Square s) {
     return relative_rank(c, rank_of(s));
-}
-
-constexpr Square flip_rank(Square s) {
-    return static_cast<Square>(s ^ 56);
-}
-
-constexpr Square flip_file(Square s) {
-    return static_cast<Square>(s ^ 7);
 }
 
 inline char piece_char(Color c, PieceType pt) {

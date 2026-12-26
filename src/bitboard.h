@@ -8,7 +8,7 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>      // std::countr_zero, std::countl_zero, std::popcount (C++20)
+#include <bit>      // std::countr_zero, std::popcount (C++20)
 #include <cstdint>
 #include <utility>  // std::to_underlying (C++23)
 
@@ -69,26 +69,15 @@ constexpr Bitboard BB_FILES[8] = {
     BB_FILE_E, BB_FILE_F, BB_FILE_G, BB_FILE_H
 };
 
-// Edges and center
-constexpr Bitboard BB_EDGE = BB_FILE_A | BB_FILE_H | BB_RANK_1 | BB_RANK_8;
 constexpr Bitboard BB_CENTER = BB_SQUARES[D4] | BB_SQUARES[E4] | BB_SQUARES[D5] | BB_SQUARES[E5];
-constexpr Bitboard BB_BIG_CENTER = (BB_RANK_4 | BB_RANK_5) & (BB_FILE_D | BB_FILE_E | BB_FILE_C | BB_FILE_F);
-
-// Diagonals
-constexpr Bitboard BB_DIAGONAL_A1H8 = 0x8040201008040201ULL;
-constexpr Bitboard BB_DIAGONAL_H1A8 = 0x0102040810204080ULL;
-
-// Corners
-constexpr Bitboard BB_CORNERS = BB_SQUARES[A1] | BB_SQUARES[H1] | BB_SQUARES[A8] | BB_SQUARES[H8];
 
 // Bitboard utility functions
 constexpr Bitboard square_bb(Square s) {
     return (s >= 0 && s < 64) ? BB_SQUARES[s] : BB_EMPTY;
 }
 // Bit scans and counts from <bit>: constexpr on every compiler, and one
-// instruction each with BMI1 and POPCNT (tzcnt, lzcnt and popcnt in x86-64-v3).
+// instruction each with BMI1 and POPCNT (tzcnt and popcnt in x86-64-v3).
 constexpr Square lsb(Bitboard b) { return static_cast<Square>(std::countr_zero(b)); }
-constexpr Square msb(Bitboard b) { return static_cast<Square>(63 - std::countl_zero(b)); }
 constexpr int popcount(Bitboard b) { return std::popcount(b); }
 constexpr Bitboard square_bb(File f, Rank r) { return BB_SQUARES[make_square(f, r)]; }
 constexpr Bitboard rank_bb(Rank r) { return BB_RANKS[r]; }
@@ -105,10 +94,6 @@ constexpr Bitboard shift_n(Bitboard b) { return b << 8; }
 constexpr Bitboard shift_s(Bitboard b) { return b >> 8; }
 constexpr Bitboard shift_e(Bitboard b) { return (b << 1) & ~BB_FILE_A; }
 constexpr Bitboard shift_w(Bitboard b) { return (b >> 1) & ~BB_FILE_H; }
-constexpr Bitboard shift_ne(Bitboard b) { return (b << 9) & ~BB_FILE_A; }
-constexpr Bitboard shift_nw(Bitboard b) { return (b << 7) & ~BB_FILE_H; }
-constexpr Bitboard shift_se(Bitboard b) { return (b >> 7) & ~BB_FILE_A; }
-constexpr Bitboard shift_sw(Bitboard b) { return (b >> 9) & ~BB_FILE_H; }
 
 constexpr Bitboard pawn_attacks_bb(Color c, Bitboard b) {
     return c == WHITE ?

@@ -20,7 +20,7 @@
 *.out
 *.app
 
-# Neural-net artifacts (kept out of git; ships via releases/datasets)
+# Networks and training data (they ship with the releases)
 *.bin
 *.pt
 *.nnue
@@ -30,22 +30,14 @@ build/
 build_*/
 build-*/
 
-# IDE and tooling
+# Editors and tools
 .cache/
 .vs/
 .vscode/
 .idea/
-.claude/
-CLAUDE.md
 __pycache__/
 
 # Local test artifacts
 *.pgn
 *.log
 out/
-build/
-build-dbg/
-*.nnue
-__pycache__/
-.video_agent/
-.workbuddy-ai/

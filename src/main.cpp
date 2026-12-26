@@ -46,7 +46,7 @@ uint64_t perft(Position& pos, Depth depth) {
     return count;
 }
 
-// Perft divide: shows perft result for each move
+// The same with the count of each move printed ("go perft")
 uint64_t perft_divide(Position& pos, Depth depth) {
     ScoredMove moves[MAX_MOVES];
     ScoredMove* end = generate<MOVES_LEGAL>(pos, moves);
@@ -176,35 +176,6 @@ int main(int argc, char* argv[]) {
 
     init();
 
-    if (argc > 1 && std::string(argv[1]) == "debug") {
-        Position pos;
-        pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
-
-        std::cout << "FEN: " << pos.fen() << std::endl;
-        std::cout << "piece_on(A1): " << int(pos.piece_on(A1)) << std::endl;
-        std::cout << "piece_on(A8): " << int(pos.piece_on(A8)) << std::endl;
-        std::cout << "piece_on(A2): " << int(pos.piece_on(A2)) << std::endl;
-        std::cout << "piece_on(H8): " << int(pos.piece_on(H8)) << std::endl;
-        return 0;
-    }
-
-    if (argc > 1 && std::string(argv[1]) == "eval") {
-        Position pos;
-        if (argc > 2) {
-            std::string fen;
-            for (int i = 2; i < argc; ++i) {
-                if (i > 2) fen += " ";
-                fen += argv[i];
-            }
-            pos.set(fen);
-        } else {
-            pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
-        }
-        std::cout << "FEN: " << pos.fen() << std::endl;
-        std::cout << "Static eval: " << evaluate(pos) << std::endl;
-        return 0;
-    }
-
     if (argc > 1 && std::string(argv[1]) == "bench") {
         Position pos;
 
@@ -296,17 +267,6 @@ int main(int argc, char* argv[]) {
     // runner's CPU lacks). The exit status says whether they did.
     if (argc > 1 && std::string(argv[1]) == "nnuecheck")
         return run_nnuecheck(argc > 2 ? argv[2] : "") ? 0 : 1;
-
-    if (argc > 1 && std::string(argv[1]) == "divide") {
-        int depth = (argc > 2) ? std::atoi(argv[2]) : 3;
-        Position pos;
-        pos.set("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
-
-        std::cout << "Divide perft depth " << depth << ":" << std::endl;
-        uint64_t total = perft_divide(pos, depth);
-        std::cout << "Total: " << total << " nodes" << std::endl;
-        return 0;
-    }
 
     uci_loop();
 
