@@ -226,6 +226,21 @@ struct NodeOdds {
     }
 };
 
+// The block of own-tables: what searches cost, as base 2 logarithms of their nodes in 16384ths (256 times 64ths). The usual
+// values and the moves' own are running means that learn from every search
+struct Costs {
+    int32_t effort[64] = {};       // of the search behind a hash entry, by its depth, in 1024ths of a doubling
+    int32_t of_depth[64] = {};     // of a move's search, by the depth of the first one
+    int32_t of_move[2][12][64] = {};   // how much more than usual a move costs: captures and quiet moves apart, by piece and square
+    int64_t of_place[16][2] = {};  // the nodes that count as one place of the late move count, in 256ths, by the node's
+                                   // depth and whether a move was searched before (BudgetCount)
+
+    // How dear a move has been against the usual one of its depth, in 64ths of a doubling
+    int more(bool is_quiet, Piece pc, Move m) const { return of_move[is_quiet][int(pc)][int(m.to())] / 256; }
+    // The same of the search that a hash entry stands for
+    int more(const TTEntry& e) const { return (e.effort() * 256 - effort[std::clamp(e.depth(), 0, 63)]) / 16; }
+};
+
 // Per-thread search state for lazy SMP
 struct SearchWorker {
     // The search stack, whose entries before the root's hold no move ever: the nodes near the root find them where they
@@ -262,6 +277,7 @@ struct SearchWorker {
     // The block of own-tables. The usual log odds of a quiet check in the captures search, in 16ths of a point
     // (QsCheckOdds)
     int usual_check = 0;
+    Costs costs;
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -423,6 +439,37 @@ constexpr int log2_64(uint32_t x) {
     return 64 * octave + int((uint64_t(x) << 6) >> octave) - 64;
 }
 static_assert(log2_64(1) == 0 && log2_64(2) == 64 && log2_64(3) == 96 && log2_64(4) == 128);
+
+// The block of own-tables: the size of the search that ends at a store, for its hash entry. The usual size at that depth
+// learns it. Where no switch reads them nothing is counted
+inline int note_effort(uint64_t nodes_before, Depth depth) {
+    const SPSAParams& sp = SPSAParams::get();
+    if (!(sp.effort_keep | sp.effort_lmr | sp.cost_order)) return 0;
+    const int effort = effort_of(local_nodes - nodes_before);
+    int32_t& usual = worker->costs.effort[std::clamp(depth, 0, 63)];
+    usual += (effort * 256 - usual) / 64;
+    return effort;
+}
+
+// What the search of a move cost teaches the usual cost at its depth, and what this move costs beside that
+inline void learn_cost(bool is_quiet, Piece pc, Move m, Depth first_depth, uint64_t spent) {
+    Costs& costs = worker->costs;
+    const int size = 256 * log2_64(uint32_t(std::clamp<uint64_t>(spent, 1, std::numeric_limits<uint32_t>::max())));
+    int32_t& usual = costs.of_depth[std::clamp(first_depth, 0, 63)];
+    int32_t& own = costs.of_move[is_quiet][int(pc)][int(m.to())];
+    own += (size - usual - own) / 32;
+    usual += (size - usual) / 256;
+}
+
+// How many 16ths of a place in the late move count a searched move takes with BudgetCount, by its nodes: one place where
+// it cost the usual, a half at the least and three at the most. The usual follows, so that the mean stays at one place
+inline int places_taken(int depth, bool is_first, uint64_t spent) {
+    int64_t& usual = worker->costs.of_place[std::min(depth, 15)][is_first ? 0 : 1];
+    if (usual == 0) usual = 256 * int64_t(spent + 1);
+    const int taken = int(std::clamp<int64_t>(4096 * int64_t(spent + 1) / usual, 8, 48));
+    usual = std::max<int64_t>(256, usual + usual * (taken - 16) / 1024);
+    return taken;
+}
 
 // The main history entry of a move by piece pc
 inline int16_t& main_history(SearchWorker* w, Piece pc, Move m) {
@@ -1180,6 +1227,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         return VALUE_ZERO;
     }
 
+    const uint64_t nodes_before = local_nodes;
     ++local_nodes;
 
     if (pos.is_draw()) {
@@ -1406,7 +1454,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // move first.
             if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
                 tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
-                          it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
+                          it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation(),
+                          note_effort(nodes_before, 0));
             }
             return value;  // fail-soft
         }
@@ -1453,7 +1502,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (value >= beta) {
                 if (TT.should_store(tte, tt_found, 0))
                     tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
-                              TT.generation());
+                              TT.generation(), note_effort(nodes_before, 0));
                 return value;  // fail-soft
             }
             if (value > best_value) {
@@ -1471,7 +1520,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // lower bounds, so this value is below beta: an upper bound.
     if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
         tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
-                  MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
+                  MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation(),
+                  note_effort(nodes_before, 0));
     }
 
     return best_value;
@@ -1515,6 +1565,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     }
 
     // A horizon node (depth <= 0) is counted by qsearch, which it calls below: count it once
+    const uint64_t nodes_before = local_nodes;
     if (depth > 0) {
         ++local_nodes;
     }
@@ -1878,7 +1929,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
                 if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
                     tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
-                              TT.generation());
+                              TT.generation(), note_effort(nodes_before, rdepth + 1));
                 return value;
             }
         }
@@ -2034,9 +2085,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
     // Late move pruning: no quiet move is searched once the node has met this many legal moves. Not in check. A node
     // that has reached the count stays past it, since the moves met and the best value only grow and a raised alpha
-    // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017)
+    // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017).
+    // BudgetCount, ours: the list ends when its tries have cost so many nodes, not after so many moves. A try takes a place
+    // for the usual number of nodes at this depth, half a place at the least and three at the most, and a move that is
+    // dropped takes one as before
+    const bool by_budget = own_on(sp.budget_count);
+    int places_16 = 0;   // the places taken so far, in 16ths
     auto quiet_moves_done = [&]() -> bool {
-        return !pos.is_check() && may_prune() && moves_met >= (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+        const int count = (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+        return !pos.is_check() && may_prune() && (by_budget ? places_16 >= 16 * count : moves_met >= count);
     };
 
     // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
@@ -2070,7 +2127,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // Generated moves are pseudo-legal already, and most need no further look
         if (((may_be_illegal & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true)) return false;
         ++moves_met;
-        TT.prefetch(pos.key_after(m));   // the child's hash entry loads during the pruning tests below
+        places_16 += 16;
+        const Key child_key = pos.key_after(m);
+        TT.prefetch(child_key);   // the child's hash entry loads during the pruning tests below
 
         // What the pruning rules and the reduction read of the move, once for all of them: whether it gives check, its
         // log odds or its history, and in 1024ths of a ply what its rank and the node alone take off its depth
@@ -2196,6 +2255,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 r -= LMR_VICTIM[captured_pt] * LMR_VICTIM_WEIGHT / 100
                    + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100;
             }
+            // CostLmr, ours: a ply off a dear move saves more nodes for the same risk, so it loses more, a quarter ply where
+            // such moves cost twice the usual, or less
+            if (const int side = own_side(sp.cost_lmr))
+                r += side * std::clamp(4 * worker->costs.more(is_quiet, mover, m), -512, 512);
+            // EffortLmr, ours: a move whose last search took more nodes than its depth usually does was hard to refute and so
+            // nearly good enough. It loses a quarter ply less for each doubling, or more
+            if (const int side = own_side(sp.effort_lmr))
+                if (const TTEntry* last = TT.peek(child_key); last && last->bound() != BOUND_NONE)
+                    r -= side * std::clamp(4 * worker->costs.more(*last), -512, 512);
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
@@ -2230,6 +2298,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                             &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
         }
 
+        const uint64_t nodes_until = local_nodes;
         if (!pos.do_move(m)) {
             return false;
         }
@@ -2316,6 +2385,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         pos.undo_move(m);
 
         if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
+        if ((sp.cost_order | sp.cost_lmr | sp.cost_takes) && !pv_node)
+            learn_cost(is_quiet, mover, m, new_depth, local_nodes - nodes_until);
+        if (by_budget) places_16 += places_taken(depth, moves_played == 0, local_nodes - nodes_until) - 16;
 
         int moves_played_before = moves_played;
         moves_played++;
@@ -2392,7 +2464,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
                 if (!stop.load(std::memory_order_relaxed)
                     && TT.should_store(tte, found, depth + sp.tt_store_slack)) {
-                    tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
+                    tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval,
+                              TT.generation(), note_effort(nodes_before, depth));
                 }
                 // A cutoff proves the node is worth at least `value`. Above the
                 // static eval, that says the eval was too low here, so cut nodes
@@ -2478,6 +2551,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                         gives_chk = (knight_attacks_bb(m.to()) & square_bb(cap_opp_ksq)) != 0;
                     }
                     if (gives_chk && !own_part(&SPSAParams::small_out)) score += 200000;   // SmallOut takes it out
+                    // CostTakes, ours: as CostOrder does for the quiet moves, a capture that costs twice the usual comes
+                    // later at an expected cut node, by two pawns of its victim's worth
+                    if (cut_node && own_on(sp.cost_takes)) score -= 31 * worker->costs.more(false, pos.piece_on(m.from()), m);
                 }
             }
             it->value = score;
@@ -2617,6 +2693,19 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             }
         }
 
+        // CostOrder, ours: where one good move is enough, boxes that cost something to open are best opened by their chance
+        // over their cost (Weitzman, 1979), which takes the logarithm of the cost off the log odds. The cost is what moves of
+        // this piece to this square take, or by half what the very same move took, where its hash entry is known already
+        if (cut_node && own_on(sp.cost_order))
+            for (ScoredMove* it = quiets; it != quiet_end; ++it) {
+                const Move m = it->move;
+                if (m == tt_move) continue;
+                const TTEntry* last = eo_peek && !m.is_castling() ? TT.peek(pos.key_after(m)) : nullptr;
+                const int more = last && last->bound() != BOUND_NONE ? std::clamp(worker->costs.more(*last), -192, 192) / 2
+                                                                     : worker->costs.more(true, pos.piece_on(m.from()), m);
+                it->value -= more * ODDS * 7 / 640;   // a doubling is 0.7 units of the log odds
+            }
+
         // Pick-best through quiets
         const bool is_short = quiet_end - quiets <= SHORT_LIST;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
@@ -2694,7 +2783,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // earlier search found (TTEntry::save preserves it).
         if (TT.should_store(tte, found, depth + sp.tt_store_slack))
             tte->save(node_key, value_to_tt(best_value, ss->ply), pv_node, bound, depth,
-                      bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
+                      bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation(),
+                      note_effort(nodes_before, depth));
         if (left_out) return best_value;
 
         // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
@@ -3426,7 +3516,7 @@ Move search(Position& pos, const SearchBudget& request) {
             TTEntry* root_tte = TT.probe(pos.key(), root_found);
             if (TT.should_store(root_tte, root_found, root_depth))
                 root_tte->save(pos.key(), depth_best_value, true, BOUND_EXACT,
-                               root_depth, depth_best_move, VALUE_INFINITE, TT.generation());
+                               root_depth, depth_best_move, VALUE_INFINITE, TT.generation(), 127);
         }
 
         // Publish this iteration's node-effort numbers for the next
@@ -3660,6 +3750,7 @@ void clear_search_history() {
         std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
         w->node_odds = NodeOdds();
         w->usual_check = 0;
+        w->costs = Costs();
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };

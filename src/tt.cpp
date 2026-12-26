@@ -9,7 +9,7 @@
 
 namespace luminex {
 
-void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g) {
+void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g, int effort) {
     // A store without a move (a fail-low node, a qsearch node with no capture
     // worth recording) keeps the move already saved for this position: that
     // move is still the best ordering hint the position has.
@@ -27,7 +27,7 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     // low 2 bits free for the bound), so shifting again here would desynchronize
     // save and probe encodings.
     gen_bound = uint8_t(g | b);
-    pv_flag = pv ? 1 : 0;
+    pv_flag = uint8_t(effort << 1 | (pv ? 1 : 0));
     search_id_ = TT.search_id();
 }
 
@@ -86,6 +86,20 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
             entry->search_id_ = search_id8;
         }
         return entry;
+    }
+
+    // EffortKeep, ours: a lost entry costs the search behind it once more, so the one with the smallest search goes, and
+    // nothing is guessed from its depth. An entry that this search has not touched goes first, as below. That the nodes
+    // behind an entry are a better measure than its depth was found by Breuker, Uiterwijk and van den Herik (1994)
+    if (own_on(SPSAParams::get().effort_keep)) {
+        const auto worth = [&](const TTEntry& e) {
+            return e.depth_ == 0 ? -128 : e.effort() - ((e.gen_bound & 0xFC) == generation8 ? 0 : 127);
+        };
+        TTEntry* cheapest = &table[idx].entry[0];
+        for (int i = 1; i < 3; ++i)
+            if (worth(table[idx].entry[i]) < worth(*cheapest)) cheapest = &table[idx].entry[i];
+        found = false;
+        return cheapest;
     }
 
     // Find the least valuable entry to replace. Old-generation entries are

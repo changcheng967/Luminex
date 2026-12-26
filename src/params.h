@@ -227,6 +227,13 @@ struct SPSAParams {
     // child decides in place of the hindsight rule. One law by the depth of the hash entry gives a singular move its plies.
     // The last one sets all six at once
     int small_out = 0, low_ply_out = 0, evasion_odds = 0, qs_check_odds = 0, stand_for = 0, sing_law = 0, own_parts = 0;
+    // Effort. A hash entry keeps the size of the search behind it. The entry with the smallest one is overwritten. A move
+    // whose last search was dear for its depth is reduced less, or more
+    int effort_keep = 0, effort_lmr = 0;
+    // What a move costs, learned by its piece and the square it enters. At expected cut nodes cheap quiet moves come
+    // first. Dear moves are reduced more, or less. Cheap captures come first at expected cut nodes. The quiet moves end
+    // once the tries have cost so many nodes, not after so many moves
+    int cost_order = 0, cost_lmr = 0, cost_takes = 0, budget_count = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -296,6 +303,12 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"StandFor",        &SPSAParams::stand_for,        -100,   100},
     {"SingLaw",         &SPSAParams::sing_law,         -100,   100},
     {"OwnParts",        &SPSAParams::own_parts,        -100,   100},
+    {"EffortKeep",      &SPSAParams::effort_keep,      -100,   100},
+    {"EffortLmr",       &SPSAParams::effort_lmr,       -100,   100},
+    {"CostOrder",       &SPSAParams::cost_order,       -100,   100},
+    {"CostLmr",         &SPSAParams::cost_lmr,         -100,   100},
+    {"CostTakes",       &SPSAParams::cost_takes,       -100,   100},
+    {"BudgetCount",     &SPSAParams::budget_count,     -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

@@ -6,6 +6,7 @@
 // The transposition table
 // =====================================================================================================================
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #if defined(_MSC_VER) && !defined(__SIZEOF_INT128__)
@@ -37,18 +38,27 @@ struct TTEntry {
     int32_t eval_;
     uint8_t depth_;
     uint8_t gen_bound;
-    uint8_t pv_flag;    // 1 if this was a PV node, 0 if not
+    uint8_t pv_flag;    // 1 if this was a PV node, 0 if not, and above that bit the effort (effort_of)
     uint8_t search_id_; // which search wrote this entry (cross-search aging)
 
     Move move() const { return Move(move16); }
     Depth depth() const { return Depth(depth_ - 127); }
     Bound bound() const { return Bound(gen_bound & 0x3); }
-    bool is_pv() const { return pv_flag != 0; }
+    bool is_pv() const { return pv_flag & 1; }
+    int effort() const { return pv_flag >> 1; }
     Value value() const { return Value(value_); }
     Value eval() const { return Value(eval_); }
 
-    void save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g);
+    void save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g, int effort = 0);
 };
+
+// The size of a search as a hash entry keeps it: the base 2 logarithm of its nodes in quarters, rounded down, at most 127
+constexpr int effort_of(uint64_t node_count) {
+    const uint64_t n = std::max<uint64_t>(node_count, 1);
+    const int octave = std::bit_width(n) - 1;
+    return std::min(4 * octave + int((n << 2 >> octave) & 3), 127);
+}
+static_assert(effort_of(0) == 0 && effort_of(5) == 9 && effort_of(1024) == 40);
 
 // Transposition table cluster (cache line size = 64 bytes)
 // Entry size is 20 bytes (3 * 20 = 60), padding = 4 bytes
