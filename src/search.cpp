@@ -584,6 +584,7 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
 // 0, so it stays within ODDS_LIMIT
 inline void teach_voices(const Voices& v, int error, int weight) {
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
+    weight = weight * LESSON_PACE / 100;
 #if defined(__AVX2__)
     // Eight entries at once, where no two of them are the same. The weights by the lessons fit a byte each, the rates by
     // them 24 bits, and a product below 2^24 has the same quotient in floating point once its fraction is cut off
@@ -1561,6 +1562,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         }
         if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
     }
+    // Who asks decides too, and both parts are ours. From depth 9 on an answer has to be a ply deeper, for a wrong one
+    // costs the most there. A singular test, which only asks whether the node has another move, takes one a ply short
+    asked += int(depth >= 9) - int(bool(left_out));
 
     if (bound_cuts && tt_depth >= asked) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
@@ -1877,8 +1881,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
         Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin / 320);
         ss->excluded_move = tt_move;
-        // The verification searches this same node without its hash move, so it keeps the node's own label
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
+        // The verification searches this same node without its hash move, so it keeps the node's own label. It goes a ply
+        // less deep than half the depth would ask
+        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 3) / 2, cut_node);
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta) {
             singular_extension = 1;
@@ -1957,21 +1962,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
     // Late move pruning: no quiet move is searched once the node has met this many legal moves. Not in check. A node
     // that has reached the count stays past it, since the moves met and the best value only grow and a raised alpha
-    // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017). One thing in it is
-    // ours: the count is a quarter longer at depths 1 and 2, where its last moves still bring more than they cost, and
-    // a quarter shorter below, where hardly one in a hundred of them beats alpha
-    static constexpr auto MOST_MOVES = [] {   // by whether the node improves and its depth
-        std::array<std::array<int16_t, 64>, 2> t{};
-        for (int n = 0; n < 64; ++n) {
-            const int moves_100 = (LATE_COUNT + n * n) * (n <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP);
-            t[0][n] = int16_t(moves_100 / 200);
-            t[1][n] = int16_t(moves_100 / 100);
-        }
-        return t;
-    }();
-    static_assert(MOST_MOVES[0][63] > MAX_MOVES);   // so a deeper node has no limit either
+    // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017). Two things in it are
+    // ours. The count is a quarter longer at depths 1 and 2, where its last moves still bring more than they cost, and
+    // a quarter shorter below, where hardly one in a hundred of them beats alpha. And it is longer where a dropped move
+    // is missed the soonest: at an expected all node, where nobody looks again, at a position that the hash table does
+    // not know, and far from the root
+    const int late_share = 100 + (all_node ? LATE_COUNT_ALL : 0) + (!found && !left_out ? LATE_COUNT_UNSEEN : 0)
+                         - std::clamp((iter_depth - 2 * ss->ply) * 25 / iter_depth, -LATE_COUNT_FAR, LATE_COUNT_FAR);
     auto quiet_moves_done = [&]() -> bool {
-        return !pos.is_check() && may_prune() && moves_met >= MOST_MOVES[improving][std::min(depth, 63)];
+        const int moves_100 = (LATE_COUNT + depth * depth) * (depth <= 2 ? LATE_COUNT_NEAR : LATE_COUNT_DEEP);
+        return !pos.is_check() && may_prune() && moves_met >= moves_100 * late_share / (improving ? 10000 : 20000);
     };
 
     // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
@@ -2043,8 +2043,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
                 const PieceType pt = piece_type_of(mover);
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
-                if (!may_stalemate
-                    && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024))))
+                const int a_ply = is_quiet ? CHECK_EXCHANGE : CAPTURE_EXCHANGE;
+                if (!may_stalemate && !pos.see_ge(m, Value(-(a_ply * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024))))
                     return false;
             } else {
                 // Any other quiet move goes when its log odds are too bad for the depth

@@ -29,6 +29,9 @@ inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of
 inline constexpr int LATE_COUNT = 4;              // moves
 inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
 inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
+inline constexpr int LATE_COUNT_ALL = 25;         // more of it at an expected all node, percent
+inline constexpr int LATE_COUNT_UNSEEN = 25;      // more of it at a position without a hash entry, percent
+inline constexpr int LATE_COUNT_FAR = 20;         // the most that it grows far from the root and shrinks near it, percent
 
 // Pruning a quiet move by its log odds, by futility and by exchange
 inline constexpr int QUIET_ODDS_FLOOR = 1000;     // how far below 0 they may lie at depth 0, thousandths of a unit
@@ -54,6 +57,7 @@ inline constexpr int CAPTURE_FUT_PLY = 186;       // more of it for each ply, ce
 inline constexpr int CAPTURE_FUT_HIST = 60;       // more of it for 1024 points of capture history, centipawns
 inline constexpr int CAPTURE_FUT_VICTIM[6] = {163, 610, 645, 997, 1983, 0};   // and for the victim, centipawns of eval
 inline constexpr int CAPTURE_EXCHANGE = 79;       // what it may lose by exchange, centipawns a ply of depth
+inline constexpr int CHECK_EXCHANGE = 118;        // that of a quiet check
 inline constexpr int CAPTURE_EXCHANGE_HIST = 9;   // more of that for 1024 points of capture history, centipawns
 
 // The whole reduction, on top of the rank reduction, in 1024ths of a ply where the line gives no unit
@@ -160,6 +164,7 @@ inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than 
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three and
 // four plies back, pawns, our own pieces, low-ply
 inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 70, 70, 70};
+inline constexpr int LESSON_PACE = 150;           // weight of every lesson of theirs, percent
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
