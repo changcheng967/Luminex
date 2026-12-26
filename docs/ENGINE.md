@@ -95,11 +95,11 @@ A node can end before it searches a move. These rules are tried in this order:
 On the principal variation only mate distance and the endgame tables apply. The
 four rules from reverse futility to ProbCut need a static eval, so a node in
 check skips them. Reverse futility and razoring read the value of the hash table
-in its place where the bound says more than the static eval.
+in its place where the bound says more than the static eval. A hash entry loses
+a ply of depth with every new search.
 
-Reverse futility asks for less at the last ply of an expected cut node, and the
-less sure the eval's correction is, the sooner it cuts. Both are ours. A hash
-entry loses a ply of depth with every new search.
+A node where every move failed low returns a value drawn toward alpha, the more
+the shallower it is. This is ours.
 
 ### Skipping a move
 
@@ -109,13 +109,14 @@ moves are reduced by. Promotions are never skipped.
 
 - No further quiet move is searched after a number of legal moves that grows
   with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
-  smaller below, and a quiet move that is skipped by exchange does not count.
-  Both are ours.
+  smaller below, which is ours.
 - A quiet move is skipped when its tables give it too small a chance to beat
   alpha for the depth.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
   reach alpha.
-- A move is skipped when it loses too much material by exchange.
+- A move is skipped when it loses too much material by exchange. A quiet move
+  may lose more where the node is expected to fail low, since nobody looks again
+  at what is skipped there, and less where it is expected to cut. This is ours.
 
 The quiet moves come in the order of that chance. So the first one that is
 skipped for its chance or for the static eval ends them.
@@ -125,10 +126,8 @@ skipped for its chance or for the static eval ends them.
 Late moves are searched to a smaller depth first, and again deeper when they
 beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
-cut, the move's history and how far the eval lies below alpha. One term is our
-own: a move whose last search ended far from the static eval of its position is
-reduced less, since a ply changes much there. The sum can also search a move
-deeper.
+cut, the move's history and how far the eval lies below alpha. The sum can also
+search a move deeper.
 
 A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
@@ -137,15 +136,14 @@ kind of move costs about the same number of misses for the nodes it saves.
 A node without a hash move is searched a ply shallower. A node whose move was
 reduced a lot gets a ply back when the opponent stands no worse than before, and
 one where the last two evals add up to much loses a ply. The hash table is asked
-for the depth that is left after these. On the principal variation a shallower
-search finds a hash move first, and once a move has raised alpha there, the other
-moves are searched shallower. The root reduces its late moves by their rank.
+for the depth that is left after these. Once a move has raised alpha on the
+principal variation, the other moves there are searched shallower. The root
+reduces its late moves by their rank.
 
 ### Extensions
 
-From depth 5 on the singular test searches a node again without its hash move.
-Its result stands in a hash entry of its own, so the next test of the position
-starts from it:
+The singular test searches a node again without its hash move. Its result stands
+in a hash entry of its own, so the next test of the position starts from it:
 
 - When no other move comes close, the hash move is extended by one to three
   plies, and the other moves by one.
@@ -169,31 +167,31 @@ brought no cutoff.
 A quiet move's score is its chance to beat alpha, as the tables below see it.
 Leaving the attack of a lesser piece and giving check add to it, and entering
 such an attack takes the same off. Away from the leaves it also counts how much
-the move changes the static eval. The child's eval comes from its hash entry or
-from the cache of evals, and at greater depth a child without one is evaluated.
+the move changes the static eval, where the child's eval stands in its hash entry
+or in the cache of evals.
 
 ### What the search remembers of moves
 
-Nine tables tell how likely a quiet move is to beat alpha. They set the order
+Eight tables tell how likely a quiet move is to beat alpha. They set the order
 of the quiet moves and which of them are skipped.
 
 | Tables | Told apart by |
 |---|---|
 | Squares | The squares the move leaves and enters |
-| Replies, five tables | The moves played one, two, three, four and six plies before |
+| Replies, four tables | The moves played one, two, three and four plies before |
 | Pawn structure | The pawns on the board |
+| Own pieces | Where the king and pieces of the side to move stand, which is ours |
 | Low ply | The first three plies of the search |
-| Own pieces | Where the king and pieces of the side to move stand |
 
-The last one is ours. Their entries are log odds and add up. Five small tables
-add what the node itself says: its type and depth, the moves already searched,
-the static eval against beta, the hash entry, the last move and the piece that
-moves. The sum stands for a chance, and all of them learn from one error:
+Their entries are log odds and add up. Five small tables add what the node
+itself says: its type and depth, the moves already searched, the static eval
+against beta, the hash entry, the last move and the piece that moves. The sum
+stands for a chance, and all of them learn from one error:
 
 - After a move's search each entry moves by its share of the outcome less that
   chance. A surprise teaches a lot, and what was expected teaches next to
   nothing.
-- The change a move makes to the static eval teaches the nine tables in the
+- The change a move makes to the static eval teaches the eight tables in the
   same way, before the search does.
 
 The reductions read older histories, by the squares and by the replies one and
@@ -223,8 +221,8 @@ itself.
 
 At the end of a line only captures are searched, filtered by exchange. Besides
 promotions, checks and recaptures at most two are, and none whose victim and a
-margin do not lift the eval to alpha. The first two plies then add the quiet
-checks that lose nothing by exchange. In check, every evasion is searched. When
+margin do not lift the eval to alpha. The second ply then adds the quiet checks
+that lose nothing by exchange. In check, every evasion is searched. When
 the static eval already reaches beta, the node returns the value halfway between
 the two. The value of the hash table takes the place of the static eval here
 where its bound says more.

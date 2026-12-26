@@ -16,13 +16,6 @@ namespace luminex {
 // odds, and reductions in 1024ths of a ply. A node is on the PV when it is a PV node or its hash entry came from one.
 // search.cpp explains each rule where it acts.
 
-// Reverse futility: what is taken off its margin, which stands with the options at the end of this file
-inline constexpr int RFP_LAST_CUT = 24;           // at depth 1 where the node is expected to cut, centipawns
-// And for the doubt of the correction, which is the usual size of its error in centipawns
-inline constexpr int DOUBT_USUAL = 33;            // the doubt for which nothing is taken off, centipawns
-inline constexpr int DOUBT_WEIGHT = 3;            // what each centipawn beyond it takes off, centipawns
-inline constexpr int DOUBT_MIN = -20, DOUBT_MAX = 40;   // the least and the most that gives, centipawns
-
 // The rank reduction: what a move's rank among the node's legal moves and the node itself ask for. Pruning judges a
 // move at the depth it leaves, and the whole reduction starts from it
 inline constexpr int RANK_LOG = 2244;             // factor of the logarithms of depth and rank, hundredths
@@ -50,7 +43,9 @@ inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 
 inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
 inline constexpr int QUIET_FUT_ABOVE = 67;        // more of it where the eval beats alpha, centipawns
 inline constexpr int QUIET_FUT_SHORT = 30;        // how far below alpha the two must stay together, centipawns
-inline constexpr int QUIET_EXCHANGE = 10;         // what it may lose by exchange, centipawns a squared ply
+inline constexpr int QUIET_EXCHANGE_PV = 160;     // what it may lose by exchange, tenths of a centipawn a squared ply
+inline constexpr int QUIET_EXCHANGE_ALL = 240;    // that at an expected all node
+inline constexpr int QUIET_EXCHANGE_CUT = 96;     // and at an expected cut node
 
 // Pruning a capture by futility, and a capture or a quiet check by exchange
 inline constexpr int CAPTURE_FUT_DEPTH = 8;       // futility acts below this depth, plies
@@ -86,9 +81,6 @@ inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken 
 inline constexpr int LMR_VICTIM_WEIGHT = 100;     // weight of that, percent
 inline constexpr int LMR_ALPHA_GAP = 984;         // added for each centipawn the eval lies below alpha, hundredths
 inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts between these, centipawns
-inline constexpr int LMR_UNREST = 4;              // taken off for each centipawn from the move's last value to its eval
-inline constexpr int LMR_UNREST_USUAL = 80;       // beyond so many
-inline constexpr int LMR_UNREST_MIN = -256, LMR_UNREST_MAX = 768;   // the least and the most that gives
 inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
 inline constexpr int LMR_ALL_PLY = 256;           // that divisor for each ply of depth
 inline constexpr int LMR_ALL_OFFSET = 286;        // and what is added to it
@@ -165,9 +157,9 @@ inline constexpr int HELD_CAPTURE = 1300;         // capture history when that m
 // it above teach_voices)
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
-// How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
-// and six plies back, pawns, our own pieces, low-ply
-inline constexpr int LESSON_RATE[9] = {25, 110, 80, 80, 50, 40, 70, 70, 70};
+// How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three and
+// four plies back, pawns, our own pieces, low-ply
+inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 70, 70, 70};
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
@@ -195,7 +187,7 @@ inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply
 inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its six tables adds to an eval, centipawns
 inline constexpr int CORRECTION_LESSON_MAX = 200; // the most of a miss that a lesson takes, centipawns
 inline constexpr int CORRECTION_NEW = 350;        // the variance of an entry never taught, square centipawns
-inline constexpr int CORRECTION_NOISE_CUT = 600;  // the variance of what a cut says, square centipawns
+inline constexpr int CORRECTION_NOISE_CUT = 825;  // the variance of what a cut says, square centipawns
 inline constexpr int CORRECTION_NOISE_LOW = 850;  // of what a node that failed low says
 inline constexpr int CORRECTION_NOISE_TAKE = 12000; // of what a cut by a capture says
 inline constexpr int CORRECTION_DRIFT = 5;        // what a lesson adds to an entry's variance, 16ths of a square centipawn
@@ -255,7 +247,7 @@ struct SPSAParams {
     int ext_path_cap = 10;
     // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
     // positive: a higher bar)
-    int queens_rfp = -24, queens_pc = 83;
+    int queens_rfp = -9, queens_pc = 83;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
