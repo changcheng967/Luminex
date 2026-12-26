@@ -3087,6 +3087,12 @@ Move search(Position& pos, const SearchBudget& request) {
         const int64_t lag  = params.time_lag > 0 ? lag_estimate() : 0;
         const int64_t gain = std::max<int64_t>(0, time_inc - lag);
         const int64_t loss = std::max<int64_t>(0, lag - time_inc);
+        // The clock above a floor of ten increments. Below the floor it counts
+        // as 0 while more than a second is left, so a game that starts there
+        // plays on its increments. With less it is negative, so that the clock
+        // climbs back.
+        const int64_t above = std::max(time_left - overhead - 10 * time_inc,
+                                       std::min<int64_t>(0, time_left - overhead - 1000));
         int64_t ideal = 0, maximum = 0;
 
         if (budget.moves_to_go > 0 && params.time_moves_to_go > 0) {
@@ -3104,8 +3110,8 @@ Move search(Position& pos, const SearchBudget& request) {
             maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
         } else if (budget.moves_to_go > 0) {
             const int64_t mtg = std::max(1, budget.moves_to_go);
-            ideal   = time_left / mtg + time_inc - overhead;
-            maximum = time_left / std::max<int64_t>(1, mtg / 2) + time_inc - overhead;
+            ideal   = time_left / mtg + gain - overhead;
+            maximum = time_left / std::max<int64_t>(1, mtg / 2) + gain - overhead;
         } else if (gain == 0 && params.time_zero_inc > 0) {
             // No increment, or none that the lag leaves: the clock above a
             // reserve spread over the value-weighted horizon to the end of the
@@ -3124,14 +3130,12 @@ Move search(Position& pos, const SearchBudget& request) {
             // Solved schedule (dynamic programming over move number and clock,
             // with a floor of ten increments). The clock above the floor is
             // spread over a horizon (in moves, x100 here) that shrinks with the
-            // move number, plus 90% of what a move gains. Below the floor it is
-            // negative, so the clock climbs back. The stop rule spends about
-            // 0.86 of ideal_time on average, hence the 116/100.
-            const int64_t excess = time_left - overhead - 10 * time_inc;
+            // move number, plus 90% of what a move gains. The stop rule spends
+            // about 0.86 of ideal_time on average, hence the 116/100.
             const int horizon    = params.time_schedule == 1 ? std::max(800, 5200 - 72 * move_no)
                                                              : std::max(1000, 4200 - 120 * move_no);
-            const int64_t target = excess * 100 / horizon + gain * 9 / 10;
-            const int64_t hard   = excess / 2 + gain * 9 / 10;
+            const int64_t target = above * 100 / horizon + gain * 9 / 10;
+            const int64_t hard   = above / 2 + gain * 9 / 10;
             ideal   = std::min(target * 116 / 100, hard);
             maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
         } else {
@@ -3148,9 +3152,8 @@ Move search(Position& pos, const SearchBudget& request) {
         }
 
         // A move thinks for 10 ms at least while the clock can pay for it: with
-        // what a move gains and a fortieth of what stands above the floor of ten
-        // increments, or less a tenth of what is missing there.
-        const int64_t above = time_left - overhead - 10 * time_inc;
+        // what a move gains and a fortieth of what stands above the floor, or
+        // less a tenth of what is missing.
         ideal = std::max(std::clamp<int64_t>(gain * 9 / 10 + above / (above > 0 ? 40 : 10), 1, 10), ideal);
         maximum = std::max(ideal, maximum);
         const int64_t cap = std::max<int64_t>(1, time_left - overhead);
