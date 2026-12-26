@@ -1963,6 +1963,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         }
     }
 
+    // ProbTells: the captures that ProbCut tries at this node and what it finds them worth at the most
+    Move told_moves[16];
+    Value told_values[16];
+    int told = 0;
+
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
     // higher.
@@ -2001,6 +2006,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
 
             pos.undo_move(m);
+            if (own_on(sp.prob_tells) && told < 16) told_moves[told] = m, told_values[told++] = value;
 
             if (value >= rbeta) {
                 // The bound and the capture stay in the hash table, a ply deeper than
@@ -2056,6 +2062,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
 
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
+    int rivals_part = 0;   // SingTells: what the test adds to the reduction of the other moves, 1024ths of a ply
     // Don't extend shuffling moves. (ss - 4) is the root's entry at ply 3,
     // which holds the root move
     bool is_shuffling = false;
@@ -2077,6 +2084,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // The verification searches this same node without its hash move, so it keeps the node's own label
         Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
         ss->excluded_move = MOVE_NONE;
+        // SingTells: the test says how good the other moves are too. At a cut node whose rivals all failed it they beat alpha
+        // in 1 to 2 of 100 cases, and in 7 to 11 where one came near, so they are reduced by that. Counted in our own
+        // searches
+        if (own_on(sp.sing_tells) && cut_node)
+            rivals_part = singular_value < sBeta ? std::min(400 + 12 * (int(sBeta) - int(singular_value)), 1200) : -600;
         if (singular_value < sBeta) {
             singular_extension = 1;
             // Two plies when the rivals fail well below the singular bound
@@ -2339,6 +2351,12 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                    + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100;
             }
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
+            if (m != tt_move) r += rivals_part;
+            // ProbTells: a capture that ProbCut has just tried is worth no more than it found. Where that lies 50 and more
+            // below alpha the capture beats it in 1 to 4 of 100 cases, so it is reduced more the further it falls short.
+            // Counted in our own searches
+            for (int i = 0; i < told; ++i)
+                if (told_moves[i] == m) r += std::clamp((int(alpha) - int(told_values[i])) * 12, 0, 2560);
             if (const int side = own_side(sp.sister_lmr)) r -= side * std::clamp(wildness(ss) * 8, -256, 512);
             if (const int side = own_side(sp.mood_lmr)) r -= side * worker->mood.size() * 4;
             if (const int side = own_side(sp.yield_lmr)) r -= side * worker->yield.plies(label);
