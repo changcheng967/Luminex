@@ -279,8 +279,14 @@ struct SPSAParams {
     int mood_margin = 0, mood_lmr = 0;
     // Where reduced moves have beaten alpha more often lately than such moves do, moves are reduced less, or more
     int yield_lmr = 0;
-    // Razoring starts sooner at expected all nodes and later at cut nodes
-    int razor_label = 0;
+    // One bar for expected all nodes and one for cut nodes, each the other way too. Razoring sooner at the first and later at
+    // the second. Reverse futility wider at the first. ProbCut's bar higher at the first and lower at the second. The margin
+    // of the singular test larger at the second and smaller at the first. The futility margin of captures wider at the first
+    // and narrower at the second. A quiet move judged at half a ply more at the first and less at the second. No extension
+    // of checks at the second, or none at the first. The ply that hindsight takes off only at the second, or only at the
+    // first. In the captures search a leaf of the first kind may lose by exchange and one of the second has to win
+    int razor_label = 0, rfp_label = 0, prob_label = 0, sing_label = 0, take_fut_label = 0, odds_label = 0,
+        check_ext_label = 0, hind_label = 0, qs_see_label = 0;
     // Reverse futility by a fitted chance that the node ends at beta or above, in place of one margin a depth. The bars of
     // the null move and of ProbCut lower the later the opponent's move stood in his list. A null move at expected all nodes
     // too where the eval lies well above beta
@@ -289,6 +295,13 @@ struct SPSAParams {
     // futility differs from node to node. The part of a ply in a reduction is a whole ply for that part of the moves. One
     // node in 32 looks at three moves more than the late move count lets it, so that the tables hear of such moves
     int soft_bar = 0, ply_by_key = 0, audit_count = 0;
+    // A quiet move is reduced by the chance that the tables of log odds give it at this node, less for a better one than
+    // usual, or more. A capture is reduced by its rank, by the place of the opponent's move and by whether the hash table
+    // knows the node
+    int odds_lmr = 0, take_lmr = 0;
+    // The correction of the static eval counts for a quarter more, or less. Two plies less for want of a hash move at an
+    // expected cut node that a late move led to
+    int corr_full = 0, late_iir = 0;
     // What a search already paid for says of the moves after it. A capture that ProbCut found far below alpha is reduced
     // more. After a singular test the other moves are reduced more where all of them failed it and less where one came near
     int prob_tells = 0, sing_tells = 0;
@@ -376,6 +389,14 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"MoodLmr",         &SPSAParams::mood_lmr,         -100,   100},
     {"YieldLmr",        &SPSAParams::yield_lmr,        -100,   100},
     {"RazorLabel",      &SPSAParams::razor_label,      -100,   100},
+    {"RfpLabel",        &SPSAParams::rfp_label,        -100,   100},
+    {"ProbLabel",       &SPSAParams::prob_label,       -100,   100},
+    {"SingLabel",       &SPSAParams::sing_label,       -100,   100},
+    {"TakeFutLabel",    &SPSAParams::take_fut_label,   -100,   100},
+    {"OddsLabel",       &SPSAParams::odds_label,       -100,   100},
+    {"CheckExtLabel",   &SPSAParams::check_ext_label,  -100,   100},
+    {"HindLabel",       &SPSAParams::hind_label,       -100,   100},
+    {"QsSeeLabel",      &SPSAParams::qs_see_label,     -100,   100},
     {"RfpChance",       &SPSAParams::rfp_chance,       -100,   100},
     {"LateNull",        &SPSAParams::late_null,        -100,   100},
     {"LateProb",        &SPSAParams::late_prob,        -100,   100},
@@ -385,6 +406,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AuditCount",      &SPSAParams::audit_count,      -100,   100},
     {"ProbTells",       &SPSAParams::prob_tells,       -100,   100},
     {"SingTells",       &SPSAParams::sing_tells,       -100,   100},
+    {"OddsLmr",         &SPSAParams::odds_lmr,         -100,   100},
+    {"TakeLmr",         &SPSAParams::take_lmr,         -100,   100},
+    {"CorrFull",        &SPSAParams::corr_full,        -100,   100},
+    {"LateIir",         &SPSAParams::late_iir,         -100,   100},
     {"SisterWild",      &SPSAParams::sister_wild,      -100,   100},
     {"SisterLmr",       &SPSAParams::sister_lmr,       -100,   100},
     {"FirstWide",       &SPSAParams::first_wide,       -100,   100},

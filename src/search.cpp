@@ -447,7 +447,17 @@ inline int get_total_correction(const Position& pos) {
         const uint32_t entry = correction_entry(tables[i], stm, keys[i]);
         sum += uint8_t(entry) == correction_tag(keys[i]) ? int32_t(entry) >> 16 : 0;
     }
-    return sum / 256;
+    // CorrFull: the correction counts for a quarter more, or a quarter less. At rest an entry's step is 0, so the miss that
+    // is left is CORRECTION_LEAK of its value, and six entries together hold four fifths of the true correction. But a
+    // search's values lean as the correction does, so it may as well be too much. Ours
+    const int side = own_side(SPSAParams::get().corr_full);
+    return sum / 256 + side * (sum / 1024);
+}
+
+// What CorrFull adds to a correction. The entries are taught against the eval without it, so they stay as they would be
+inline int correction_surplus(int correction) {
+    const int side = own_side(SPSAParams::get().corr_full);
+    return side == 0 ? 0 : side > 0 ? correction / 5 : -correction / 3;
 }
 
 // An entry keeps its variance in a byte, 32 steps to a doubling, from 4 square
@@ -1233,7 +1243,9 @@ static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
 }
 
 // Quiescence search
-Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
+// leaf: how the node that ran out of depth was labelled, 1 for an expected cut node, -1 for an expected all node, 0 for any
+// other call (QsSeeLabel)
+Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, int leaf = 0) {
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
         return evaluate(pos, true);
@@ -1378,6 +1390,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     int moves_searched = 0;
     const bool edge_learns = own_on(SPSAParams::get().edge_qs);
+    // QsSeeLabel: at a leaf that is expected to fail low a capture may lose 60 by exchange, and at one that is expected to
+    // cut it has to win 30, or the other way round. The main search's test of quiet moves by label gained most of all. Ours
+    const int leaf_loss = -own_side(SPSAParams::get().qs_see_label) * (leaf < 0 ? 60 : leaf > 0 ? -30 : 0);
 
     // Captures by MVV-LVA, the TT move first
     if (!in_check) {
@@ -1438,7 +1453,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Skip captures that fail the SEE threshold (never promotions or
         // evasions). The threshold falls with depth, tolerating worse captures.
         if (!in_check && !it->move.is_promotion()
-            && !pos.see_ge(it->move, Value(SPSAParams::get().qs_see_coeff * depth))) {
+            && !pos.see_ge(it->move, Value(SPSAParams::get().qs_see_coeff * depth + leaf_loss))) {
             continue;
         }
 
@@ -1552,10 +1567,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 // reduced too far, so add a ply. Otherwise a high sum of both plies' evals takes
 // one off, whether or not the parent was reduced, but not where it was searched
 // deeper than its depth.
-inline int hindsight(const Stack* parent, Depth depth, Value eval) {
+// HindLabel: that ply only at expected cut nodes, or only at expected all nodes. Ours
+inline int hindsight(const Stack* parent, Depth depth, Value eval, bool cut_node) {
     // Summed up without a jump, which the processor would guess wrong too often
     const bool deeper = (parent->reduction >= 3) & (eval <= -parent->static_eval);
-    const bool shallower = (parent->reduction >= 0) & (depth >= 2) & (eval + parent->static_eval > 195);
+    const int side = own_side(SPSAParams::get().hind_label);
+    const bool here = (side == 0) | ((side > 0) == cut_node);
+    const bool shallower = (parent->reduction >= 0) & (depth >= 2) & (eval + parent->static_eval > 195) & here;
     return int(deeper) - int(shallower & !deeper);
 }
 
@@ -1570,26 +1588,34 @@ inline int wildness(const Stack* ss) {
 // The place of the opponent's last move among those searched at its node, as the logarithm to the base 2 in 256ths, up to 32
 // moves. Of all that an expected cut node knows, it tells best whether the node will end at beta or above: just inside
 // reverse futility's margin 6 of 100 do not after a first move and 1 of 200 after a twelfth, at depth 2
-inline int late_doublings(const Stack* ss) {
-    return log_table[std::clamp((ss - 1)->move_count, 1, 32)] * 256 * 100 / 1555;
+inline int doublings(int n) { return log_table[std::clamp(n, 1, 32)] * 256 * 100 / 1555; }
+inline int late_doublings(const Stack* ss) { return doublings((ss - 1)->move_count); }
+
+// OddsLmr: the log odds that a reduced quiet move usually has by its node's label (all, cut, PV) and depth, in 256ths of a
+// unit: those of the usual shares that Yield names, less what the mean of many log odds lies below the odds of their mean
+inline int usual_odds(int label, Depth depth) {
+    static constexpr int16_t USUAL[3][14] = {
+        {-983, -1091, -1198, -1236, -1285, -1331, -1367, -1390, -1418, -1472, -1505, -1567, -1613, -1715},   // from depth 2
+        {-586, -666, -768, -801, -842, -888, -998, -1006, -1044, -1070, -1080, -1111, -1139, -1101},
+        {-829, -870, -980, -1034, -1078, -1124, -1167, -1188, -1039, -1088, -1303, -1370, -1446, -1523}};
+    return USUAL[label][std::clamp(depth, 2, 15) - 2];
 }
 
 // RfpChance, ours: reverse futility by the chance that the node ends at beta or above, solved in place of one margin a depth.
 // At the same distance from the margin its wrong cuts differ up to tenfold by what the node knows: the place of the
-// opponent's move, a correction that lowered the eval, how far the eval stands above the one of the node before, the men on
-// the board, and the hash move. The chance was fitted, as the log odds of a sum, to six million cases on both sides of the
-// margin from our own searches, and the shift here puts the margin where that chance is as high as it is today on average.
-// In the mean as many cuts are wrong as before, and a third more nodes near the margin are let go. For expected cut nodes,
-// in centipawns
-inline int chance_margin(const Stack* ss, Depth depth, int correction, int jump, int men, Move tt_move) {
-    static constexpr int START[11] = {21, 14, 16, 70, 45, 90, 85, 70, 65, 60, 20};
-    static constexpr struct { int late, lowered, jump, men, quiet, takes; } W[5] = {   // depth 1, 2, 3, 4 and 5, more
-        {18, 30, 19, 0, 14, 70}, {24, 72, 25, 16, 30, 68}, {37, 100, 29, 16, 35, 79}, {54, 148, 29, 37, 38, 90},
-        {70, 200, 25, 60, 40, 100}};
+// opponent's move, how far the eval stands above the one of the node before, the men on the board, and a capture for a hash
+// move. The chance was fitted, as the log odds of a sum, to six million cases on both sides of the margin from our own
+// searches, and the shift here puts the margin where that chance is as high as it is today on average. In the mean as many
+// cuts are wrong as before, and a quarter more nodes near the margin are let go. Two more facts stood out in the fit and
+// are left out, the correction and a quiet hash move, since in games they count the other way: the verdict that the fit
+// takes for the truth leans as they do. For expected cut nodes, in centipawns
+inline int chance_margin(const Stack* ss, Depth depth, int jump, int men, Move tt_move) {
+    static constexpr int START[11] = {24, 23, 32, 94, 69, 124, 119, 104, 99, 94, 54};
+    static constexpr struct { int late, jump, men, takes; } W[5] = {   // depth 1, 2, 3, 4 and 5, more
+        {18, 19, 0, 70}, {24, 25, 16, 68}, {37, 29, 16, 79}, {54, 29, 37, 90}, {70, 25, 60, 100}};
     const auto& w = W[depth <= 3 ? depth - 1 : depth <= 5 ? 3 : 4];
-    const int shift = START[depth - 1] - w.late * late_doublings(ss) / 256 + w.lowered * std::clamp(-correction, 0, 100) / 100
-                    + w.jump * std::clamp(jump, 0, 300) / 100 - w.men * men / 32
-                    - (tt_move == MOVE_NONE ? 0 : tt_move.is_capture() ? w.takes : w.quiet);
+    const int shift = START[depth - 1] - w.late * late_doublings(ss) / 256 + w.jump * std::clamp(jump, 0, 300) / 100
+                    - w.men * men / 32 - (tt_move.is_capture() ? w.takes : 0);
     return std::clamp(shift, -60 * std::min(depth, 4), 40 * std::min(depth, 3));   // no further than the cases reach
 }
 
@@ -1677,7 +1703,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
 
     // Quiescence search at depth 0
     if (depth <= 0) {
-        return qsearch(pos, ss, alpha, beta, 0);
+        return qsearch(pos, ss, alpha, beta, 0, pv_node ? 0 : cut_node ? 1 : -1);
     }
 
     // The cutoffs two plies down are counted from this node's entry (the stack has six entries to spare)
@@ -1730,16 +1756,20 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // it had stored itself when it was asked again at the same depth. The two
     // matter to an entry of the node's depth or up to two plies less
     Depth asked = depth;
-    if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2) {
+    // LateIir: an expected cut node without a hash move that the eighth or a later move led to loses two plies in place of
+    // one. From depth 4 on 99 in 100 of those near reverse futility's margin end at beta or above, so a shallower look
+    // tells as much. Ours
+    const bool late_iir = own_on(SPSAParams::get().late_iir) && cut_node && (ss - 1)->move_count >= 8;
+    if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - (late_iir ? 3 : 2)) {
         if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
             // The eval as the node will have it, neither corrected nor damped in a known endgame
             Value own_eval;
             if (!known_endgame(pos, own_eval))
                 own_eval = grained(Value((tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200))
                                          * (200 - pos.halfmove_clock()) / 200));
-            asked += hindsight(ss - 1, depth, own_eval);
+            asked += hindsight(ss - 1, depth, own_eval, cut_node);
         }
-        if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
+        if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked -= late_iir ? 2 : 1;
     }
 
     if (bound_cuts && tt_depth >= asked) {
@@ -1856,7 +1886,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
 
     // Hindsight depth, from ply 1: the rule reads only the parent
     if (!pv_node && ss->ply >= 1 && !pos.is_check()) {
-        depth += hindsight(ss - 1, depth, eval);
+        depth += hindsight(ss - 1, depth, eval, cut_node);
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
         (ss - 1)->reduction = 0;
@@ -1867,7 +1897,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // move only because its reduced search failed low and stored none. Nor in a
     // singular test: the node has a hash move, the one left out
     if (!pv_node && tt_move == MOVE_NONE && !left_out && depth >= 4 && !ss->re_search) {
-        depth--;
+        depth -= late_iir ? 2 : 1;
     }
 
     // Tunable search constants (SPSAParams, params.h). The move lambdas below use them too
@@ -1899,9 +1929,12 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // SoftBar: the margin differs from node to node by up to 12 a ply. At a hard bar sister nodes with nearly the same
         // eval are all judged alike and are wrong together, and here some of them are looked at all the same. Ours
         if (own_on(sp.soft_bar)) own_margin += (int(pos.key() >> 40 & 31) - 16) * std::min(depth, 3) * 3 / 4;
+        // RfpLabel: the margin is 25 wider at an expected all node and 5 tighter at a cut node, or the other way. Just inside
+        // it 61 of 100 nodes of depth 1 end at beta or above at the first and 87 at the others, yet both have one margin
+        own_margin += own_side(sp.rfp_label) * (cut_node ? -5 : 25);
         if (own_on(sp.rfp_chance) && cut_node && !pos.is_check() && depth <= 11) {
             const bool parent_eval_known = ss->ply >= 1 - root_reach && (ss - 1)->forced_ply_count == 0;
-            own_margin += chance_margin(ss, depth, correction, parent_eval_known ? int(eval) + int((ss - 1)->static_eval) : 0,
+            own_margin += chance_margin(ss, depth, parent_eval_known ? int(eval) + int((ss - 1)->static_eval) : 0,
                                         popcount(pos.pieces()), tt_move);
         }
         const bool edge_holds = own_on(sp.edge_rfp) && !pv_node && !pos.is_check() && depth <= 11;
@@ -1929,7 +1962,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
         // RazorLabel: of the nodes just not razored 88 in 100 fail low at expected all nodes and 49 at cut nodes, however far
         // below alpha they stand, so razoring starts sooner at the first and later at the others. Counted in our own searches
-        if (own_on(sp.razor_label)) razor_margin += cut_node ? 100 : -100;
+        // Or the other way round, for the count takes a shallow verdict for the truth
+        razor_margin += own_side(sp.razor_label) * (cut_node ? 100 : -100);
         // EdgeRazor: a node that is just not razored, by up to 40, teaches the margin by how it ends (search_worker)
         if (own_on(sp.edge_razor)) {
             razor_margin -= edges.razor[cut_node] / 4096;
@@ -2040,7 +2074,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // LateProb: at an expected cut node the bar is lower the later the opponent's move stood in his list, by 24 for each
         // doubling, and higher after his first moves. Late_doublings says why. Ours
         const int late_part = own_on(sp.late_prob) && cut_node ? 24 * (2 * 256 - late_doublings(ss)) / 256 : 0;
-        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0) - prob_edge + late_part,
+        // ProbLabel: the bar is 60 higher at an expected all node and 15 lower at a cut node, or the other way. Of the nodes
+        // whose capture falls just short of it 88 in 100 end at beta or above at the first and 98 at the others
+        const int label_part = own_side(sp.prob_label) * (cut_node ? -15 : 60);
+        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0) - prob_edge + late_part + label_part,
                                VALUE_INFINITE - 200);
         int rdepth = depth - 5;
 
@@ -2150,7 +2187,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // Where the hash value is above beta the bound comes from beta, so the
         // test asks whether another move nearly reaches what the node needs (the
         // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
-        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin / 320);
+        // SingLabel: a margin a quarter larger at an expected cut node and a quarter smaller at an all node, or the other
+        // way. The hash move of the one is to cut and that of the other only holds, so one margin need not fit both. Ours
+        const int label_share = 100 + own_side(sp.sing_label) * (cut_node ? 25 : -25);
+        Value sBeta = Value(std::min(tt_value, beta) - depth * (sp._singular_margin * label_share / 100) / 320);
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label
         Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
@@ -2274,6 +2314,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     const int by_label = all_node ? 50 : cut_node ? -40 : 0;
     const int take_see_share = 100 + own_side(sp.take_see_label) * by_label;
     const int check_see_share = 100 + own_side(sp.check_see_label) * by_label;
+    // OddsLabel: a quiet move is judged at half a ply more at an expected all node and at half a ply less at a cut node, for
+    // futility and for its exchange, or the other way. TakeFutLabel: the futility margin of a capture is 40 wider there and
+    // 40 narrower here, or the other way. Just inside it a capture beats alpha four times as often at cut nodes. Ours
+    const int odds_part = own_side(sp.odds_label) * (all_node ? QUIET_ODDS_PLY / 2 : cut_node ? -QUIET_ODDS_PLY / 2 : 0);
+    const int take_fut_part = own_side(sp.take_fut_label) * (all_node ? 40 : cut_node ? -40 : 0);
     // SeeKing and SeeStays: the squares beside their king, and our pieces that a lesser one attacks (known once the quiet
     // moves are ordered)
     const Bitboard king_ring = king_attacks_bb(pos.king_sq(Color(stm ^ 1)));
@@ -2359,7 +2404,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 // alpha together
                 if (!gives_chk && left < CAPTURE_FUT_DEPTH && eval_tells) {
                     const int most = eval + CAPTURE_FUT_BASE + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
-                                   + CAPTURE_FUT_HIST * cap_hist / 1024 + (own_on(sp.edge_take) ? edges.take[label] / 4096 : 0);
+                                   + CAPTURE_FUT_HIST * cap_hist / 1024 + take_fut_part
+                                   + (own_on(sp.edge_take) ? edges.take[label] / 4096 : 0);
                     if (most <= alpha) return false;
                     near_take = own_on(sp.edge_take) && teaches_edges && most <= alpha + 40;
                 }
@@ -2385,7 +2431,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                     return false;
                 }
                 // They then move the depth it is judged at, most at depths 8 and 9
-                left += plies_of_odds(odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET, depth);
+                left += plies_of_odds(odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET + odds_part, depth);
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
@@ -2419,7 +2465,9 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // Only a check whose exchange gains at least 123 is extended: a check
         // whose piece is simply taken, or barely holds, leaves little forcing to
         // look deeper into.
-        if (gives_chk && pos.see_ge(m, Value(123))) {
+        // CheckExtLabel: not at an expected cut node, where one good move is enough, or not at an all node. Ours
+        const int check_label = own_side(sp.check_ext_label);
+        if (gives_chk && (check_label == 0 || pv_node || (check_label > 0) == all_node) && pos.see_ge(m, Value(123))) {
             ext_count++;
         }
         // At a PV node a recapture on the square the opponent just captured on
@@ -2442,6 +2490,15 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         if (past_path_cap && ext_count > 0) ext_count = 0;
         // Every full-depth search keeps the extension
         const int full_depth = depth - 1 + ext_count;
+
+        // What the node says of this quiet move
+        auto node_voices_now = [&]() -> NodeVoices {
+            // The first four searched moves apart, then to the 6th, the 9th, the 15th, and all later ones together
+            static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
+            const int band = BAND[std::min(moves_played, 15)];
+            return {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
+                     &node_hash[m == tt_move ? 1 : 0], &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
+        };
 
         // The depth of the move's first search. From depth 2 every move after the first is reduced, checks, captures
         // and promotions too, by one sum in 1024ths of a ply, and the first move of a non-PV node reads it as well. The
@@ -2483,6 +2540,16 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             if (const int side = own_side(sp.sister_lmr)) r -= side * std::clamp(wildness(ss) * 8, -256, 512);
             if (const int side = own_side(sp.mood_lmr)) r -= side * worker->mood.size() * 4;
             if (const int side = own_side(sp.yield_lmr)) r -= side * worker->yield.plies(label);
+            // OddsLmr: the tables that order and prune the quiet moves hold the chance that this one beats alpha, and beside
+            // it the sum above says next to nothing of it (a fit to 350,000 reduced moves of our own searches). So a move
+            // whose chance is better than usual at such a node is reduced less and a worse one more, or the other way. Ours
+            if (const int side = own_side(sp.odds_lmr); side && is_quiet)
+                r -= side * std::clamp((odds_of(odds) + node_voices_now().sum()) / 256 - usual_odds(label, depth), -512, 512);
+            // TakeLmr: beside the sum a capture's chance halves with each doubling of its rank and falls where the hash table
+            // knows the node, and it grows by a third with each doubling of the opponent's place in his list. Counted so too
+            if (own_on(sp.take_lmr) && m.is_capture())
+                r += 440 * (doublings(moves_met) - 2 * 256) / 256 - 170 * (late_doublings(ss) - 3 * 128) / 256
+                   + (found ? all_node ? 400 : 150 : -150);
             // PlyByKey: a reduction of 2.7 plies is 3 for seven of ten moves and 2 for the others, by the child's key, where the
             // cut to whole plies makes 2 of them all. In the mean as many plies as before, and the parts count. Ours
             if (own_on(sp.ply_by_key) && reduced) r += int(child_key >> 36 & 1023) - 512;
@@ -2516,15 +2583,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         ss->reduction = reduced ? full_depth - new_depth : 0;
 
         // What the node says of a quiet move, found before the search counts the move
-        NodeVoices node_voices{};
-        if (is_quiet) {
-            // The first four searched moves apart, then to the 6th, the 9th, the 15th, and all later ones together
-            static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
-            const int band = BAND[std::min(moves_played, 15)];
-            node_voices = {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
-                            &node_hash[m == tt_move ? 1 : 0],
-                            &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
-        }
+        const NodeVoices node_voices = is_quiet ? node_voices_now() : NodeVoices{};
         if (sisters_tell) (ss + 1)->static_eval = VALUE_INFINITE;   // stays so where the child ends before its eval
 
         if (!pos.do_move(m)) {
@@ -2714,7 +2773,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                     && !pos.is_check() && value > eval && !known_eg
                     && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN
                     && depth >= 2) {
-                    teach_correction(pos, value - eval, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
+                    teach_correction(pos, value - eval + correction_surplus(correction),
+                                     m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
                 }
                 return true;  // beta cutoff
                 }
@@ -3056,7 +3116,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         if (!pv_node && !pos.is_check() && best_value < eval && !known_eg
             && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
             && moves_played > 0 && depth >= 2) {
-            teach_correction(pos, best_value - eval, CORRECTION_NOISE_LOW);
+            teach_correction(pos, best_value - eval + correction_surplus(correction), CORRECTION_NOISE_LOW);
         }
     }
 
@@ -3240,7 +3300,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 // RootGap: the bound that a root move left at its last search says how far it ended below the best one then.
                 // The further off it was, the more it is reduced, and one that came near is reduced less. Ours
                 const int last_gap = notes_gap ? worker->root_gap[int(it->move.from())][int(it->move.to())] : -1;
-                const int gap_part = last_gap >= 0 ? std::clamp((last_gap - 60) * 6, -512, 1024) : 0;
+                // Counted: after a gap up to 20 in 0.8 of 100 cases it beats the best one, after 21 to 40 in 0.3, then in 0.1
+                const int gap_part = last_gap >= 0 ? std::clamp((last_gap - 30) * 10, -300, 1024) : 0;
                 const int r = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)]
                             + RANK_OFFSET - RANK_PV_NODE + RANK_ON_PV
                             + LMR_OFFSET - LMR_ON_PV - LMR_PV_NODE - LMR_RANK * rank + gap_part;
