@@ -2651,6 +2651,9 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             if (const int side = own_side(sp.sister_lmr)) r -= side * std::clamp(wildness(ss) * 8, -256, 512);
             if (const int side = own_side(sp.mood_lmr)) r -= side * worker->mood.size() * 4;
             if (const int side = own_side(sp.yield_lmr)) r -= side * worker->yield.plies(label);
+            // Wary: the moves of the opponent of the side that thinks are reduced a quarter of a ply less than its own. A threat
+            // that is overlooked loses the game, a chance that is overlooked costs a part of it at most. Ours
+            if (own_on(sp.wary)) r += int(stm) == root_side.load(std::memory_order_relaxed) ? 128 : -128;
             // OddsLmr: the tables that order and prune the quiet moves hold the chance that this one beats alpha, and beside
             // it the sum above says next to nothing of it (a fit to 350,000 reduced moves of our own searches). So a move
             // whose chance is better than usual at such a node is reduced less and a worse one more, or the other way. Ours

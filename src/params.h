@@ -286,8 +286,9 @@ struct SPSAParams {
     // The mood of the position: how far the static evals have been wrong lately, against the game so far. The worse, the
     // wider the margin of reverse futility, or the tighter, and the less a move is reduced, or the more
     int mood_margin = 0, mood_lmr = 0;
-    // Where reduced moves have beaten alpha more often lately than such moves do, moves are reduced less, or more
-    int yield_lmr = 0;
+    // Where reduced moves have beaten alpha more often lately than such moves do, moves are reduced less, or more. The moves
+    // of the opponent of the side that thinks are reduced a quarter of a ply less than its own
+    int yield_lmr = 0, wary = 0;
     // One bar for expected all nodes and one for cut nodes, each the other way too. Razoring sooner at the first and later at
     // the second. Reverse futility wider at the first. ProbCut's bar higher at the first and lower at the second. The margin
     // of the singular test larger at the second and smaller at the first. The futility margin of captures wider at the first
@@ -409,6 +410,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"MoodMargin",      &SPSAParams::mood_margin,      -100,   100},
     {"MoodLmr",         &SPSAParams::mood_lmr,         -100,   100},
     {"YieldLmr",        &SPSAParams::yield_lmr,        -100,   100},
+    {"Wary",            &SPSAParams::wary,             -100,   100},
     {"RazorLabel",      &SPSAParams::razor_label,      -100,   100},
     {"RfpLabel",        &SPSAParams::rfp_label,        -100,   100},
     {"ProbLabel",       &SPSAParams::prob_label,       -100,   100},
