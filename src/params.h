@@ -259,6 +259,11 @@ struct SPSAParams {
     // on squares where captures work now. A result takes the place of the same position's old one only if its search was
     // not far smaller
     int voice_weights = 0, hard_lesson = 0, hard_node = 0, focus_take = 0, effort_store = 0;
+    // A quiet move that beats alpha where the hash entry had said that none does teaches double, or half. A capture is
+    // ordered by what its own last search said, from depth 5 on. The captures search tries cheap captures first. The move
+    // that we wanted to play two plies before and did not has a chance of its own, and so has a move to a square where the
+    // opponent's quiet moves work
+    int mind_change = 0, take_memory = 0, qs_cost = 0, plan_move = 0, their_best = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -360,6 +365,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"HardNode",        &SPSAParams::hard_node,        -100,   100},
     {"FocusTake",       &SPSAParams::focus_take,       -100,   100},
     {"EffortStore",     &SPSAParams::effort_store,     -100,   100},
+    {"MindChange",      &SPSAParams::mind_change,      -100,   100},
+    {"TakeMemory",      &SPSAParams::take_memory,      -100,   100},
+    {"QsCost",          &SPSAParams::qs_cost,          -100,   100},
+    {"PlanMove",        &SPSAParams::plan_move,        -100,   100},
+    {"TheirBest",       &SPSAParams::their_best,       -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

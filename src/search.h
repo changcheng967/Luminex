@@ -64,6 +64,8 @@ public:
     // entry alone answered
     Move refuter = MOVE_NONE;
     bool by_hash = false;
+    // And the best move that the node knows of, played or not
+    Move wanted = MOVE_NONE;
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the

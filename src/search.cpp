@@ -235,6 +235,8 @@ struct Costs {
     int32_t of_move[2][12][64] = {};   // how much more than usual a move costs: captures and quiet moves apart, by piece and square
     int64_t of_place[16][2] = {};  // the nodes that count as one place of the late move count, in 256ths, by the node's
                                    // depth and whether a move was searched before (BudgetCount)
+    int32_t of_leaf_ply[8] = {};   // of a capture's search in the captures search, by the ply there (QsCost)
+    int32_t of_leaf[12][64] = {};  // and how much more than usual such a capture costs, by piece and square
 
     // How dear a move has been against the usual one of its depth, in 64ths of a doubling
     int more(bool is_quiet, Piece pc, Move m) const { return of_move[is_quiet][int(pc)][int(m.to())] / 256; }
@@ -256,6 +258,11 @@ struct FactOdds {
     int32_t branch[64][12][64] = {};   // RootBranch: where the root's move went, the piece that moves and where to
     int32_t kin[3][2][4] = {};   // KinClass: the node's label, whether its hash move captures, what the move shares with it
     int32_t line[6][3] = {};     // LineClass: the piece that moves, and whether it opens or closes a line of our own
+    int32_t wanted[3] = {};      // PlanMove: the node's label
+    int32_t their[6][5] = {};    // TheirBest: the piece that moves, and how well the opponent's quiet moves to its square do
+    // How often quiet moves to a square beat alpha against all quiet moves, in 4096ths, by the side to move, and how often
+    // all of them do, in 2^20ths (TheirBest)
+    int works[2][64] = {}, usual = 0;
 };
 
 // VoiceWeights, ours in the search: how much each voice counts at a node, by its label and depth, in 2^24ths, learned from the
@@ -305,8 +312,9 @@ struct SearchWorker {
     int usual_check = 0;
     // The usual size of a change of the static eval, lately and over a long time (EvalUnit)
     int64_t change_lately = 0, change_always = 0;
-    // How often captures on a square beat alpha against all captures, in 4096ths, by the side to move (FocusTake)
-    int take_works[2][64] = {}, takes_work = 1024;
+    // How often captures on a square beat alpha against all captures, in 4096ths, by the side to move, and how often all of
+    // them do, in 2^20ths (FocusTake)
+    int take_works[2][64] = {}, takes_work = 1 << 18;
     int usual_held = 0;   // how often the moves of the hash entries have held, in 65536ths (HeldMove)
     VoiceWeights voice_weights;
     Costs costs;
@@ -891,7 +899,9 @@ struct NodeFacts {
     int32_t (*coarse)[16] = nullptr;    // for the opponent's last move
     int32_t (*branch)[64] = nullptr;    // for the root's move
     int32_t* kin = nullptr;             // for the node's label and its hash move
+    int32_t* unplayed = nullptr;        // for the node's label
     Move hash_move;
+    Move plan = MOVE_NONE;              // the move that we wanted to play two plies before and did not
 
     NodeFacts(const Position& pos, const Stack* ss, const Stack* root, FactOdds& odds, const SPSAParams& sp, Move tt_move,
               int label)
@@ -905,6 +915,10 @@ struct NodeFacts {
         if (own_on(sp.root_branch)) branch = odds.branch[int(root->current_move.to())];
         if (own_on(sp.kin_class) && tt_move != MOVE_NONE) kin = odds.kin[label][tt_move.is_capture() ? 1 : 0];
         if (own_on(sp.line_class)) lines.find(pos);
+        if (own_on(sp.plan_move) && ss->ply >= 2 && (ss - 2)->wanted != (ss - 2)->current_move) {
+            plan = (ss - 2)->wanted;
+            unplayed = &odds.wanted[label];
+        }
     }
 
     // The board in sixteen blocks of four squares
@@ -939,6 +953,14 @@ inline Facts find_facts(FactOdds& odds, const NodeFacts& node, Piece pc, Move m)
                            : m.to() == node.hash_move.from() ? 3 : 0], 30);
     // LineClass, ours: tables by squares see the piece that moves and not the one behind it, whose line it opens
     if (own_on(sp.line_class)) facts.add(odds.line[pt][node.lines.kind(m)], 30);
+    // PlanMove, ours: the best move that we knew two plies before is seldom spoilt by one other move of each side. The
+    // tables know it as good in general, and here it was good a moment ago
+    if (node.unplayed && m == node.plan) facts.add(*node.unplayed, 60);
+    // TheirBest, ours: a square that the opponent's pieces want is often ours to take first
+    if (own_on(sp.their_best)) {
+        const int works = odds.works[us ^ 1][int(m.to())];
+        facts.add(odds.their[pt][works < -150 ? 0 : works < 0 ? 1 : works < 150 ? 2 : works < 500 ? 3 : 4], 30);
+    }
     return facts;
 }
 
@@ -1614,6 +1636,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     int moves_searched = 0;
 
     // Captures by MVV-LVA, the TT move first
+    const bool by_cost = own_on(SPSAParams::get().qs_cost) && !in_check;
     if (!in_check) {
         for (ScoredMove* it = moves; it != end; ++it) {
             static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
@@ -1622,6 +1645,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 PieceType attacker = pos.piece_type_on(it->move.from());
                 it->value = pv[captured] * 10 - pv[attacker];
                 if (it->move.is_promotion()) it->value += pv[it->move.promotion_type()];
+                // QsCost, ours: the captures search holds more than a third of all nodes, and where one capture is enough the
+                // best order goes by chance over cost. So one that takes twice the usual nodes counts two pawns less
+                if (by_cost)
+                    it->value -= 31 * (worker->costs.of_leaf[int(pos.piece_on(it->move.from()))][int(it->move.to())] / 256);
             } else {
                 // Quiet queen promotion: ordered by its material gain (Q - P),
                 // between a pawn capturing a queen and one capturing a rook
@@ -1706,6 +1733,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         moves_searched++;
 
+        const uint64_t nodes_until = local_nodes;
         Value value = -qsearch(pos, ss + 1, -beta, -alpha, depth - 1);
 
         // A stopped search's value is not used
@@ -1715,6 +1743,16 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
 
         pos.undo_move(it->move);
+
+        // QsCost learns what the capture took, against the usual at this ply of the captures search
+        if (by_cost) {
+            Costs& costs = worker->costs;
+            const int size = 256 * log2_64(uint32_t(std::clamp<uint64_t>(local_nodes - nodes_until, 1, 1 << 30)));
+            int32_t& usual = costs.of_leaf_ply[std::clamp(-depth, 0, 7)];
+            int32_t& own = costs.of_leaf[int(pos.piece_on(it->move.from()))][int(it->move.to())];
+            own += (size - usual - own) / 32;
+            usual += (size - usual) / 256;
+        }
 
         // EvasionTeach, ours: most checks are met here, at the ends of the lines, and what an evasion was worth teaches the
         // tables by half a lesson. What the node says of its chance is taken from nodes in check at depth 1
@@ -1910,6 +1948,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             tt_move = m;
         }
     }
+    if (!left_out) ss->wanted = tt_move;   // PlanMove
     Value tt_value = found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     // probe() ages depth() by 2 plies per search since the store, so stale
     // entries lose cutoff authority and replacement priority together.
@@ -2397,7 +2436,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
     // The small tables of own-tables: whether one is on, and what the node knows for them, worked out at the first question
     const bool has_facts = (sp.focus_to | sp.focus_from | sp.answer_class | sp.plan_class | sp.threat_square | sp.coarse_reply
-                            | sp.root_branch | sp.kin_class | sp.line_class) != 0;
+                            | sp.root_branch | sp.kin_class | sp.line_class | sp.plan_move | sp.their_best) != 0;
     std::optional<NodeFacts> node_facts;
     auto facts_of = [&](Piece pc, Move m) -> Facts {
         if (!node_facts)
@@ -2748,15 +2787,28 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // FocusTake: whether this capture worked, for the square it went to
         if (own_on(sp.focus_take) && m.is_capture()) {
             int& works = worker->take_works[int(stm)][int(m.to())];
-            const int more = (value > alpha ? 4096 : 0) - worker->takes_work;
+            const int more = (value > alpha ? 4096 : 0) - worker->takes_work / 256;
             works += (more - works) / 16;
-            worker->takes_work += more / 256;
+            worker->takes_work += more;
+        }
+        // TheirBest: the same for the quiet moves
+        if (own_on(sp.their_best) && is_quiet) {
+            FactOdds& facts_known = worker->fact_odds;
+            int& works = facts_known.works[int(stm)][int(m.to())];
+            const int more = (value > alpha ? 4096 : 0) - facts_known.usual / 256;
+            works += (more - works) / 32;
+            facts_known.usual += more;
         }
         if (is_quiet) {
             int percent = 100;   // what the lesson weighs for the moves' tables
+            // MindChange, ours: where the hash entry said that no move beats alpha, this very position has taught the tables
+            // that the move is bad. So a find there teaches double, or half
+            if (const int side = own_side(sp.mind_change); side && value > alpha && (tt_bound_probed & BOUND_UPPER)
+                && tt_value <= alpha)
+                percent = side > 0 ? 200 : 50;
             // OldNews, ours: where the child's hash entry gave the answer, the tables learned it when that entry was made. So
             // it teaches a quarter now, or double
-            if (const int side = own_side(sp.old_news); side && (ss + 1)->by_hash) percent = side > 0 ? 25 : 200;
+            if (const int side = own_side(sp.old_news); side && (ss + 1)->by_hash) percent = side > 0 ? percent / 4 : percent * 2;
             // BlameLess, ours: a move that the capture of another piece refutes is not to blame, any move that leaves that
             // piece alone had failed. So it learns half, or half as much more
             if (const int side = own_side(sp.blame_less); side && value <= alpha)
@@ -2792,6 +2844,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
             if (value > alpha) {
                 alpha = value;
+                if (!left_out) ss->wanted = m;   // PlanMove
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
                 if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
@@ -2948,6 +3001,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     // FocusTake, ours: where captures work now is learned at once by one entry a square. A square where one
                     // in four more of them works is worth two pawns of the victim
                     if (own_on(sp.focus_take)) score += 2 * worker->take_works[int(stm)][int(m.to())];
+                    // TakeMemory, ours: what the last search of this very capture said against today's alpha counts as so
+                    // much more or less of its victim, up to three pawns either way
+                    if (own_on(sp.take_memory) && order_depth >= 5 && std::abs(int(alpha)) < VALUE_KNOWN_WIN)
+                        if (const TTEntry* last = TT.peek(pos.key_after(m)); last && std::abs(last->value()) < VALUE_KNOWN_WIN) {
+                            const int above = -int(last->value()) - int(alpha);
+                            if (last->bound() & (above > 0 ? BOUND_UPPER : BOUND_LOWER))
+                                score += std::clamp(10 * above, -3000, 3000);
+                        }
                 }
             }
             it->value = score;
@@ -4185,7 +4246,7 @@ void clear_search_history() {
         w->usual_check = 0;
         w->change_lately = w->change_always = 0;
         std::memset(w->take_works, 0, sizeof(w->take_works));
-        w->takes_work = 1024;
+        w->takes_work = 1 << 18;
         w->usual_held = 0;
         w->voice_weights = VoiceWeights();
         w->costs = Costs();
