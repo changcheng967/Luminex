@@ -226,6 +226,23 @@ struct NodeOdds {
     }
 };
 
+// TakeOdds and TakeOrder, ours: the chance that a capture beats alpha, learned as that of a quiet move is (teach_voices says
+// how), where captures otherwise run on a history. Its log odds are the sum of eight entries, in 65536ths of a unit: its
+// piece, square and victim, the kinds of the two and of the piece that the opponent has just moved with whether it takes
+// that back, whether it loses by exchange, and what the node says, in small tables of the captures' own
+struct TakeOdds {
+    int32_t by_victim[12][64][6] = {};
+    int32_t answer[6][6][7][2] = {};
+    int32_t loses[3][2] = {};   // by the node's label (all, cut, PV)
+    NodeOdds node;
+};
+struct TakeVoices {
+    int32_t* entry[8];
+    // What the move alone says, for the order, and the whole
+    int of_move() const { return *entry[0] + *entry[1] + *entry[2]; }
+    int sum() const { return of_move() + *entry[3] + *entry[4] + *entry[5] + *entry[6] + *entry[7]; }
+};
+
 // ---------------------------------------------------------------------------------------------------------------------
 // The learning edges
 // ---------------------------------------------------------------------------------------------------------------------
@@ -356,6 +373,7 @@ struct SearchWorker {
     int jump_up = 6 * 256, jump_down = 6 * 256, last_jump = 0;
     Mood mood;
     Yield yield;
+    TakeOdds takes;
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -771,6 +789,13 @@ inline void teach_by_search(const Voices& v, const NodeVoices& node, bool beat_a
     if (std::abs(error) < LEAST_ERROR) return;
     const int weight = 64 * (100 + LESSON_PLY * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
     teach_voices(v, error, beat_alpha ? weight * LESSON_SUCCESS / 100 : weight);
+}
+
+// The lesson of a capture's search: each entry moves by its own part of the outcome less the chance
+inline void teach_take(const TakeVoices& v, bool beat_alpha) {
+    static constexpr int RATE[8] = {80, 40, 25, 25, 25, 25, 25, 25};   // thousandths
+    const int error = (beat_alpha ? 4096 : 0) - chance(v.sum());
+    for (int i = 0; i < 8; ++i) *v.entry[i] += error * 16 * RATE[i] / 1000;
 }
 
 inline Value eval_cached(const Position& pos) {
@@ -1617,6 +1642,14 @@ inline int usual_odds(int label, Depth depth) {
         {-829, -870, -980, -1034, -1078, -1124, -1167, -1188, -1039, -1088, -1303, -1370, -1446, -1523}};
     return USUAL[label][std::clamp(depth, 2, 15) - 2];
 }
+// TakeOdds: the same of a reduced capture
+inline int usual_take_odds(int label, Depth depth) {
+    static constexpr int16_t USUAL[3][14] = {
+        {-945, -1119, -1237, -1234, -1259, -1302, -1343, -1386, -1416, -1455, -1475, -1524, -1524, -1550},   // from depth 2
+        {-524, -626, -790, -803, -817, -840, -949, -977, -996, -1014, -1041, -1083, -1097, -1000},
+        {-934, -1033, -1078, -1119, -1122, -1173, -1186, -1219, -1028, -1068, -1290, -1350, -1363, -1519}};
+    return USUAL[label][std::clamp(depth, 2, 15) - 2];
+}
 
 // RfpChance, ours: reverse futility by the chance that the node ends at beta or above, solved in place of one margin a depth.
 // At the same distance from the margin its wrong cuts differ up to tenfold by what the node knows: the place of the
@@ -2287,6 +2320,24 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                                                              + (tt_value >= beta ? 16 : 0)
                                                              + (tt_depth >= depth - 3 ? 32 : 0))];
 
+    // TakeOdds and TakeOrder: the entries of a capture's log odds that the move decides. The others stand where the quiet
+    // moves have theirs, in tables of the same shape (takes_twin)
+    const bool takes_learn = own_on(sp.take_odds) || own_on(sp.take_order);
+    TakeOdds& takes = worker->takes;
+    auto take_voices = [&](Move m, Piece mover, PieceType victim) -> TakeVoices {
+        const Stack* const up = ss - 1;
+        const int kind = int(piece_type_of(mover)), answered = up->moved_piece == NO_PIECE ? 6 : int(piece_type_of(up->moved_piece));
+        const bool takes_back = up->current_move.is_capture() && m.to() == up->current_move.to();
+        TakeVoices v{};
+        v.entry[0] = &takes.by_victim[int(mover)][int(m.to())][int(victim)];
+        v.entry[1] = &takes.answer[kind][int(victim)][answered][takes_back];
+        v.entry[2] = &takes.loses[pv_node ? 2 : cut_node ? 1 : 0][!pos.see_ge(m, VALUE_ZERO)];
+        return v;
+    };
+    auto takes_twin = [&](const int32_t* of_quiets) -> int32_t* {
+        return reinterpret_cast<int32_t*>(&takes.node) + (of_quiets - reinterpret_cast<const int32_t*>(&node_odds));
+    };
+
     // Whether a move gives check, the node's check squares worked out at the first question
     std::optional<CheckSquares> check_squares;
     auto gives_check = [&](Move m) -> bool {
@@ -2532,6 +2583,13 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             return {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
                      &node_hash[m == tt_move ? 1 : 0], &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
         };
+        TakeVoices take;   // of a capture, found before its search
+        take.entry[0] = nullptr;
+        if (takes_learn && m.is_capture()) {
+            take = take_voices(m, mover, captured_pt);
+            const NodeVoices node = node_voices_now();
+            for (int i = 0; i < 5; ++i) take.entry[3 + i] = takes_twin(node.entry[i]);
+        }
 
         // The depth of the move's first search. From depth 2 every move after the first is reduced, checks, captures
         // and promotions too, by one sum in 1024ths of a ply, and the first move of a non-PV node reads it as well. The
@@ -2578,6 +2636,9 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             // whose chance is better than usual at such a node is reduced less and a worse one more, or the other way. Ours
             if (const int side = own_side(sp.odds_lmr); side && is_quiet)
                 r -= side * std::clamp((odds_of(odds) + node_voices_now().sum()) / 256 - usual_odds(label, depth), -512, 512);
+            // TakeOdds: the same for a capture by its own learned chance, half a ply for a unit of the log odds
+            if (own_on(sp.take_odds) && m.is_capture())
+                r -= std::clamp((take.sum() / 256 - usual_take_odds(label, depth)) * 2, -1024, 1024);
             // TakeLmr: beside the sum a capture's chance halves with each doubling of its rank and falls where the hash table
             // knows the node, and it grows by a third with each doubling of the opponent's place in his list. Counted so too
             if (own_on(sp.take_lmr) && m.is_capture())
@@ -2706,6 +2767,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         }
 
         if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
+        else if (take.entry[0]) teach_take(take, value > alpha);
         if (near_count)
             teach_edge(edges.count[label][improving][std::min(asked_depth, 3) - 1],
                        COUNT_USUAL[label][improving][std::min(asked_depth, 5) - 1], value > alpha, 3, -50, 50);
@@ -2863,6 +2925,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
+                // TakeOrder: captures come by their learned chance, not by their victim and history. 2,048 for a unit
+                if (own_on(sp.take_order)) cap_hist = take_voices(m, pos.piece_on(m.from()), captured).of_move() / 32, mvv_lva = 0;
                 if (pos.see_ge(m, Value(-70))) {
                     score = 1500000 + mvv_lva + cap_hist;
                 } else {
@@ -4141,6 +4205,7 @@ void clear_search_history() {
         w->jump_up = w->jump_down = 6 * 256;
         w->mood = Mood();
         w->yield = Yield();
+        w->takes = TakeOdds();
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };
