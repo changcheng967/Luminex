@@ -245,6 +245,19 @@ struct SPSAParams {
     // positive: a higher bar)
     int queens_rfp = -24, queens_pc = 83;
 
+    // -----------------------------------------------------------------------------------------------------------------
+    // THE BLOCK OF own-edges (tests only, never merged as it is)
+    // -----------------------------------------------------------------------------------------------------------------
+    // Each is one design of our own, off at 0, and with all of them at 0 the search is the one without this block. On at
+    // 50 and above, and where a line says "or" the other way round at -50 and below (own_side). search.cpp explains each
+    // one where it acts, by its name
+    //
+    // Noise is no gain. Static evals are rounded to steps of 4, or of 10. A new best move has to beat the old one by more
+    // than 3, at the root or at a PV node
+    int grain_eval = 0, grain_more = 0, enough_root = 0, enough_pv = 0;
+    // The part of a ply that a reduction cuts off goes on to the next reduction of the same line
+    int carry_ply = 0;
+
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
         FILE* f = std::fopen(path.c_str(), "r");
@@ -292,7 +305,17 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
+    // The block of own-edges
+    {"GrainEval",       &SPSAParams::grain_eval,       -100,   100},
+    {"GrainMore",       &SPSAParams::grain_more,       -100,   100},
+    {"EnoughRoot",      &SPSAParams::enough_root,      -100,   100},
+    {"EnoughPv",        &SPSAParams::enough_pv,        -100,   100},
+    {"CarryPly",        &SPSAParams::carry_ply,        -100,   100},
 };
+
+// What a switch of ideas-own says: on, and 1 for on, -1 for the other way round, 0 for off
+constexpr bool own_on(int option) { return option >= 50; }
+constexpr int own_side(int option) { return option >= 50 ? 1 : option <= -50 ? -1 : 0; }
 
 // A default outside its own range makes the match runners refuse the engine
 // before the first move, so such a table does not compile.

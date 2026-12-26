@@ -60,6 +60,8 @@ public:
     // iterative deepening, which must not teach the opponent's move its eval change again
     bool revisit = false;
     Voices voices;   // of the quiet move that the node looks at
+    // For the switches of own-edges
+    int carry = 0;   // CarryPly: what the last reduction above this node cut off, less half a ply, 1024ths of a ply
 };
 
 // What one "go" asks of the search. The clock is the side to move's own (the

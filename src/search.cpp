@@ -316,6 +316,16 @@ inline Value peek_eval_cache(uint64_t key) {
     return e.check == (uint32_t(key >> 32) | 1u) ? Value(e.value) : VALUE_INFINITE;
 }
 
+// GrainEval and GrainMore: a static eval in steps of 4 centipawns, or of 10. A difference below the eval's own noise is
+// none, and each one that the search believes costs new searches. That a coarse eval needs fewer of them is known from
+// MTD(f) (Aske Plaat, 1996). Sure wins keep their exact scores
+inline Value grained(Value eval) {
+    const SPSAParams& sp = SPSAParams::get();
+    const int step = own_on(sp.grain_more) ? 10 : own_on(sp.grain_eval) ? 4 : 1;
+    if (step == 1 || std::abs(int(eval)) >= VALUE_KNOWN_WIN) return eval;
+    return Value((int(eval) + (eval < 0 ? -step / 2 : step / 2)) / step * step);
+}
+
 // The parts of a position the correction history looks at: the pawns, White's
 // pieces, Black's pieces, the minor pieces, the major pieces, and the kings with
 // the pawns.
@@ -673,7 +683,7 @@ static void set_root_eval(const Position& pos, Stack* root) {
         return;
     }
     const Value base = Value(eval_cached_raw(pos) + std::clamp(get_total_correction(pos), -200, 200));
-    root->static_eval = pos.halfmove_clock() > 0 ? Value(base * (200 - pos.halfmove_clock()) / 200) : base;
+    root->static_eval = grained(pos.halfmove_clock() > 0 ? Value(base * (200 - pos.halfmove_clock()) / 200) : base);
 }
 
 // When the search began (go, or go ponder): thinking time on the move counts
@@ -1144,10 +1154,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 return -VALUE_MATE + ss->ply;
             }
         }
-        return evaluate(pos, true);
+        return grained(evaluate(pos, true));
     }
     if (depth < -4 && !pos.is_check()) {
-        return evaluate(pos, true);
+        return grained(evaluate(pos, true));
     }
 
     if (stop.load(std::memory_order_relaxed)) {
@@ -1230,7 +1240,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // whole known-win score, so one ply of leaf depth moves it by more than
         // the mating gradient does, and the search follows leaf depth instead.
         // At clock 0 this is the eval itself, so nothing asks whether it is 0.
-        eval = known_eg ? raw_eval : Value(raw_eval * (200 - pos.halfmove_clock()) / 200);
+        eval = known_eg ? raw_eval : grained(Value(raw_eval * (200 - pos.halfmove_clock()) / 200));
 
         // The node stands pat on the hash value where its bound says more than
         // the static eval. Known from Stockfish (Lucas Braesch, 2013)
@@ -1557,8 +1567,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // The eval as the node will have it, neither corrected nor damped in a known endgame
             Value own_eval;
             if (!known_endgame(pos, own_eval))
-                own_eval = Value((tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200))
-                                 * (200 - pos.halfmove_clock()) / 200);
+                own_eval = grained(Value((tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200))
+                                         * (200 - pos.halfmove_clock()) / 200));
             asked += hindsight(ss - 1, depth, own_eval);
         }
         if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
@@ -1624,7 +1634,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         }
         // Draw-clock damping: decisive evals count for less as the 50-move
         // draw nears. Caches and the TT keep the undamped value.
-        eval = known_eg ? base_eval : Value(base_eval * (200 - pos.halfmove_clock()) / 200);
+        eval = known_eg ? base_eval : grained(Value(base_eval * (200 - pos.halfmove_clock()) / 200));
     }
     // What reverse futility and razoring read: the static eval, or the hash
     // value where its bound says more. So a position that a search found lost is
@@ -1697,6 +1707,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
     // An ending: 12 men or fewer, kings and pawns counted
     const bool ending = popcount(pos.pieces()) <= 12;
+    const bool carries = own_on(sp.carry_ply);
+    if (carries) (ss + 1)->carry = ss->carry;   // CarryPly: every search below but a reduced one passes on what came
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
     // tighter, and in an ending 30 tighter. It never falls below 0, where the
@@ -2149,6 +2161,13 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // path cap, so no line grows without end
                 const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
                 const int most = may_deepen ? std::clamp(3 - ext_count, 0, LMR_DEEPER) : 0;
+                // CarryPly: a reduction is cut to whole plies. What that cuts off, less the half ply that is usual, goes
+                // on to the next reduction of the same line, so that the line loses what its reductions ask for together.
+                // Pictures in few colours spread their errors so (Floyd and Steinberg, 1976)
+                if (carries) {
+                    r += ss->carry;
+                    (ss + 1)->carry = r % LMR_PLY - (r > 0 ? LMR_PLY / 2 : r < 0 ? -LMR_PLY / 2 : 0);
+                }
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
@@ -2180,12 +2199,18 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         }
         prefetch_eval_cache(pos.key());
 
+        // EnoughPv: once a move of a PV node has raised alpha, another one has to beat it by more than 3. Less is within
+        // the eval's noise, and every new best move costs a search of its whole line. Ours
+        const Value bar = pv_node && alpha > original_alpha && own_on(sp.enough_pv) && std::abs(int(alpha)) < VALUE_KNOWN_WIN
+                        ? std::min(Value(alpha + 3), Value(beta - 1)) : alpha;
+
         Value value;
         if (reduced) {
             // LMR: reduced zero-window search. Its child is an expected cut node, at a cut node too: a cut node whose
             // first move did not cut is acting as an all node, and an all node's children are cut nodes (Knuth and
             // Moore's node types, as the chessprogramming wiki gives them)
-            value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth, true);
+            value = -search_worker(pos, ss + 1, -bar - 1, -bar, new_depth, true);
+            if (carries) (ss + 1)->carry = ss->carry;
             if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(m);
                 return false;
@@ -2196,7 +2221,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // ply less. Only a PV node whose score lands inside (alpha, beta)
             // then pays for the full window, as a PV child.
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
-            if (value > alpha) {
+            if (value > bar) {
                 const int r_depth = full_depth
                                   + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
                                   - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
@@ -2205,15 +2230,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // child from its internal iterative reduction
                 if (r_depth > new_depth && new_depth < full_depth) {
                     (ss + 1)->re_search = true;
-                    value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, !cut_node);
+                    value = -search_worker(pos, ss + 1, -bar - 1, -bar, r_depth, !cut_node);
                     (ss + 1)->re_search = false;
                 }
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(m);
                     return false;
                 }
-                if (pv_node && value > alpha && value < beta) {
-                    value = -search_worker(pos, ss + 1, -beta, -alpha, r_depth, false);
+                if (pv_node && value > bar && value < beta) {
+                    value = -search_worker(pos, ss + 1, -beta, -bar, r_depth, false);
                     if (stop.load(std::memory_order_relaxed)) {
                         pos.undo_move(m);
                         return false;
@@ -2222,14 +2247,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             }
         } else if (moves_played > 0) {
             // PVS: at depth 1, where no move is reduced, the moves after the first get a zero-window scout search
-            value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, full_depth, !cut_node);
+            value = -search_worker(pos, ss + 1, -bar - 1, -bar, full_depth, !cut_node);
             if (stop.load(std::memory_order_relaxed)) {
                 pos.undo_move(m);
                 return false;
             }
             // Re-search with full window if scout found improvement
-            if (value > alpha && value < beta) {
-                value = -search_worker(pos, ss + 1, -beta, -alpha, full_depth, false);
+            if (value > bar && value < beta) {
+                value = -search_worker(pos, ss + 1, -beta, -bar, full_depth, false);
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(m);
                     return false;
@@ -2246,6 +2271,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         }
 
         pos.undo_move(m);
+        if (value <= bar) value = std::min(value, alpha);   // not enough better counts as no better
 
         if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
 
@@ -2833,12 +2859,15 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                             + RANK_OFFSET - RANK_PV_NODE + RANK_ON_PV
                             + LMR_OFFSET - LMR_ON_PV - LMR_PV_NODE - LMR_RANK * rank;
                 const int first_depth = std::min(asp_depth, std::max(1, asp_depth - r / LMR_PLY) + 1);
-                value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
-                                       first_depth, true);
-                if (first_depth < asp_depth && value > running_alpha && !stop.load(std::memory_order_relaxed)) {
+                // EnoughRoot: once a move has beaten the window's alpha, another one has to beat it by more than 3. Less
+                // is within the eval's noise, and every new best move costs a search of its whole line. Ours
+                const Value bar = running_alpha > alpha && std::abs(int(running_alpha)) < VALUE_KNOWN_WIN
+                                          && own_on(SPSAParams::get().enough_root)
+                                ? std::min(Value(running_alpha + 3), Value(beta - 1)) : running_alpha;
+                value = -search_worker(pos, worker->stack + 1, -bar - 1, -bar, first_depth, true);
+                if (first_depth < asp_depth && value > bar && !stop.load(std::memory_order_relaxed)) {
                     worker->stack[1].re_search = true;
-                    value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
-                                           asp_depth, true);
+                    value = -search_worker(pos, worker->stack + 1, -bar - 1, -bar, asp_depth, true);
                     worker->stack[1].re_search = false;
                 }
                 // A stopped scout's value is not used
@@ -2847,10 +2876,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                     break;
                 }
                 // Re-search with full window only if scout found something better
-                if (value > running_alpha && value < beta) {
-                    value = -search_worker(pos, worker->stack + 1, -beta, -running_alpha,
-                                           asp_depth, false);
+                if (value > bar && value < beta) {
+                    value = -search_worker(pos, worker->stack + 1, -beta, -bar, asp_depth, false);
                 }
+                if (value <= bar) value = std::min(value, running_alpha);   // not enough better counts as no better
             }
 
             // Nor is a stopped search's
