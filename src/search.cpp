@@ -1575,7 +1575,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     }
     // Who asks decides too, and both parts are ours. From depth 9 on an answer has to be a ply deeper, for a wrong one
     // costs the most there. A singular test, which only asks whether the node has another move, takes one a ply short
-    asked += int(depth >= KEEP_DEEP_FROM) + int(depth >= KEEP_DEEP_TWO) - int(bool(left_out));
+    asked += int(depth >= KEEP_DEEP_FROM) + int(depth >= KEEP_DEEP_TWO) - (left_out ? KEEP_SING : 0);
 
     if (bound_cuts && tt_depth >= asked) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they

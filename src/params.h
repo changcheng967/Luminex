@@ -18,8 +18,9 @@ namespace luminex {
 
 // The night to 12-27, numbers that had stood in the code
 inline int LOW_DRAW = 2;                // a node that failed low is drawn toward alpha as if it were so much deeper, plies
-inline int SINGULAR_LESS = 3;           // the singular test has half of the depth less so many, plies
-inline int KEEP_DEEP_FROM = 9;          // from this depth on a hash answer has to be a ply deeper
+inline int SINGULAR_LESS = 1;           // the singular test has half of the depth less so many, plies
+inline int KEEP_SING = 0;               // a hash answer to a singular test may be so many short, plies
+inline int KEEP_DEEP_FROM = 99;         // from this depth on a hash answer has to be a ply deeper
 inline int KEEP_DEEP_TWO = 99;          // and from this one on two plies
 inline int COMING_DRAW = 0;             // on at 50 and above: a node that can repeat at once is worth a draw at least
 // Older rules that go where the number is 50 and above: the quiet checks of the captures search, the extension of a
@@ -41,9 +42,9 @@ inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of
 inline constexpr int LATE_COUNT = 4;              // moves
 inline int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
 inline int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
-inline int LATE_COUNT_ALL = 25;         // more of it at an expected all node, percent
-inline int LATE_COUNT_UNSEEN = 25;      // more of it at a position without a hash entry, percent
-inline int LATE_COUNT_FAR = 20;         // the most that it grows far from the root and shrinks near it, percent
+inline int LATE_COUNT_ALL = 0;          // more of it at an expected all node, percent
+inline int LATE_COUNT_UNSEEN = 0;       // more of it at a position without a hash entry, percent
+inline int LATE_COUNT_FAR = 0;          // the most that it grows far from the root and shrinks near it, percent
 
 // Pruning a quiet move by its log odds, by futility and by exchange
 inline constexpr int QUIET_ODDS_FLOOR = 1000;     // how far below 0 they may lie at depth 0, thousandths of a unit
@@ -69,7 +70,7 @@ inline constexpr int CAPTURE_FUT_PLY = 186;       // more of it for each ply, ce
 inline constexpr int CAPTURE_FUT_HIST = 60;       // more of it for 1024 points of capture history, centipawns
 inline constexpr int CAPTURE_FUT_VICTIM[6] = {163, 610, 645, 997, 1983, 0};   // and for the victim, centipawns of eval
 inline constexpr int CAPTURE_EXCHANGE = 79;       // what it may lose by exchange, centipawns a ply of depth
-inline int CHECK_EXCHANGE = 118;        // that of a quiet check
+inline int CHECK_EXCHANGE = 79;         // that of a quiet check
 inline int CAPTURE_EXCHANGE_ALL = 79;   // that of a capture at an expected all node
 inline int CAPTURE_EXCHANGE_CUT = 79;   // and at an expected cut node
 inline constexpr int CAPTURE_EXCHANGE_HIST = 9;   // more of that for 1024 points of capture history, centipawns
@@ -178,7 +179,7 @@ inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than 
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three and
 // four plies back, pawns, our own pieces, low-ply
 inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 70, 70, 70};
-inline int LESSON_PACE = 150;           // weight of every lesson of theirs, percent
+inline int LESSON_PACE = 100;           // weight of every lesson of theirs, percent
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
