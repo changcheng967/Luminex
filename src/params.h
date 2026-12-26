@@ -292,6 +292,10 @@ struct SPSAParams {
     // touched yet, of the count that says how sure an entry is, and of the node's small tables
     int pace_all = 0, pace_far = 0, pace_mature = 0, pace_source = 0, pace_finds = 0, pace_deep = 0, pace_sign = 0,
         pace_old = 0, pace_sure = 0, pace_node = 0;
+    // A quiet move hears whether the piece that refuted it last still stands there. The move that refuted the opponent's last
+    // one before has a chance of its own. Captures learn from what they changed in the static eval. Where the tables think
+    // little of the quiet hash move the others are reduced less, or more, and the late move count is longer, or shorter
+    int reason_gone = 0, last_reply = 0, take_eval = 0, table_doubt = 0, table_count = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -428,6 +432,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"PaceOld",         &SPSAParams::pace_old,         -100,   100},
     {"PaceSure",        &SPSAParams::pace_sure,        -100,   100},
     {"PaceNode",        &SPSAParams::pace_node,        -100,   100},
+    {"ReasonGone",      &SPSAParams::reason_gone,      -100,   100},
+    {"LastReply",       &SPSAParams::last_reply,       -100,   100},
+    {"TakeEval",        &SPSAParams::take_eval,        -100,   100},
+    {"TableDoubt",      &SPSAParams::table_doubt,      -100,   100},
+    {"TableCount",      &SPSAParams::table_count,      -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

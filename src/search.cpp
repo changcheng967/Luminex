@@ -274,6 +274,8 @@ struct FactOdds {
     int32_t kin[3][2][4] = {};   // KinClass: the node's label, whether its hash move captures, what the move shares with it
     int32_t line[6][3] = {};     // LineClass: the piece that moves, and whether it opens or closes a line of our own
     int32_t wanted[3] = {};      // PlanMove: the node's label
+    int32_t reason[6][4] = {};   // ReasonGone: the piece that moves, and what became of the reason why the move failed last
+    int32_t reply[3] = {};       // LastReply: the node's label
     int32_t lesser[6][4] = {};   // LesserFor: the piece that moves, whether it enters a lesser piece's attack and leaves one
     int32_t their[6][5] = {};    // TheirBest: the piece that moves, and how well the opponent's quiet moves to its square do
     // How often quiet moves to a square beat alpha against all quiet moves, in 4096ths, by the side to move, and how often
@@ -369,6 +371,16 @@ struct SearchWorker {
     // What the older histories usually take off a reduction, by the node's depth, and what a losing exchange usually adds, by
     // its label, both in 2^16ths of its units. And what the cuts at the child's ply usually add (CutoffsFor)
     RunningMean usual_told[16], usual_gift[3], usual_cuts[16];
+    // Why a move by that piece to that square failed last: the opponent's move that refuted it, or none where the eval or a
+    // pass did, that move's piece, and what stood where it went (ReasonGone, LastReply)
+    struct Reason {
+        Move by;
+        Piece piece, target;
+        bool stands;   // the move has not beaten alpha since
+    } reasons[12][64] = {};
+    // The usual log odds of a quiet hash move, in 256ths of a point (TableDoubt, TableCount), and what the capture of such a
+    // piece usually changes in the static eval, in 256ths of a centipawn (TakeEval)
+    RunningMean usual_hash_odds, usual_take[6];
     VoiceWeights voice_weights;
     Costs costs;
     FactOdds fact_odds;
@@ -381,7 +393,8 @@ struct SearchWorker {
         bool speaks = false, tables = false, reduces = false, teaches = false, costs = false, effort = false;
         bool takes = false, orders = false;
         bool take_odds = false, by_turns = false;   // the chances of the captures are learned, and losing ones have a turn
-        bool pace = false;   // the lessons have a pace of their own
+        bool pace = false;     // the lessons have a pace of their own
+        bool doubts = false;   // the quiet hash move tells how far the tables are to be trusted
         bool small_out = false, stand_for = false, remembers = false;
         int low_plies = 3;   // the low-ply table speaks from ply 1 to here, and LowPlyOut takes it out
     } own;
@@ -761,9 +774,8 @@ static void set_pace(Pace& pace) {
         pace.rate[i] = int(int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000 * turned(sp.pace_all, 96, 144) / 64
                            * (i < 3 ? turned(sp.pace_far, 48, 85) : turned(sp.pace_far, 85, 48)) / 64);
     // PaceMature: the entries with the full count of lessons faster, or all others
-    for (int n = 0; n < 16; ++n)
-        pace.early[n] = uint8_t(std::min(EARLY_WEIGHT[n] * (n == 15 ? turned(sp.pace_mature, 96, 64) : turned(sp.pace_mature, 64, 96))
-                                         / 64, 255));
+    const int ripe = turned(sp.pace_mature, 96, 64), young = turned(sp.pace_mature, 64, 96);
+    for (int n = 0; n < 16; ++n) pace.early[n] = uint8_t(std::min(EARLY_WEIGHT[n] * (n == 15 ? ripe : young) / 64, 255));
     // PaceSign: an entry that is pushed the same way again lags behind and learns faster, one that is pushed back slower, or
     // the other way (Jacobs, 1988, for neural networks). PaceOld: an entry that no lesson of this search has touched learns
     // the first one faster. Either keeps a mark in the fourth bit of the count, which then goes on every second time
@@ -773,7 +785,8 @@ static void set_pace(Pace& pace) {
         const std::array<int, 16> all = std::to_array<int, 16>({pace.early[0], pace.early[2], pace.early[4], pace.early[6],
             pace.early[8], pace.early[10], pace.early[12], pace.early[15], pace.early[0], pace.early[2], pace.early[4],
             pace.early[6], pace.early[8], pace.early[10], pace.early[12], pace.early[15]});
-        const int differs = pace.by_sign ? turned(sp.pace_sign, 48, 85) : 128, same = pace.by_sign ? turned(sp.pace_sign, 85, 48) : 64;
+        const int differs = pace.by_sign ? turned(sp.pace_sign, 48, 85) : 128;
+        const int same = pace.by_sign ? turned(sp.pace_sign, 85, 48) : 64;
         for (int n = 0; n < 16; ++n) pace.early[n] = uint8_t(std::min(all[n] * (n < 8 ? differs : same) / 64, 255));
     }
     // PaceSource: the lessons of the search faster and those of the static eval slower, or the other way. PaceFinds: moves
@@ -909,6 +922,15 @@ inline void teach_by_eval(const Voices& v, int change) {
     if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * LESSON_EVAL / 100, false);
 }
 
+// TakeEval, ours: the quiet moves learn from the change that they made to the static eval, before any search, and the captures
+// did not. The history of a capture learns from its change against the usual one for such a victim. The capture led to pos
+[[gnu::noinline]] static void teach_take_by_eval(const Position& pos, Piece taker, Move m, int change) {
+    const PieceType victim = m.is_en_passant() ? PAWN : pos.captured_type();
+    if (victim == PT_NONE) return;
+    const int above = worker->usual_take[int(victim)].hear(int64_t(std::clamp(change, -1000, 1000)) << 8, 1024) / 256;
+    history_step(worker->capture_history[int(taker)][int(m.to())][int(victim)], std::clamp(8 * above, -1000, 1000));
+}
+
 // What the node says of one move beside the moves' tables: an entry of each of its small tables
 struct NodeVoices {
     int32_t* entry[5];
@@ -918,7 +940,7 @@ struct NodeVoices {
 // What the small tables of own-tables say of one move: an entry of each that is on, and how far it moves for a whole error,
 // thousandths of a unit. Without a switch there is none
 struct Facts {
-    static constexpr int MOST = 13;   // one for each table that find_facts asks
+    static constexpr int MOST = 15;   // one for each table that find_facts asks
     int32_t* entry[MOST];
     int rate[MOST];
     int count = 0;
@@ -1052,9 +1074,19 @@ struct OwnLines {
     }
 };
 
+// ReasonGone: what became of the reason why the last move of that piece to that square failed. The opponent's move that refuted
+// it is still there, or its piece or what it took has left (2), or it was the eval or a pass (3). 0 where none is known
+inline int reason_now(const Position& pos, Piece pc, Move m) {
+    const SearchWorker::Reason& why = worker->reasons[int(pc)][int(m.to())];
+    if (!why.stands) return 0;
+    if (why.by == MOVE_NONE) return 3;
+    return pos.piece_on(why.by.from()) == why.piece && pos.piece_on(why.by.to()) == why.target ? 1 : 2;
+}
+
 // What a node knows for the small tables, worked out once, at its first quiet move. A pointer is null where a table has
 // nothing to say
 struct NodeFacts {
+    const Position& board;
     LastMoved theirs, ours;
     OwnLines lines;
     int32_t (*threat)[64] = nullptr;    // the part for our piece in danger
@@ -1063,14 +1095,16 @@ struct NodeFacts {
     int32_t (*both)[16] = nullptr;      // for the last move of either side
     int32_t* kin = nullptr;             // for the node's label and its hash move
     int32_t* unplayed = nullptr;        // for the node's label
+    int32_t* replied = nullptr;         // for the node's label
     Bitboard lesser[6] = {};            // LesserFor: what pieces less than each type attack, on the other side
     Bitboard leaves = 0;                // and our pieces that stand there
     Move hash_move;
     Move plan = MOVE_NONE;              // the move that we wanted to play two plies before and did not
+    Move reply = MOVE_NONE;             // the move that refuted the opponent's last one when it was tried before
 
     NodeFacts(const Position& pos, const Stack* ss, const Stack* root, FactOdds& odds, const SPSAParams& sp, Move tt_move,
               int label)
-        : theirs(pos, own_on(sp.answer_class) ? (ss - 1)->current_move : MOVE_NONE, ~pos.side_to_move()),
+        : board(pos), theirs(pos, own_on(sp.answer_class) ? (ss - 1)->current_move : MOVE_NONE, ~pos.side_to_move()),
           ours(pos, own_on(sp.plan_class) ? (ss - 2)->current_move : MOVE_NONE, pos.side_to_move()), hash_move(tt_move) {
         const Move last = (ss - 1)->current_move;
         if (own_on(sp.threat_square))
@@ -1085,6 +1119,10 @@ struct NodeFacts {
         if (own_on(sp.plan_move) && ss->ply >= 2 && (ss - 2)->wanted != (ss - 2)->current_move) {
             plan = (ss - 2)->wanted;
             unplayed = &odds.wanted[label];
+        }
+        if (own_on(sp.last_reply) && (ss - 1)->moved_piece != NO_PIECE) {
+            reply = worker->reasons[int((ss - 1)->moved_piece)][int(last.to())].by;
+            replied = &odds.reply[label];
         }
         if (own_on(sp.lesser_for)) {
             const Color us = pos.side_to_move();
@@ -1137,6 +1175,12 @@ inline Facts find_facts(FactOdds& odds, const NodeFacts& node, Piece pc, Move m)
     // PlanMove, ours: the best move that we knew two plies before is seldom spoilt by one other move of each side. The
     // tables know it as good in general, and here it was good a moment ago
     if (node.unplayed && m == node.plan) facts.add(*node.unplayed, 60);
+    // ReasonGone, ours: a move fails for a reason, and the reason is mostly a piece that takes something. Where that piece or
+    // its target has left since, the bad word of the tables is out of date
+    if (own_on(sp.reason_gone)) facts.add(odds.reason[pt][reason_now(node.board, pc, m)], 30);
+    // LastReply: the move that refuted the opponent's last one when it was tried before (the countermove, Uiterwijk, 1992), by a
+    // learned chance in place of a fixed bonus
+    if (node.replied && m == node.reply) facts.add(*node.replied, 60);
     // LesserFor, ours, in place of the two fixed amounts of the order: what it is worth to enter or to leave the attack of a
     // lesser piece is learned for each piece, and then the pruning hears of it too
     if (own_on(sp.lesser_for))
@@ -2340,6 +2384,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         const Piece prev_pc = (ss - 1)->moved_piece;
         const int change = -(int(eval) + int((ss - 1)->static_eval));
         if ((ss - 1)->voices.speaks) teach_by_eval((ss - 1)->voices, change);
+        if (own_on(SPSAParams::get().take_eval) && prev_move.is_capture() && !prev_move.is_promotion() && prev_pc != NO_PIECE)
+            teach_take_by_eval(pos, prev_pc, prev_move, change);
         if (prev_move != MOVE_NONE && prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion())
             history_step(main_history(worker, prev_pc, prev_move),
                          (EVAL_CHANGE_CP * std::clamp(change, EVAL_CHANGE_MIN, EVAL_CHANGE_MAX) + EVAL_CHANGE_OFFSET)
@@ -2699,8 +2745,13 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // dropped takes one as before
     const bool by_budget = own_on(sp.budget_count);
     int places_16 = 0;   // the places taken so far, in 16ths
+    // TableDoubt and TableCount, ours: a search has found the hash move. So where the tables think little of it they are wrong
+    // here, and what they say of the other moves is worth less too. How far their word on it lies below the usual, in points,
+    // and how much longer the count is for that, or shorter, up to a quarter, in 128ths
+    int tables_off = 0, count_more = 0;
     auto quiet_moves_done = [&]() -> bool {
-        const int count = (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+        int count = (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+        if (count_more) count += count * count_more / 128;
         return !pos.is_check() && may_prune() && (by_budget ? places_16 >= 16 * count : moves_met >= count);
     };
 
@@ -2761,6 +2812,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (own.speaks && is_quiet) odds += [&] [[gnu::noinline]] () -> int {
             if (own.tables) facts = facts_here(node_facts, pos, ss, tt_move, own_label, m);
             return facts.points() + (weights ? weighed_part(ss->voices, weights) : 0);
+        }();
+        if (own.doubts && is_quiet && m == tt_move) [&] [[gnu::noinline]] () -> void {
+            tables_off = -worker->usual_hash_odds.hear(int64_t(odds) << 8, 1024) / 256;
+            // The count grows by a quarter for a unit of the log odds
+            count_more = own_side(sp.table_count) * std::clamp(tables_off / 220, -32, 32);
         }();
         const bool loses = own.take_odds && !is_quiet && !pos.see_ge(m, Value(-70));
         if (own.take_odds && !is_quiet)
@@ -2919,6 +2975,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // round. The usual number is taken off
                 if (const int side = own_side(sp.held_low)) more += side * 160 * low_more / 65536;
                 if (!is_quiet) return more;
+                // TableDoubt: half a ply less for each unit of the log odds that the tables were wrong by, or more
+                if (const int side = own_side(sp.table_doubt); side && m != tt_move)
+                    more -= side * std::clamp(tables_off / 14, -512, 512);
                 // PieceGap, ours: the moves of one piece share what leaving its square gives up. So how far the best of them
                 // so far fell short of alpha tells of the next one, against the usual gap, half a ply for 250 centipawns
                 if (const int side = own_side(sp.piece_gap); side && best_of[int(m.from())] > -VALUE_INFINITE
@@ -3089,6 +3148,13 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 const int more = (beat ? 4096 : 0) - worker->takes_work / 256;
                 works += (more - works) / 16;
                 worker->takes_work += more;
+            }
+            // ReasonGone and LastReply: what refuted the move, and which pieces that takes
+            if (own_on(sp.reason_gone) || own_on(sp.last_reply)) {
+                SearchWorker::Reason& why = worker->reasons[int(mover)][int(m.to())];
+                const Move by = (ss + 1)->refuter;
+                if (!beat) why = {by, pos.piece_on(by.from()), pos.piece_on(by.to()), true};
+                else why.stands = false;
             }
             // The chance of a capture learns from its own error, and so does the one of all that lose by exchange
             if (own.take_odds && !is_quiet) {
@@ -3978,16 +4044,18 @@ static void begin_worker_search(SearchWorker* w) {
     const SPSAParams& sp = SPSAParams::get();
     SearchWorker::OwnKinds& own = w->own;
     own.tables = (sp.focus_to | sp.focus_from | sp.answer_class | sp.plan_class | sp.threat_square | sp.coarse_reply | sp.root_branch
-                  | sp.kin_class | sp.line_class | sp.plan_move | sp.lesser_for | sp.their_best | sp.both_last) != 0;
+                  | sp.kin_class | sp.line_class | sp.plan_move | sp.lesser_for | sp.their_best | sp.both_last | sp.reason_gone
+                  | sp.last_reply) != 0;
     own.speaks = own.tables || sp.voice_weights != 0;
     own.costs = (sp.cost_order | sp.cost_lmr | sp.cost_takes | sp.hard_lesson | sp.hard_node | sp.cutoffs_for) != 0;
     own.effort = (sp.effort_keep | sp.effort_lmr | sp.effort_ext | sp.effort_store | sp.cost_order) != 0;
     own.reduces = (sp.cost_lmr | sp.effort_lmr | sp.held_move | sp.hard_node | sp.cutoffs_for | sp.hist_out | sp.gift_lmr
-                   | sp.gift_label | sp.piece_gap | sp.held_low) != 0;
+                   | sp.gift_label | sp.piece_gap | sp.held_low | sp.table_doubt) != 0;
+    own.doubts = (sp.table_doubt | sp.table_count) != 0;
     own.take_odds = (sp.take_worth | sp.take_turn | sp.take_for | sp.quiet_tail) != 0;
     own.by_turns = own_on(sp.take_turn) || own_on(sp.quiet_tail) || own_side(sp.take_worth) != 0;
     own.teaches = own.costs || own.take_odds || (sp.focus_take | sp.their_best | sp.mind_change | sp.old_news | sp.blame_less
-                                                 | sp.budget_count | sp.piece_gap) != 0;
+                                                 | sp.budget_count | sp.piece_gap | sp.reason_gone | sp.last_reply) != 0;
     own.pace = (sp.pace_all | sp.pace_far | sp.pace_mature | sp.pace_sign | sp.pace_old | sp.pace_source | sp.pace_finds
                 | sp.pace_sure) != 0;
     set_pace(w->pace);
@@ -4665,6 +4733,9 @@ void clear_search_history() {
         std::fill_n(w->usual_told, 16, RunningMean());
         std::fill_n(w->usual_gift, 3, RunningMean());
         std::fill_n(w->usual_cuts, 16, RunningMean());
+        std::fill_n(&w->reasons[0][0], 12 * 64, SearchWorker::Reason{});
+        w->usual_hash_odds = RunningMean();
+        std::fill_n(w->usual_take, 6, RunningMean());
         w->voice_weights = VoiceWeights();
         w->costs = Costs();
         std::memset(&w->fact_odds, 0, sizeof(w->fact_odds));
