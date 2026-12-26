@@ -505,7 +505,7 @@ src/
   kpk.cpp             the bitbase for king and pawn against king
 
 docs/ENGINE.md        this page
-docs/NNUE.md          the network specifications, V1 to V6
+docs/NNUE.md          the network specifications, V1 to V8
 .github/              CI and releases: workflows/build.yml, scripts/ci.sh
 Makefile              OpenBench's build
 ```

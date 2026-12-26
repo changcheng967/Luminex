@@ -230,10 +230,10 @@ struct SPSAParams {
     int rev_fut_coeff    = 69;
     // Aspiration window initial half-size
     int aspiration_delta = 49;
-    // Singular extension margin: sBeta = tt_value - depth * _singular_margin / 320
+    // Singular extension margin: sBeta = min(tt_value, beta) - depth * _singular_margin / 320
     int _singular_margin = 255;
 
-    static constexpr int COUNT = 6;  // fields read from and written to spsa_params.txt
+    static constexpr int COUNT = 6;  // fields read from spsa_params.txt
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -278,16 +278,6 @@ struct SPSAParams {
         std::fclose(f);
         for (int i = 0; i < COUNT; ++i) *p[i] = v[i];
         return true;
-    }
-
-    // Save to file (for SPSA loop to write perturbed values)
-    void save(const std::string& path) const {
-        FILE* f = std::fopen(path.c_str(), "w");
-        if (!f) return;
-        std::fprintf(f, "%d\n%d\n%d\n%d\n%d\n%d\n",
-                     nmp_base, razor_base, razor_coeff,
-                     rev_fut_coeff, aspiration_delta, _singular_margin);
-        std::fclose(f);
     }
 
     static SPSAParams& get() {

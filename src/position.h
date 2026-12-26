@@ -28,20 +28,12 @@ struct StateInfo {
 
 class Position {
 public:
-    Position() : st_(&dummy_state), st_ply(0) {
-        // An empty board is NO_PIECE everywhere (0 is WHITE_PAWN)
+    Position() : st_(&dummy_state) {
+        // An empty board is NO_PIECE everywhere (0 is WHITE_PAWN), and its kings stand on no square (0 is A1)
         for (int i = 0; i < SQUARE_NONE; ++i) {
             board[i] = NO_PIECE;
         }
-        for (int i = 0; i < ALL_PIECES; ++i) {
-            pieces_by_type[i] = 0;
-        }
-        for (int i = 0; i < NO_COLOR; ++i) {
-            pieces_by_color[i] = 0;
-            king_square[i] = SQUARE_NONE;
-        }
-        side_to_move_ = WHITE;
-        game_ply_ = 0;
+        king_square[WHITE] = king_square[BLACK] = SQUARE_NONE;
     }
 
     void set(const std::string& fen);
@@ -103,17 +95,14 @@ public:
 
     bool legal(Move m, bool skip_pseudo = false) const;
     bool pseudo_legal(const Move m) const;
-    bool capture(Move m) const;
-    bool capture_or_promotion(Move m) const;
 
     Direction pawn_push(Color c) const;
-    void assert_consistency(const char* location);  // Debug: check board consistency (made public for uci.cpp)
+    void assert_consistency(const char* location);  // Debug: check board consistency
 
     Bitboard attackers_to(Square s) const;
     Bitboard attackers_to(Square s, Bitboard occupied) const;
 
     static constexpr int MAX_MOVES = 256;
-    static constexpr int MAX_PLY = 246;
 
 private:
     void put_piece(Color c, PieceType pt, Square s);
@@ -199,13 +188,7 @@ void init_zobrist();
 // Direction constants for pawn push
 enum : Direction {
     NORTH = 8,
-    EAST = 1,
-    SOUTH = -8,
-    WEST = -1,
-    NORTH_EAST = NORTH + EAST,
-    NORTH_WEST = NORTH + WEST,
-    SOUTH_EAST = SOUTH + EAST,
-    SOUTH_WEST = SOUTH + WEST
+    SOUTH = -8
 };
 
 } // namespace luminex
