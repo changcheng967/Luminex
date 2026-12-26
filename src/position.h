@@ -83,6 +83,13 @@ public:
     // The search root's place in the history: a repetition of a position
     // from before the search needs a second earlier occurrence (is_draw)
     void mark_root() { root_history_size_ = history_size; }
+    // Whether m, which takes back the last move of the side to move, leads to the position of three plies before, one
+    // that the search has made
+    bool returns_by(Move m) const {
+        const int at = history_size - 4;
+        return at >= root_history_size_ && st_->halfmove_clock >= 3 && position_history[at] == key_after(m)
+            && !(between_bb(m.from(), m.to()) & pieces());
+    }
     bool is_check() const;
 
     bool do_move(Move m);  // Returns true if move executed, false if failed

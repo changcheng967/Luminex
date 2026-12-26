@@ -1,0 +1,52 @@
+#pragma once
+
+// For the night's test alone, never merged: numbers of params.h as UCI options of the same names.
+
+#include "params.h"
+
+namespace luminex {
+
+struct TuneOption {
+    const char* name;
+    int* value;
+    int min, max;
+};
+
+inline const TuneOption TUNE_OPTIONS[] = {
+    {"QUIET_EXCHANGE_ALL", &QUIET_EXCHANGE_ALL, 0, 800},
+    {"QUIET_EXCHANGE_CUT", &QUIET_EXCHANGE_CUT, 0, 800},
+    {"QUIET_EXCHANGE_PV", &QUIET_EXCHANGE_PV, 0, 800},
+    {"CHECK_EXCHANGE", &CHECK_EXCHANGE, 0, 400},
+    {"CAPTURE_EXCHANGE_ALL", &CAPTURE_EXCHANGE_ALL, 0, 400},
+    {"CAPTURE_EXCHANGE_CUT", &CAPTURE_EXCHANGE_CUT, 0, 400},
+    {"LOW_DRAW", &LOW_DRAW, 0, 20},
+    {"CORRECTION_NOISE_CUT", &CORRECTION_NOISE_CUT, 100, 3000},
+    {"LESSON_PACE", &LESSON_PACE, 50, 250},
+    {"SINGULAR_LESS", &SINGULAR_LESS, 0, 5},
+    {"KEEP_SING", &KEEP_SING, 0, 2},
+    {"KEEP_DEEP_FROM", &KEEP_DEEP_FROM, 1, 99},
+    {"KEEP_DEEP_TWO", &KEEP_DEEP_TWO, 1, 99},
+    {"COMING_DRAW", &COMING_DRAW, -100, 100},
+    {"LATE_COUNT_ALL", &LATE_COUNT_ALL, 0, 100},
+    {"LATE_COUNT_UNSEEN", &LATE_COUNT_UNSEEN, 0, 100},
+    {"LATE_COUNT_FAR", &LATE_COUNT_FAR, 0, 60},
+    {"LATE_COUNT_NEAR", &LATE_COUNT_NEAR, 50, 250},
+    {"LATE_COUNT_DEEP", &LATE_COUNT_DEEP, 40, 150},
+    {"PENALTY_MAIN", &PENALTY_MAIN, 50, 600},
+    {"PENALTY_TWO_PLY", &PENALTY_TWO_PLY, 0, 300},
+    {"HELD_PLY_MAX", &HELD_PLY_MAX, 100, 1000},
+    {"LMR_CUTOFFS_ALL", &LMR_CUTOFFS_ALL, -500, 1500},
+    {"QUIET_FUT_DEPTH", &QUIET_FUT_DEPTH, 4, 20},
+    {"RESEARCH_SHALLOWER", &RESEARCH_SHALLOWER, 0, 30},
+    {"QUIET_ODDS_PLY", &QUIET_ODDS_PLY, 1500, 9000},
+    {"KO_QS_CHECKS", &KO_QS_CHECKS, -100, 100},
+    {"KO_CHECK_EXT", &KO_CHECK_EXT, -100, 100},
+    {"KO_SING_NODE", &KO_SING_NODE, -100, 100},
+    {"KO_ENDING", &KO_ENDING, -100, 100},
+    {"KO_STAND_HALF", &KO_STAND_HALF, -100, 100},
+    {"KO_FORCING", &KO_FORCING, -100, 100},
+    {"KO_HASH_ORDER", &KO_HASH_ORDER, -100, 100},
+    {"KO_RECAPTURE", &KO_RECAPTURE, -100, 100},
+};
+
+} // namespace luminex
