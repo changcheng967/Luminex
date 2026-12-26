@@ -1361,6 +1361,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         } else if (!pos.legal(it->move, true)) {
             continue;
         }
+        TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
 
         // Skip captures that fail the SEE threshold (never promotions or
         // evasions). The threshold falls with depth, tolerating worse captures.
@@ -1384,7 +1385,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             }
         }
 
-        TT.prefetch(pos.key_after(it->move));
         note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
 
         if (!pos.do_move(it->move)) {
@@ -2101,6 +2101,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (((may_be_illegal & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true)) return false;
         ++moves_met;
         ++places;
+        const Key after = pos.key_after(m);
+        TT.prefetch(after);   // the child's hash entry loads during the pruning tests below
 
         // What the pruning rules and the reduction read of the move, once for all of them: whether it gives check, its
         // log odds or its history, and in 1024ths of a ply what its rank and the node alone take off its depth
@@ -2164,9 +2166,6 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 }
             }
         }
-
-        const Key after = pos.key_after(m);
-        TT.prefetch(after);   // the child's hash entry loads until the move is made
 
         // Extensions
         int ext_count = 0;
