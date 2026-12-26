@@ -264,6 +264,11 @@ struct SPSAParams {
     // that we wanted to play two plies before and did not has a chance of its own, and so has a move to a square where the
     // opponent's quiet moves work
     int mind_change = 0, take_memory = 0, qs_cost = 0, plan_move = 0, their_best = 0;
+    // More of ours in the place of borrowed parts. The reductions stop reading the three older histories. A check comes
+    // earlier by what the tables have learned of checks. What a move is worth that enters or leaves the attack of a lesser
+    // piece is learned, not fixed. Or LoserLater alone looks after the moves that enter one. A quiet move that loses by
+    // exchange is reduced more, or less
+    int hist_out = 0, check_for = 0, lesser_for = 0, loser_for = 0, gift_lmr = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -370,6 +375,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QsCost",          &SPSAParams::qs_cost,          -100,   100},
     {"PlanMove",        &SPSAParams::plan_move,        -100,   100},
     {"TheirBest",       &SPSAParams::their_best,       -100,   100},
+    {"HistOut",         &SPSAParams::hist_out,         -100,   100},
+    {"CheckFor",        &SPSAParams::check_for,        -100,   100},
+    {"LesserFor",       &SPSAParams::lesser_for,       -100,   100},
+    {"LoserFor",        &SPSAParams::loser_for,        -100,   100},
+    {"GiftLmr",         &SPSAParams::gift_lmr,         -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

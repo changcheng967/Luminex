@@ -271,6 +271,7 @@ struct FactOdds {
     int32_t kin[3][2][4] = {};   // KinClass: the node's label, whether its hash move captures, what the move shares with it
     int32_t line[6][3] = {};     // LineClass: the piece that moves, and whether it opens or closes a line of our own
     int32_t wanted[3] = {};      // PlanMove: the node's label
+    int32_t lesser[6][4] = {};   // LesserFor: the piece that moves, whether it enters a lesser piece's attack and leaves one
     int32_t their[6][5] = {};    // TheirBest: the piece that moves, and how well the opponent's quiet moves to its square do
     // How often quiet moves to a square beat alpha against all quiet moves, in 4096ths, by the side to move, and how often
     // all of them do, in 2^20ths (TheirBest)
@@ -328,6 +329,9 @@ struct SearchWorker {
     // them do, in 2^20ths (FocusTake)
     int take_works[2][64] = {}, takes_work = 1 << 18;
     int usual_held = 0;   // how often the moves of the hash entries have held, in 65536ths (HeldMove)
+    // What the older histories usually take off a reduction, by the node's depth, and what GiftLmr usually adds, both in
+    // 2^16ths of its units
+    RunningMean usual_told[16], usual_gift;
     VoiceWeights voice_weights;
     Costs costs;
     FactOdds fact_odds;
@@ -907,6 +911,8 @@ struct NodeFacts {
     int32_t (*branch)[64] = nullptr;    // for the root's move
     int32_t* kin = nullptr;             // for the node's label and its hash move
     int32_t* unplayed = nullptr;        // for the node's label
+    Bitboard lesser[6] = {};            // LesserFor: what pieces less than each type attack, on the other side
+    Bitboard leaves = 0;                // and our pieces that stand there
     Move hash_move;
     Move plan = MOVE_NONE;              // the move that we wanted to play two plies before and did not
 
@@ -925,6 +931,17 @@ struct NodeFacts {
         if (own_on(sp.plan_move) && ss->ply >= 2 && (ss - 2)->wanted != (ss - 2)->current_move) {
             plan = (ss - 2)->wanted;
             unplayed = &odds.wanted[label];
+        }
+        if (own_on(sp.lesser_for)) {
+            const Color us = pos.side_to_move();
+            const Bitboard occ = pos.pieces();
+            Bitboard by = lesser[KNIGHT] = lesser[BISHOP] = pawn_attacks_bb(~us, pos.pieces(~us, PAWN));
+            for (Bitboard b = pos.pieces(~us, KNIGHT); b;) by |= knight_attacks_bb(pop_lsb(b));
+            for (Bitboard b = pos.pieces(~us, BISHOP); b;) by |= bishop_attacks_bb(pop_lsb(b), occ);
+            lesser[ROOK] = by;
+            for (Bitboard b = pos.pieces(~us, ROOK); b;) by |= rook_attacks_bb(pop_lsb(b), occ);
+            lesser[QUEEN] = by;
+            for (const PieceType pt : {KNIGHT, BISHOP, ROOK, QUEEN}) leaves |= pos.pieces(us, pt) & lesser[pt];
         }
     }
 
@@ -963,6 +980,10 @@ inline Facts find_facts(FactOdds& odds, const NodeFacts& node, Piece pc, Move m)
     // PlanMove, ours: the best move that we knew two plies before is seldom spoilt by one other move of each side. The
     // tables know it as good in general, and here it was good a moment ago
     if (node.unplayed && m == node.plan) facts.add(*node.unplayed, 60);
+    // LesserFor, ours, in place of the two fixed amounts of the order: what it is worth to enter or to leave the attack of a
+    // lesser piece is learned for each piece, and then the pruning hears of it too
+    if (own_on(sp.lesser_for))
+        facts.add(odds.lesser[pt][(node.lesser[pt] & square_bb(m.to()) ? 2 : 0) + (node.leaves & square_bb(m.from()) ? 1 : 0)], 30);
     // TheirBest, ours: a square that the opponent's pieces want is often ours to take first
     if (own_on(sp.their_best)) {
         const int works = odds.works[us ^ 1][int(m.to())];
@@ -2438,7 +2459,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
     // The small tables of own-tables: whether one is on, and what the node knows for them, worked out at the first question
     const bool has_facts = (sp.focus_to | sp.focus_from | sp.answer_class | sp.plan_class | sp.threat_square | sp.coarse_reply
-                            | sp.root_branch | sp.kin_class | sp.line_class | sp.plan_move | sp.their_best) != 0;
+                            | sp.root_branch | sp.kin_class | sp.line_class | sp.plan_move | sp.lesser_for | sp.their_best) != 0;
     std::optional<NodeFacts> node_facts;
     auto facts_of = [&](Piece pc, Move m) -> Facts {
         if (!node_facts)
@@ -2635,8 +2656,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             r += cutoffs_part[std::min(child_cutoffs, 3)];
             if (m == tt_move && child_cutoffs <= 1) r -= LMR_HASH_MOVE;
             if (is_quiet) {
-                r -= (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
-                   * LMR_HISTORY / 100;
+                int told = (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
+                         * LMR_HISTORY / 100;
+                // HistOut: the three older histories, which only the reductions still read beside the order of evasions, say
+                // nothing more. Their usual word at this depth stands in, so the reductions stay the same in the mean
+                if (own_on(sp.hist_out)) {
+                    RunningMean& usual = worker->usual_told[std::min(depth, 15)];
+                    usual.hear(int64_t(told) << 16, 4096);
+                    told = int(usual.mean >> 16);
+                }
+                r -= told;
                 // How far the eval falls short of alpha
                 if (std::abs(int(alpha)) < VALUE_TB_WIN_IN_MAX_PLY)
                     r += LMR_ALPHA_GAP * std::clamp(int(alpha) - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
@@ -2662,6 +2691,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // next ones lose a quarter ply less for each doubling, or more. As EffortCut it read +2.3 +- 2.1 in TEST 715
             if (const int side = own_side(sp.hard_node))
                 r -= side * std::clamp(4 * dear_so_far / (moves_played + 1), -384, 384);
+            // GiftLmr, ours: of the moves whose eval looks good but that lose something by exchange one in twenty beats alpha,
+            // of the others every second one. So such a quiet move loses three quarters of a ply more, or less, and the
+            // usual sum of it comes off all quiet moves
+            if (const int side = own_side(sp.gift_lmr); side && is_quiet) {
+                const bool gives = ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from())))
+                                && !pos.see_ge(m, VALUE_ZERO);
+                worker->usual_gift.hear(gives ? 768 << 16 : 0, 4096);
+                r += side * ((gives ? 768 : 0) - int(worker->usual_gift.mean >> 16));
+            }
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
@@ -3101,13 +3139,25 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                                                   : score_quiets<6>(scores, quiets, quiet_end, to_check);
         const Bitboard leaves = (pos.pieces(stm, KNIGHT, BISHOP) & lesser[KNIGHT]) | (pos.pieces(stm, ROOK) & lesser[ROOK])
                               | (pos.pieces(stm, QUEEN) & lesser[QUEEN]);
-        if (leaves)
+        if (leaves && !own_on(sp.lesser_for))
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if ((leaves & square_bb(it->move.from())) && it->move != tt_move)
                     it->value += LESSER_WORTH[(it->place >> 6) * 2 + 1];
+        // LesserFor and LoserFor give back what a move lost that enters such an attack
+        const bool enters_free = own_on(sp.lesser_for) || own_on(sp.loser_for);
+        if (enters_free)
+            for (ScoredMove* it = quiets; it != quiet_end; ++it)
+                if ((lesser[it->place >> 6] & square_bb(it->move.to())) && it->move != tt_move)
+                    it->value += LESSER_WORTH[(it->place >> 6) * 2 + 1];
+        // CheckFor, ours: a check comes earlier by what the node's small table has learned of checks by this piece, against
+        // its other moves, in place of one fixed amount
+        const auto check_worth = [&](const ScoredMove& sm) -> int {
+            const int32_t (&learned)[2] = node_odds.mover[sm.place >> 6];
+            return own_on(sp.check_for) ? int(int64_t(learned[1] - learned[0]) * ODDS / 65536) : ORDER_CHECK * ODDS / 1000;
+        };
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
-                (*it)->value += ORDER_CHECK * ODDS / 1000;
+                (*it)->value += check_worth(**it);
         if (has_facts)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if (it->move != tt_move) it->value += facts_of(pos.piece_on(it->move.from()), it->move).points();
@@ -3188,16 +3238,18 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         // LoserLater, ours: what a move loses by exchange tells much of its fate, but to ask it of every move is dear. So a
         // move is asked when its turn comes, and one that loses something goes back into the list by two and a half units of
-        // the log odds in all, a pawn's by 1.2. The mark of an asked move is a bit that no place uses
+        // the log odds in all, a pawn's by 1.2. The mark of an asked move is a bit that no place uses. With LoserFor it does
+        // so in place of the fixed amount for entering a lesser piece's attack
         constexpr uint16_t ASKED = 1 << 15;
-        const bool sends_back = own_on(sp.loser_later);
+        const bool sends_back = own_on(sp.loser_later) || own_on(sp.loser_for);
         const auto goes_back = [&](ScoredMove& sm) -> bool {
             const Bitboard from = square_bb(sm.move.from()), to = square_bb(sm.move.to());
             if ((sm.place & ASKED) || sm.move == tt_move || !((attacked & to) | (on_open_lines & from))) return false;
             const int kind = sm.place >> 6;
             sm.place |= ASKED;
             if (kind == KING || pos.see_ge(sm.move, VALUE_ZERO)) return false;
-            sm.value -= (kind == PAWN ? 1200 : std::max(0, 2500 - (lesser[kind] & to ? ORDER_LESSER[kind] : 0))) * ODDS / 1000;
+            const int taken = !enters_free && (lesser[kind] & to) ? ORDER_LESSER[kind] : 0;   // off its score already
+            sm.value -= (kind == PAWN ? 1200 : std::max(0, 2500 - taken)) * ODDS / 1000;
             return true;
         };
 
@@ -4252,6 +4304,8 @@ void clear_search_history() {
         std::memset(w->take_works, 0, sizeof(w->take_works));
         w->takes_work = 1 << 18;
         w->usual_held = 0;
+        std::fill_n(w->usual_told, 16, RunningMean());
+        w->usual_gift = RunningMean();
         w->voice_weights = VoiceWeights();
         w->costs = Costs();
         std::memset(&w->fact_odds, 0, sizeof(w->fact_odds));
