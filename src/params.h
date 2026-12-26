@@ -243,6 +243,10 @@ struct SPSAParams {
     // piece teaches half, or half as much more. A leaf that tried nothing takes no place in the hash table. The evals that
     // the order of the quiet moves asks for teach the tables, also of the moves that are never searched
     int loser_later = 0, old_news = 0, blame_less = 0, tiny_out = 0, seen_evals = 0;
+    // Five more small tables beside the voices: the replies told apart by blocks of four squares, the moves below each move
+    // of the root, what a move shares with the hash move, and whether it opens or closes a line of our own pieces. And the
+    // captures that take what attacks our most valuable piece in danger come earlier
+    int coarse_reply = 0, root_branch = 0, kin_class = 0, line_class = 0, save_take = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -328,6 +332,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"BlameLess",       &SPSAParams::blame_less,       -100,   100},
     {"TinyOut",         &SPSAParams::tiny_out,         -100,   100},
     {"SeenEvals",       &SPSAParams::seen_evals,       -100,   100},
+    {"CoarseReply",     &SPSAParams::coarse_reply,     -100,   100},
+    {"RootBranch",      &SPSAParams::root_branch,      -100,   100},
+    {"KinClass",        &SPSAParams::kin_class,        -100,   100},
+    {"LineClass",       &SPSAParams::line_class,       -100,   100},
+    {"SaveTake",        &SPSAParams::save_take,        -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

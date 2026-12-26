@@ -249,6 +249,10 @@ struct FactOdds {
     int32_t answer[6][5] = {};   // AnswerClass: the piece that moves, and what the move has to do with the opponent's last one
     int32_t plan[6][5] = {};     // PlanClass: the same with our own last one
     int32_t threat[64][12][64] = {};   // ThreatSquare: the square of our piece in danger, the piece that moves and where to
+    int32_t coarse[12 * 16][6][16] = {};   // CoarseReply: the opponent's last move and ours, by blocks of four squares
+    int32_t branch[64][12][64] = {};   // RootBranch: where the root's move went, the piece that moves and where to
+    int32_t kin[3][2][4] = {};   // KinClass: the node's label, whether its hash move captures, what the move shares with it
+    int32_t line[6][3] = {};     // LineClass: the piece that moves, and whether it opens or closes a line of our own
 };
 
 // Per-thread search state for lazy SMP
@@ -712,8 +716,8 @@ struct NodeVoices {
 // What the small tables of own-tables say of one move: an entry of each that is on, and how far it moves for a whole error,
 // thousandths of a unit. Without a switch there is none
 struct Facts {
-    int32_t* entry[8];
-    int rate[8];
+    int32_t* entry[12];
+    int rate[12];
     int count = 0;
     void add(int32_t& e, int r) {
         entry[count] = &e;
@@ -806,17 +810,71 @@ inline Square piece_in_danger(const Position& pos) {
     return SQUARE_NONE;
 }
 
-// What a node knows for the small tables, worked out once, at its first quiet move
+// LineClass: the pieces of the side to move that stand between one of its sliders and an enemy piece, each with the line that
+// it has to leave, and the lines on which a slider attacks an enemy piece. Pawns count as no such piece
+struct OwnLines {
+    struct Line {
+        Square piece;   // the piece in between, or the slider itself
+        Bitboard squares;
+    };
+    Line closed[16], open[16];
+    int closed_count = 0, open_count = 0;
+
+    void find(const Position& pos) {
+        const Color us = pos.side_to_move();
+        const Bitboard occ = pos.pieces(), prey = pos.pieces(~us) & ~pos.pieces(PAWN);
+        for (Bitboard sliders = pos.pieces(us, BISHOP, ROOK) | pos.pieces(us, QUEEN); sliders;) {
+            const Square s = pop_lsb(sliders);
+            const PieceType pt = pos.piece_type_on(s);
+            const auto sees = [&](Bitboard o) {
+                return (pt == ROOK ? 0 : bishop_attacks_bb(s, o)) | (pt == BISHOP ? 0 : rook_attacks_bb(s, o));
+            };
+            const Bitboard seen = sees(occ);
+            for (Bitboard b = seen & prey; b && open_count < 16;) open[open_count++] = {s, between_bb(s, pop_lsb(b))};
+            for (Bitboard b = seen & pos.pieces(us); b && closed_count < 16;) {
+                const Square between = pop_lsb(b);
+                if (const Bitboard behind = sees(occ ^ square_bb(between)) & ~seen & prey)
+                    closed[closed_count++] = {between, between_bb(s, lsb(behind))};
+            }
+        }
+    }
+    // 1 for a move that opens a line, 2 for one that closes one, 0 for the others
+    int kind(Move m) const {
+        for (int i = 0; i < closed_count; ++i)
+            if (closed[i].piece == m.from() && !(closed[i].squares & square_bb(m.to()))) return 1;
+        for (int i = 0; i < open_count; ++i)
+            if (open[i].piece != m.from() && (open[i].squares & square_bb(m.to()))) return 2;
+        return 0;
+    }
+};
+
+// What a node knows for the small tables, worked out once, at its first quiet move. A pointer is null where a table has
+// nothing to say
 struct NodeFacts {
     LastMoved theirs, ours;
-    int32_t (*threat)[64];   // the table's part for our piece in danger, null for none
+    OwnLines lines;
+    int32_t (*threat)[64] = nullptr;    // the part for our piece in danger
+    int32_t (*coarse)[16] = nullptr;    // for the opponent's last move
+    int32_t (*branch)[64] = nullptr;    // for the root's move
+    int32_t* kin = nullptr;             // for the node's label and its hash move
+    Move hash_move;
 
-    NodeFacts(const Position& pos, const Stack* ss, FactOdds& odds, const SPSAParams& sp)
+    NodeFacts(const Position& pos, const Stack* ss, const Stack* root, FactOdds& odds, const SPSAParams& sp, Move tt_move,
+              int label)
         : theirs(pos, own_on(sp.answer_class) ? (ss - 1)->current_move : MOVE_NONE, ~pos.side_to_move()),
-          ours(pos, own_on(sp.plan_class) ? (ss - 2)->current_move : MOVE_NONE, pos.side_to_move()), threat(nullptr) {
-        if (!own_on(sp.threat_square)) return;
-        if (const Square s = piece_in_danger(pos); s != SQUARE_NONE) threat = odds.threat[int(s)];
+          ours(pos, own_on(sp.plan_class) ? (ss - 2)->current_move : MOVE_NONE, pos.side_to_move()), hash_move(tt_move) {
+        const Move last = (ss - 1)->current_move;
+        if (own_on(sp.threat_square))
+            if (const Square s = piece_in_danger(pos); s != SQUARE_NONE) threat = odds.threat[int(s)];
+        if (own_on(sp.coarse_reply) && (ss - 1)->moved_piece != NO_PIECE)
+            coarse = odds.coarse[int((ss - 1)->moved_piece) * 16 + block_of(last.to())];
+        if (own_on(sp.root_branch)) branch = odds.branch[int(root->current_move.to())];
+        if (own_on(sp.kin_class) && tt_move != MOVE_NONE) kin = odds.kin[label][tt_move.is_capture() ? 1 : 0];
+        if (own_on(sp.line_class)) lines.find(pos);
     }
+
+    // The board in sixteen blocks of four squares
+    static int block_of(Square s) { return int(s) / 16 * 4 + int(s) % 8 / 2; }
 };
 
 // Finds the entries of the small tables that speak for the quiet move m by piece pc
@@ -834,6 +892,19 @@ inline Facts find_facts(FactOdds& odds, const NodeFacts& node, Piece pc, Move m)
     if (own_on(sp.plan_class) && node.ours.stands) facts.add(odds.plan[pt][node.ours.plan(pt, m)], 30);
     // ThreatSquare, ours: which moves answer a threat is learned, where a fixed bonus only knows moving away
     if (node.threat) facts.add(node.threat[int(pc)][int(m.to())], 110);
+    // CoarseReply, ours: the replies once more, with both moves told apart by blocks of four squares only. One entry stands
+    // for sixteen of the fine table, so it speaks where that one knows nothing yet
+    if (node.coarse) facts.add(node.coarse[pt][NodeFacts::block_of(m.to())], 60);
+    // RootBranch, ours: all positions below one move of the root share what it changed, and the replies look back six plies
+    // at the most, so deep in the tree nothing else tells where the line comes from
+    if (node.branch) facts.add(node.branch[int(pc)][int(m.to())], 60);
+    // KinClass, ours: the hash move has failed when the others come, so a move of the same piece, one to the same square or
+    // one to the square that it would leave has a fate of its own
+    if (node.kin && m != node.hash_move)
+        facts.add(node.kin[m.from() == node.hash_move.from() ? 1 : m.to() == node.hash_move.to() ? 2
+                           : m.to() == node.hash_move.from() ? 3 : 0], 30);
+    // LineClass, ours: tables by squares see the piece that moves and not the one behind it, whose line it opens
+    if (own_on(sp.line_class)) facts.add(odds.line[pt][node.lines.kind(m)], 30);
     return facts;
 }
 
@@ -2241,10 +2312,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     };
 
     // The small tables of own-tables: whether one is on, and what the node knows for them, worked out at the first question
-    const bool has_facts = (sp.focus_to | sp.focus_from | sp.answer_class | sp.plan_class | sp.threat_square) != 0;
+    const bool has_facts = (sp.focus_to | sp.focus_from | sp.answer_class | sp.plan_class | sp.threat_square | sp.coarse_reply
+                            | sp.root_branch | sp.kin_class | sp.line_class) != 0;
     std::optional<NodeFacts> node_facts;
     auto facts_of = [&](Piece pc, Move m) -> Facts {
-        if (!node_facts) node_facts.emplace(pos, ss, worker->fact_odds, sp);
+        if (!node_facts)
+            node_facts.emplace(pos, ss, worker->stack, worker->fact_odds, sp, tt_move, pv_node ? 2 : cut_node ? 1 : 0);
         return find_facts(worker->fact_odds, *node_facts, pc, m);
     };
 
@@ -2703,6 +2776,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // For the capture check bonus
         Square cap_opp_ksq = pos.king_sq(Color(pos.side_to_move() ^ 1));
 
+        // SaveTake, ours: a capture that takes what attacks our most valuable piece in danger wins its victim and saves that
+        // piece too, so it comes earlier by half of the piece's worth
+        const Square in_danger = own_on(sp.save_take) && cap_end != captures && !pos.is_check() ? piece_in_danger(pos)
+                                                                                              : SQUARE_NONE;
+        const Bitboard threats = in_danger == SQUARE_NONE ? 0 : pos.attackers_to(in_danger) & pos.pieces(~stm);
+
         // Score captures: MVV-LVA + SEE classification + check bonus
         // Separate good (SEE >= -70) from bad (SEE < -70)
         static constexpr int piece_value[] = {100, 320, 330, 500, 900, 20000, 0};
@@ -2744,6 +2823,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     // CostTakes, ours: as CostOrder does for the quiet moves, a capture that costs twice the usual comes
                     // later at an expected cut node, by two pawns of its victim's worth
                     if (cut_node && own_on(sp.cost_takes)) score -= 31 * worker->costs.more(false, pos.piece_on(m.from()), m);
+                    if (threats & square_bb(m.to())) score += 5 * piece_value[pos.piece_type_on(in_danger)];   // SaveTake
                 }
             }
             it->value = score;
