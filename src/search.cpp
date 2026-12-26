@@ -790,8 +790,9 @@ struct NodeVoices {
 // What the small tables of own-tables say of one move: an entry of each that is on, and how far it moves for a whole error,
 // thousandths of a unit. Without a switch there is none
 struct Facts {
-    int32_t* entry[12];
-    int rate[12];
+    static constexpr int MOST = 13;   // one for each table that find_facts asks
+    int32_t* entry[MOST];
+    int rate[MOST];
     int count = 0;
     void add(int32_t& e, int r) {
         entry[count] = &e;
