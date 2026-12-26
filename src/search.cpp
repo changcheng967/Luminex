@@ -3124,9 +3124,10 @@ Move search(Position& pos, const SearchBudget& request) {
             // Solved schedule (dynamic programming over move number and clock,
             // with a floor of ten increments). The clock above the floor is
             // spread over a horizon (in moves, x100 here) that shrinks with the
-            // move number, plus 90% of what a move gains. The stop rule spends
-            // about 0.86 of ideal_time on average, hence the 116/100.
-            const int64_t excess = std::max<int64_t>(0, time_left - overhead - 10 * time_inc);
+            // move number, plus 90% of what a move gains. Below the floor it is
+            // negative, so the clock climbs back. The stop rule spends about
+            // 0.86 of ideal_time on average, hence the 116/100.
+            const int64_t excess = time_left - overhead - 10 * time_inc;
             const int horizon    = params.time_schedule == 1 ? std::max(800, 5200 - 72 * move_no)
                                                              : std::max(1000, 4200 - 120 * move_no);
             const int64_t target = excess * 100 / horizon + gain * 9 / 10;
@@ -3146,11 +3147,11 @@ Move search(Position& pos, const SearchBudget& request) {
             maximum = std::min(usable / 2, std::max(ideal * 2, time_inc + 50));
         }
 
-        // A move thinks for 10 ms at least while the clock can pay for it. Down
-        // at the floor of ten increments that is what a move gains, so the clock
-        // holds there, and a fortieth of what stands above the floor.
-        const int64_t above = std::max<int64_t>(0, time_left - overhead - 10 * time_inc);
-        ideal = std::max(std::clamp<int64_t>(gain * 9 / 10 + above / 40, 1, 10), ideal);
+        // A move thinks for 10 ms at least while the clock can pay for it: with
+        // what a move gains and a fortieth of what stands above the floor of ten
+        // increments, or less a tenth of what is missing there.
+        const int64_t above = time_left - overhead - 10 * time_inc;
+        ideal = std::max(std::clamp<int64_t>(gain * 9 / 10 + above / (above > 0 ? 40 : 10), 1, 10), ideal);
         maximum = std::max(ideal, maximum);
         const int64_t cap = std::max<int64_t>(1, time_left - overhead);
         ideal_time = int(std::min(ideal, cap));
