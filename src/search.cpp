@@ -3081,35 +3081,41 @@ Move search(Position& pos, const SearchBudget& request) {
         const int64_t time_inc  = std::max(0, budget.increment_ms);
         const int64_t overhead  = std::max(0, params.move_overhead_ms);
         const int move_no = pos.game_ply() / 2 + 1;
+        // A move costs the clock its thinking and the lag (TimeLag), so of the
+        // increment it can spend what the lag leaves, and lag beyond the
+        // increment is a loss on every move.
+        const int64_t lag  = params.time_lag > 0 ? lag_estimate() : 0;
+        const int64_t gain = std::max<int64_t>(0, time_inc - lag);
+        const int64_t loss = std::max<int64_t>(0, lag - time_inc);
         int64_t ideal = 0, maximum = 0;
 
         if (budget.moves_to_go > 0 && params.time_moves_to_go > 0) {
             // Moves to go: the clock above a small reserve (it refills after
-            // this block, 0.1 s at the default overhead) spread over the
-            // value-weighted horizon to the block's last move, plus 90% of
-            // any increment. Before the last move of the block, one move takes
-            // at most 2/3 of the excess.
+            // this block, 0.1 s at the default overhead) and the loss of the
+            // block's moves spread over the value-weighted horizon to its last
+            // move, plus 90% of what a move gains. Before that last move, one
+            // takes at most 2/3 of the excess.
             const int64_t mtg    = std::max(1, budget.moves_to_go);
-            const int64_t excess = std::max<int64_t>(0, time_left - overhead - std::max<int64_t>(100, 3 * overhead));
-            const int64_t target = int64_t(excess / value_horizon(move_no, move_no + mtg - 1)) + time_inc * 9 / 10;
-            const int64_t hard   = (mtg > 1 ? excess * 2 / 3 : excess) + time_inc * 9 / 10;
+            const int64_t excess = std::max<int64_t>(0, time_left - overhead - std::max<int64_t>(100, 3 * overhead)
+                                                        - loss * mtg);
+            const int64_t target = int64_t(excess / value_horizon(move_no, move_no + mtg - 1)) + gain * 9 / 10;
+            const int64_t hard   = (mtg > 1 ? excess * 2 / 3 : excess) + gain * 9 / 10;
             ideal   = std::min(target * 116 / 100, hard);
             maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
         } else if (budget.moves_to_go > 0) {
             const int64_t mtg = std::max(1, budget.moves_to_go);
             ideal   = time_left / mtg + time_inc - overhead;
             maximum = time_left / std::max<int64_t>(1, mtg / 2) + time_inc - overhead;
-        } else if (time_inc == 0 && params.time_zero_inc > 0) {
-            // No increment: the clock above a reserve spread over the
-            // value-weighted horizon to the end of the game. The reserve pays
-            // for a long game's tail at about 12 ms a move: 1 s, or 30 move
-            // overheads if more. With lag (TimeLag) the moves still expected
-            // pay it first (lag x moves_horizon()), and the tail reserve grows
-            // to 1 s x (12 + lag) / 12.
-            const int lag        = params.time_lag > 0 ? lag_estimate() : 0;
-            const int64_t tail   = std::max<int64_t>({1000, 30 * overhead, 1000 * (12 + lag) / 12});
+        } else if (gain == 0 && params.time_zero_inc > 0) {
+            // No increment, or none that the lag leaves: the clock above a
+            // reserve spread over the value-weighted horizon to the end of the
+            // game. The reserve pays for a long game's tail at about 12 ms a
+            // move: 1 s, or 30 move overheads if more. The moves still expected
+            // pay their loss first (loss x moves_horizon()), and the tail
+            // reserve grows to 1 s x (12 + loss) / 12.
+            const int64_t tail   = std::max<int64_t>({1000, 30 * overhead, 1000 * (12 + loss) / 12});
             const int64_t excess = std::max<int64_t>(0, time_left - overhead - tail
-                                                        - int64_t(lag * moves_horizon(move_no)));
+                                                        - int64_t(loss * moves_horizon(move_no)));
             const int64_t target = int64_t(excess / value_horizon(move_no, 0));
             const int64_t hard   = excess / 2;
             ideal   = std::min(target * 116 / 100, hard);
@@ -3118,13 +3124,13 @@ Move search(Position& pos, const SearchBudget& request) {
             // Solved schedule (dynamic programming over move number and clock,
             // with a floor of ten increments). The clock above the floor is
             // spread over a horizon (in moves, x100 here) that shrinks with the
-            // move number, plus 90% of the increment. The stop rule spends
+            // move number, plus 90% of what a move gains. The stop rule spends
             // about 0.86 of ideal_time on average, hence the 116/100.
             const int64_t excess = std::max<int64_t>(0, time_left - overhead - 10 * time_inc);
             const int horizon    = params.time_schedule == 1 ? std::max(800, 5200 - 72 * move_no)
                                                              : std::max(1000, 4200 - 120 * move_no);
-            const int64_t target = excess * 100 / horizon + time_inc * 9 / 10;
-            const int64_t hard   = excess / 2 + time_inc * 9 / 10;
+            const int64_t target = excess * 100 / horizon + gain * 9 / 10;
+            const int64_t hard   = excess / 2 + gain * 9 / 10;
             ideal   = std::min(target * 116 / 100, hard);
             maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
         } else {
@@ -3140,7 +3146,11 @@ Move search(Position& pos, const SearchBudget& request) {
             maximum = std::min(usable / 2, std::max(ideal * 2, time_inc + 50));
         }
 
-        ideal = std::max<int64_t>(10, ideal);
+        // A move thinks for 10 ms at least while the clock can pay for it. Down
+        // at the floor of ten increments that is what a move gains, so the clock
+        // holds there, and a fortieth of what stands above the floor.
+        const int64_t above = std::max<int64_t>(0, time_left - overhead - 10 * time_inc);
+        ideal = std::max(std::clamp<int64_t>(gain * 9 / 10 + above / 40, 1, 10), ideal);
         maximum = std::max(ideal, maximum);
         const int64_t cap = std::max<int64_t>(1, time_left - overhead);
         ideal_time = int(std::min(ideal, cap));

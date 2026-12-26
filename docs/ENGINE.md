@@ -326,7 +326,7 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 | `TimeStability` | 1 | 0 or 1 | Stop rule |
 | `TimeZeroInc` | 1 | 0 or 1 | Schedule without an increment |
 | `TimeMovesToGo` | 1 | 0 or 1 | Schedule with moves to go |
-| `TimeLag` | 1 | 0 or 1 | Without an increment, pays for the lag the clock shows |
+| `TimeLag` | 1 | 0 or 1 | Pays for the lag the clock shows, first out of the increment |
 | `SearchDepth` | 0 | 0 to 30 | Above 0, a fixed depth instead of the clock |
 | `NodesPerMove` | 0 | 0 to 100,000,000 | Above 0, a fixed number of nodes a move |
 

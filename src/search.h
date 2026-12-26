@@ -116,10 +116,10 @@ struct SearchParams {
     // movestogo, and 1, the default = the clock above a small reserve spread over
     // the value-weighted horizon to the last move before the next control
     int time_moves_to_go = 1;
-    // UCI "TimeLag", sudden death without an increment: 1 = the schedule also
-    // pays for what the clock loses on each move beyond the engine's own
-    // thinking (the connection's lag, measured from the clock: lag_estimate()
-    // in search.cpp), the default, and 0 = it does not. Without measurable lag the
+    // UCI "TimeLag": 1 = the schedule also pays for what the clock loses on
+    // each move beyond the engine's own thinking (the connection's lag,
+    // measured from the clock: lag_estimate() in search.cpp), first out of the
+    // increment, the default, and 0 = it does not. Without measurable lag the
     // two give the same budgets.
     int time_lag = 1;
     // UCI "SyzygyProbeDepth": the endgame tables are probed at this depth and
