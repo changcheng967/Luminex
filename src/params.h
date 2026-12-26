@@ -247,6 +247,13 @@ struct SPSAParams {
     // of the root, what a move shares with the hash move, and whether it opens or closes a line of our own pieces. And the
     // captures that take what attacks our most valuable piece in danger come earlier
     int coarse_reply = 0, root_branch = 0, kin_class = 0, line_class = 0, save_take = 0;
+    // More that a hash entry can say. It keeps the last bound of the other side too. It counts how often its move has held,
+    // and the others are reduced more beside such a move, or less. An entry that was asked for stays longer. A singular
+    // move gains a ply less where the node is dear for its depth and a ply more where it is cheap, or the other way round
+    int two_bounds = 0, held_move = 0, asked_keep = 0, effort_ext = 0;
+    // The lesson of the static eval counts a change against the usual size of such changes lately. Quiet evasions in the
+    // captures search teach the tables
+    int eval_unit = 0, evasion_teach = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -337,6 +344,12 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"KinClass",        &SPSAParams::kin_class,        -100,   100},
     {"LineClass",       &SPSAParams::line_class,       -100,   100},
     {"SaveTake",        &SPSAParams::save_take,        -100,   100},
+    {"TwoBounds",       &SPSAParams::two_bounds,       -100,   100},
+    {"HeldMove",        &SPSAParams::held_move,        -100,   100},
+    {"AskedKeep",       &SPSAParams::asked_keep,       -100,   100},
+    {"EffortExt",       &SPSAParams::effort_ext,       -100,   100},
+    {"EvalUnit",        &SPSAParams::eval_unit,        -100,   100},
+    {"EvasionTeach",    &SPSAParams::evasion_teach,    -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

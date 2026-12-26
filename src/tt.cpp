@@ -9,11 +9,29 @@
 
 namespace luminex {
 
+// What an entry of the same position leaves to the one that takes its place. HeldMove, ours: how often the same move came
+// back as the best, up to three times. TwoBounds: the bound on the side where the new one says nothing, if the two do not
+// contradict each other. That an entry may hold both bounds is known from Plaat's MTD(f) (1996)
+uint16_t TTEntry::more_after(Value v, Bound b, Move m) const {
+    int held = more_ >> 14, other = 0;
+    if (m != MOVE_NONE) held = m.raw() == move16 ? std::min(held + 1, 3) : 0;
+    if ((b == BOUND_LOWER || b == BOUND_UPPER) && std::abs(v) < VALUE_KNOWN_WIN && std::abs(value_) < VALUE_KNOWN_WIN
+        && ((bound() & ~b) || has_other())) {
+        const bool own = bound() & ~b;   // the old bound itself says it, else it is the one that it kept
+        const int gap = (own ? value_ : int(other_value())) - int(v);
+        const int width = b == BOUND_LOWER ? gap : -gap;
+        if (width >= 0 && width <= 1016) other = ((width + 3) / 4 + 1) | std::min(own ? depth() : other_depth(), 63) << 8;
+    }
+    return uint16_t(held << 14 | other);
+}
+
 void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g, int effort) {
     // A store without a move (a fail-low node, a qsearch node with no capture
     // worth recording) keeps the move already saved for this position: that
     // move is still the best ordering hint the position has.
     const bool same_position = depth_ != 0 && key32 == uint32_t(k >> 32);
+    const SPSAParams& sp = SPSAParams::get();
+    more_ = (sp.two_bounds | sp.held_move) && same_position ? more_after(v, b, m) : 0;
     if (m != MOVE_NONE || !same_position)
         move16 = uint16_t(m.raw());
     key32 = uint32_t(k >> 32);
@@ -27,7 +45,7 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     // low 2 bits free for the bound), so shifting again here would desynchronize
     // save and probe encodings.
     gen_bound = uint8_t(g | b);
-    pv_flag = uint8_t(effort << 1 | (pv ? 1 : 0));
+    pv_flag = uint8_t(effort << 1 | (pv ? 1 : 0) | (own_on(sp.asked_keep) && same_position ? 0x80 : 0));
     search_id_ = TT.search_id();
 }
 
@@ -84,16 +102,25 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
             int age = int(uint8_t(search_id8 - entry->search_id_));
             entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - 2 * age));
             entry->search_id_ = search_id8;
+            // The other side's bound ages alike (TwoBounds), and a depth of 0 keeps it from ending any node
+            if (entry->has_other())
+                entry->more_ = uint16_t((entry->more_ & 0xC0FF) | std::max(0, entry->other_depth() - 2 * age) << 8);
         }
+        if (own_on(SPSAParams::get().asked_keep)) entry->pv_flag |= 0x80;
         return entry;
     }
 
     // EffortKeep, ours: a lost entry costs the search behind it once more, so the one with the smallest search goes, and
     // nothing is guessed from its depth. An entry that this search has not touched goes first, as below. That the nodes
-    // behind an entry are a better measure than its depth was found by Breuker, Uiterwijk and van den Herik (1994)
-    if (own_on(SPSAParams::get().effort_keep)) {
+    // behind an entry are a better measure than its depth was found by Breuker, Uiterwijk and van den Herik (1994).
+    // AskedKeep: what was asked for once is asked for again, so such an entry counts two doublings more, or three plies
+    // without EffortKeep. Known from paging as the second chance (Corbato, 1968)
+    const SPSAParams& sp = SPSAParams::get();
+    if (own_on(sp.effort_keep) || own_on(sp.asked_keep)) {
+        const bool by_effort = own_on(sp.effort_keep), by_asking = own_on(sp.asked_keep);
         const auto worth = [&](const TTEntry& e) {
-            return e.depth_ == 0 ? -128 : e.effort() - ((e.gen_bound & 0xFC) == generation8 ? 0 : 127);
+            return e.depth_ == 0 ? -200 : (by_effort ? e.effort() : e.depth_ - 127) - ((e.gen_bound & 0xFC) == generation8 ? 0 : 150)
+                                              + (by_asking && e.was_asked() ? (by_effort ? 4 : 3) : 0);
         };
         TTEntry* cheapest = &table[idx].entry[0];
         for (int i = 1; i < 3; ++i)

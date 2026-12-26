@@ -229,7 +229,7 @@ struct NodeOdds {
 // The block of own-tables: what searches cost, as base 2 logarithms of their nodes in 16384ths (256 times 64ths). The usual
 // values and the moves' own are running means that learn from every search
 struct Costs {
-    int32_t effort[64] = {};       // of the search behind a hash entry, by its depth, in 1024ths of a doubling
+    int32_t effort[64] = {};       // of the search behind a hash entry, by its depth, in 512ths of a doubling
     int32_t of_depth[64] = {};     // of a move's search, by the depth of the first one
     int32_t of_move[2][12][64] = {};   // how much more than usual a move costs: captures and quiet moves apart, by piece and square
     int64_t of_place[16][2] = {};  // the nodes that count as one place of the late move count, in 256ths, by the node's
@@ -238,7 +238,7 @@ struct Costs {
     // How dear a move has been against the usual one of its depth, in 64ths of a doubling
     int more(bool is_quiet, Piece pc, Move m) const { return of_move[is_quiet][int(pc)][int(m.to())] / 256; }
     // The same of the search that a hash entry stands for
-    int more(const TTEntry& e) const { return (e.effort() * 256 - effort[std::clamp(e.depth(), 0, 63)]) / 16; }
+    int more(const TTEntry& e) const { return (e.effort() * 256 - effort[std::clamp(e.depth(), 0, 63)]) / 8; }
 };
 
 // The block of own-tables: small tables that speak for a quiet move beside the voices, in 65536ths of a unit of the log odds.
@@ -291,6 +291,8 @@ struct SearchWorker {
     // The block of own-tables. The usual log odds of a quiet check in the captures search, in 16ths of a point
     // (QsCheckOdds)
     int usual_check = 0;
+    // The usual size of a change of the static eval, lately and over a long time (EvalUnit)
+    int64_t change_lately = 0, change_always = 0;
     Costs costs;
     FactOdds fact_odds;
 
@@ -459,7 +461,7 @@ static_assert(log2_64(1) == 0 && log2_64(2) == 64 && log2_64(3) == 96 && log2_64
 // learns it. Where no switch reads them nothing is counted
 inline int note_effort(uint64_t nodes_before, Depth depth) {
     const SPSAParams& sp = SPSAParams::get();
-    if (!(sp.effort_keep | sp.effort_lmr | sp.cost_order)) return 0;
+    if (!(sp.effort_keep | sp.effort_lmr | sp.effort_ext | sp.cost_order)) return 0;
     const int effort = effort_of(local_nodes - nodes_before);
     int32_t& usual = worker->costs.effort[std::clamp(depth, 0, 63)];
     usual += (effort * 256 - usual) / 64;
@@ -700,8 +702,21 @@ inline void teach_voices(const Voices& v, int error, int weight) {
 }
 constexpr int LEAST_ERROR = LESSON_LEAST * 4096 / 1000;
 
+// EvalUnit, ours: a change of the static eval against the usual size of such changes lately, by the size that they had over a
+// long time. So a quiet position, where every move changes little, teaches as much as a sharp one
+inline int in_usual_size(int change) {
+    int64_t& lately = worker->change_lately;   // both in 2^20ths of a centipawn
+    int64_t& always = worker->change_always;
+    const int64_t size = int64_t(std::min(std::abs(change), 300)) << 20;
+    if (always == 0) lately = always = std::max<int64_t>(size, 1 << 20);
+    lately += (size - lately) / 1024;
+    always += (size - always) / 65536;
+    return int(change * std::clamp<int64_t>(1024 * always / std::max<int64_t>(lately, 1), 512, 2048) / 1024);
+}
+
 // The lesson of the static eval, by the change that the move of v made to it, seen from the side that moved
 inline void teach_by_eval(const Voices& v, int change) {
+    if (own_on(SPSAParams::get().eval_unit)) change = in_usual_size(change);
     const int error = chance(std::clamp(change + LESSON_EVAL_OFFSET, -1000, 1000) * 65536 / LESSON_EVAL_UNIT)
                     - chance(odds_of(v.sum()));
     if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * LESSON_EVAL / 100);
@@ -1670,6 +1685,18 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         pos.undo_move(it->move);
 
+        // EvasionTeach, ours: most checks are met here, at the ends of the lines, and what an evasion was worth teaches the
+        // tables by half a lesson. What the node says of its chance is taken from nodes in check at depth 1
+        if (in_check && own_on(SPSAParams::get().evasion_teach) && !it->move.is_capture() && !it->move.is_promotion()) {
+            Voices v;
+            const int says = find_voices(worker, ss, worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)],
+                                         pos.piece_on(it->move.from()), it->move, v);
+            const int error = (value > alpha ? 4096 : 0)
+                            - chance(odds_of(says) + worker->node_odds.place[3][0][std::min(moves_searched - 1, 3)]);
+            v.apart = rows_apart(ss);
+            if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 32);
+        }
+
         if (value >= beta) {
             // A cutoff proves a lower bound and names the move that proved
             // it: keep both, so the next visit cuts on the bound or tries that
@@ -1859,6 +1886,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // The bound as probed: the cutoff and the singular test read this, not the
     // slot, which the null move or ProbCut may have overwritten since
     const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
+    const int times_held = found ? tt_entry.held() : 0;   // how often its move has come back (HeldMove)
 
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
@@ -1900,6 +1928,17 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         if (tt_value >= beta) ss->refuter = tt_move;
         ss->by_hash = true;
         return tt_value;
+    }
+
+    // TwoBounds: the entry's newest bound says nothing on this side of the window, but the one that it replaced may. The
+    // window moves with every iteration, so a position is asked from both sides
+    const bool two_bounds = own_on(SPSAParams::get().two_bounds) && found && tt_entry.has_other();
+    const Value other_value = two_bounds ? tt_entry.other_value() : VALUE_ZERO;
+    const Bound other_bound = !two_bounds ? BOUND_NONE : tt_bound_probed == BOUND_LOWER ? BOUND_UPPER : BOUND_LOWER;
+    if (two_bounds && !pv_node && bounds_hold && !left_out && tt_entry.other_depth() >= depth
+        && other_bound == (other_value >= beta ? BOUND_LOWER : BOUND_UPPER)) {
+        ss->by_hash = true;
+        return other_value;
     }
 
     // Endgame tables, right after a capture or a pawn move: their WDL values
@@ -1960,6 +1999,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     if (!pos.is_check() && (tt_bound_probed & (tt_value > eval ? BOUND_LOWER : BOUND_UPPER))
         && hash_value_stands(pos, tt_entry.value()))
         refined_eval = tt_value;
+    // And the other bound where that one says more (TwoBounds)
+    if (two_bounds && !pos.is_check() && other_bound == (other_value > refined_eval ? BOUND_LOWER : BOUND_UPPER))
+        refined_eval = other_value;
     // A node in check has no static eval: eval stays 0 and nothing here prunes
     // on it. It passes on the one from two plies back, so the tests of the
     // nodes after it compare against an eval, not 0. Stockfish carries the
@@ -2250,6 +2292,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 if (singular_value < sBeta - depth * 48 / 16)
                     singular_extension = 3;
             }
+            // EffortExt, ours: a ply costs the node's search once more, and its hash entry knows how dear that was for its
+            // depth. A dear node's singular move gains a ply less, a cheap one's a ply more, or the other way round
+            if (const int side = own_side(sp.effort_ext); side && singular_extension > 0) {
+                const int more = worker->costs.more(tt_entry);
+                singular_extension = std::clamp(singular_extension - side * (more > 64 ? 1 : more < -64 ? -1 : 0), 0, 3);
+            }
             // The node's other moves go a ply deeper too, and the TT move's
             // extension drops by one so its depth stays, unless an extension
             // cap clipped it or the forcing-line extension applies. Stockfish
@@ -2515,6 +2563,11 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             if (const int side = own_side(sp.effort_lmr))
                 if (const TTEntry* last = TT.peek(child_key); last && last->bound() != BOUND_NONE)
                     r -= side * std::clamp(4 * worker->costs.more(*last), -512, 512);
+            // HeldMove, ours: a hash move that several searches of this position have found again has beaten the others as
+            // often, so they are reduced more beside it, by up to a third of a ply, and less beside a new one, or the other
+            // way round
+            if (const int side = own_side(sp.held_move); side && tt_move != MOVE_NONE && m != tt_move)
+                r += side * 160 * (times_held - 1);
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
@@ -3814,7 +3867,7 @@ Move search(Position& pos, const SearchBudget& request) {
             TTEntry* root_tte = TT.probe(pos.key(), root_found);
             if (TT.should_store(root_tte, root_found, root_depth))
                 root_tte->save(pos.key(), depth_best_value, true, BOUND_EXACT,
-                               root_depth, depth_best_move, VALUE_INFINITE, TT.generation(), 127);
+                               root_depth, depth_best_move, VALUE_INFINITE, TT.generation(), 63);
         }
 
         // Publish this iteration's node-effort numbers for the next
@@ -4048,6 +4101,7 @@ void clear_search_history() {
         std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
         w->node_odds = NodeOdds();
         w->usual_check = 0;
+        w->change_lately = w->change_always = 0;
         w->costs = Costs();
         std::memset(&w->fact_odds, 0, sizeof(w->fact_odds));
         // Its evals may be another evaluator's: every change of the network comes here too

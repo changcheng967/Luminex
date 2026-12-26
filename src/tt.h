@@ -34,31 +34,46 @@ inline uint64_t mul_hi64(uint64_t a, uint64_t b) {
 struct TTEntry {
     uint32_t key32;
     uint16_t move16;
+    uint16_t more_;     // the block of own-tables, 0 without its switches: the other side's bound in the low 14 bits, the gap
+                        // to it in steps of 4 centipawns plus 1 and its depth, then how often the move has held
     int32_t value_;  // as wide as Value, so nothing truncates
     int32_t eval_;
     uint8_t depth_;
     uint8_t gen_bound;
-    uint8_t pv_flag;    // 1 if this was a PV node, 0 if not, and above that bit the effort (effort_of)
+    uint8_t pv_flag;    // bit 0: 1 if this was a PV node, 0 if not. The block of own-tables has the bits above it: 1 to 6
+                        // the effort (effort_of), 7 whether the entry was asked for since it was written (AskedKeep)
     uint8_t search_id_; // which search wrote this entry (cross-search aging)
 
     Move move() const { return Move(move16); }
     Depth depth() const { return Depth(depth_ - 127); }
     Bound bound() const { return Bound(gen_bound & 0x3); }
     bool is_pv() const { return pv_flag & 1; }
-    int effort() const { return pv_flag >> 1; }
+    int effort() const { return pv_flag >> 1 & 63; }
+    bool was_asked() const { return pv_flag & 0x80; }
     Value value() const { return Value(value_); }
     Value eval() const { return Value(eval_); }
+    bool has_other() const { return more_ & 0xFF; }
+    Value other_value() const {
+        const int gap = ((more_ & 0xFF) - 1) * 4;
+        return Value(bound() == BOUND_LOWER ? value_ + gap : value_ - gap);
+    }
+    Depth other_depth() const { return Depth(more_ >> 8 & 63); }
+    int held() const { return more_ >> 14; }
 
     void save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g, int effort = 0);
+
+private:
+    uint16_t more_after(Value v, Bound b, Move m) const;
 };
 
-// The size of a search as a hash entry keeps it: the base 2 logarithm of its nodes in quarters, rounded down, at most 127
+// The size of a search as a hash entry keeps it: the base 2 logarithm of its nodes in halves, rounded down, at most 63
 constexpr int effort_of(uint64_t node_count) {
     const uint64_t n = std::max<uint64_t>(node_count, 1);
     const int octave = std::bit_width(n) - 1;
-    return std::min(4 * octave + int((n << 2 >> octave) & 3), 127);
+    return std::min(2 * octave + int((n << 1 >> octave) & 1), 63);
 }
-static_assert(effort_of(0) == 0 && effort_of(5) == 9 && effort_of(1024) == 40);
+static_assert(effort_of(0) == 0 && effort_of(5) == 4 && effort_of(6) == 5 && effort_of(1024) == 20);
+static_assert(sizeof(TTEntry) == 20, "a TTEntry must stay 20 bytes");
 
 // Transposition table cluster (cache line size = 64 bytes)
 // Entry size is 20 bytes (3 * 20 = 60), padding = 4 bytes
