@@ -438,6 +438,19 @@ inline uint32_t& correction_entry(CorrectionTable& table, Color stm, uint64_t ke
 }
 inline uint8_t correction_tag(uint64_t key) { return uint8_t(key >> CORRECTION_BITS); }
 
+// How much of a correction counts, in percent.
+// CorrFull: a quarter more, or a quarter less. At rest an entry's step is 0, so the miss that is left is CORRECTION_LEAK of
+// its value, and six entries together hold four fifths of the true correction. But a search's values lean as the correction
+// does, so it may as well be too much. Ours.
+// CorrSign: three quarters of one that raises the eval, or of one that lowers it. A cut and a node that failed low teach
+// from different sides, and in games evals raised by the correction deserved less trust. Ours
+inline int correction_share(int correction) {
+    const SPSAParams& sp = SPSAParams::get();
+    int share = 100 + 25 * own_side(sp.corr_full);
+    if (const int side = own_side(sp.corr_sign); side != 0 && (side > 0) == (correction > 0)) share -= 25;
+    return share;
+}
+
 inline int get_total_correction(const Position& pos) {
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
@@ -447,17 +460,14 @@ inline int get_total_correction(const Position& pos) {
         const uint32_t entry = correction_entry(tables[i], stm, keys[i]);
         sum += uint8_t(entry) == correction_tag(keys[i]) ? int32_t(entry) >> 16 : 0;
     }
-    // CorrFull: the correction counts for a quarter more, or a quarter less. At rest an entry's step is 0, so the miss that
-    // is left is CORRECTION_LEAK of its value, and six entries together hold four fifths of the true correction. But a
-    // search's values lean as the correction does, so it may as well be too much. Ours
-    const int side = own_side(SPSAParams::get().corr_full);
-    return sum / 256 + side * (sum / 1024);
+    const int share = correction_share(sum);
+    return share == 100 ? sum / 256 : sum / 256 * share / 100;
 }
 
-// What CorrFull adds to a correction. The entries are taught against the eval without it, so they stay as they would be
+// What those two add to a correction. The entries are taught against the eval without it, so they stay as they would be
 inline int correction_surplus(int correction) {
-    const int side = own_side(SPSAParams::get().corr_full);
-    return side == 0 ? 0 : side > 0 ? correction / 5 : -correction / 3;
+    const int share = correction_share(correction);
+    return share == 100 ? 0 : correction - correction * 100 / share;
 }
 
 // An entry keeps its variance in a byte, 32 steps to a doubling, from 4 square
@@ -1317,6 +1327,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, in
     // The node fails soft: it returns the best value it found (the stand pat
     // or a searched move), not alpha, so a node that fails low reports how far
     // below the window it lies. In check there is no stand pat.
+    const Value old_alpha = alpha;   // QsLowDraw
     Value best_value = -VALUE_INFINITE;
     Value eval = VALUE_ZERO;
     Value raw_eval = VALUE_ZERO;
@@ -1552,6 +1563,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, in
         return -VALUE_MATE + ss->ply;
     }
 
+    // QsLowDraw: where every capture failed low the node says a value halfway to alpha. In the main search such a value drawn
+    // toward alpha gained 3 Elo, and nobody knows less than a leaf how far its moves fall short. Ours
+    if (own_on(SPSAParams::get().qs_low_draw) && best_value < old_alpha && !known_eg
+        && std::abs(int(best_value)) < VALUE_KNOWN_WIN && std::abs(int(old_alpha)) < VALUE_KNOWN_WIN)
+        best_value = Value((int(best_value) + int(old_alpha)) / 2);
+
     // should_store keeps deeper entries. The cutoffs above stored their own
     // lower bounds, so this value is below beta: an upper bound.
     if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
@@ -1771,6 +1788,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         }
         if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked -= late_iir ? 2 : 1;
     }
+
+    // KeepLadder: from depth 9 on the entry has to be a ply deeper than asked, from depth 13 on two, and so on. The deeper
+    // the node, the more of the line hangs on one old answer, and in games a ply more from depth 9 on beat a ply less. Ours
+    if (own_on(SPSAParams::get().keep_ladder) && depth >= 9) asked += (depth - 5) / 4;
 
     if (bound_cuts && tt_depth >= asked) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
@@ -2193,7 +2214,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         Value sBeta = Value(std::min(tt_value, beta) - depth * (sp._singular_margin * label_share / 100) / 320);
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
+        // SingThird: the test at a third of the depth in place of a half. In games one a ply less deep beat one a ply deeper,
+        // and the deeper the node, the more a test at half the depth costs. Ours
+        const Depth test_depth = (depth - 1) / (own_on(sp.sing_third) ? 3 : 2);
+        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, test_depth, cut_node);
         ss->excluded_move = MOVE_NONE;
         // SingTells: the test says how good the other moves are too. At a cut node whose rivals all failed it they beat alpha
         // in 1 to 2 of 100 cases, and in 7 to 11 where one came near, so they are reduced by that. Counted in our own
@@ -2286,8 +2310,12 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // AuditCount: one node in 32, by its key, looks at three moves more. A rule that feeds the tables it reads stops looking
     // where they say no, and only a look can tell them otherwise. Ours
     const int audit = own_on(sp.audit_count) && (pos.key() >> 48 & 31) == 0 ? 3 : 0;
+    // CountPlace: at an expected cut node the count is longer by a tenth for each doubling of the opponent's place in his
+    // list beyond the third move, and shorter after his first moves, or the other way round. A node that a late move led to
+    // nearly always holds a refutation, so there the list may be worth looking at to its end. Ours
+    const int place_share = 100 + own_side(sp.count_place) * (cut_node ? 10 * (late_doublings(ss) - 3 * 128) / 256 : 0);
     auto late_count = [&]() -> int {
-        const int count = (LATE_COUNT + depth * depth) / (improving ? 1 : 2) + audit;
+        const int count = ((LATE_COUNT + depth * depth) / (improving ? 1 : 2) * place_share + 50) / 100 + audit;
         if (!own_on(sp.edge_count) || depth > 10) return count;
         constexpr int WHOLE = 100 * 4096;
         return std::max(2, (count * (WHOLE + count_edge()) + WHOLE / 2) / WHOLE);
@@ -2335,11 +2363,16 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // What a quiet move may lose by exchange where so many plies are left. EdgeSee: the share of it holds its own place.
     // SeeNeed: more where the eval lies far below alpha and less where it lies above, or the other way, since a node that
     // needs much may have to give something up. SeeKing: twice as much on a square beside their king, where most sound
-    // sacrifices fall. SeeStays: the worth that the piece loses where it stands counts as lost already. All ours
-    const bool own_sees = own_on(sp.edge_see) || own_side(sp.see_need) || own_on(sp.see_king) || own_on(sp.see_stays);
+    // sacrifices fall. SeeStays: the worth that the piece loses where it stands counts as lost already. SeeSteep: it grows
+    // with the cube of the plies, level at four, since a straight line lost 13 Elo to today's square. SeeFloor: 60 more at
+    // any depth, or 60 less. All ours
+    const bool own_sees = own_on(sp.edge_see) || own_side(sp.see_need) || own_on(sp.see_king) || own_on(sp.see_stays)
+                       || own_on(sp.see_steep) || own_side(sp.see_floor);
     auto quiet_may_lose = [&](int plies, Move m) -> int {
-        const int may_lose = QUIET_EXCHANGE * plies * plies;
+        int may_lose = QUIET_EXCHANGE * plies * plies;
         if (!own_sees) return may_lose;
+        if (own_on(sp.see_steep)) may_lose = may_lose * std::min(plies, 12) / 4;
+        may_lose = std::max(0, may_lose + 60 * own_side(sp.see_floor));
         static constexpr int LOST_THERE[6] = {0, 230, 230, 170, 500, 0};   // by the cheapest piece that can attack it so
         int share = 100;
         if (own_on(sp.edge_see)) share += edges.see[label] / 4096;

@@ -299,9 +299,14 @@ struct SPSAParams {
     // usual, or more. A capture is reduced by its rank, by the place of the opponent's move and by whether the hash table
     // knows the node
     int odds_lmr = 0, take_lmr = 0;
-    // The correction of the static eval counts for a quarter more, or less. Two plies less for want of a hash move at an
-    // expected cut node that a late move led to
-    int corr_full = 0, late_iir = 0;
+    // The correction of the static eval counts for a quarter more, or less. One that raises the eval counts for three
+    // quarters, or one that lowers it. Two plies less for want of a hash move at an expected cut node that a late move led to
+    int corr_full = 0, corr_sign = 0, late_iir = 0;
+    // From depth 9 on a hash entry has to be deeper than asked, by a ply more every four plies. The singular test at a third
+    // of the depth. What a quiet move may lose by exchange grows with the cube of the plies left, or it is 60 more at any
+    // depth, or 60 less. A captures search where every move failed low says a value halfway to alpha. The late move count
+    // longer at an expected cut node the later the opponent's move stood in his list, or shorter
+    int keep_ladder = 0, sing_third = 0, see_steep = 0, see_floor = 0, qs_low_draw = 0, count_place = 0;
     // What a search already paid for says of the moves after it. A capture that ProbCut found far below alpha is reduced
     // more. After a singular test the other moves are reduced more where all of them failed it and less where one came near
     int prob_tells = 0, sing_tells = 0;
@@ -409,6 +414,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"OddsLmr",         &SPSAParams::odds_lmr,         -100,   100},
     {"TakeLmr",         &SPSAParams::take_lmr,         -100,   100},
     {"CorrFull",        &SPSAParams::corr_full,        -100,   100},
+    {"CorrSign",        &SPSAParams::corr_sign,        -100,   100},
+    {"KeepLadder",      &SPSAParams::keep_ladder,      -100,   100},
+    {"SingThird",       &SPSAParams::sing_third,       -100,   100},
+    {"SeeSteep",        &SPSAParams::see_steep,        -100,   100},
+    {"SeeFloor",        &SPSAParams::see_floor,        -100,   100},
+    {"QsLowDraw",       &SPSAParams::qs_low_draw,      -100,   100},
+    {"CountPlace",      &SPSAParams::count_place,      -100,   100},
     {"LateIir",         &SPSAParams::late_iir,         -100,   100},
     {"SisterWild",      &SPSAParams::sister_wild,      -100,   100},
     {"SisterLmr",       &SPSAParams::sister_lmr,       -100,   100},
