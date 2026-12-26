@@ -245,7 +245,7 @@ struct Edges {
     int32_t rfp[2][4] = {};       // centipawns, at expected all and cut nodes, by the depth up to 4
     int32_t count[3][2][3] = {};  // percent of the late move count, by all, cut and PV node, improving, the depth up to 3
     int32_t fut = 0;              // centipawns
-    int32_t null[7] = {};         // centipawns, by the depth from 2 to 8
+    int32_t null[4] = {};         // centipawns, by the depth from 2 to 5, where the null move has a bar above beta
     int32_t razor[2] = {};        // centipawns, at expected all and cut nodes
 };
 // The usual shares in 4096ths, by the node's label (all, cut, PV) and the depth from 1, the last for all above
@@ -257,7 +257,7 @@ static constexpr int COUNT_USUAL[3][2][5] = {{{150, 85, 30, 8, 5}, {126, 94, 39,
 static constexpr int FUT_USUAL[3][10] = {{36, 30, 18, 9, 9, 6, 3, 3, 2, 1},                  // up to 24 inside
                                          {93, 83, 42, 23, 17, 10, 7, 4, 2, 1},
                                          {90, 50, 60, 27, 14, 13, 7, 4, 2, 1}};
-static constexpr int NULL_USUAL[7] = {1095, 1079, 1088, 1097, 1085, 998, 1176};              // tries up to 20 above, from depth 2
+static constexpr int NULL_USUAL[4] = {1095, 1079, 1088, 1097};                               // tries up to 20 above, from depth 2
 static constexpr int RAZOR_USUAL[2][4] = {{3600, 3804, 3980, 4060}, {1999, 2185, 2446, 2813}};   // up to 40 inside
 
 // One lesson: a case that ended as the rule would have claimed, or did not. A whole error moves the edge by `rate` of its
@@ -1905,9 +1905,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     int null_bar = depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0;
-    // EdgeNull: the bar of the null move moves by how the passes just above it end, and never below beta
-    const int null_class = std::clamp(depth, 2, 8) - 2;
-    if (own_on(sp.edge_null)) null_bar = std::max(0, null_bar - edges.null[null_class] / 4096);
+    // EdgeNull: up to depth 5 the bar of the null move moves by how the passes just above it end, and never below beta.
+    // Deeper ones have beta itself for a bar, and up to depth 12 they cost no more than a captures search
+    const bool null_edge = own_on(sp.edge_null) && depth >= 2 && depth <= 5;
+    if (null_edge) null_bar = std::max(0, null_bar - edges.null[depth - 2] / 4096);
     bool null_move_ok = cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
                           eval >= beta + null_bar &&
                           !ss->excluded_move &&
@@ -1936,9 +1937,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         R = std::max(2, std::min(R, int(depth)));
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
-        if (own_on(sp.edge_null) && teaches_edges && eval < beta + null_bar + 20 && !stop.load(std::memory_order_relaxed))
-            teach_edge(edges.null[null_class], NULL_USUAL[null_class], null_value >= beta, 10, -57,
-                       depth <= sp.nmp_shallow_depth ? 57 : 0);
+        if (null_edge && teaches_edges && eval < beta + null_bar + 20 && !stop.load(std::memory_order_relaxed))
+            teach_edge(edges.null[depth - 2], NULL_USUAL[depth - 2], null_value >= beta, 10, -57, 57);
 
         if (null_value >= beta) {
             // Distrust mate and table-win scores from null move
@@ -2156,7 +2156,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // Late move pruning: no quiet move is searched once the node has met this many legal moves. Not in check. A node
     // that has reached the count stays past it, since the moves met and the best value only grow and a raised alpha
     // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017)
-    // EdgeCount: up to depth 10 the count grows by the part that its edge says, or shrinks, by a half of itself at most
+    // EdgeCount: up to depth 10 the count grows by the part that its edge says, or shrinks, by a half of itself at most. It
+    // never falls below two moves, since a list of one has no case left to teach it
     const int label = pv_node ? 2 : cut_node ? 1 : 0;
     auto count_edge = [&]() -> int32_t& { return edges.count[label][improving][std::min(depth, 3) - 1]; };
     // AuditCount: one node in 32, by its key, looks at three moves more. A rule that feeds the tables it reads stops looking
@@ -2166,7 +2167,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         const int count = (LATE_COUNT + depth * depth) / (improving ? 1 : 2) + audit;
         if (!own_on(sp.edge_count) || depth > 10) return count;
         constexpr int WHOLE = 100 * 4096;
-        return (count * (WHOLE + count_edge()) + WHOLE / 2) / WHOLE;
+        return std::max(2, (count * (WHOLE + count_edge()) + WHOLE / 2) / WHOLE);
     };
     auto quiet_moves_done = [&]() -> bool {
         return !pos.is_check() && may_prune() && moves_met >= late_count();
