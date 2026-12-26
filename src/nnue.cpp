@@ -411,22 +411,32 @@ static uint32_t g_net_id = 0;   // incremented by every successful load() and ke
 // int16, up to 16.0 window units in magnitude on the x2048 grid (FT_WSCALE).
 // The updates wrap, so a partial sum that leaves int16 within one update cannot
 // change the result. The grid, not the SCReLU clip, is what keeps the lanes exact.
-// Padded so consecutive plies' entries sit 7,168 bytes apart (3,072 past a 4 KB
-// multiple): a child built from its parent then never stores to an address whose
-// low 12 bits match a parent load just ahead, which store-to-load forwarding
-// treats as a possible dependence on AMD Zen 2 (Software Optimization Guide 56305
+// Padded so consecutive plies' entries sit 6,144 bytes apart, and the first one
+// starts 1,024 past a 4 KB multiple (nnue_acc_stack). A child is built from its
+// parent and from feature rows, which start at multiples of 2,048. Its stores then
+// never share their low 12 bits with a load just ahead, 2,048 bytes away from the
+// parent's and 1,024 from any row's: store-to-load forwarding treats such a match
+// as a possible dependence on AMD Zen 2 (Software Optimization Guide 56305
 // section 2.12). The padding is zeroed, so copying a whole Accumulator never
-// reads indeterminate bytes, but nothing should copy one (its 3 KB of padding
+// reads indeterminate bytes, but nothing should copy one (its 2 KB of padding
 // would move too). Every use is a reference, and the null move copies the lanes only.
-struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; char pad_[7168 - 2 * NNUE_L1_MAX * 2] = {}; };
-static_assert(sizeof(Accumulator) % 4096 == 3072, "accumulator stride: see above");
+struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; char pad_[6144 - 2 * NNUE_L1_MAX * 2] = {}; };
+static_assert(sizeof(Accumulator) % 4096 == 2048, "accumulator stride: see above");
 
 // Heap-allocated per thread, not a thread_local array, which would reserve its
 // whole size of static TLS for every thread and overflow the stack at creation.
 // Only the vector object is TLS, and its buffer is freed when the thread exits.
 static inline Accumulator* nnue_acc_stack() {
-    thread_local std::vector<Accumulator> store(NNUE_MAX_PLY);
-    return store.data();
+    struct Stack {
+        std::vector<char> bytes;
+        Accumulator* first;
+        Stack() : bytes(NNUE_MAX_PLY * sizeof(Accumulator) + 4096 + 1024) {
+            const auto at = reinterpret_cast<uintptr_t>(bytes.data());
+            first = reinterpret_cast<Accumulator*>((at + 4095) / 4096 * 4096 + 1024);
+        }
+    };
+    thread_local Stack stack;
+    return stack.first;
 }
 
 // Lazy updates. do_move only records what its move changes, and evaluate() brings
