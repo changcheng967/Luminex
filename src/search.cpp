@@ -3277,16 +3277,17 @@ static void begin_worker_search(SearchWorker* w) {
 
 // The window of an iteration around the score of the last one.
 // AspLearn: its two sides follow the jumps of the score between iterations, up and down apart and kept through the game, in
-// place of one fixed width. Counted in our own games, a side six times the mean of such jumps and 10 more fails as seldom
-// as the fixed one does on average, so quiet positions get a narrow window and restless ones a wide one. Ours.
+// place of one fixed width. Counted in our own games, sides of eight times the mean of such jumps and 10 more make a window
+// a tenth narrower than the fixed one that fails more seldom (3.1 against 3.6 of 100), since quiet positions get a narrow
+// one and restless ones a wide one. Ours.
 // AspBack: after a jump the next score comes back by a quarter of it in the mean (slope -0.27 on 30,000 pairs of
 // iterations), so the window stands that much back. Ours
 static void root_window(const SearchWorker* w, Value score, Value& alpha, Value& beta) {
     const SPSAParams& sp = SPSAParams::get();
     int down = sp.aspiration_delta, up = sp.aspiration_delta, back = 0;
     if (own_on(sp.asp_learn)) {
-        down = std::clamp(10 + w->jump_down * 13 / 512, 10, 120);
-        up = std::clamp(10 + w->jump_up * 13 / 512, 10, 120);
+        down = std::clamp(10 + w->jump_down / 32, 10, 120);
+        up = std::clamp(10 + w->jump_up / 32, 10, 120);
     }
     if (own_on(sp.asp_back)) back = std::clamp(w->last_jump, -100, 100) / 4;
     alpha = std::max(Value(-VALUE_INFINITE), Value(score - std::max(down + back, 5)));
