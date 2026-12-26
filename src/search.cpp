@@ -247,6 +247,7 @@ struct Costs {
     int32_t of_move[2][12][64] = {};   // how much more than usual a move costs: captures and quiet moves apart, by piece and square
     int64_t of_place[16][2] = {};  // the nodes that count as one place of the late move count, in 256ths, by the node's
                                    // depth and whether a move was searched before (BudgetCount)
+    int64_t of_leaf_place[8] = {};   // the same for the count of the captures search, by the ply there (QsBudget)
     RunningMean of_leaf_ply[8];    // of a capture's search in the captures search, by the ply there (QsCost)
     int32_t of_leaf[12][64] = {};  // and how much more than usual such a capture costs, by piece and square
 
@@ -268,6 +269,8 @@ struct FactOdds {
     int32_t threat[64][12][64] = {};   // ThreatSquare: the square of our piece in danger, the piece that moves and where to
     int32_t coarse[12 * 16][6][16] = {};   // CoarseReply: the opponent's last move and ours, by blocks of four squares
     int32_t branch[64][12][64] = {};   // RootBranch: where the root's move went, the piece that moves and where to
+    int32_t both[16][16][12][16] = {};   // BothLast: where the opponent's last move and ours went, the piece and where to,
+                                         // all squares by blocks of four
     int32_t kin[3][2][4] = {};   // KinClass: the node's label, whether its hash move captures, what the move shares with it
     int32_t line[6][3] = {};     // LineClass: the piece that moves, and whether it opens or closes a line of our own
     int32_t wanted[3] = {};      // PlanMove: the node's label
@@ -329,6 +332,11 @@ struct SearchWorker {
     // them do, in 2^20ths (FocusTake)
     int take_works[2][64] = {}, takes_work = 1 << 18;
     int usual_held = 0;   // how often the moves of the hash entries have held, in 65536ths (HeldMove)
+    int usual_low = 0;    // and how often a position has failed low in a row (HeldLow)
+    // Whether the last exchange test of a quiet move by that piece to that square was lost (LossMemory)
+    uint8_t gave[12][64] = {};
+    // How far a quiet move usually falls short of alpha by the best of the same piece before it, in 2^16ths of a centipawn
+    RunningMean usual_gap;
     // What the older histories usually take off a reduction, by the node's depth, and what GiftLmr usually adds, both in
     // 2^16ths of its units. And what the cuts at the child's ply usually add (CutoffsFor)
     RunningMean usual_told[16], usual_gift, usual_cuts[16];
@@ -341,7 +349,7 @@ struct SearchWorker {
     struct OwnKinds {
         bool speaks = false, tables = false, reduces = false, teaches = false, costs = false, effort = false;
         bool takes = false, orders = false;
-        bool small_out = false, stand_for = false;
+        bool small_out = false, stand_for = false, remembers = false;
         int low_plies = 3;   // the low-ply table speaks from ply 1 to here, and LowPlyOut takes it out
     } own;
 
@@ -524,10 +532,9 @@ inline int note_effort(uint64_t nodes_before, Depth depth, Bound bound) {
     return more / 256;
 }
 
-// How many 16ths of a place in the late move count a searched move takes with BudgetCount, by its nodes: one place where
-// it cost the usual, a half at the least and three at the most. The usual follows, so that the mean stays at one place
-inline int places_taken(int depth, bool is_first, uint64_t spent) {
-    int64_t& usual = worker->costs.of_place[std::min(depth, 15)][is_first ? 0 : 1];
+// How many 16ths of a place in a count of moves a searched one takes by its nodes: one place where it cost the usual, a half
+// at the least and three at the most. The usual, in 256ths of a node, follows, so that the mean stays at one place
+[[gnu::noinline]] static int places_taken(int64_t& usual, uint64_t spent) {
     if (usual == 0) usual = 256 * int64_t(spent + 1);
     const int taken = int(std::clamp<int64_t>(4096 * int64_t(spent + 1) / usual, 8, 48));
     usual = std::max<int64_t>(256, usual + usual * (taken - 16) / 1024);
@@ -924,6 +931,7 @@ struct NodeFacts {
     int32_t (*threat)[64] = nullptr;    // the part for our piece in danger
     int32_t (*coarse)[16] = nullptr;    // for the opponent's last move
     int32_t (*branch)[64] = nullptr;    // for the root's move
+    int32_t (*both)[16] = nullptr;      // for the last move of either side
     int32_t* kin = nullptr;             // for the node's label and its hash move
     int32_t* unplayed = nullptr;        // for the node's label
     Bitboard lesser[6] = {};            // LesserFor: what pieces less than each type attack, on the other side
@@ -941,6 +949,8 @@ struct NodeFacts {
         if (own_on(sp.coarse_reply) && (ss - 1)->moved_piece != NO_PIECE)
             coarse = odds.coarse[int((ss - 1)->moved_piece) * 16 + block_of(last.to())];
         if (own_on(sp.root_branch)) branch = odds.branch[int(root->current_move.to())];
+        if (own_on(sp.both_last) && (ss - 1)->moved_piece != NO_PIECE && (ss - 2)->moved_piece != NO_PIECE)
+            both = odds.both[block_of(last.to())][block_of((ss - 2)->current_move.to())];
         if (own_on(sp.kin_class) && tt_move != MOVE_NONE) kin = odds.kin[label][tt_move.is_capture() ? 1 : 0];
         if (own_on(sp.line_class)) lines.find(pos);
         if (own_on(sp.plan_move) && ss->ply >= 2 && (ss - 2)->wanted != (ss - 2)->current_move) {
@@ -985,6 +995,9 @@ inline Facts find_facts(FactOdds& odds, const NodeFacts& node, Piece pc, Move m)
     // RootBranch, ours: all positions below one move of the root share what it changed, and the replies look back six plies
     // at the most, so deep in the tree nothing else tells where the line comes from
     if (node.branch) facts.add(node.branch[int(pc)][int(m.to())], 60);
+    // BothLast, ours: a sum of tables cannot say that a move is good only after two moves together. One table by both, with
+    // the squares told apart by blocks of four, can
+    if (node.both) facts.add(node.both[int(pc)][NodeFacts::block_of(m.to())], 60);
     // KinClass, ours: the hash move has failed when the others come, so a move of the same piece, one to the same square or
     // one to the square that it would leave has a fate of its own
     if (node.kin && m != node.hash_move)
@@ -1715,6 +1728,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // Captures by MVV-LVA, the TT move first
     const int by_cost = in_check ? 0 : own_side(SPSAParams::get().qs_cost);
+    const bool by_places = own_on(SPSAParams::get().qs_budget) && !in_check;
+    int places_16 = 0;   // the places that the captures searched here have taken, in 16ths (QsBudget)
     if (!in_check) {
         for (ScoredMove* it = moves; it != end; ++it) {
             static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
@@ -1796,8 +1811,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             && it->move.to() != (ss - 1)->current_move.to()) {
             const PieceType victim = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
             const Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim]);
-            if ((moves_searched >= 2 || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
-                if (moves_searched < 2) best_value = std::max(best_value, most);
+            // QsBudget, ours: enough is what two captures usually take in nodes. One that was dear counts up to three of
+            // them, a cheap one a half
+            const bool enough = by_places ? places_16 >= 32 : moves_searched >= 2;
+            if ((enough || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
+                if (!enough) best_value = std::max(best_value, most);
                 continue;
             }
         }
@@ -1822,6 +1840,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         pos.undo_move(it->move);
 
+        if (by_places)
+            places_16 += places_taken(worker->costs.of_leaf_place[std::clamp(-depth, 0, 7)], local_nodes - nodes_until);
         // QsCost learns what it took to refute the capture, against the usual at this ply of the captures search
         if (by_cost && value <= alpha)
             learn_cost(worker->costs.of_leaf_ply[std::clamp(-depth, 0, 7)],
@@ -2019,11 +2039,16 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // The bound as probed: the cutoff and the singular test read this, not the
     // slot, which the null move or ProbCut may have overwritten since
     const int tt_bound_probed = found ? int(tt_entry.bound()) : 0;
-    // How often its move has come back, in 65536ths, against the usual number of such entries (HeldMove)
-    int held_more = 0;
+    // How often its move has come back, in 65536ths, against the usual number of such entries (HeldMove). And the same of how
+    // often the position has failed low in a row (HeldLow)
+    int held_more = 0, low_more = 0;
     if (found && tt_entry.move() && own_side(SPSAParams::get().held_move)) {
         held_more = tt_entry.held() * 65536 - worker->usual_held;
         worker->usual_held += held_more / 256;
+    }
+    if (tt_bound_probed == BOUND_UPPER && own_side(SPSAParams::get().held_low)) {
+        low_more = tt_entry.held() * 65536 - worker->usual_low;
+        worker->usual_low += low_more / 256;
     }
 
     // ttPv: this position was a PV node when stored in TT
@@ -2505,6 +2530,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const int own_label = pv_node ? 2 : cut_node ? 1 : 0;
     bool evals_taught = false;   // whether the static evals of all children have taught already (SeenEvals)
     int dear_so_far = 0;         // how dear the moves searched here were together, in 64ths of a doubling (HardNode)
+    Value best_of[64];           // the best value of the quiet moves from each square so far (PieceGap)
+    if (own_side(sp.piece_gap)) std::fill_n(best_of, 64, Value(-VALUE_INFINITE));
     // The weights of the voices at this node: by its label and its depth, 1, 2, 3 and 4, 5 to 7, more (VoiceWeights)
     int32_t* const weights = !own_on(sp.voice_weights) ? nullptr
                            : worker->voice_weights.of[own_label][depth <= 2 ? depth - 1 : depth <= 4 ? 2 : depth <= 7 ? 3 : 4];
@@ -2629,9 +2656,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // And when it loses more by exchange than that depth allows. Nothing can take it where the square it enters
                 // is not attacked and no slider looks through the one it leaves
                 const int plies = std::max(left, 0);
-                if (((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from())))
-                    && !pos.see_ge(m, Value(-QUIET_EXCHANGE * plies * plies)))
-                    return false;
+                const bool gives = ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from())))
+                                && !pos.see_ge(m, Value(-QUIET_EXCHANGE * plies * plies));
+                if (own.remembers) worker->gave[int(mover)][int(m.to())] = gives;   // LossMemory
+                if (gives) return false;
             }
         }
 
@@ -2728,7 +2756,19 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                     usual.hear(int64_t(cuts) << 16, 4096);
                     more += int(usual.mean >> 16) - cuts - std::clamp(6 * dear_so_far / (moves_played + 1), -640, 640);
                 }
+                // HeldLow, ours: a position that has failed low at several depths in a row will do so once more, so its moves
+                // are reduced more by 0.16 plies each time, and less where it did so for the first time, or the other way
+                // round. The usual number is taken off
+                if (const int side = own_side(sp.held_low)) more += side * 160 * low_more / 65536;
                 if (!is_quiet) return more;
+                // PieceGap, ours: the moves of one piece share what leaving its square gives up. So how far the best of them
+                // so far fell short of alpha tells of the next one, against the usual gap, half a ply for 250 centipawns
+                if (const int side = own_side(sp.piece_gap); side && best_of[int(m.from())] > -VALUE_INFINITE
+                    && std::abs(int(alpha)) < VALUE_KNOWN_WIN) {
+                    const int gap = std::clamp(int(alpha) - int(best_of[int(m.from())]), 0, 500);
+                    worker->usual_gap.hear(gap << 16, 4096);
+                    more += side * std::clamp(2 * (gap - int(worker->usual_gap.mean >> 16)), -384, 512);
+                }
                 // HistOut: the three older histories, which only the reductions still read beside the order of evasions,
                 // say nothing more. Their usual word at this depth stands in, so the reductions stay the same in the mean
                 if (own_on(sp.hist_out)) {
@@ -2881,7 +2921,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                            : learn_cost(worker->costs.of_depth[std::clamp(new_depth, 0, 63)],
                                         worker->costs.of_move[is_quiet][int(mover)][int(m.to())], spent);
             dear_so_far += std::clamp(dear, -192, 192);
-            if (by_budget) places_16 += places_taken(depth, moves_played == 0, spent) - 16;
+            if (by_budget)
+                places_16 += places_taken(worker->costs.of_place[std::min(depth, 15)][moves_played == 0 ? 0 : 1], spent) - 16;
             // FocusTake: whether this capture worked, for the square it went to
             if (own_on(sp.focus_take) && m.is_capture()) {
                 int& works = worker->take_works[int(stm)][int(m.to())];
@@ -2890,6 +2931,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 worker->takes_work += more;
             }
             if (!is_quiet) return;
+            if (own_side(sp.piece_gap)) best_of[int(m.from())] = std::max(best_of[int(m.from())], value);   // PieceGap
             // TheirBest: the same for the quiet moves
             if (own_on(sp.their_best)) {
                 FactOdds& known = worker->fact_odds;
@@ -3229,6 +3271,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // takes back what it won by leaving one
                 if (enters_free && (lesser[kind] & square_bb(it->move.to()))) it->value += LESSER_WORTH[kind * 2 + 1];
                 if (own_on(sp.lesser_for) && (leaves & square_bb(it->move.from()))) it->value -= LESSER_WORTH[kind * 2 + 1];
+                // LossMemory, ours: neighbouring positions share their exchanges. So where the last test of this piece on
+                // this square was lost and the square is attacked here too, the move stands as far back as LoserLater would
+                // send it, and nothing is asked
+                if (own.remembers && (attacked & square_bb(it->move.to()))
+                    && worker->gave[int(pos.piece_on(it->move.from()))][int(it->move.to())]) {
+                    const int taken = !enters_free && (lesser[kind] & square_bb(it->move.to())) ? ORDER_LESSER[kind] : 0;
+                    it->value -= (kind == PAWN ? 1200 : std::max(0, 2500 - taken)) * ODDS / 1000;
+                }
                 if (own.tables) it->value += facts_here(node_facts, pos, ss, tt_move, own_label, it->move).points();
                 // VoiceWeights: what their weights add to the voices, whose rows stand in the voices' order
                 if (!weights) continue;
@@ -3713,14 +3763,17 @@ static void begin_worker_search(SearchWorker* w) {
     const SPSAParams& sp = SPSAParams::get();
     SearchWorker::OwnKinds& own = w->own;
     own.tables = (sp.focus_to | sp.focus_from | sp.answer_class | sp.plan_class | sp.threat_square | sp.coarse_reply | sp.root_branch
-                  | sp.kin_class | sp.line_class | sp.plan_move | sp.lesser_for | sp.their_best) != 0;
+                  | sp.kin_class | sp.line_class | sp.plan_move | sp.lesser_for | sp.their_best | sp.both_last) != 0;
     own.speaks = own.tables || sp.voice_weights != 0;
     own.costs = (sp.cost_order | sp.cost_lmr | sp.cost_takes | sp.hard_lesson | sp.hard_node | sp.cutoffs_for) != 0;
     own.effort = (sp.effort_keep | sp.effort_lmr | sp.effort_ext | sp.effort_store | sp.cost_order) != 0;
-    own.reduces = (sp.cost_lmr | sp.effort_lmr | sp.held_move | sp.hard_node | sp.cutoffs_for | sp.hist_out | sp.gift_lmr) != 0;
-    own.teaches = own.costs || (sp.focus_take | sp.their_best | sp.mind_change | sp.old_news | sp.blame_less | sp.budget_count) != 0;
+    own.reduces = (sp.cost_lmr | sp.effort_lmr | sp.held_move | sp.hard_node | sp.cutoffs_for | sp.hist_out | sp.gift_lmr | sp.piece_gap
+                   | sp.held_low) != 0;
+    own.teaches = own.costs || (sp.focus_take | sp.their_best | sp.mind_change | sp.old_news | sp.blame_less | sp.budget_count
+                                | sp.piece_gap) != 0;
     own.takes = (sp.cost_takes | sp.save_take | sp.focus_take | sp.take_memory) != 0;
-    own.orders = own.speaks || (sp.lesser_for | sp.loser_for | sp.check_for) != 0;
+    own.remembers = own_on(sp.loss_memory);
+    own.orders = own.speaks || own.remembers || (sp.lesser_for | sp.loser_for | sp.check_for) != 0;
     own.small_out = own_part(&SPSAParams::small_out);
     own.stand_for = own_part(&SPSAParams::stand_for);
     own.low_plies = own_part(&SPSAParams::low_ply_out) ? 0 : 3;
@@ -4386,7 +4439,9 @@ void clear_search_history() {
         w->change_lately = w->change_always = RunningMean();
         std::memset(w->take_works, 0, sizeof(w->take_works));
         w->takes_work = 1 << 18;
-        w->usual_held = 0;
+        w->usual_held = w->usual_low = 0;
+        std::memset(w->gave, 0, sizeof(w->gave));
+        w->usual_gap = RunningMean();
         std::fill_n(w->usual_told, 16, RunningMean());
         w->usual_gift = RunningMean();
         std::fill_n(w->usual_cuts, 16, RunningMean());

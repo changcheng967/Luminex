@@ -273,6 +273,12 @@ struct SPSAParams {
     // rose, not two always. The cuts at the child's ply give way to the nodes that the moves so far took. The small
     // ProbCut goes. The lesson for the opponent's move that held goes. The second search always has the full depth
     int raise_size = 0, cutoffs_for = 0, small_pc_out = 0, held_out = 0, second_out = 0;
+    // Neighbours know. The last two moves speak together, by blocks of four squares. Where the last exchange test of a
+    // piece on a square was lost, a quiet move of it there comes later while the square is attacked. The captures search
+    // ends when its captures have cost so many nodes, not after two of them. A quiet move is reduced more the further the
+    // last ones of the same piece fell short, or less. A node that has failed low several times in a row is reduced more,
+    // or less
+    int both_last = 0, loss_memory = 0, qs_budget = 0, piece_gap = 0, held_low = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -389,6 +395,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"SmallPcOut",      &SPSAParams::small_pc_out,     -100,   100},
     {"HeldOut",         &SPSAParams::held_out,         -100,   100},
     {"SecondOut",       &SPSAParams::second_out,       -100,   100},
+    {"BothLast",        &SPSAParams::both_last,        -100,   100},
+    {"LossMemory",      &SPSAParams::loss_memory,      -100,   100},
+    {"QsBudget",        &SPSAParams::qs_budget,        -100,   100},
+    {"PieceGap",        &SPSAParams::piece_gap,        -100,   100},
+    {"HeldLow",         &SPSAParams::held_low,         -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

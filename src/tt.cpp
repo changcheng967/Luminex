@@ -11,10 +11,15 @@ namespace luminex {
 
 // What an entry of the same position leaves to the one that takes its place. HeldMove, ours: how often the same move came
 // back as the best, up to three times. TwoBounds: the bound on the side where the new one says nothing, if the two do not
-// contradict each other. That an entry may hold both bounds is known from Plaat's MTD(f) (1996)
+// contradict each other. That an entry may hold both bounds is known from Plaat's MTD(f) (1996). With HeldLow, ours, the
+// count is of answers that fail low in a row too, and one of the other kind starts it again
 uint16_t TTEntry::more_after(Value v, Bound b, Move m) const {
     int held = more_ >> 14, other = 0;
-    if (m != MOVE_NONE) held = m.raw() == move16 ? std::min(held + 1, 3) : 0;
+    const bool counts_low = own_side(SPSAParams::get().held_low) != 0;
+    if (counts_low && (b == BOUND_UPPER || bound() == BOUND_UPPER))
+        held = b == BOUND_UPPER && bound() == BOUND_UPPER ? std::min(held + 1, 3) : 0;
+    else if (m != MOVE_NONE)
+        held = m.raw() == move16 ? std::min(held + 1, 3) : 0;
     if ((b == BOUND_LOWER || b == BOUND_UPPER) && std::abs(v) < VALUE_KNOWN_WIN && std::abs(value_) < VALUE_KNOWN_WIN
         && ((bound() & ~b) || has_other())) {
         const bool own = bound() & ~b;   // the old bound itself says it, else it is the one that it kept
@@ -31,7 +36,7 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     // move is still the best ordering hint the position has.
     const bool same_position = depth_ != 0 && key32 == uint32_t(k >> 32);
     const SPSAParams& sp = SPSAParams::get();
-    more_ = (sp.two_bounds | sp.held_move) && same_position ? more_after(v, b, m) : 0;
+    more_ = (sp.two_bounds | sp.held_move | sp.held_low) && same_position ? more_after(v, b, m) : 0;
     if (m != MOVE_NONE || !same_position)
         move16 = uint16_t(m.raw());
     key32 = uint32_t(k >> 32);
