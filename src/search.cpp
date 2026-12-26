@@ -290,6 +290,23 @@ struct VoiceWeights {
     VoiceWeights() { std::fill_n(&of[0][0][0], 3 * 5 * Voices::COUNT, int32_t(ONE)); }
 };
 
+// Ours: the chance that a capture beats alpha, learned as the quiet moves learn theirs and on the same scale, by small tables
+// of log odds in 65536ths of a unit that add up. So the two can be held against each other (TakeWorth, TakeTurn, TakeFor)
+struct TakeOdds {
+    int32_t place[6][16][4];        // the node's label and whether it is in check, its depth, how many moves were searched
+    int32_t trade[2][6][6] = {};    // whether it loses by exchange, the taker and its victim, 5 for a promotion without one
+    int32_t square[12][64] = {};    // the taker and where it takes
+    int32_t lacks[6][17] = {};      // the label, and how far the eval and the victim reach beyond alpha, in steps of a pawn
+    int32_t kind[2][2] = {};        // whether it gives check, and whether it takes the piece that has just moved
+    int32_t losers[6][16];          // all captures that lose by exchange, by the label and the depth (QuietTail)
+    RunningMean first_quiet[6][16];   // the log odds of a node's first quiet move, by the label and the depth (TakeWorth)
+
+    TakeOdds() {
+        std::fill_n(&place[0][0][0], 6 * 16 * 4, NODE_START * 65536 / 1000);
+        std::fill_n(&losers[0][0], 6 * 16, NODE_START * 65536 / 1000);
+    }
+};
+
 // Per-thread search state for lazy SMP
 struct SearchWorker {
     // The search stack, whose entries before the root's hold no move ever: the nodes near the root find them where they
@@ -343,12 +360,14 @@ struct SearchWorker {
     VoiceWeights voice_weights;
     Costs costs;
     FactOdds fact_odds;
+    TakeOdds take_odds;
     // Which kinds of its switches are on in this search (begin_worker_search), so that a node asks one question a kind: what
     // joins the log odds of a quiet move, small tables among it, a reduction, the lesson of a search, what counts costs or
     // efforts, and the order of the captures and of the quiet moves. And three parts that every quiet move meets
     struct OwnKinds {
         bool speaks = false, tables = false, reduces = false, teaches = false, costs = false, effort = false;
         bool takes = false, orders = false;
+        bool take_odds = false, by_turns = false;   // the chances of the captures are learned, and losing ones have a turn
         bool small_out = false, stand_for = false, remembers = false;
         int low_plies = 3;   // the low-ply table speaks from ply 1 to here, and LowPlyOut takes it out
     } own;
@@ -1026,6 +1045,24 @@ inline Facts find_facts(FactOdds& odds, const NodeFacts& node, Piece pc, Move m)
                                           int label, Move m) {
     if (!node) node.emplace(pos, ss, worker->stack, worker->fact_odds, SPSAParams::get(), tt_move, label);
     return find_facts(worker->fact_odds, *node, pos.piece_on(m.from()), m);
+}
+
+// What the small tables of the captures say of one of them, or of a promotion: whether it loses by exchange and gives check,
+// at a node of that label and depth that has searched so many moves, whose eval lies so far above alpha, and where the last
+// move went. The first entry is the node's own
+[[gnu::noinline]] static Facts find_take(const Position& pos, Move m, bool loses, bool gives_chk, int node_label, int depth,
+                                         int searched, int above, Square last_to) {
+    TakeOdds& odds = worker->take_odds;
+    const Piece taker = pos.piece_on(m.from());
+    const int victim = m.is_en_passant() ? int(PAWN) : m.is_capture() ? int(pos.piece_type_on(m.to())) : 5;
+    const int reach = node_label >= 3 ? 0 : above + (victim < 5 ? CAPTURE_FUT_VICTIM[victim] : 0);   // in check there is no eval
+    Facts facts;
+    facts.add(odds.place[node_label][std::min(depth, 16) - 1][std::min(searched, 3)], LESSON_NODE);
+    facts.add(odds.trade[loses ? 1 : 0][piece_kind(taker)][victim], LESSON_NODE);
+    facts.add(odds.square[int(taker)][int(m.to())], 60);
+    facts.add(odds.lacks[node_label][std::clamp((reach + 850) / 100, 0, 16)], LESSON_NODE);
+    facts.add(odds.kind[gives_chk ? 1 : 0][m.to() == last_to ? 1 : 0], LESSON_NODE);
+    return facts;
 }
 
 // What the weights of the voices add to their sum, in points (VoiceWeights)
@@ -2575,6 +2612,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             && effort + 6 < tte->effort();
     };
 
+    // The square that the last move entered, for the chances of the captures
+    const Square last_to = (ss - 1)->moved_piece != NO_PIECE ? (ss - 1)->current_move.to() : SQUARE_NONE;
+    // The places of the quiet moves told apart by how many moves were searched before: the first four apart, then to the
+    // 6th, the 9th, the 15th, and all later ones together
+    static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
+
     // Searches one move. Returns true on a beta cutoff
     auto search_move = [&](Move m, bool is_quiet) -> bool {
         if (stop.load(std::memory_order_relaxed)) return false;
@@ -2608,6 +2651,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             if (own.tables) facts = facts_here(node_facts, pos, ss, tt_move, own_label, m);
             return facts.points() + (weights ? weighed_part(ss->voices, weights) : 0);
         }();
+        const bool loses = own.take_odds && !is_quiet && !pos.see_ge(m, Value(-70));
+        if (own.take_odds && !is_quiet)
+            facts = find_take(pos, m, loses, gives_chk, node_label, depth, moves_played, int(eval) - int(alpha), last_to);
         const QuietHistory history = is_quiet ? quiet_history(rows, piece_kind(mover), m) : QuietHistory{};
         const int cap_hist = m.is_capture()
                            ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
@@ -2820,8 +2866,6 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // What the node says of a quiet move, found before the search counts the move
         NodeVoices node_voices{};
         if (is_quiet) {
-            // The first four searched moves apart, then to the 6th, the 9th, the 15th, and all later ones together
-            static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
             const int band = BAND[std::min(moves_played, 15)];
             node_voices = {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
                             &node_hash[m == tt_move ? 1 : 0],
@@ -2934,6 +2978,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 const int more = (beat ? 4096 : 0) - worker->takes_work / 256;
                 works += (more - works) / 16;
                 worker->takes_work += more;
+            }
+            // The chance of a capture learns from its own error, and so does the one of all that lose by exchange
+            if (own.take_odds && !is_quiet) {
+                facts.learn((beat ? 4096 : 0) - chance(facts.sum()));
+                int32_t& all = worker->take_odds.losers[node_label][std::min(depth, 16) - 1];
+                if (loses) all += ((beat ? 4096 : 0) - chance(all)) * 16 * LESSON_NODE / 1000;
             }
             if (!is_quiet) return;
             if (own_side(sp.piece_gap)) best_of[int(m.from())] = std::max(best_of[int(m.from())], value);   // PieceGap
@@ -3088,6 +3138,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     MoveStorage<64> bad_storage;
     ScoredMove* const bad_captures = bad_storage.data();
     int bad_cap_count = 0;
+    int next_loser = 0;        // the first of them that is not searched yet (TakeTurn, QuietTail)
+    bool first_pick = true;    // whether no quiet move of the list was picked yet (TakeWorth)
     // The depth that decides how the quiet moves are ordered: a capture that raises alpha does not lower it
     const Depth order_depth = depth;
     {
@@ -3122,13 +3174,30 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 PieceType attacker = pos.piece_type_on(m.from());
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, Value(-70))) {
-                    score = 1500000 + mvv_lva + cap_hist;
+                bool comes_first = pos.see_ge(m, Value(-70));
+                int order = mvv_lva + cap_hist, order_last = mvv_lva + cap_hist / 2;
+                if (own.take_odds) [&] [[gnu::noinline]] () -> void {
+                    const Facts facts = find_take(pos, m, !comes_first, gives_check(m), node_label, depth, moves_played,
+                                                  int(eval) - int(alpha), last_to);
+                    const int odds = facts.sum();
+                    // TakeWorth, ours: a capture comes before the quiet moves where its learned chance reaches the one that
+                    // the first quiet move of such a node usually has, whatever it wins or loses by exchange. Turned round
+                    // a losing one may gain by that and no other falls back
+                    const RunningMean& usual = worker->take_odds.first_quiet[node_label][std::min(depth, 16) - 1];
+                    if (const int side = own_side(sp.take_worth); side && usual.seen >= 64)
+                        comes_first = odds >= usual.mean || (side < 0 && comes_first);
+                    // TakeFor and TakeTurn: the order by the chance, in 4096ths of a unit, without the part that all share
+                    const int by_chance = (odds - *facts.entry[0]) / 16;
+                    if (own_on(sp.take_for)) order = by_chance;
+                    if (own_on(sp.take_for) || own_on(sp.take_turn)) order_last = by_chance;
+                }();
+                if (comes_first) {
+                    score = 1500000 + order;
                 } else {
                     // Bad capture: defer to Phase 4 (after quiets)
                     if (bad_cap_count < 64) {
                         bad_captures[bad_cap_count].move = m;
-                        bad_captures[bad_cap_count].value = mvv_lva + cap_hist / 2;
+                        bad_captures[bad_cap_count].value = order_last;
                         bad_cap_count++;
                     }
                     score = -2;  // Skip in this phase
@@ -3388,10 +3457,39 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // Pick best remaining
             do std::swap(*it, is_short ? *best_scored<SHORT_LIST>(quiets, quiets + SHORT_LIST) : *best_scored(it, quiet_end));
             while (sends_back && goes_back(*it));
+            const Value picked = it->value;
             it->value = NOTHING_HERE;
 
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
+
+            // TakeTurn, ours: a losing capture is searched when no quiet move left has a better chance than it, and not
+            // after all of them. QuietTail, ours: all of them are, by the one chance that losing captures have at such nodes.
+            // So the quiet moves with hardly a chance stand behind them
+            if (own.by_turns) {
+                const bool cut = [&] [[gnu::noinline]] () -> bool {
+                    TakeOdds& takes = worker->take_odds;
+                    const int kind = it->place >> 6 & 7, near = std::min(depth, 16) - 1;
+                    const int quiet_odds = odds_of(picked) + node_odds.place[node_label][near][BAND[std::min(moves_played, 15)]]
+                                         + node_gap + node_line + node_hash[0]
+                                         + node_odds.mover[kind][scores.checks[kind] >> int(it->move.to()) & 1];
+                    if (first_pick) takes.first_quiet[node_label][near].hear(quiet_odds, 1024);
+                    first_pick = false;
+                    if (!own_on(sp.take_turn) && !own_on(sp.quiet_tail)) return false;
+                    for (; next_loser < bad_cap_count; ++next_loser) {
+                        std::swap(bad_captures[next_loser], *std::max_element(bad_captures + next_loser, bad_captures + bad_cap_count,
+                                  [](const ScoredMove& a, const ScoredMove& b) { return a.value < b.value; }));
+                        const int take = own_on(sp.take_turn) ? int(bad_captures[next_loser].value) * 16
+                                                              + takes.place[node_label][near][std::min(moves_played, 3)]
+                                                              : takes.losers[node_label][near];
+                        if (take <= quiet_odds) return false;
+                        if (search_move(bad_captures[next_loser].move, false)) return true;
+                    }
+                    return false;
+                }();
+                if (cut && !stop.load(std::memory_order_relaxed)) return best_value;
+                if (quiet_moves_done()) break;
+            }
 
             if (search_move(it->move, true)) {
                 if (!stop.load(std::memory_order_relaxed)) {
@@ -3406,7 +3504,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // PHASE 4: Bad captures (SEE < -70), deferred from Phase 2
     // Search after quiets: many will be pruned by cutoffs from earlier phases
     // ========================================
-    for (int i = 0; i < bad_cap_count; ++i) {
+    for (int i = next_loser; i < bad_cap_count; ++i) {
         if (stop.load(std::memory_order_relaxed)) break;
 
         // Pick best remaining bad capture
@@ -3775,8 +3873,10 @@ static void begin_worker_search(SearchWorker* w) {
     own.effort = (sp.effort_keep | sp.effort_lmr | sp.effort_ext | sp.effort_store | sp.cost_order) != 0;
     own.reduces = (sp.cost_lmr | sp.effort_lmr | sp.held_move | sp.hard_node | sp.cutoffs_for | sp.hist_out | sp.gift_lmr
                    | sp.gift_label | sp.piece_gap | sp.held_low) != 0;
-    own.teaches = own.costs || (sp.focus_take | sp.their_best | sp.mind_change | sp.old_news | sp.blame_less | sp.budget_count
-                                | sp.piece_gap) != 0;
+    own.take_odds = (sp.take_worth | sp.take_turn | sp.take_for | sp.quiet_tail) != 0;
+    own.by_turns = own_on(sp.take_turn) || own_on(sp.quiet_tail) || own_side(sp.take_worth) != 0;
+    own.teaches = own.costs || own.take_odds || (sp.focus_take | sp.their_best | sp.mind_change | sp.old_news | sp.blame_less
+                                                 | sp.budget_count | sp.piece_gap) != 0;
     own.takes = (sp.cost_takes | sp.save_take | sp.focus_take | sp.take_memory) != 0;
     own.remembers = own_on(sp.loss_memory);
     own.orders = own.speaks || own.remembers || (sp.lesser_for | sp.loser_for | sp.check_for) != 0;
@@ -4454,6 +4554,7 @@ void clear_search_history() {
         w->voice_weights = VoiceWeights();
         w->costs = Costs();
         std::memset(&w->fact_odds, 0, sizeof(w->fact_odds));
+        w->take_odds = TakeOdds();
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };

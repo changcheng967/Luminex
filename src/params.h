@@ -280,6 +280,12 @@ struct SPSAParams {
     // last ones of the same piece fell short, or less. A node that has failed low several times in a row is reduced more,
     // or less
     int both_last = 0, loss_memory = 0, qs_budget = 0, piece_gap = 0, held_low = 0;
+    // One scale for all moves. The chance of a capture is learned as that of a quiet move is, by what it trades, whether it
+    // loses by exchange, how far the eval and the victim reach beyond alpha, and its square. A capture comes before the
+    // quiet moves where its chance reaches the one that the first quiet move of such a node usually has, or only losing
+    // captures may gain by that and none falls back. A losing capture comes when no quiet move left has a better chance.
+    // Or all of them do by one chance for the label and the depth. And all captures come in the order of their chances
+    int take_worth = 0, take_turn = 0, quiet_tail = 0, take_for = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -402,6 +408,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QsBudget",        &SPSAParams::qs_budget,        -100,   100},
     {"PieceGap",        &SPSAParams::piece_gap,        -100,   100},
     {"HeldLow",         &SPSAParams::held_low,         -100,   100},
+    {"TakeWorth",       &SPSAParams::take_worth,       -100,   100},
+    {"TakeTurn",        &SPSAParams::take_turn,        -100,   100},
+    {"QuietTail",       &SPSAParams::quiet_tail,       -100,   100},
+    {"TakeFor",         &SPSAParams::take_for,         -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
