@@ -247,6 +247,9 @@ struct Edges {
     int32_t fut = 0;              // centipawns
     int32_t null[4] = {};         // centipawns, by the depth from 2 to 5, where the null move has a bar above beta
     int32_t razor[2] = {};        // centipawns, at expected all and cut nodes
+    int32_t prob[2] = {};         // centipawns, at expected all and cut nodes
+    int32_t take[3] = {};         // centipawns, by all, cut and PV node
+    int32_t qs = 0;               // centipawns
 };
 // The usual shares in 4096ths, by the node's label (all, cut, PV) and the depth from 1, the last for all above
 static constexpr int RFP_USUAL[2][8] = {{2483, 3396, 3524, 3736, 3849, 3880, 3941, 3921},    // cases up to 24 inside
@@ -259,10 +262,13 @@ static constexpr int FUT_USUAL[3][10] = {{36, 30, 18, 9, 9, 6, 3, 3, 2, 1},     
                                          {90, 50, 60, 27, 14, 13, 7, 4, 2, 1}};
 static constexpr int NULL_USUAL[4] = {1095, 1079, 1088, 1097};                               // tries up to 20 above, from depth 2
 static constexpr int RAZOR_USUAL[2][4] = {{3600, 3804, 3980, 4060}, {1999, 2185, 2446, 2813}};   // up to 40 inside
+static constexpr int PROB_USUAL[2][3] = {{3617, 3539, 3277}, {4005, 4024, 4052}};            // up to 40 short, depth 4, 7, 10 on
+static constexpr int TAKE_USUAL[3][4] = {{100, 100, 100, 100}, {300, 300, 300, 300}, {300, 300, 300, 300}};   // up to 40 inside
+static constexpr int QS_USUAL[2] = {300, 300};                                               // up to 40 inside, at depth 0 and below
 
 // One lesson: a case that ended as the rule would have claimed, or did not. A whole error moves the edge by `rate` of its
 // unit, and it stays within the two limits
-inline void teach_edge(int32_t& edge, int usual, bool claimed, int rate, int least, int most) {
+inline void teach_edge(int32_t& edge, const int& usual, bool claimed, int rate, int least, int most) {
     const int pace = own_on(SPSAParams::get().edge_fast) ? 4 * rate : rate;
     edge = std::clamp(edge + ((claimed ? 4096 : 0) - usual) * pace, least * 4096, most * 4096);
 }
@@ -1360,6 +1366,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     }
 
     int moves_searched = 0;
+    const bool edge_learns = own_on(SPSAParams::get().edge_qs);
 
     // Captures by MVV-LVA, the TT move first
     if (!in_check) {
@@ -1429,14 +1436,17 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // node still claims that sum (the chessprogramming wiki's delta pruning, in
         // Stockfish from the start). A promotion, a check and a recapture are tried
         // all the same
+        // EdgeQs: a capture whose sum lies up to 40 above alpha teaches the margin by whether it beats alpha
+        bool near_bar = false;
         if (!in_check && !it->move.is_promotion() && best_value > -VALUE_KNOWN_WIN
             && it->move.to() != (ss - 1)->current_move.to()) {
             const PieceType victim = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
-            const Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim]);
+            const Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim] + (edge_learns ? worker->edges.qs / 4096 : 0));
             if ((moves_searched >= 2 || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
                 if (moves_searched < 2) best_value = std::max(best_value, most);
                 continue;
             }
+            near_bar = edge_learns && moves_searched < 2 && most <= alpha + 40 && !known_eg && std::abs(int(alpha)) < VALUE_KNOWN_WIN;
         }
 
         note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
@@ -1457,6 +1467,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
 
         pos.undo_move(it->move);
+        if (near_bar) teach_edge(worker->edges.qs, QS_USUAL[depth < 0], value > alpha, 3, -60, 60);
 
         if (value >= beta) {
             // A cutoff proves a lower bound and names the move that proved
@@ -1548,7 +1559,7 @@ inline int wildness(const Stack* ss) {
 // What the end of a node teaches: the learning edges that it stood just inside of, by the depth at which it was asked (0 for
 // not), and whether its value tells the mood how far its static eval missed
 struct NodeLessons {
-    uint8_t rfp = 0, razor = 0;
+    uint8_t rfp = 0, razor = 0, prob = 0;
     bool mood = false;
     Value eval = VALUE_ZERO;
 };
@@ -1559,7 +1570,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
 static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
     NodeLessons near;
     const Value value = search_node(pos, ss, alpha, beta, depth, cut_node, near);
-    if ((near.rfp | near.razor | int(near.mood)) && !stop.load(std::memory_order_relaxed)) {
+    if ((near.rfp | near.razor | near.prob | int(near.mood)) && !stop.load(std::memory_order_relaxed)) {
         Edges& edges = worker->edges;
         // A value of beta or above is at least so much, one of alpha or below at the most, so a bound on the near side of
         // the eval is no miss
@@ -1571,6 +1582,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         }
         if (near.razor)
             teach_edge(edges.razor[cut_node], RAZOR_USUAL[cut_node][near.razor - 1], value <= alpha, 16, -100, 100);
+        if (near.prob)   // a capture that falls just short of ProbCut's bar would have claimed as much as reverse futility
+            teach_edge(edges.prob[cut_node], PROB_USUAL[cut_node][std::min((near.prob - 4) / 3, 2)], value >= beta, 6, -60, 60);
     }
     return value;
 }
@@ -1972,7 +1985,9 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // verification's measurement. With both queens on the bar is queens_pc
     // higher.
     if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
-        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0), VALUE_INFINITE - 200);
+        // EdgeProb: a node whose best capture falls up to 40 short of the bar teaches it by how it ends (search_worker)
+        const int prob_edge = own_on(sp.edge_prob) ? edges.prob[cut_node] / 4096 : 0;
+        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0) - prob_edge, VALUE_INFINITE - 200);
         int rdepth = depth - 5;
 
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
@@ -2007,6 +2022,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
 
             pos.undo_move(m);
             if (own_on(sp.prob_tells) && told < 16) told_moves[told] = m, told_values[told++] = value;
+            if (own_on(sp.edge_prob) && teaches_edges && value < rbeta && value >= rbeta - 40)
+                near.prob = uint8_t(std::min(depth, 255));
 
             if (value >= rbeta) {
                 // The bound and the capture stay in the hash table, a ply deeper than
@@ -2232,10 +2249,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         const int rank_reduction = log_product * rank_slope / 512 + rank_node_part;
         // EdgeCount: a quiet move at one of the last two places inside the count teaches it by whether it beats alpha.
         // EdgeFut: one whose sum lies up to 24 inside the futility bar teaches that one so
+        // EdgeTake: a capture up to 40 inside its own futility bar does the same there
         const bool near_count = own_on(sp.edge_count) && is_quiet && teaches_edges && depth <= 10 && !pos.is_check()
                              && may_prune() && moves_met >= late_count() - 1;
         const int asked_depth = depth;
-        bool near_fut = false;
+        bool near_fut = false, near_take = false;
 
         // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
@@ -2248,10 +2266,12 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             if (m.is_capture() || gives_chk) {
                 // A capture without check goes when the eval, a margin, the piece it takes and its history do not beat
                 // alpha together
-                if (!gives_chk && left < CAPTURE_FUT_DEPTH && eval_tells
-                    && eval + CAPTURE_FUT_BASE + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
-                       + CAPTURE_FUT_HIST * cap_hist / 1024 <= alpha)
-                    return false;
+                if (!gives_chk && left < CAPTURE_FUT_DEPTH && eval_tells) {
+                    const int most = eval + CAPTURE_FUT_BASE + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
+                                   + CAPTURE_FUT_HIST * cap_hist / 1024 + (own_on(sp.edge_take) ? edges.take[label] / 4096 : 0);
+                    if (most <= alpha) return false;
+                    near_take = own_on(sp.edge_take) && teaches_edges && most <= alpha + 40;
+                }
                 // A capture or a quiet check goes when it loses more by exchange than its depth and history allow. Not
                 // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
                 const PieceType pt = piece_type_of(mover);
@@ -2496,6 +2516,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                        COUNT_USUAL[label][improving][std::min(asked_depth, 5) - 1], value > alpha, 3, -50, 50);
         if (near_fut)
             teach_edge(edges.fut, FUT_USUAL[label][std::min(asked_depth, 10) - 1], value > alpha, 10, -60, 60);
+        if (near_take)
+            teach_edge(edges.take[label], TAKE_USUAL[label][std::min(asked_depth, 4) - 1], value > alpha, 6, -60, 60);
 
         int moves_played_before = moves_played;
         moves_played++;

@@ -256,6 +256,8 @@ struct SPSAParams {
     // futility's, the late move count, the futility of quiet moves, the null move's and razoring's. The last switch lets
     // all of them learn four times as fast and acts only beside another one
     int edge_rfp = 0, edge_count = 0, edge_fut = 0, edge_null = 0, edge_razor = 0, edge_fast = 0;
+    // The same for ProbCut's bar, for the futility of captures, and for that of the captures search
+    int edge_prob = 0, edge_take = 0, edge_qs = 0;
     //
     // Noise is no gain. Static evals are rounded to steps of 4, or of 10. A new best move has to beat the old one by more
     // than 3, at the root or at a PV node
@@ -338,6 +340,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"EdgeNull",        &SPSAParams::edge_null,        -100,   100},
     {"EdgeRazor",       &SPSAParams::edge_razor,       -100,   100},
     {"EdgeFast",        &SPSAParams::edge_fast,        -100,   100},
+    {"EdgeProb",        &SPSAParams::edge_prob,        -100,   100},
+    {"EdgeTake",        &SPSAParams::edge_take,        -100,   100},
+    {"EdgeQs",          &SPSAParams::edge_qs,          -100,   100},
     {"GrainEval",      &SPSAParams::grain_eval,       -100,   100},
     {"GrainMore",       &SPSAParams::grain_more,       -100,   100},
     {"EnoughRoot",      &SPSAParams::enough_root,      -100,   100},
