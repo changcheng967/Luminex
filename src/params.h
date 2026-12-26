@@ -265,8 +265,9 @@ struct SPSAParams {
     // The part of a ply that a reduction cuts off goes on to the next reduction of the same line
     int carry_ply = 0;
     // Root moves in the order of the nodes they took. A step of two plies after two iterations that agree. The root's window
-    // as wide as the last jumps of the score, up and down apart. A window that stands back by a quarter of the last jump
-    int effort_root = 0, iter_two = 0, asp_learn = 0, asp_back = 0;
+    // as wide as the last jumps of the score, up and down apart. A window that stands back by a quarter of the last jump. A
+    // root move is reduced by how far it ended below the best one at its last search
+    int effort_root = 0, iter_two = 0, asp_learn = 0, asp_back = 0, root_gap = 0;
     // The mood of the position: how far the static evals have been wrong lately, against the game so far. The worse, the
     // wider the margin of reverse futility, or the tighter, and the less a move is reduced, or the more
     int mood_margin = 0, mood_lmr = 0;
@@ -274,6 +275,10 @@ struct SPSAParams {
     int yield_lmr = 0;
     // Razoring starts sooner at expected all nodes and later at cut nodes
     int razor_label = 0;
+    // Reverse futility by a fitted chance that the node ends at beta or above, in place of one margin a depth. The bars of
+    // the null move and of ProbCut lower the later the opponent's move stood in his list. A null move at expected all nodes
+    // too where the eval lies well above beta
+    int rfp_chance = 0, late_null = 0, late_prob = 0, null_all = 0;
     // Chance in place of a hard bar, by the position's key so that a node is always judged alike. The margin of reverse
     // futility differs from node to node. The part of a ply in a reduction is a whole ply for that part of the moves. One
     // node in 32 looks at three moves more than the late move count lets it, so that the tables hear of such moves
@@ -352,10 +357,15 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"IterTwo",         &SPSAParams::iter_two,         -100,   100},
     {"AspLearn",        &SPSAParams::asp_learn,        -100,   100},
     {"AspBack",         &SPSAParams::asp_back,         -100,   100},
+    {"RootGap",         &SPSAParams::root_gap,         -100,   100},
     {"MoodMargin",      &SPSAParams::mood_margin,      -100,   100},
     {"MoodLmr",         &SPSAParams::mood_lmr,         -100,   100},
     {"YieldLmr",        &SPSAParams::yield_lmr,        -100,   100},
     {"RazorLabel",      &SPSAParams::razor_label,      -100,   100},
+    {"RfpChance",       &SPSAParams::rfp_chance,       -100,   100},
+    {"LateNull",        &SPSAParams::late_null,        -100,   100},
+    {"LateProb",        &SPSAParams::late_prob,        -100,   100},
+    {"NullAll",         &SPSAParams::null_all,         -100,   100},
     {"SoftBar",         &SPSAParams::soft_bar,         -100,   100},
     {"PlyByKey",        &SPSAParams::ply_by_key,       -100,   100},
     {"AuditCount",      &SPSAParams::audit_count,      -100,   100},

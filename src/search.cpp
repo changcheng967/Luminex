@@ -263,8 +263,8 @@ static constexpr int FUT_USUAL[3][10] = {{36, 30, 18, 9, 9, 6, 3, 3, 2, 1},     
 static constexpr int NULL_USUAL[4] = {1095, 1079, 1088, 1097};                               // tries up to 20 above, from depth 2
 static constexpr int RAZOR_USUAL[2][4] = {{3600, 3804, 3980, 4060}, {1999, 2185, 2446, 2813}};   // up to 40 inside
 static constexpr int PROB_USUAL[2][3] = {{3617, 3539, 3277}, {4005, 4024, 4052}};            // up to 40 short, depth 4, 7, 10 on
-static constexpr int TAKE_USUAL[3][4] = {{100, 100, 100, 100}, {300, 300, 300, 300}, {300, 300, 300, 300}};   // up to 40 inside
-static constexpr int QS_USUAL[2] = {300, 300};                                               // up to 40 inside, at depth 0 and below
+static constexpr int TAKE_USUAL[3][4] = {{176, 165, 82, 22}, {661, 606, 343, 116}, {205, 164, 151, 56}};   // up to 40 inside
+static constexpr int QS_USUAL[2] = {247, 317};                                               // up to 40 inside, at depth 0 and below
 
 // One lesson: a case that ended as the rule would have claimed, or did not. A whole error moves the edge by `rate` of its
 // unit, and it stays within the two limits
@@ -339,6 +339,8 @@ struct SearchWorker {
     int nmp_disabled_ply = 0;
     // EffortRoot: the nodes that each root move took in the last iteration, by its two squares
     uint64_t root_effort[64][64] = {};
+    // RootGap: how far each root move ended below the best one at its last search, centipawns, or -1
+    int16_t root_gap[64][64] = {};
     Edges edges;   // kept between the moves of a game
     // AspLearn and AspBack: the running means of the score's jumps between iterations up and down, 256ths of a centipawn,
     // and the last jump of this search
@@ -1556,6 +1558,32 @@ inline int wildness(const Stack* ss) {
     return ss->sister_count ? ss->sister_sum / ss->sister_count - USUAL : 0;
 }
 
+// The place of the opponent's last move among those searched at its node, as the logarithm to the base 2 in 256ths, up to 32
+// moves. Of all that an expected cut node knows, it tells best whether the node will end at beta or above: just inside
+// reverse futility's margin 6 of 100 do not after a first move and 1 of 200 after a twelfth, at depth 2
+inline int late_doublings(const Stack* ss) {
+    return log_table[std::clamp((ss - 1)->move_count, 1, 32)] * 256 * 100 / 1555;
+}
+
+// RfpChance, ours: reverse futility by the chance that the node ends at beta or above, solved in place of one margin a depth.
+// At the same distance from the margin its wrong cuts differ up to tenfold by what the node knows: the place of the
+// opponent's move, a correction that lowered the eval, how far the eval stands above the one of the node before, the men on
+// the board, and the hash move. The chance was fitted, as the log odds of a sum, to six million cases on both sides of the
+// margin from our own searches, and the shift here puts the margin where that chance is as high as it is today on average.
+// In the mean as many cuts are wrong as before, and a third more nodes near the margin are let go. For expected cut nodes,
+// in centipawns
+inline int chance_margin(const Stack* ss, Depth depth, int correction, int jump, int men, Move tt_move) {
+    static constexpr int START[11] = {21, 14, 16, 70, 45, 90, 85, 70, 65, 60, 20};
+    static constexpr struct { int late, lowered, jump, men, quiet, takes; } W[5] = {   // depth 1, 2, 3, 4 and 5, more
+        {18, 30, 19, 0, 14, 70}, {24, 72, 25, 16, 30, 68}, {37, 100, 29, 16, 35, 79}, {54, 148, 29, 37, 38, 90},
+        {70, 200, 25, 60, 40, 100}};
+    const auto& w = W[depth <= 3 ? depth - 1 : depth <= 5 ? 3 : 4];
+    const int shift = START[depth - 1] - w.late * late_doublings(ss) / 256 + w.lowered * std::clamp(-correction, 0, 100) / 100
+                    + w.jump * std::clamp(jump, 0, 300) / 100 - w.men * men / 32
+                    - (tt_move == MOVE_NONE ? 0 : tt_move.is_capture() ? w.takes : w.quiet);
+    return std::clamp(shift, -60 * std::min(depth, 4), 40 * std::min(depth, 3));   // no further than the cases reach
+}
+
 // What the end of a node teaches: the learning edges that it stood just inside of, by the depth at which it was asked (0 for
 // not), and whether its value tells the mood how far its static eval missed
 struct NodeLessons {
@@ -1862,6 +1890,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // SoftBar: the margin differs from node to node by up to 12 a ply. At a hard bar sister nodes with nearly the same
         // eval are all judged alike and are wrong together, and here some of them are looked at all the same. Ours
         if (own_on(sp.soft_bar)) own_margin += (int(pos.key() >> 40 & 31) - 16) * std::min(depth, 3) * 3 / 4;
+        if (own_on(sp.rfp_chance) && cut_node && !pos.is_check() && depth <= 11) {
+            const bool parent_eval_known = ss->ply >= 1 - root_reach && (ss - 1)->forced_ply_count == 0;
+            own_margin += chance_margin(ss, depth, correction, parent_eval_known ? int(eval) + int((ss - 1)->static_eval) : 0,
+                                        popcount(pos.pieces()), tt_move);
+        }
         const bool edge_holds = own_on(sp.edge_rfp) && !pv_node && !pos.is_check() && depth <= 11;
         if (edge_holds) own_margin -= edges.rfp[cut_node][std::min(depth, 4) - 1] / 4096;
         const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
@@ -1922,7 +1955,15 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     // Deeper ones have beta itself for a bar, and up to depth 12 they cost no more than a captures search
     const bool null_edge = own_on(sp.edge_null) && depth >= 2 && depth <= 5;
     if (null_edge) null_bar = std::max(0, null_bar - edges.null[depth - 2] / 4096);
-    bool null_move_ok = cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
+    // LateNull: the later the opponent's move stood in his list, the lower that bar, by 24 for each doubling, and after his
+    // first moves it is higher. A pass holds in 19 of 100 cases after a first move and in 58 after a sixteenth. Counted in
+    // our own searches
+    if (own_on(sp.late_null) && null_bar > 0)
+        null_bar = std::max(0, null_bar + 24 * (2 * 256 - late_doublings(ss)) / 256);
+    // NullAll: an expected all node whose eval lies 90 and more above beta tries a pass too, since six in ten of those end at
+    // beta or above. Before 2024 the null move was tried at every such node, as the chessprogramming wiki has it
+    const bool null_label = cut_node || (own_on(sp.null_all) && !pv_node && eval >= beta + 90);
+    bool null_move_ok = null_label && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
                           eval >= beta + null_bar &&
                           !ss->excluded_move &&
                           (ss - 1)->current_move != MOVE_NULL &&
@@ -1987,7 +2028,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
         // EdgeProb: a node whose best capture falls up to 40 short of the bar teaches it by how it ends (search_worker)
         const int prob_edge = own_on(sp.edge_prob) ? edges.prob[cut_node] / 4096 : 0;
-        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0) - prob_edge, VALUE_INFINITE - 200);
+        // LateProb: at an expected cut node the bar is lower the later the opponent's move stood in his list, by 24 for each
+        // doubling, and higher after his first moves. Late_doublings says why. Ours
+        const int late_part = own_on(sp.late_prob) && cut_node ? 24 * (2 * 256 - late_doublings(ss)) / 256 : 0;
+        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0) - prob_edge + late_part,
+                               VALUE_INFINITE - 200);
         int rdepth = depth - 5;
 
         // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
@@ -3057,7 +3102,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     int fail_high_streak = 0;
     iter_depth = depth;
     sel_depth = 0;
-    const bool counts_effort = own_on(SPSAParams::get().effort_root);
+    const bool counts_effort = own_on(SPSAParams::get().effort_root), notes_gap = own_on(SPSAParams::get().root_gap);
     if (counts_effort)
         for (const ScoredMove* it = moves; it != end; ++it) worker->root_effort[int(it->move.from())][int(it->move.to())] = 0;
     while (true) {
@@ -3112,9 +3157,13 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 // at any PV node (the move loop's sum), and again in full where it beats alpha. Stockfish reduces at
                 // its root too
                 const int rank = root_moves_searched + 1;
+                // RootGap: the bound that a root move left at its last search says how far it ended below the best one then.
+                // The further off it was, the more it is reduced, and one that came near is reduced less. Ours
+                const int last_gap = notes_gap ? worker->root_gap[int(it->move.from())][int(it->move.to())] : -1;
+                const int gap_part = last_gap >= 0 ? std::clamp((last_gap - 60) * 6, -512, 1024) : 0;
                 const int r = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)]
                             + RANK_OFFSET - RANK_PV_NODE + RANK_ON_PV
-                            + LMR_OFFSET - LMR_ON_PV - LMR_PV_NODE - LMR_RANK * rank;
+                            + LMR_OFFSET - LMR_ON_PV - LMR_PV_NODE - LMR_RANK * rank + gap_part;
                 const int first_depth = std::min(asp_depth, std::max(1, asp_depth - r / LMR_PLY) + 1);
                 // EnoughRoot: once a move has beaten the window's alpha, another one has to beat it by more than 3. Less
                 // is within the eval's noise, and every new best move costs a search of its whole line. Ours
@@ -3155,6 +3204,9 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             uint64_t nodes_spent_on_move = nodes.load(std::memory_order_relaxed) - nodes_before_move;
             if (counts_effort)
                 worker->root_effort[int(it->move.from())][int(it->move.to())] += local_nodes - own_nodes_before;
+            if (notes_gap)
+                worker->root_gap[int(it->move.from())][int(it->move.to())] =
+                    int16_t(std::clamp(int(running_alpha) - int(value), 0, 9999));
 
             if (value > r.best_value) {
                 r.best_value = value;
@@ -3220,6 +3272,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 static void begin_worker_search(SearchWorker* w) {
     std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
     w->last_jump = 0;
+    if (own_on(SPSAParams::get().root_gap)) std::memset(w->root_gap, 0xFF, sizeof(w->root_gap));   // -1, not known
 }
 
 // The window of an iteration around the score of the last one.
