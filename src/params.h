@@ -248,6 +248,8 @@ struct SPSAParams {
     // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
     // positive: a higher bar)
     int queens_rfp = -9, queens_pc = 83;
+    // Lab: of so many positions that the network is asked about the search prints one (0 = none)
+    int tree_rows = 0;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -296,6 +298,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
+    {"TreeRows",        &SPSAParams::tree_rows,           0, 100000},
 };
 
 // A default outside its own range makes the match runners refuse the engine

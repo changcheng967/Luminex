@@ -309,6 +309,9 @@ inline Value cached_evaluate(const Position& pos, bool tactical) {
     if (e.check != check) {
         e.value = int32_t(evaluate(pos, tactical));
         e.check = check;
+        // Lab: chosen by the key, so that the choice knows nothing of the search
+        if (const int rows = SPSAParams::get().tree_rows; rows && uint32_t(key >> 16) % uint32_t(rows) == 0)
+            uci_safe_output("row " + pos.fen() + "\n");
     }
     return Value(e.value);
 }
