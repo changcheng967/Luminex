@@ -303,6 +303,14 @@ struct SPSAParams {
     // one before has a chance of its own. Captures learn from what they changed in the static eval. Where the tables think
     // little of the quiet hash move the others are reduced less, or more, and the late move count is longer, or shorter
     int reason_gone = 0, last_reply = 0, take_eval = 0, table_doubt = 0, table_count = 0;
+    // More that is known of a move. The best move before the present one stays in the hash entry and has a chance of its own.
+    // A quiet move hears how far the eval and its own last change of the eval reach beyond alpha together. Each voice counts
+    // by a weight that is learned for the lessons its entry has had. A value close to alpha teaches less than a whole find
+    // or failure. And the capture that cut off the last node of a ply comes first
+    int former_best = 0, reach_for = 0, voice_sure = 0, near_miss = 0, sister_take = 0;
+    // The exchange. Captures and quiet checks may lose half as much more at expected all nodes and less at cut nodes. Any
+    // move may lose twice as much beside the enemy king. And a capture with too small a learned chance is dropped
+    int take_label = 0, gift_king = 0, take_drop = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -442,6 +450,14 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TakeEval",        &SPSAParams::take_eval,        -100,   100},
     {"TableDoubt",      &SPSAParams::table_doubt,      -100,   100},
     {"TableCount",      &SPSAParams::table_count,      -100,   100},
+    {"FormerBest",      &SPSAParams::former_best,      -100,   100},
+    {"ReachFor",        &SPSAParams::reach_for,        -100,   100},
+    {"VoiceSure",       &SPSAParams::voice_sure,       -100,   100},
+    {"NearMiss",        &SPSAParams::near_miss,        -100,   100},
+    {"SisterTake",      &SPSAParams::sister_take,      -100,   100},
+    {"TakeLabel",       &SPSAParams::take_label,       -100,   100},
+    {"GiftKing",        &SPSAParams::gift_king,        -100,   100},
+    {"TakeDrop",        &SPSAParams::take_drop,        -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

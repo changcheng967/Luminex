@@ -37,7 +37,8 @@ struct TTEntry {
     uint16_t more_;     // the block of own-tables, 0 without its switches: the other side's bound in the low 14 bits, the gap
                         // to it in steps of 4 centipawns plus 1 and its depth, then how often the move has held
     int32_t value_;  // as wide as Value, so nothing truncates
-    int32_t eval_;
+    int16_t eval_;      // the block of own-tables: 16 bits hold every eval, VALUE_INFINITE too, and the other 16 the best move
+    uint16_t former_;   // before the present one, 0 without FormerBest
     uint8_t depth_;
     uint8_t gen_bound;
     uint8_t pv_flag;    // bit 0: 1 if this was a PV node, 0 if not. The block of own-tables has the bits above it: 1 to 6
@@ -59,6 +60,7 @@ struct TTEntry {
     }
     Depth other_depth() const { return Depth(more_ >> 8 & 63); }
     int held() const { return more_ >> 14; }
+    Move former() const { return Move(former_); }
 
     void save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g, int effort = 0);
 
@@ -74,6 +76,7 @@ constexpr int effort_of(uint64_t node_count) {
 }
 static_assert(effort_of(0) == 0 && effort_of(5) == 4 && effort_of(6) == 5 && effort_of(1024) == 20);
 static_assert(sizeof(TTEntry) == 20, "a TTEntry must stay 20 bytes");
+static_assert(VALUE_INFINITE <= INT16_MAX, "an eval must fit 16 bits");
 
 // Transposition table cluster (cache line size = 64 bytes)
 // Entry size is 20 bytes (3 * 20 = 60), padding = 4 bytes

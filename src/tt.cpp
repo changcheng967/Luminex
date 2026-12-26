@@ -37,11 +37,13 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     const bool same_position = depth_ != 0 && key32 == uint32_t(k >> 32);
     const SPSAParams& sp = SPSAParams::get();
     more_ = (sp.two_bounds | sp.held_move | sp.held_low) && same_position ? more_after(v, b, m) : 0;
+    // FormerBest, ours: the best move that gives way to another one stays beside it
+    former_ = !own_on(sp.former_best) || !same_position ? 0 : m != MOVE_NONE && m.raw() != move16 ? move16 : former_;
     if (m != MOVE_NONE || !same_position)
         move16 = uint16_t(m.raw());
     key32 = uint32_t(k >> 32);
     value_ = int32_t(v);
-    eval_ = int32_t(ev);
+    eval_ = int16_t(std::clamp<int>(ev, -INT16_MAX, INT16_MAX));
     // Stored as d + 127 for d in [0, 128]: qsearch entries keep depth 0, so a
     // main-search node (depth >= 1) never takes a cutoff from a qsearch bound.
     // depth_ == 0 is the empty slot left by clear(), and 128 caps the uint8 range.
