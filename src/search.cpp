@@ -2047,7 +2047,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         held_more = tt_entry.held() * 65536 - worker->usual_held;
         worker->usual_held += held_more / 256;
     }
-    if (tt_bound_probed == BOUND_UPPER && own_side(SPSAParams::get().held_low)) {
+    if (tt_bound_probed == BOUND_UPPER && tt_value < beta && own_side(SPSAParams::get().held_low)) {
         low_more = tt_entry.held() * 65536 - worker->usual_low;
         worker->usual_low += low_more / 256;
     }
