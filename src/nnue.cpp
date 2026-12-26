@@ -23,7 +23,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <chrono>
 #include <fstream>
 #include <istream>
 #include <memory>
@@ -181,7 +180,6 @@ EmbeddedNet embedded_net();
 //   the same                                            White  a8, e8      their R to their R  40448 + 420 + 3 = 40871
 //   pawns e4 and d5 attack each other (after 1. e4 d5)  White  ids 20, 75  pawn pair           54472 + 577 = 55049
 //   the same                                            Black  ids 19, 76  pawn pair           54472 + 552 = 55024
-#include <cstdint>
 
 namespace luminex::v5rel {
 
@@ -310,7 +308,6 @@ static inline int halfka_idx(bool white_pov, int king_sq, int sq, Piece p) {
 static int g_L1 = 0, g_L2 = 0, g_L3 = 0;
 // FT weights as int16 on the feature grid, half the memory traffic of float.
 static constexpr float FT_WSCALE = NNUE_FT_SCALE;
-[[maybe_unused]] static constexpr float FT_WINV = 1.0f / FT_WSCALE;   // the debug self-check's (the kernels have their own)
 // In 2 MiB pages where the system allows (LargeArray): the updates read its
 // rows at random.
 static LargeArray<int16_t> ft_w;
@@ -422,7 +419,7 @@ static uint32_t g_net_id = 0;   // incremented by every successful load() and ke
 // section 2.12). The padding is zeroed, so copying a whole Accumulator never
 // reads indeterminate bytes, but nothing should copy one (its 3 KB of padding
 // would move too). Every use is a reference, and the null move copies the lanes only.
-struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; int32_t lin[2]; char pad_[7168 - 2 * NNUE_L1_MAX * 2 - 8] = {}; };
+struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; char pad_[7168 - 2 * NNUE_L1_MAX * 2] = {}; };
 static_assert(sizeof(Accumulator) % 4096 == 3072, "accumulator stride: see above");
 
 // Heap-allocated per thread, not a thread_local array, which would reserve its
@@ -488,7 +485,6 @@ static inline v5rel::RowLists* rel_buf() {
 bool loaded() { return g_loaded; }
 bool enabled() { return g_loaded && g_enabled; }
 void set_enabled(bool on) { g_enabled = on; }
-int l1() { return g_L1; }
 
 // ---- Kernel levels ----
 // The kernel set in use (g_k). A build without LUMINEX_DISPATCH has one, for
@@ -2234,10 +2230,6 @@ bool check_simd(std::string& report) {
 
 // The rules are those of the V5 design's reference script (v5-relations-ref.py, on python-chess), and the
 // rows match the trainer's.
-#include <algorithm>
-#include <bit>
-#include <cstdlib>
-#include <cstring>
 
 namespace luminex::v5rel {
 
@@ -2657,8 +2649,6 @@ EmbeddedNet embedded_net() {
 } // namespace luminex
 
 #elif defined(LUMINEX_EMBED_NET_FILE)
-
-#include <cstdint>
 
 // Assembler symbols carry the platform's C prefix (an underscore on macOS).
 #define LUMINEX_STR_(x) #x

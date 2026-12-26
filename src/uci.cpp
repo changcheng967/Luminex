@@ -8,7 +8,6 @@
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
-#include <chrono>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -17,18 +16,15 @@
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <thread>
 #include <atomic>
 #include <memory>
 #include <mutex>
-#include <cstdio>
 #include <fstream>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX   // no min and max macros: they would break std::min and std::max
 #endif
 #include <windows.h>
-#include <process.h>
 #elif defined(__APPLE__)
 #include <mach-o/dyld.h>
 #elif defined(__linux__)
@@ -40,7 +36,7 @@ namespace luminex {
 // The GUI's word to end the search, defined in search.cpp
 extern std::atomic<bool> g_stop_requested;
 
-// Per-root-move perft counts, defined at the end of this file (used by "go perft")
+// Per-root-move perft counts, defined in main.cpp (used by "go perft")
 uint64_t perft_divide(Position& pos, Depth depth);
 
 static Position pos;
@@ -325,7 +321,6 @@ static void print_net_report() {
 // name) loaded as NNUEFile would load it. True when every level agrees.
 bool run_nnuecheck(const std::string& net_file) {
     g_net_option = net_file;
-    g_net_attempted = false;
     ensure_net_loaded(true);
     print_net_report();
     std::string report;
@@ -537,14 +532,10 @@ void handle_go(Position& pos, const std::string& cmd) {
     // A "go" while a search runs (outside the protocol, but tools send it) ends
     // that search first: waiting for it to end by itself would block this reader
     // for ever behind a "go infinite", so no "stop" could be read.
-    stop.store(true, std::memory_order_seq_cst);
-    g_stop_requested = true;
-    wait_for_search_thread();
     // The stop flags are cleared here, before the search thread starts, not by
     // the search itself: a "stop" read between the launch and the search's first
     // line would otherwise be erased, and a "go infinite" would never end.
-    stop.store(false, std::memory_order_seq_cst);
-    g_stop_requested = false;
+    end_search();
 
     // "go perft <depth>": per-root-move node counts, then the total. No
     // search state is touched, so no TT reset and no search thread.
@@ -825,21 +816,6 @@ void uci_loop() {
             ensure_net_loaded();
             print_net_report();
             safe_output(nnue::lane_dump(pos));
-        } else if (cmd.rfind("evalbench", 0) == 0) {
-            // evalbench <N>: evaluate() throughput on the current position, no search
-            ensure_net_loaded();
-            print_net_report();
-            long n = atol(cmd.c_str() + 10);
-            if (n <= 0) n = 1000000;
-            auto t0 = std::chrono::steady_clock::now();
-            Value acc = VALUE_ZERO;
-            for (long i = 0; i < n; ++i) acc = Value(acc + evaluate(pos, false));
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - t0).count();
-            char buf[128];
-            std::snprintf(buf, sizeof buf, "evalbench %ld in %lldms = %.0f evals/s (sink %d)\n",
-                          n, static_cast<long long>(ms), ms ? n * 1000.0 / ms : 0.0, int(acc) & 1);
-            safe_output(buf);
         }
     }
 
