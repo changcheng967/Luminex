@@ -226,6 +226,47 @@ struct NodeOdds {
     }
 };
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The learning edges
+// ---------------------------------------------------------------------------------------------------------------------
+// EdgeRfp, EdgeCount, EdgeFut, EdgeNull, EdgeRazor and EdgeFast, ours. A pruning rule has a bar, and the search still looks
+// at the cases just inside it. The bar stands right where these end as the rule would have claimed exactly as often as that
+// pays. So each bar holds its own place: it lets more go when they end so more often than usual, and less when they do so
+// less often. That is a running quantile (Robbins and Monro, 1951).
+// What is usual was counted in our own searches, for every class of nodes apart: 200 million nodes of 110 games, one side's
+// moves in turn at 80,000 nodes each. So on average a bar stands where it always stood, and what moves it is how this
+// position differs from others. It does so by far more than chance, and nine tenths of the difference are still there at
+// the next move. How fast an edge learns was solved on the same games: one whole error moves the log odds of the cases by
+// about a twentieth.
+// Cases that teach nothing: a singular test's (it lacks its best move), those of a second search at the same entry, those
+// of a stopped search, those with a value near a sure win, and nodes in check, which have no eval of their own.
+// An edge is how much better the cases end than usual, in 4096ths of the bar's own unit
+struct Edges {
+    int32_t rfp[2][4] = {};       // centipawns, at expected all and cut nodes, by the depth up to 4
+    int32_t count[3][2][3] = {};  // percent of the late move count, by all, cut and PV node, improving, the depth up to 3
+    int32_t fut = 0;              // centipawns
+    int32_t null[7] = {};         // centipawns, by the depth from 2 to 8
+    int32_t razor[2] = {};        // centipawns, at expected all and cut nodes
+};
+// The usual shares in 4096ths, by the node's label (all, cut, PV) and the depth from 1, the last for all above
+static constexpr int RFP_USUAL[2][8] = {{2483, 3396, 3524, 3736, 3849, 3880, 3941, 3921},    // cases up to 24 inside
+                                        {3571, 3947, 3994, 4042, 4062, 4077, 4083, 4087}};
+static constexpr int COUNT_USUAL[3][2][5] = {{{150, 85, 30, 8, 5}, {126, 94, 39, 13, 6}},    // the last two places
+                                             {{520, 238, 78, 24, 14}, {371, 212, 75, 26, 10}},
+                                             {{528, 254, 131, 39, 12}, {289, 117, 55, 25, 13}}};
+static constexpr int FUT_USUAL[3][10] = {{36, 30, 18, 9, 9, 6, 3, 3, 2, 1},                  // up to 24 inside
+                                         {93, 83, 42, 23, 17, 10, 7, 4, 2, 1},
+                                         {90, 50, 60, 27, 14, 13, 7, 4, 2, 1}};
+static constexpr int NULL_USUAL[7] = {1095, 1079, 1088, 1097, 1085, 998, 1176};              // tries up to 20 above, from depth 2
+static constexpr int RAZOR_USUAL[2][4] = {{3600, 3804, 3980, 4060}, {1999, 2185, 2446, 2813}};   // up to 40 inside
+
+// One lesson: a case that ended as the rule would have claimed, or did not. A whole error moves the edge by `rate` of its
+// unit, and it stays within the two limits
+inline void teach_edge(int32_t& edge, int usual, bool claimed, int rate, int least, int most) {
+    const int pace = own_on(SPSAParams::get().edge_fast) ? 4 * rate : rate;
+    edge = std::clamp(edge + ((claimed ? 4096 : 0) - usual) * pace, least * 4096, most * 4096);
+}
+
 // Per-thread search state for lazy SMP
 struct SearchWorker {
     // The search stack, whose entries before the root's hold no move ever: the nodes near the root find them where they
@@ -261,6 +302,7 @@ struct SearchWorker {
     int nmp_disabled_ply = 0;
     // EffortRoot: the nodes that each root move took in the last iteration, by its two squares
     uint64_t root_effort[64][64] = {};
+    Edges edges;   // kept between the moves of a game
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -1467,8 +1509,32 @@ inline int wildness(const Stack* ss) {
     return ss->sister_count ? ss->sister_sum / ss->sister_count - USUAL : 0;
 }
 
+// The learning edges that a node stood just inside of, by the depth at which it was asked, 0 for not
+struct NearEdges {
+    uint8_t rfp = 0, razor = 0;
+};
+static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node, NearEdges& near);
+
+// The search of a node, and after it the lesson for the bars that take their verdict from the whole node. Reverse futility
+// would have claimed a value of beta or above, razoring one of alpha or below
+static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
+    NearEdges near;
+    const Value value = search_node(pos, ss, alpha, beta, depth, cut_node, near);
+    if ((near.rfp | near.razor) && !stop.load(std::memory_order_relaxed)) {
+        Edges& edges = worker->edges;
+        if (near.rfp) {
+            const int plies = std::min<int>(near.rfp, 4), most = 20 + 20 * plies;
+            teach_edge(edges.rfp[cut_node][plies - 1], RFP_USUAL[cut_node][std::min<int>(near.rfp, 8) - 1], value >= beta,
+                       2 * plies, -most, most);
+        }
+        if (near.razor)
+            teach_edge(edges.razor[cut_node], RAZOR_USUAL[cut_node][near.razor - 1], value <= alpha, 16, -100, 100);
+    }
+    return value;
+}
+
 // Main search function (internal worker)
-[[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
+static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node, NearEdges& near) {
     Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
 
@@ -1721,6 +1787,9 @@ inline int wildness(const Stack* ss) {
     if (carries) (ss + 1)->carry = ss->carry;   // CarryPly: every search below but a reduced one passes on what came
     const bool sisters_tell = own_side(sp.sister_wild) || own_side(sp.sister_lmr);
     if (sisters_tell) ss->sister_sum = ss->sister_count = 0;
+    Edges& edges = worker->edges;
+    // Whether the cases of this visit may teach the edges (Edges)
+    const bool teaches_edges = !ss->excluded_move && !ss->revisit && !known_eg && std::abs(int(beta)) < VALUE_KNOWN_WIN;
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
     // tighter, and in an ending 30 tighter. It never falls below 0, where the
@@ -1734,6 +1803,8 @@ inline int wildness(const Stack* ss) {
         // often as any other just inside the margin, so the margin is wider there. Counted in our own searches
         if (const int side = own_side(sp.first_wide); side && cut_node && (ss - 1)->move_count == 1)
             own_margin += side * 20 * std::min(depth, 3);
+        const bool edge_holds = own_on(sp.edge_rfp) && !pv_node && !pos.is_check() && depth <= 11;
+        if (edge_holds) own_margin -= edges.rfp[cut_node][std::min(depth, 4) - 1] / 4096;
         const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
                                            + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
                                            + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0) + own_margin);
@@ -1747,11 +1818,20 @@ inline int wildness(const Stack* ss) {
                 tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
             return refined_eval;
         }
+        // EdgeRfp: a node whose eval lies up to 24 inside the margin teaches it by how it ends (search_worker)
+        if (edge_holds && teaches_edges && refined_eval - rev_margin >= beta - 24 && std::abs(int(refined_eval)) < VALUE_KNOWN_WIN)
+            near.rfp = uint8_t(depth);
     }
 
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
     if (!pv_node && !pos.is_check() && depth <= 4) {
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
+        // EdgeRazor: a node that is just not razored, by up to 40, teaches the margin by how it ends (search_worker)
+        if (own_on(sp.edge_razor)) {
+            razor_margin -= edges.razor[cut_node] / 4096;
+            if (teaches_edges && refined_eval + razor_margin >= alpha && refined_eval + razor_margin < alpha + 40)
+                near.razor = uint8_t(depth);
+        }
         if (refined_eval + razor_margin < alpha) {
             // qsearch fail-high against the (alpha-1, alpha) window returns
             // exactly alpha, which is an upper bound, not a confirmed fail-low
@@ -1770,8 +1850,12 @@ inline int wildness(const Stack* ss) {
     int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
     int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
+    int null_bar = depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0;
+    // EdgeNull: the bar of the null move moves by how the passes just above it end, and never below beta
+    const int null_class = std::clamp(depth, 2, 8) - 2;
+    if (own_on(sp.edge_null)) null_bar = std::max(0, null_bar - edges.null[null_class] / 4096);
     bool null_move_ok = cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
-                          eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) &&
+                          eval >= beta + null_bar &&
                           !ss->excluded_move &&
                           (ss - 1)->current_move != MOVE_NULL &&
                           ss->ply >= worker->nmp_disabled_ply;
@@ -1798,6 +1882,9 @@ inline int wildness(const Stack* ss) {
         R = std::max(2, std::min(R, int(depth)));
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
+        if (own_on(sp.edge_null) && teaches_edges && eval < beta + null_bar + 20 && !stop.load(std::memory_order_relaxed))
+            teach_edge(edges.null[null_class], NULL_USUAL[null_class], null_value >= beta, 10, -57,
+                       depth <= sp.nmp_shallow_depth ? 57 : 0);
 
         if (null_value >= beta) {
             // Distrust mate and table-win scores from null move
@@ -2015,8 +2102,17 @@ inline int wildness(const Stack* ss) {
     // Late move pruning: no quiet move is searched once the node has met this many legal moves. Not in check. A node
     // that has reached the count stays past it, since the moves met and the best value only grow and a raised alpha
     // only lowers the depth. The rule is Stockfish's (Gary Linscott, 2013, and VoyagerOne, 2017)
+    // EdgeCount: up to depth 10 the count grows by the part that its edge says, or shrinks, by a half of itself at most
+    const int label = pv_node ? 2 : cut_node ? 1 : 0;
+    auto count_edge = [&]() -> int32_t& { return edges.count[label][improving][std::min(depth, 3) - 1]; };
+    auto late_count = [&]() -> int {
+        const int count = (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+        if (!own_on(sp.edge_count) || depth > 10) return count;
+        constexpr int WHOLE = 100 * 4096;
+        return (count * (WHOLE + count_edge()) + WHOLE / 2) / WHOLE;
+    };
     auto quiet_moves_done = [&]() -> bool {
-        return !pos.is_check() && may_prune() && moves_met >= (LATE_COUNT + depth * depth) / (improving ? 1 : 2);
+        return !pos.is_check() && may_prune() && moves_met >= late_count();
     };
 
     // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
@@ -2063,6 +2159,12 @@ inline int wildness(const Stack* ss) {
                            ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[std::min(moves_met, 255)];
         const int rank_reduction = log_product * rank_slope / 512 + rank_node_part;
+        // EdgeCount: a quiet move at one of the last two places inside the count teaches it by whether it beats alpha.
+        // EdgeFut: one whose sum lies up to 24 inside the futility bar teaches that one so
+        const bool near_count = own_on(sp.edge_count) && is_quiet && teaches_edges && depth <= 10 && !pos.is_check()
+                             && may_prune() && moves_met >= late_count() - 1;
+        const int asked_depth = depth;
+        bool near_fut = false;
 
         // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
@@ -2097,12 +2199,14 @@ inline int wildness(const Stack* ss) {
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
-                    const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0);
+                    const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0)
+                                  + (own_on(sp.edge_fut) ? edges.fut / 4096 : 0);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
                         list_ends = true;
                         return false;
                     }
+                    near_fut = own_on(sp.edge_fut) && teaches_edges && sum + QUIET_FUT_SHORT <= alpha + 24;
                 }
                 // And when it loses more by exchange than that depth allows. Nothing can take it where the square it enters
                 // is not attacked and no slider looks through the one it leaves
@@ -2304,6 +2408,11 @@ inline int wildness(const Stack* ss) {
         }
 
         if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
+        if (near_count)
+            teach_edge(edges.count[label][improving][std::min(asked_depth, 3) - 1],
+                       COUNT_USUAL[label][improving][std::min(asked_depth, 5) - 1], value > alpha, 3, -50, 50);
+        if (near_fut)
+            teach_edge(edges.fut, FUT_USUAL[label][std::min(asked_depth, 10) - 1], value > alpha, 10, -60, 60);
 
         int moves_played_before = moves_played;
         moves_played++;
@@ -3669,6 +3778,7 @@ void clear_search_history() {
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
         w->node_odds = NodeOdds();
+        w->edges = Edges();
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };

@@ -252,6 +252,11 @@ struct SPSAParams {
     // 50 and above, and where a line says "or" the other way round at -50 and below (own_side). search.cpp explains each
     // one where it acts, by its name
     //
+    // The learning edges. The bar of a pruning rule holds its own place by how the cases just inside it end: reverse
+    // futility's, the late move count, the futility of quiet moves, the null move's and razoring's. The last switch lets
+    // all of them learn four times as fast and acts only beside another one
+    int edge_rfp = 0, edge_count = 0, edge_fut = 0, edge_null = 0, edge_razor = 0, edge_fast = 0;
+    //
     // Noise is no gain. Static evals are rounded to steps of 4, or of 10. A new best move has to beat the old one by more
     // than 3, at the root or at a PV node
     int grain_eval = 0, grain_more = 0, enough_root = 0, enough_pv = 0;
@@ -312,7 +317,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
     // The block of own-edges
-    {"GrainEval",       &SPSAParams::grain_eval,       -100,   100},
+    {"EdgeRfp",         &SPSAParams::edge_rfp,         -100,   100},
+    {"EdgeCount",       &SPSAParams::edge_count,       -100,   100},
+    {"EdgeFut",         &SPSAParams::edge_fut,         -100,   100},
+    {"EdgeNull",        &SPSAParams::edge_null,        -100,   100},
+    {"EdgeRazor",       &SPSAParams::edge_razor,       -100,   100},
+    {"EdgeFast",        &SPSAParams::edge_fast,        -100,   100},
+    {"GrainEval",      &SPSAParams::grain_eval,       -100,   100},
     {"GrainMore",       &SPSAParams::grain_more,       -100,   100},
     {"EnoughRoot",      &SPSAParams::enough_root,      -100,   100},
     {"EnoughPv",        &SPSAParams::enough_pv,        -100,   100},
