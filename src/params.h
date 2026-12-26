@@ -27,6 +27,8 @@ inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of
 // The late move count: no quiet move is searched once the node has met this many legal moves and the square of its
 // depth more, or half of that when it is not improving
 inline constexpr int LATE_COUNT = 4;              // moves
+inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
+inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
 
 // Pruning a quiet move by its log odds, by futility and by exchange
 inline constexpr int QUIET_ODDS_FLOOR = 1000;     // how far below 0 they may lie at depth 0, thousandths of a unit
@@ -41,7 +43,9 @@ inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 
 inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
 inline constexpr int QUIET_FUT_ABOVE = 67;        // more of it where the eval beats alpha, centipawns
 inline constexpr int QUIET_FUT_SHORT = 30;        // how far below alpha the two must stay together, centipawns
-inline constexpr int QUIET_EXCHANGE = 10;         // what it may lose by exchange, centipawns a squared ply
+inline constexpr int QUIET_EXCHANGE_PV = 160;     // what it may lose by exchange, tenths of a centipawn a squared ply
+inline constexpr int QUIET_EXCHANGE_ALL = 240;    // that at an expected all node
+inline constexpr int QUIET_EXCHANGE_CUT = 96;     // and at an expected cut node
 
 // Pruning a capture by futility, and a capture or a quiet check by exchange
 inline constexpr int CAPTURE_FUT_DEPTH = 8;       // futility acts below this depth, plies
@@ -153,9 +157,9 @@ inline constexpr int HELD_CAPTURE = 1300;         // capture history when that m
 // it above teach_voices)
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
-// How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
-// and six plies back, pawns, low-ply
-inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 40, 70, 70};
+// How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three and
+// four plies back, pawns, our own pieces, low-ply
+inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 70, 70, 70};
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
@@ -183,7 +187,7 @@ inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply
 inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its six tables adds to an eval, centipawns
 inline constexpr int CORRECTION_LESSON_MAX = 200; // the most of a miss that a lesson takes, centipawns
 inline constexpr int CORRECTION_NEW = 350;        // the variance of an entry never taught, square centipawns
-inline constexpr int CORRECTION_NOISE_CUT = 600;  // the variance of what a cut says, square centipawns
+inline constexpr int CORRECTION_NOISE_CUT = 825;  // the variance of what a cut says, square centipawns
 inline constexpr int CORRECTION_NOISE_LOW = 850;  // of what a node that failed low says
 inline constexpr int CORRECTION_NOISE_TAKE = 12000; // of what a cut by a capture says
 inline constexpr int CORRECTION_DRIFT = 5;        // what a lesson adds to an entry's variance, 16ths of a square centipawn
@@ -243,7 +247,7 @@ struct SPSAParams {
     int ext_path_cap = 10;
     // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
     // positive: a higher bar)
-    int queens_rfp = -24, queens_pc = 83;
+    int queens_rfp = -9, queens_pc = 83;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
