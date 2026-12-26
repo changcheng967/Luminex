@@ -2034,7 +2034,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
     if (!pv_node && !pos.is_check() && depth <= 4) {
         Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
         // RazorLabel: of the nodes just not razored 88 in 100 fail low at expected all nodes and 49 at cut nodes, however far
-        // below alpha they stand, so razoring starts sooner at the first and later at the others. Counted in our own searches
+        // below alpha they stand, so razoring starts sooner at the first and later at the others. Counted in our own searches.
         // Or the other way round, for the count takes a shallow verdict for the truth
         razor_margin += own_side(sp.razor_label) * (cut_node ? 100 : -100);
         // EdgeRazor: a node that is just not razored, by up to 40, teaches the margin by how it ends (search_worker)
