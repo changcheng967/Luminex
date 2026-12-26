@@ -27,6 +27,11 @@ inline constexpr int RANK_ON_PV = 958;            // added on the PV, 1024ths of
 // The late move count: no quiet move is searched once the node has met this many legal moves and the square of its
 // depth more, or half of that when it is not improving
 inline constexpr int LATE_COUNT = 4;              // moves
+inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
+inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
+inline constexpr int LATE_COUNT_ALL = 25;         // more of it at an expected all node, percent
+inline constexpr int LATE_COUNT_UNSEEN = 25;      // more of it at a position without a hash entry, percent
+inline constexpr int LATE_COUNT_FAR = 20;         // the most that it grows far from the root and shrinks near it, percent
 
 // Pruning a quiet move by its log odds, by futility and by exchange
 inline constexpr int QUIET_ODDS_FLOOR = 1000;     // how far below 0 they may lie at depth 0, thousandths of a unit
@@ -41,7 +46,9 @@ inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 
 inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
 inline constexpr int QUIET_FUT_ABOVE = 67;        // more of it where the eval beats alpha, centipawns
 inline constexpr int QUIET_FUT_SHORT = 30;        // how far below alpha the two must stay together, centipawns
-inline constexpr int QUIET_EXCHANGE = 10;         // what it may lose by exchange, centipawns a squared ply
+inline constexpr int QUIET_EXCHANGE_PV = 160;     // what it may lose by exchange, tenths of a centipawn a squared ply
+inline constexpr int QUIET_EXCHANGE_ALL = 240;    // that at an expected all node
+inline constexpr int QUIET_EXCHANGE_CUT = 96;     // and at an expected cut node
 
 // Pruning a capture by futility, and a capture or a quiet check by exchange
 inline constexpr int CAPTURE_FUT_DEPTH = 8;       // futility acts below this depth, plies
@@ -50,6 +57,7 @@ inline constexpr int CAPTURE_FUT_PLY = 186;       // more of it for each ply, ce
 inline constexpr int CAPTURE_FUT_HIST = 60;       // more of it for 1024 points of capture history, centipawns
 inline constexpr int CAPTURE_FUT_VICTIM[6] = {163, 610, 645, 997, 1983, 0};   // and for the victim, centipawns of eval
 inline constexpr int CAPTURE_EXCHANGE = 79;       // what it may lose by exchange, centipawns a ply of depth
+inline constexpr int CHECK_EXCHANGE = 118;        // that of a quiet check
 inline constexpr int CAPTURE_EXCHANGE_HIST = 9;   // more of that for 1024 points of capture history, centipawns
 
 // The whole reduction, on top of the rank reduction, in 1024ths of a ply where the line gives no unit
@@ -153,9 +161,10 @@ inline constexpr int HELD_CAPTURE = 1300;         // capture history when that m
 // it above teach_voices)
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
-// How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three, four
-// and six plies back, pawns, low-ply
-inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 40, 70, 70};
+// How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three and
+// four plies back, pawns, our own pieces, low-ply
+inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 70, 70, 70};
+inline constexpr int LESSON_PACE = 150;           // weight of every lesson of theirs, percent
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
@@ -183,7 +192,7 @@ inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply
 inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its six tables adds to an eval, centipawns
 inline constexpr int CORRECTION_LESSON_MAX = 200; // the most of a miss that a lesson takes, centipawns
 inline constexpr int CORRECTION_NEW = 350;        // the variance of an entry never taught, square centipawns
-inline constexpr int CORRECTION_NOISE_CUT = 600;  // the variance of what a cut says, square centipawns
+inline constexpr int CORRECTION_NOISE_CUT = 825;  // the variance of what a cut says, square centipawns
 inline constexpr int CORRECTION_NOISE_LOW = 850;  // of what a node that failed low says
 inline constexpr int CORRECTION_NOISE_TAKE = 12000; // of what a cut by a capture says
 inline constexpr int CORRECTION_DRIFT = 5;        // what a lesson adds to an entry's variance, 16ths of a square centipawn
@@ -221,12 +230,11 @@ struct SPSAParams {
     // 50 and above, and where a line says "or" the other way round at -50 and below (own_side). search.cpp explains each
     // one where it acts, by its name
     //
-    // Borrowed parts go, or give way to something of ours. Eight small rules that were worth nothing one by one are out.
-    // The table for the first plies is out. Evasions come in the order of the log odds. Quiet checks in the captures
-    // search have to stand above the usual log odds of such checks. Where a quiet move leaves us by the static eval of its
-    // child decides in place of the hindsight rule. One law by the depth of the hash entry gives a singular move its plies.
-    // The last one sets all of them at once but the first, which has won its place in the night to 2026-12-26
-    int small_out = 0, low_ply_out = 0, evasion_odds = 0, qs_check_odds = 0, stand_for = 0, sing_law = 0, own_parts = 0;
+    // Borrowed parts go, or give way to something of ours. The table for the first plies is out. Evasions come in the
+    // order of the log odds. Quiet checks in the captures search have to stand above the usual log odds of such checks.
+    // Where a quiet move leaves us by the static eval of its child decides in place of the hindsight rule. One law by the
+    // depth of the hash entry gives a singular move its plies. The last one sets all five at once
+    int low_ply_out = 0, evasion_odds = 0, qs_check_odds = 0, stand_for = 0, sing_law = 0, own_parts = 0;
     // Effort. A hash entry keeps the size of the search behind it. The entry with the smallest one is overwritten. A move
     // whose last search was dear for its depth is reduced less, or more
     int effort_keep = 0, effort_lmr = 0;
@@ -241,9 +249,8 @@ struct SPSAParams {
     // The builder's own additions. A quiet move that loses by exchange is found out when its turn comes and goes back, or
     // only at expected cut nodes. A move that its child's hash entry answered teaches a quarter, or double. A move refuted
     // by the capture of another piece teaches half, or half as much more. A leaf that tried nothing takes no place in the
-    // hash table. The evals that the order of the quiet moves asks for teach the tables, also of the moves that are never
-    // searched
-    int loser_later = 0, old_news = 0, blame_less = 0, tiny_out = 0, seen_evals = 0;
+    // hash table
+    int loser_later = 0, old_news = 0, blame_less = 0, tiny_out = 0;
     // Five more small tables beside the voices: the replies told apart by blocks of four squares, the moves below each move
     // of the root, what a move shares with the hash move, and whether it opens or closes a line of our own pieces. And the
     // captures that take what attacks our most valuable piece in danger come earlier
@@ -326,7 +333,7 @@ struct SPSAParams {
     int ext_path_cap = 10;
     // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
     // positive: a higher bar)
-    int queens_rfp = -24, queens_pc = 83;
+    int queens_rfp = -9, queens_pc = 83;
 
     // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
     bool load(const std::string& path) {
@@ -358,7 +365,6 @@ struct SPSAOption {
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
     // The block of own-tables
-    {"SmallOut",        &SPSAParams::small_out,        -100,   100},
     {"LowPlyOut",       &SPSAParams::low_ply_out,      -100,   100},
     {"EvasionOdds",     &SPSAParams::evasion_odds,     -100,   100},
     {"QsCheckOdds",     &SPSAParams::qs_check_odds,    -100,   100},
@@ -380,7 +386,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"OldNews",         &SPSAParams::old_news,         -100,   100},
     {"BlameLess",       &SPSAParams::blame_less,       -100,   100},
     {"TinyOut",         &SPSAParams::tiny_out,         -100,   100},
-    {"SeenEvals",       &SPSAParams::seen_evals,       -100,   100},
     {"CoarseReply",     &SPSAParams::coarse_reply,     -100,   100},
     {"RootBranch",      &SPSAParams::root_branch,      -100,   100},
     {"KinClass",        &SPSAParams::kin_class,        -100,   100},

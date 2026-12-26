@@ -95,7 +95,11 @@ A node can end before it searches a move. These rules are tried in this order:
 On the principal variation only mate distance and the endgame tables apply. The
 four rules from reverse futility to ProbCut need a static eval, so a node in
 check skips them. Reverse futility and razoring read the value of the hash table
-in its place where the bound says more than the static eval.
+in its place where the bound says more than the static eval. A hash entry loses
+a ply of depth with every new search.
+
+A node where every move failed low returns a value drawn toward alpha, the more
+the shallower it is. This is ours.
 
 ### Skipping a move
 
@@ -104,12 +108,17 @@ judged at the depth its rank leaves it, which is the node's depth less what late
 moves are reduced by. Promotions are never skipped.
 
 - No further quiet move is searched after a number of legal moves that grows
-  with the depth.
+  with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
+  smaller below. It is also larger where the node is expected to fail low, at a
+  position that the hash table does not know, and far from the root. All of that
+  is ours.
 - A quiet move is skipped when its tables give it too small a chance to beat
   alpha for the depth.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
   reach alpha.
-- A move is skipped when it loses too much material by exchange.
+- A move is skipped when it loses too much material by exchange. A quiet move
+  may lose more where the node is expected to fail low, since nobody looks again
+  at what is skipped there, and less where it is expected to cut. This is ours.
 
 The quiet moves come in the order of that chance. So the first one that is
 skipped for its chance or for the static eval ends them.
@@ -129,9 +138,10 @@ kind of move costs about the same number of misses for the nodes it saves.
 A node without a hash move is searched a ply shallower. A node whose move was
 reduced a lot gets a ply back when the opponent stands no worse than before, and
 one where the last two evals add up to much loses a ply. The hash table is asked
-for the depth that is left after these. On the principal variation a shallower
-search finds a hash move first, and once a move has raised alpha there, the other
-moves are searched shallower. The root reduces its late moves by their rank.
+for the depth that is left after these, from depth 9 on for a ply more, and in a
+singular test for a ply less. The last two are ours. Once a move has raised alpha
+on the principal variation, the other moves there are searched shallower. The
+root reduces its late moves by their rank.
 
 ### Extensions
 
@@ -160,8 +170,8 @@ brought no cutoff.
 A quiet move's score is its chance to beat alpha, as the tables below see it.
 Leaving the attack of a lesser piece and giving check add to it, and entering
 such an attack takes the same off. Away from the leaves it also counts how much
-the move changes the static eval. The child's eval comes from its hash entry or
-from the cache of evals, and at greater depth a child without one is evaluated.
+the move changes the static eval, where the child's eval stands in its hash entry
+or in the cache of evals.
 
 ### What the search remembers of moves
 
@@ -171,8 +181,9 @@ of the quiet moves and which of them are skipped.
 | Tables | Told apart by |
 |---|---|
 | Squares | The squares the move leaves and enters |
-| Replies, five tables | The moves played one, two, three, four and six plies before |
+| Replies, four tables | The moves played one, two, three and four plies before |
 | Pawn structure | The pawns on the board |
+| Own pieces | Where the king and pieces of the side to move stand, which is ours |
 | Low ply | The first three plies of the search |
 
 Their entries are log odds and add up. Five small tables add what the node
@@ -194,7 +205,7 @@ the opponent's move that led there gains. Captures have a history of their own,
 by piece, square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
-tables take about 22 MB a thread. They keep what they know from one search to
+tables take about 35 MB a thread. They keep what they know from one search to
 the next, all but the low ply table.
 
 ### Correction history
@@ -213,8 +224,8 @@ itself.
 
 At the end of a line only captures are searched, filtered by exchange. Besides
 promotions, checks and recaptures at most two are, and none whose victim and a
-margin do not lift the eval to alpha. The first two plies then add the quiet
-checks that lose nothing by exchange. In check, every evasion is searched. When
+margin do not lift the eval to alpha. The second ply then adds the quiet checks
+that lose nothing by exchange. In check, every evasion is searched. When
 the static eval already reaches beta, the node returns the value halfway between
 the two. The value of the hash table takes the place of the static eval here
 where its bound says more.

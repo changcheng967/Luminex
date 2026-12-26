@@ -100,16 +100,16 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
             entry->gen_bound = uint8_t(generation8 | (entry->gen_bound & 0x3));
         }
         found = true;
-        // Cross-search aging lowers the stored depth byte, so an old entry
-        // drops out of both the cutoff check and the replacement ranking.
+        // Cross-search aging lowers the stored depth byte by a ply a search, so
+        // an old entry drops out of both the cutoff check and the replacement ranking.
         // The clamp at 127 (depth 0) keeps it from reading as an empty slot.
         if (entry->search_id_ != search_id8) {
             int age = int(uint8_t(search_id8 - entry->search_id_));
-            entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - 2 * age));
+            entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - age));
             entry->search_id_ = search_id8;
             // The other side's bound ages alike (TwoBounds), and a depth of 0 keeps it from ending any node
             if (entry->has_other())
-                entry->more_ = uint16_t((entry->more_ & 0xC0FF) | std::max(0, entry->other_depth() - 2 * age) << 8);
+                entry->more_ = uint16_t((entry->more_ & 0xC0FF) | std::max(0, entry->other_depth() - age) << 8);
         }
         if (own_on(SPSAParams::get().asked_keep)) entry->pv_flag |= 0x80;
         return entry;

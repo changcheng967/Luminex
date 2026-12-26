@@ -381,8 +381,7 @@ struct DenseTail {
     std::vector<int8_t> l2_w_file, l3_w_file;   // L2 and L3 as the file stores them (output-major)
     WeightBytes l2_w_i8, l3_w_i8;       // the same, arranged for the kernels in use (arrange_tails)
     WeightBytes out_w_i8;
-    std::vector<uint8_t> l2_slot;   // L2Layout::Pairs: each input chunk's slot (pair_chunks)
-    int l2_pairs = 0;
+    std::vector<uint8_t> l2_slot;   // L2Layout::Groups: each input chunk's slot (group_chunks)
     std::vector<float> l2_b, l3_b;
     // A dot of int8 weights (w x s) with uint8 activations (a x 127) becomes
     // the float sum when multiplied by 1 / (s x 127): one factor per output.
@@ -412,22 +411,32 @@ static uint32_t g_net_id = 0;   // incremented by every successful load() and ke
 // int16, up to 16.0 window units in magnitude on the x2048 grid (FT_WSCALE).
 // The updates wrap, so a partial sum that leaves int16 within one update cannot
 // change the result. The grid, not the SCReLU clip, is what keeps the lanes exact.
-// Padded so consecutive plies' entries sit 7,168 bytes apart (3,072 past a 4 KB
-// multiple): a child built from its parent then never stores to an address whose
-// low 12 bits match a parent load just ahead, which store-to-load forwarding
-// treats as a possible dependence on AMD Zen 2 (Software Optimization Guide 56305
+// Padded so consecutive plies' entries sit 6,144 bytes apart, and the first one
+// starts 1,024 past a 4 KB multiple (nnue_acc_stack). A child is built from its
+// parent and from feature rows, which start at multiples of 2,048. Its stores then
+// never share their low 12 bits with a load just ahead, 2,048 bytes away from the
+// parent's and 1,024 from any row's: store-to-load forwarding treats such a match
+// as a possible dependence on AMD Zen 2 (Software Optimization Guide 56305
 // section 2.12). The padding is zeroed, so copying a whole Accumulator never
-// reads indeterminate bytes, but nothing should copy one (its 3 KB of padding
+// reads indeterminate bytes, but nothing should copy one (its 2 KB of padding
 // would move too). Every use is a reference, and the null move copies the lanes only.
-struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; char pad_[7168 - 2 * NNUE_L1_MAX * 2] = {}; };
-static_assert(sizeof(Accumulator) % 4096 == 3072, "accumulator stride: see above");
+struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; char pad_[6144 - 2 * NNUE_L1_MAX * 2] = {}; };
+static_assert(sizeof(Accumulator) % 4096 == 2048, "accumulator stride: see above");
 
 // Heap-allocated per thread, not a thread_local array, which would reserve its
 // whole size of static TLS for every thread and overflow the stack at creation.
 // Only the vector object is TLS, and its buffer is freed when the thread exits.
 static inline Accumulator* nnue_acc_stack() {
-    thread_local std::vector<Accumulator> store(NNUE_MAX_PLY);
-    return store.data();
+    struct Stack {
+        std::vector<char> bytes;
+        Accumulator* first;
+        Stack() : bytes(NNUE_MAX_PLY * sizeof(Accumulator) + 4096 + 1024) {
+            const auto at = reinterpret_cast<uintptr_t>(bytes.data());
+            first = reinterpret_cast<Accumulator*>((at + 4095) / 4096 * 4096 + 1024);
+        }
+    };
+    thread_local Stack stack;
+    return stack.first;
 }
 
 // Lazy updates. do_move only records what its move changes, and evaluate() brings
@@ -652,66 +661,91 @@ std::string set_simd_level(const std::string& request) {
     return msg;
 }
 
-// Pair L2's 32-input chunks for L2Layout::Pairs. Chunk c's int16 lane j holds inputs 32c + 2j and 32c + 2j + 1:
-// two products of an activation in [0, NNUE_ACT_MAX] and an int8 weight. Two chunks may share an int16 sum when,
-// for every output and lane, NNUE_ACT_MAX times the four weights' |w| summed fits int16: then the sum is exact
-// whatever the activations. The pairs are a matching in the graph of such chunk pairs: the free chunk with the
-// fewest free partners pairs first, with its partner of fewest. Then two chunks left over take the halves of a
-// pair that suit them, until none do. A chunk left single is still exact (the kernel adds it alone), only
-// slower. Returns the pair count, and order gets the chunks slot by slot, the pairs first, single chunks after.
-static int pair_chunks(const std::vector<int8_t>& w, int L2, int total_in, std::vector<uint8_t>& order) {
+// Group L2's 32-input chunks for L2Layout::Groups. Chunk c's int16 lane j holds inputs 32c + 2j and 32c + 2j + 1:
+// two products of an activation in [0, NNUE_ACT_MAX] and an int8 weight. An activation is never negative, so a sum
+// of such products lies between NNUE_ACT_MAX times its negative weights and NNUE_ACT_MAX times its positive ones.
+// Chunks may share an int16 sum when both fit int16 for every output and lane: then it is exact whatever the
+// activations, and in whatever order they are added. The groups are equal, so that the kernel's loops have fixed
+// lengths: of 8 chunks where that can be done, else of 4, of 2 or of 1. The chunks go by falling size, each into the
+// group with room whose lanes it meets least. Then, while a sum does not fit, the group with the largest overload
+// swaps the chunk that lowers it most. In whole numbers, so every machine finds the same groups. Returns the size of
+// a group, and order gets the chunks slot by slot, a group's side by side.
+static int group_chunks(const std::vector<int8_t>& w, int L2, int total_in, std::vector<uint8_t>& order) {
     const int n = total_in / 32, lim = 32767 / NNUE_ACT_MAX;
-    const size_t m = size_t(L2) * 16;
-    std::vector<int> s(size_t(n) * m);   // s[c * m + o * 16 + j]: chunk c's lane j |w| sum for output o
+    const size_t m = size_t(L2) * 32;
+    // s[c * m + i]: what chunk c's weights add to each output's 16 lanes, the positive ones, then the negative ones' |w|
+    std::vector<int> s(size_t(n) * m);
+    std::vector<int64_t> size(size_t(n), 0);
     for (int o = 0; o < L2; ++o)
         for (int c = 0; c < n; ++c)
-            for (int j = 0; j < 16; ++j) {
-                const int8_t* p = &w[size_t(o) * total_in + 32 * c + 2 * j];
-                s[c * m + size_t(o) * 16 + j] = std::abs(int(p[0])) + std::abs(int(p[1]));
+            for (int i = 0; i < 32; ++i) {
+                const int v = w[size_t(o) * total_in + 32 * c + i];
+                s[size_t(c) * m + size_t(o) * 32 + size_t(i / 2 + (v < 0 ? 16 : 0))] += std::abs(v);
             }
-    std::vector<char> ok(size_t(n) * n, 0);
     for (int c = 0; c < n; ++c)
-        for (int d = c + 1; d < n; ++d) {
-            bool fits = true;
-            for (size_t i = 0; i < m && fits; ++i) fits = s[c * m + i] + s[d * m + i] <= lim;
-            ok[size_t(c) * n + d] = ok[size_t(d) * n + c] = fits;
+        for (size_t i = 0; i < m; ++i) size[c] += int64_t(s[c * m + i]) * s[c * m + i];
+    std::vector<int> falling(n);
+    for (int c = 0; c < n; ++c) falling[c] = c;
+    std::stable_sort(falling.begin(), falling.end(), [&](int a, int b) { return size[a] > size[b]; });
+    for (int G = 8; G > 1; G /= 2) {
+        if (n % G) continue;
+        const int groups = n / G;
+        std::vector<std::vector<int>> member(groups);
+        std::vector<int> sum(size_t(groups) * m, 0);
+        for (const int c : falling) {
+            int best = -1;
+            int64_t least = 0;
+            for (int g = 0; g < groups; ++g) {
+                if (int(member[g].size()) == G) continue;
+                int64_t meet = 0;
+                for (size_t i = 0; i < m; ++i) meet += int64_t(sum[g * m + i]) * s[c * m + i];
+                if (best < 0 || meet < least) { best = g; least = meet; }
+            }
+            member[best].push_back(c);
+            for (size_t i = 0; i < m; ++i) sum[best * m + i] += s[c * m + i];
         }
-    std::vector<int> mate(n, -1);
-    auto partners = [&](int c) {
-        int k = 0;
-        for (int d = 0; d < n; ++d) k += (d != c && mate[d] < 0 && ok[size_t(c) * n + d]);
-        return k;
-    };
-    for (;;) {
-        int u = -1, ku = 0;
-        for (int c = 0; c < n; ++c)
-            if (mate[c] < 0)
-                if (const int k = partners(c); k > 0 && (u < 0 || k < ku)) { u = c; ku = k; }
-        if (u < 0) break;
-        int v = -1, kv = 0;
-        for (int d = 0; d < n; ++d)
-            if (d != u && mate[d] < 0 && ok[size_t(u) * n + d])
-                if (const int k = partners(d); v < 0 || k < kv) { v = d; kv = k; }
-        mate[u] = v; mate[v] = u;
+        // the squares of what a group's lanes hold too much, with chunk out taken away and chunk in put in its place
+        const auto overload = [&](int g, int out, int in) {
+            int64_t over = 0;
+            for (size_t i = 0; i < m; ++i) {
+                const int x = sum[g * m + i] - s[out * m + i] + s[in * m + i] - lim;
+                if (x > 0) over += int64_t(x) * x;
+            }
+            return over;
+        };
+        std::vector<int64_t> over(groups);
+        for (int g = 0; g < groups; ++g) over[g] = overload(g, 0, 0);
+        for (int swaps = 0; swaps < 64; ++swaps) {
+            const int a = int(std::max_element(over.begin(), over.end()) - over.begin());
+            if (over[a] == 0) break;
+            int64_t gain = 0;
+            int at = -1, b = -1, with = -1;
+            for (int i = 0; i < G; ++i)
+                for (int g = 0; g < groups; ++g)
+                    for (int j = 0; j < G && g != a; ++j) {
+                        const int c = member[a][i], d = member[g][j];
+                        const int64_t change = overload(a, c, d) + overload(g, d, c) - over[a] - over[g];
+                        if (change < gain) { gain = change; at = i; b = g; with = j; }
+                    }
+            if (at < 0) break;
+            const int c = member[a][at], d = member[b][with];
+            for (size_t i = 0; i < m; ++i) {
+                sum[a * m + i] += s[d * m + i] - s[c * m + i];
+                sum[b * m + i] += s[c * m + i] - s[d * m + i];
+            }
+            std::swap(member[a][at], member[b][with]);
+            over[a] = overload(a, 0, 0);
+            over[b] = overload(b, 0, 0);
+        }
+        if (*std::max_element(over.begin(), over.end()) > 0) continue;   // smaller groups then
+        order.clear();
+        for (const std::vector<int>& g : member)
+            for (const int c : g) order.push_back(uint8_t(c));
+        return G;
     }
-    for (bool more = true; more;) {
-        more = false;
-        for (int u = 0; u < n && !more; ++u)
-            for (int v = u + 1; v < n && !more && mate[u] < 0; ++v)
-                for (int a = 0; a < n && !more && mate[v] < 0; ++a) {
-                    const int b = mate[a];
-                    if (b < 0 || !ok[size_t(u) * n + a] || !ok[size_t(v) * n + b]) continue;
-                    mate[u] = a; mate[a] = u; mate[v] = b; mate[b] = v;
-                    more = true;
-                }
-    }
-    order.clear();
-    for (int c = 0; c < n; ++c)
-        if (mate[c] > c) { order.push_back(uint8_t(c)); order.push_back(uint8_t(mate[c])); }
-    const int pairs = int(order.size()) / 2;
-    for (int c = 0; c < n; ++c)
-        if (mate[c] < 0) order.push_back(uint8_t(c));
-    return pairs;
+    order.resize(size_t(n));
+    for (int c = 0; c < n; ++c) order[c] = uint8_t(c);
+    return 1;
 }
 
 // Arrange every tail's L2 and L3 weights the way the kernels in use read them,
@@ -724,7 +758,6 @@ static void arrange_tails() {
         TailView v;
         if (g_int8) {
             t.l2_slot.clear();
-            t.l2_pairs = 0;
             const bool by_input = k.l2_layout == L2Layout::ByInput4 && L2 == 16;
             const bool batched = k.l3_batched && L2 == 16 && L3 % 4 == 0;
             if (batched) {
@@ -746,17 +779,17 @@ static void arrange_tails() {
                     for (int o = 0; o < L2; ++o)
                         std::memcpy(&t.l2_w_i8[(static_cast<size_t>(c) * L2 + o) * 4],
                                     &t.l2_w_file[static_cast<size_t>(o) * total_in + c * 4], 4);
-            } else if (k.l2_layout == L2Layout::Pairs) {
-                // Paired chunks (pair_chunks), four outputs a pass: for each pass, pair k's 4 x 2 rows of 32
-                // weights (output by output, its two chunks in slot order), then each single chunk's 4 rows.
+            } else if (k.l2_layout == L2Layout::Groups) {
+                // Grouped chunks (group_chunks), four outputs a pass: for each pass, slot by slot, the chunk's 32
+                // weights for each of the four outputs
                 const int nslot = total_in / 32;
                 std::vector<uint8_t> order;
-                t.l2_pairs = pair_chunks(t.l2_w_file, L2, total_in, order);
+                v.l2_group = group_chunks(t.l2_w_file, L2, total_in, order);
                 t.l2_slot.assign(nslot, 0);
                 for (int s = 0; s < nslot; ++s) t.l2_slot[order[s]] = uint8_t(s);
                 t.l2_w_i8.assign(t.l2_w_file.size(), 0);
-                // Within a chunk the bytes go in vpackuswb's order, the middle two quarters swapped: the kernel
-                // stores its activations as packed (the lanes pair_chunks bounds stay whole)
+                // Within a chunk the bytes go in vpacksswb's order, the middle two quarters swapped: the kernel
+                // stores its activations as packed (the lanes group_chunks bounds stay whole)
                 size_t at = 0;
                 auto put = [&](int o, int c) {
                     const int8_t* row = &t.l2_w_file[static_cast<size_t>(o) * total_in + 32 * c];
@@ -765,12 +798,9 @@ static void arrange_tails() {
                         at += 8;
                     }
                 };
-                for (int q = 0; q < L2; q += 4) {
-                    for (int p = 0; p < t.l2_pairs; ++p)
-                        for (int o = q; o < q + 4; ++o) { put(o, order[2 * p]); put(o, order[2 * p + 1]); }
-                    for (int s = 2 * t.l2_pairs; s < nslot; ++s)
+                for (int q = 0; q < L2; q += 4)
+                    for (int s = 0; s < nslot; ++s)
                         for (int o = q; o < q + 4; ++o) put(o, order[s]);
-                }
             } else if (k.l2_layout == L2Layout::Chunk32) {
                 // AVX2 SF-style chunk access: the file's [output][chunk] order becomes
                 // [chunk][output], each chunk's L2 weight rows contiguous
@@ -788,7 +818,6 @@ static void arrange_tails() {
             v.l2_by_input = by_input;
             v.l3_batched = batched;
             v.l2_slot = t.l2_slot.empty() ? nullptr : t.l2_slot.data();
-            v.l2_pairs = t.l2_pairs;
         } else {
             v.l2_wf = l2_w.data();
             v.l3_wf = l3_w.data();
@@ -904,10 +933,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
     const int blocks = NI == NUM_INPUTS ? 1 : (lnt8 && NI == NUM_INPUTS * PHASE_BLOCKS_MAX ? PHASE_BLOCKS_MAX : 0);
     if (!blocks) { std::fprintf(stderr, "nnue: NUM_INPUTS mismatch %d\n", NI); return false; }
     if (L1 <= 0 || L1 > NNUE_L1_MAX) { std::fprintf(stderr, "nnue: L1=%d out of range (max %d)\n", L1, NNUE_L1_MAX); return false; }
-    // The SIMD loops step L1 in 32-lane blocks and L2/L3 in 8-lane blocks, and
+    // The SIMD loops step L1 in blocks of up to 64 lanes and L2/L3 in 8-lane blocks, and
     // the small VNNI dots read 8, 16, 32 or 64 bytes.
     const auto dense = [](int n) { return n == 8 || n == 16 || n == 32 || n == 64; };
-    if (L1 % 32 != 0 || !dense(L2) || !dense(L3)) {
+    if (L1 % 64 != 0 || !dense(L2) || !dense(L3)) {
         std::fprintf(stderr, "nnue: unsupported layer sizes L1=%d L2=%d L3=%d\n", L1, L2, L3);
         return false;
     }
