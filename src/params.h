@@ -262,8 +262,12 @@ struct SPSAParams {
     int grain_eval = 0, grain_more = 0, enough_root = 0, enough_pv = 0;
     // The part of a ply that a reduction cuts off goes on to the next reduction of the same line
     int carry_ply = 0;
-    // Root moves in the order of the nodes they took. A step of two plies after two iterations that agree
-    int effort_root = 0, iter_two = 0;
+    // Root moves in the order of the nodes they took. A step of two plies after two iterations that agree. The root's window
+    // as wide as the last jumps of the score, up and down apart. A window that stands back by a quarter of the last jump
+    int effort_root = 0, iter_two = 0, asp_learn = 0, asp_back = 0;
+    // The mood of the position: how far the static evals have been wrong lately, against the game so far. The worse, the
+    // wider the margin of reverse futility, or the tighter, and the less a move is reduced, or the more
+    int mood_margin = 0, mood_lmr = 0;
     // The other moves of a node say how far evals can be trusted here. After wild ones the margin of reverse futility is
     // wider and after calm ones tighter, or the other way. Among wild ones a move is reduced less and among calm ones more,
     // or the other way. The margin is wider at a cut node that its parent's first move led to, or tighter
@@ -330,6 +334,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CarryPly",        &SPSAParams::carry_ply,        -100,   100},
     {"EffortRoot",      &SPSAParams::effort_root,      -100,   100},
     {"IterTwo",         &SPSAParams::iter_two,         -100,   100},
+    {"AspLearn",        &SPSAParams::asp_learn,        -100,   100},
+    {"AspBack",         &SPSAParams::asp_back,         -100,   100},
+    {"MoodMargin",      &SPSAParams::mood_margin,      -100,   100},
+    {"MoodLmr",         &SPSAParams::mood_lmr,         -100,   100},
     {"SisterWild",      &SPSAParams::sister_wild,      -100,   100},
     {"SisterLmr",       &SPSAParams::sister_lmr,       -100,   100},
     {"FirstWide",       &SPSAParams::first_wide,       -100,   100},

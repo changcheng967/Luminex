@@ -267,6 +267,20 @@ inline void teach_edge(int32_t& edge, int usual, bool claimed, int rate, int lea
     edge = std::clamp(edge + ((claimed ? 4096 : 0) - usual) * pace, least * 4096, most * 4096);
 }
 
+// MoodMargin and MoodLmr, ours: the mood of the position, one number for the whole search. It says how far the values of the
+// nodes just searched missed their static evals, against the same mean over the last moves of the game. Both are running
+// means in 65536ths of a centipawn, over about 256 nodes and 32,768
+struct Mood {
+    int now = 20 * 65536, game = 20 * 65536;
+    void note(int miss) {
+        miss = std::min(miss, 200) * 65536;
+        now += (miss - now) / 256;
+        game += (miss - game) / 32768;
+    }
+    // From -100, the evals hold far better than usual, to 100, far worse
+    int size() const { return std::clamp((now - game) / ((game + 5 * 65536) / 100), -100, 100); }
+};
+
 // Per-thread search state for lazy SMP
 struct SearchWorker {
     // The search stack, whose entries before the root's hold no move ever: the nodes near the root find them where they
@@ -303,6 +317,10 @@ struct SearchWorker {
     // EffortRoot: the nodes that each root move took in the last iteration, by its two squares
     uint64_t root_effort[64][64] = {};
     Edges edges;   // kept between the moves of a game
+    // AspLearn and AspBack: the running means of the score's jumps between iterations up and down, 256ths of a centipawn,
+    // and the last jump of this search
+    int jump_up = 6 * 256, jump_down = 6 * 256, last_jump = 0;
+    Mood mood;
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
@@ -1509,19 +1527,25 @@ inline int wildness(const Stack* ss) {
     return ss->sister_count ? ss->sister_sum / ss->sister_count - USUAL : 0;
 }
 
-// The learning edges that a node stood just inside of, by the depth at which it was asked, 0 for not
-struct NearEdges {
+// What the end of a node teaches: the learning edges that it stood just inside of, by the depth at which it was asked (0 for
+// not), and whether its value tells the mood how far its static eval missed
+struct NodeLessons {
     uint8_t rfp = 0, razor = 0;
+    bool mood = false;
+    Value eval = VALUE_ZERO;
 };
-static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node, NearEdges& near);
+static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node, NodeLessons& near);
 
 // The search of a node, and after it the lesson for the bars that take their verdict from the whole node. Reverse futility
 // would have claimed a value of beta or above, razoring one of alpha or below
 static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
-    NearEdges near;
+    NodeLessons near;
     const Value value = search_node(pos, ss, alpha, beta, depth, cut_node, near);
-    if ((near.rfp | near.razor) && !stop.load(std::memory_order_relaxed)) {
+    if ((near.rfp | near.razor | int(near.mood)) && !stop.load(std::memory_order_relaxed)) {
         Edges& edges = worker->edges;
+        // A value of beta or above is at least so much, one of alpha or below at the most, so a bound on the near side of
+        // the eval is no miss
+        if (near.mood) worker->mood.note(std::max(0, value >= beta ? value - near.eval : near.eval - value));
         if (near.rfp) {
             const int plies = std::min<int>(near.rfp, 4), most = 20 + 20 * plies;
             teach_edge(edges.rfp[cut_node][plies - 1], RFP_USUAL[cut_node][std::min<int>(near.rfp, 8) - 1], value >= beta,
@@ -1534,7 +1558,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 }
 
 // Main search function (internal worker)
-static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node, NearEdges& near) {
+static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node, NodeLessons& near) {
     Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
 
@@ -1803,6 +1827,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         // often as any other just inside the margin, so the margin is wider there. Counted in our own searches
         if (const int side = own_side(sp.first_wide); side && cut_node && (ss - 1)->move_count == 1)
             own_margin += side * 20 * std::min(depth, 3);
+        if (const int side = own_side(sp.mood_margin)) own_margin += side * worker->mood.size() * std::min(depth, 3) / 5;
         const bool edge_holds = own_on(sp.edge_rfp) && !pv_node && !pos.is_check() && depth <= 11;
         if (edge_holds) own_margin -= edges.rfp[cut_node][std::min(depth, 4) - 1] / 4096;
         const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
@@ -1840,6 +1865,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 return qsearch_value;  // Confirmed losing, prune
             }
         }
+    }
+    // A node that is searched from depth 2 on tells the mood how far its static eval missed (search_worker)
+    if ((own_side(sp.mood_margin) || own_side(sp.mood_lmr)) && teaches_edges && !pv_node && !pos.is_check() && depth >= 2) {
+        near.mood = true;
+        near.eval = eval;
     }
 
     // Null move pruning, at expected cut nodes alone, as in Stockfish (Shahin M.
@@ -2281,6 +2311,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             }
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
             if (const int side = own_side(sp.sister_lmr)) r -= side * std::clamp(wildness(ss) * 8, -256, 512);
+            if (const int side = own_side(sp.mood_lmr)) r -= side * worker->mood.size() * 4;
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
@@ -3114,6 +3145,34 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 // but what they learned near the last root.
 static void begin_worker_search(SearchWorker* w) {
     std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
+    w->last_jump = 0;
+}
+
+// The window of an iteration around the score of the last one.
+// AspLearn: its two sides follow the jumps of the score between iterations, up and down apart and kept through the game, in
+// place of one fixed width. Counted in our own games, a side six times the mean of such jumps and 10 more fails as seldom
+// as the fixed one does on average, so quiet positions get a narrow window and restless ones a wide one. Ours.
+// AspBack: after a jump the next score comes back by a quarter of it in the mean (slope -0.27 on 30,000 pairs of
+// iterations), so the window stands that much back. Ours
+static void root_window(const SearchWorker* w, Value score, Value& alpha, Value& beta) {
+    const SPSAParams& sp = SPSAParams::get();
+    int down = sp.aspiration_delta, up = sp.aspiration_delta, back = 0;
+    if (own_on(sp.asp_learn)) {
+        down = std::clamp(10 + w->jump_down * 13 / 512, 10, 120);
+        up = std::clamp(10 + w->jump_up * 13 / 512, 10, 120);
+    }
+    if (own_on(sp.asp_back)) back = std::clamp(w->last_jump, -100, 100) / 4;
+    alpha = std::max(Value(-VALUE_INFINITE), Value(score - std::max(down + back, 5)));
+    beta = std::min(Value(VALUE_INFINITE), Value(score + std::max(up - back, 5)));
+}
+
+// Notes how far the score jumped from one iteration to the next, for the window of the one after it
+static void note_jump(SearchWorker* w, Value now, Value before) {
+    if (std::abs(int(now)) >= VALUE_KNOWN_WIN || std::abs(int(before)) >= VALUE_KNOWN_WIN) return;
+    const int jump = std::clamp(int(now) - int(before), -400, 400);
+    w->jump_up += (std::max(jump, 0) * 256 - w->jump_up) / 8;
+    w->jump_down += (std::max(-jump, 0) * 256 - w->jump_down) / 8;
+    w->last_jump = jump;
 }
 
 // The last iteration the search may start: "go depth", else MAX_PLY. "go mate
@@ -3164,10 +3223,8 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
         Value alpha = -VALUE_INFINITE;
         Value beta = VALUE_INFINITE;
         const int aspiration_delta = SPSAParams::get().aspiration_delta;
-        if (d >= 4 && prev_value > -VALUE_KNOWN_WIN && prev_value < VALUE_KNOWN_WIN) {
-            alpha = std::max(Value(-VALUE_INFINITE), Value(prev_value - aspiration_delta));
-            beta = std::min(Value(VALUE_INFINITE), Value(prev_value + aspiration_delta));
-        }
+        if (d >= 4 && prev_value > -VALUE_KNOWN_WIN && prev_value < VALUE_KNOWN_WIN)
+            root_window(w, prev_value, alpha, beta);
 
         ScoredMove moves[MAX_MOVES];
         ScoredMove* end = generate_root_moves(pos_copy, moves);
@@ -3179,6 +3236,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
         // thread's PV print reads that entry, and a helper's deeper one would
         // start the printed PV with a move the main thread does not play.
         if (r.best_move != MOVE_NONE) {
+            if (d >= 5) note_jump(w, r.best_value, prev_value);
             prev_best = r.best_move;
             prev_value = r.best_value;
         }
@@ -3467,10 +3525,8 @@ Move search(Position& pos, const SearchBudget& request) {
         Value beta = VALUE_INFINITE;
         int aspiration_delta = SPSAParams::get().aspiration_delta;
 
-        if (root_depth >= 4 && best_value > -VALUE_KNOWN_WIN && best_value < VALUE_KNOWN_WIN) {
-            alpha = std::max(Value(-VALUE_INFINITE), Value(best_value - aspiration_delta));
-            beta = std::min(Value(VALUE_INFINITE), Value(best_value + aspiration_delta));
-        }
+        if (root_depth >= 4 && best_value > -VALUE_KNOWN_WIN && best_value < VALUE_KNOWN_WIN)
+            root_window(worker, best_value, alpha, beta);
 
         // The depth the helpers keep up with (helper_thread_func)
         main_depth.store(root_depth, std::memory_order_relaxed);
@@ -3533,6 +3589,7 @@ Move search(Position& pos, const SearchBudget& request) {
             score_dropped_sharply = (root_depth > 2 && depth_best_value < best_value - 30);
             // Root sharpness for the stop rule
             last_aspiration_attempts = aspiration_attempts;
+            if (root_depth >= 5) note_jump(worker, depth_best_value, best_value);
             best_value = depth_best_value;
             best_move = depth_best_move;
             depth1_done.store(true, std::memory_order_relaxed);
@@ -3779,6 +3836,8 @@ void clear_search_history() {
         std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
         w->node_odds = NodeOdds();
         w->edges = Edges();
+        w->jump_up = w->jump_down = 6 * 256;
+        w->mood = Mood();
         // Its evals may be another evaluator's: every change of the network comes here too
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
     };
