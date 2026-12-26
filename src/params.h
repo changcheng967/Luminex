@@ -299,8 +299,9 @@ struct SPSAParams {
     // usual, or more. A capture is reduced by its rank, by the place of the opponent's move and by whether the hash table
     // knows the node
     int odds_lmr = 0, take_lmr = 0;
-    // Captures learn their chance to beat alpha as quiet moves do, and are reduced by it, or come in its order
-    int take_odds = 0, take_order = 0;
+    // Captures learn their chance to beat alpha as quiet moves do, and are reduced by it, or come in its order, or do so in
+    // the captures search. At an expected all node the best quiet move that only its exchange dropped is searched at the end
+    int take_odds = 0, take_order = 0, qs_take_order = 0, see_again = 0;
     // The correction of the static eval counts for a quarter more, or less. One that raises the eval counts for three
     // quarters, or one that lowers it. Two plies less for want of a hash move at an expected cut node that a late move led to
     int corr_full = 0, corr_sign = 0, late_iir = 0;
@@ -417,6 +418,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TakeLmr",         &SPSAParams::take_lmr,         -100,   100},
     {"TakeOdds",        &SPSAParams::take_odds,        -100,   100},
     {"TakeOrder",       &SPSAParams::take_order,       -100,   100},
+    {"QsTakeOrder",     &SPSAParams::qs_take_order,    -100,   100},
+    {"SeeAgain",        &SPSAParams::see_again,        -100,   100},
     {"CorrFull",        &SPSAParams::corr_full,        -100,   100},
     {"CorrSign",        &SPSAParams::corr_sign,        -100,   100},
     {"KeepLadder",      &SPSAParams::keep_ladder,      -100,   100},

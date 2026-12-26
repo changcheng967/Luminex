@@ -791,6 +791,19 @@ inline void teach_by_search(const Voices& v, const NodeVoices& node, bool beat_a
     teach_voices(v, error, beat_alpha ? weight * LESSON_SUCCESS / 100 : weight);
 }
 
+// Finds the entries of a capture's log odds that the move alone decides, at the node of ss with that label
+inline TakeVoices take_voices(TakeOdds& takes, const Position& pos, const Stack* ss, int label, Move m, PieceType victim) {
+    const Stack* const up = ss - 1;
+    const Piece mover = pos.piece_on(m.from());
+    const int kind = int(piece_type_of(mover)), answered = up->moved_piece == NO_PIECE ? 6 : int(piece_type_of(up->moved_piece));
+    const bool takes_back = up->current_move.is_capture() && m.to() == up->current_move.to();
+    TakeVoices v{};
+    v.entry[0] = &takes.by_victim[int(mover)][int(m.to())][int(victim)];
+    v.entry[1] = &takes.answer[kind][int(victim)][answered][takes_back];
+    v.entry[2] = &takes.loses[label][!pos.see_ge(m, VALUE_ZERO)];
+    return v;
+}
+
 // The lesson of a capture's search: each entry moves by its own part of the outcome less the chance
 inline void teach_take(const TakeVoices& v, bool beat_alpha) {
     static constexpr int RATE[8] = {80, 40, 25, 25, 25, 25, 25, 25};   // thousandths
@@ -1438,6 +1451,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, in
                 PieceType captured = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
                 PieceType attacker = pos.piece_type_on(it->move.from());
                 it->value = pv[captured] * 10 - pv[attacker];
+                // QsTakeOrder: by the chance that the main search has learned of such captures. Only two are tried here, so
+                // which two come first decides more than anywhere else. Ours
+                if (own_on(SPSAParams::get().qs_take_order))
+                    it->value = take_voices(worker->takes, pos, ss, 1, it->move, captured).of_move() / 32;
                 if (it->move.is_promotion()) it->value += pv[it->move.promotion_type()];
             } else {
                 // Quiet queen promotion: ordered by its material gain (Q - P),
@@ -2320,22 +2337,12 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                                                              + (tt_value >= beta ? 16 : 0)
                                                              + (tt_depth >= depth - 3 ? 32 : 0))];
 
-    // TakeOdds and TakeOrder: the entries of a capture's log odds that the move decides. The others stand where the quiet
-    // moves have theirs, in tables of the same shape (takes_twin)
-    const bool takes_learn = own_on(sp.take_odds) || own_on(sp.take_order);
-    TakeOdds& takes = worker->takes;
-    auto take_voices = [&](Move m, Piece mover, PieceType victim) -> TakeVoices {
-        const Stack* const up = ss - 1;
-        const int kind = int(piece_type_of(mover)), answered = up->moved_piece == NO_PIECE ? 6 : int(piece_type_of(up->moved_piece));
-        const bool takes_back = up->current_move.is_capture() && m.to() == up->current_move.to();
-        TakeVoices v{};
-        v.entry[0] = &takes.by_victim[int(mover)][int(m.to())][int(victim)];
-        v.entry[1] = &takes.answer[kind][int(victim)][answered][takes_back];
-        v.entry[2] = &takes.loses[pv_node ? 2 : cut_node ? 1 : 0][!pos.see_ge(m, VALUE_ZERO)];
-        return v;
-    };
+    // TakeOdds, TakeOrder and QsTakeOrder: what the node says of a capture stands where the quiet moves have the same, in
+    // tables of the same shape
+    const bool takes_learn = own_on(sp.take_odds) || own_on(sp.take_order) || own_on(sp.qs_take_order);
+    const int take_label = pv_node ? 2 : cut_node ? 1 : 0;
     auto takes_twin = [&](const int32_t* of_quiets) -> int32_t* {
-        return reinterpret_cast<int32_t*>(&takes.node) + (of_quiets - reinterpret_cast<const int32_t*>(&node_odds));
+        return reinterpret_cast<int32_t*>(&worker->takes.node) + (of_quiets - reinterpret_cast<const int32_t*>(&node_odds));
     };
 
     // Whether a move gives check, the node's check squares worked out at the first question
@@ -2432,6 +2439,12 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         const bool lost_there = own_on(sp.see_stays) && (hanging & square_bb(m.from()));
         return may_lose * share / 100 + (lost_there ? LOST_THERE[pos.piece_type_on(m.from())] : 0);
     };
+
+    // SeeAgain: at an expected all node the best quiet move that is dropped for its exchange alone is kept, and searched at
+    // the end if nothing else has beaten alpha. What that test drops there is worth more than all else that is dropped, and
+    // nobody looks at such a node again. Ours
+    const bool keeps_one = own_on(sp.see_again) && all_node && !left_out && depth >= 2;
+    Move passed_over = MOVE_NONE;
 
     // Searches one move. Returns true on a beta cutoff
     auto search_move = [&](Move m, bool is_quiet) -> bool {
@@ -2533,7 +2546,10 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 const int plies = std::max(left, 0);
                 if ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from()))) {
                     const Bitboard absent = pins_count ? pinned_off(m.to()) : 0;
-                    if (!pos.see_ge(m, Value(-quiet_may_lose(plies, m)), absent)) return false;
+                    if (m != passed_over && !pos.see_ge(m, Value(-quiet_may_lose(plies, m)), absent)) {
+                        if (keeps_one && passed_over == MOVE_NONE) passed_over = m;
+                        return false;
+                    }
                     if (own_on(sp.edge_see) && teaches_edges && plies > 0
                         && !pos.see_ge(m, Value(-quiet_may_lose(plies - 1, m)), absent))
                         near_see = NEAR_QUIET;
@@ -2586,7 +2602,7 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
         TakeVoices take;   // of a capture, found before its search
         take.entry[0] = nullptr;
         if (takes_learn && m.is_capture()) {
-            take = take_voices(m, mover, captured_pt);
+            take = take_voices(worker->takes, pos, ss, take_label, m, captured_pt);
             const NodeVoices node = node_voices_now();
             for (int i = 0; i < 5; ++i) take.entry[3 + i] = takes_twin(node.entry[i]);
         }
@@ -2926,7 +2942,8 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
                 int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
                 int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
                 // TakeOrder: captures come by their learned chance, not by their victim and history. 2,048 for a unit
-                if (own_on(sp.take_order)) cap_hist = take_voices(m, pos.piece_on(m.from()), captured).of_move() / 32, mvv_lva = 0;
+                if (own_on(sp.take_order))
+                    cap_hist = take_voices(worker->takes, pos, ss, take_label, m, captured).of_move() / 32, mvv_lva = 0;
                 if (pos.see_ge(m, Value(-70))) {
                     score = 1500000 + mvv_lva + cap_hist;
                 } else {
@@ -3148,6 +3165,11 @@ static Value search_node(Position& pos, Stack* ss, Value alpha, Value beta, Dept
             }
         }
     }
+
+    // SeeAgain: the last word at an all node that is about to fail low has the quiet move that only its exchange dropped
+    if (passed_over != MOVE_NONE && !stop.load(std::memory_order_relaxed) && search_move(passed_over, true)
+        && !stop.load(std::memory_order_relaxed))
+        return best_value;
 
     // Checkmate/stalemate detection: only when NO legal moves exist
     if (moves_met == 0 && !stop.load(std::memory_order_relaxed)) {
