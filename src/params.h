@@ -254,6 +254,11 @@ struct SPSAParams {
     // The lesson of the static eval counts a change against the usual size of such changes lately. Quiet evasions in the
     // captures search teach the tables
     int eval_unit = 0, evasion_teach = 0;
+    // Each voice counts by a weight that is learned for the label and the depth of the node. A failure that was dear to prove
+    // teaches less, or more. Beside moves that were dear so far the others are reduced less, or more. Captures come earlier
+    // on squares where captures work now. A result takes the place of the same position's old one only if its search was
+    // not far smaller
+    int voice_weights = 0, hard_lesson = 0, hard_node = 0, focus_take = 0, effort_store = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -350,6 +355,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"EffortExt",       &SPSAParams::effort_ext,       -100,   100},
     {"EvalUnit",        &SPSAParams::eval_unit,        -100,   100},
     {"EvasionTeach",    &SPSAParams::evasion_teach,    -100,   100},
+    {"VoiceWeights",    &SPSAParams::voice_weights,    -100,   100},
+    {"HardLesson",      &SPSAParams::hard_lesson,      -100,   100},
+    {"HardNode",        &SPSAParams::hard_node,        -100,   100},
+    {"FocusTake",       &SPSAParams::focus_take,       -100,   100},
+    {"EffortStore",     &SPSAParams::effort_store,     -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
