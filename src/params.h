@@ -269,6 +269,10 @@ struct SPSAParams {
     // piece is learned, not fixed. Or LoserLater alone looks after the moves that enter one. A quiet move that loses by
     // exchange is reduced more, or less
     int hist_out = 0, check_for = 0, lesser_for = 0, loser_for = 0, gift_lmr = 0;
+    // Borrowed rules that nobody has asked yet. After a move raised alpha at a PV node the others lose plies by how far it
+    // rose, not two always. The cuts at the child's ply give way to the nodes that the moves so far took. The small
+    // ProbCut goes. The lesson for the opponent's move that held goes. The second search always has the full depth
+    int raise_size = 0, cutoffs_for = 0, small_pc_out = 0, held_out = 0, second_out = 0;
 
     // Reverse futility: extra margin when neither side's eval trend helps us
     int rfp_not_improving = 26;
@@ -380,6 +384,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"LesserFor",       &SPSAParams::lesser_for,       -100,   100},
     {"LoserFor",        &SPSAParams::loser_for,        -100,   100},
     {"GiftLmr",         &SPSAParams::gift_lmr,         -100,   100},
+    {"RaiseSize",       &SPSAParams::raise_size,       -100,   100},
+    {"CutoffsFor",      &SPSAParams::cutoffs_for,      -100,   100},
+    {"SmallPcOut",      &SPSAParams::small_pc_out,     -100,   100},
+    {"HeldOut",         &SPSAParams::held_out,         -100,   100},
+    {"SecondOut",       &SPSAParams::second_out,       -100,   100},
     // Main's own
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},

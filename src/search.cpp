@@ -330,8 +330,8 @@ struct SearchWorker {
     int take_works[2][64] = {}, takes_work = 1 << 18;
     int usual_held = 0;   // how often the moves of the hash entries have held, in 65536ths (HeldMove)
     // What the older histories usually take off a reduction, by the node's depth, and what GiftLmr usually adds, both in
-    // 2^16ths of its units
-    RunningMean usual_told[16], usual_gift;
+    // 2^16ths of its units. And what the cuts at the child's ply usually add (CutoffsFor)
+    RunningMean usual_told[16], usual_gift, usual_cuts[16];
     VoiceWeights voice_weights;
     Costs costs;
     FactOdds fact_odds;
@@ -2310,9 +2310,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
     // A small ProbCut from the hash entry alone: a lower bound far above beta ends the
     // node though the entry is up to four plies short. In check too, where Stockfish
-    // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024)
+    // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024). SmallPcOut takes it out
     const Value far_above = Value(beta + 337);
     if (!pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4
+        && !own_on(sp.small_pc_out)
         && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN) {
         ss->refuter = tt_move;
         return far_above;
@@ -2654,7 +2655,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                    + (tt_depth >= depth ? LMR_HASH_DEEP + (cut_node ? LMR_HASH_DEEP_CUT : 0) : 0);
             // More where nodes at the child's ply keep cutting, and less for the hash move where they do not
             const int child_cutoffs = (ss + 1)->cutoff_count;
-            r += cutoffs_part[std::min(child_cutoffs, 3)];
+            if (own_on(sp.cutoffs_for)) {
+                // CutoffsFor, ours: that count says how easily the moves so far were refuted, and their nodes say it finer.
+                // So its usual word at this depth stands in for it, and three eighths of a ply join it for moves that took
+                // half of the usual nodes, or come off it for twice as many
+                RunningMean& usual = worker->usual_cuts[std::min(depth, 15)];
+                usual.hear(int64_t(cutoffs_part[std::min(child_cutoffs, 3)]) << 16, 4096);
+                r += int(usual.mean >> 16) - std::clamp(6 * dear_so_far / (moves_played + 1), -640, 640);
+            } else
+                r += cutoffs_part[std::min(child_cutoffs, 3)];
             if (m == tt_move && child_cutoffs <= 1) r -= LMR_HASH_MOVE;
             if (is_quiet) {
                 int told = (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
@@ -2770,8 +2779,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // ply less. Only a PV node whose score lands inside (alpha, beta)
             // then pays for the full window, as a PV child.
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
+            // SecondOut: always at the full depth, since no other depth has won anything here (TEST 715)
             if (value > alpha) {
-                const int r_depth = full_depth
+                const int r_depth = own_on(sp.second_out) ? full_depth
+                                  : full_depth
                                   + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
                                   - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
                 // Not at a depth the reduced search already ran, and not after one
@@ -2823,8 +2834,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
         // How dear the move was to refute, in 64ths of a doubling above the usual nodes at its depth. A move that beats alpha
         // is searched again and says nothing of that
-        const bool counts_cost = (sp.cost_order | sp.cost_lmr | sp.cost_takes | sp.hard_lesson | sp.hard_node) && !pv_node
-                              && value <= alpha;
+        const bool counts_cost = (sp.cost_order | sp.cost_lmr | sp.cost_takes | sp.hard_lesson | sp.hard_node | sp.cutoffs_for)
+                              && !pv_node && value <= alpha;
         const int dear = counts_cost ? learn_cost(worker->costs.of_depth[std::clamp(new_depth, 0, 63)],
                                                   worker->costs.of_move[is_quiet][int(mover)][int(m.to())],
                                                   local_nodes - nodes_until) : 0;
@@ -2888,13 +2899,15 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             best_move_found = m;
 
             if (value > alpha) {
+                const int rise = int(value) - int(alpha);
                 alpha = value;
                 if (!left_out) ss->wanted = m;   // PlanMove
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
-                // rule is Stockfish's (Stephane Nicolet, 2022)
+                // rule is Stockfish's (Stephane Nicolet, 2022). RaiseSize, ours: the further alpha rose the less chance is
+                // left to them, so they lose a ply for each 40 centipawns of it, three at the most
                 if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
                     && std::abs(int(value)) < VALUE_TB_WIN_IN_MAX_PLY)
-                    depth -= RAISED_PLIES;
+                    depth -= own_on(sp.raise_size) ? std::min((rise + 20) / 40, 3) : RAISED_PLIES;
 
                 if (value >= beta) {
                 ss->refuter = m;
@@ -3346,10 +3359,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // capture earns a fixed step. A quiet move earns more with the depth and with how much better it did than
         // expected: it came late among its node's searched moves, or the value here lies well below the static eval of
         // this node or of its own. At shallow depth it takes one of those to earn any. The rule is Stockfish's
-        // (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe, 2025)
+        // (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe, 2025). HeldOut takes it out
         const Move prev_move = (ss - 1)->current_move;
         const Piece prev_pc = (ss - 1)->moved_piece;
-        if (bound == BOUND_UPPER && prev_move != MOVE_NONE && prev_pc != NO_PIECE) {
+        if (bound == BOUND_UPPER && prev_move != MOVE_NONE && prev_pc != NO_PIECE && !own_on(sp.held_out)) {
             if (prev_move.is_capture()) {
                 const PieceType victim = prev_move.is_en_passant() ? PAWN : pos.captured_type();
                 if (victim != PT_NONE)
@@ -4311,6 +4324,7 @@ void clear_search_history() {
         w->usual_held = 0;
         std::fill_n(w->usual_told, 16, RunningMean());
         w->usual_gift = RunningMean();
+        std::fill_n(w->usual_cuts, 16, RunningMean());
         w->voice_weights = VoiceWeights();
         w->costs = Costs();
         std::memset(&w->fact_odds, 0, sizeof(w->fact_odds));
