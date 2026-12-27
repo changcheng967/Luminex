@@ -57,7 +57,7 @@ public:
     // iterative reduction
     bool re_search = false;
     // Set by the node only around the null move's verification, a search that it runs at this same entry, which must not
-    // teach the opponent's move its eval change again
+    // teach the opponent's move its eval change again nor end on the eval that allowed the pass
     bool revisit = false;
     Voices voices;   // of the quiet move that the node looks at
 };

@@ -400,8 +400,6 @@ static void handle_go(const std::string& cmd) {
     if (!nnue::loaded()) std::exit(EXIT_FAILURE);
     print_net_report();
 
-    TT.new_search();
-
     // The go tokens. Only the side to move's clock is kept: the search never
     // needs the opponent's.
     std::istringstream ss(cmd);

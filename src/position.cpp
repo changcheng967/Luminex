@@ -144,7 +144,7 @@ void Position::set(const std::string& fen) {
     for (Bitboard b = pieces(); b;) {
         const Square s = pop_lsb(b);
         const Piece pc = board[s];
-        const KeyGroups& g = KEY_GROUPS[piece_kind(pc)];
+        const KeyGroups& g = KEY_GROUPS[piece_type_of(pc)];
         const Key psq = Zobrist::psq[pc][s];
         k ^= psq;
         st_->pawn_key ^= psq & g.pawn;
@@ -186,7 +186,7 @@ std::string Position::fen() const {
                 continue;
             }
             put_empty();
-            ss << piece_char(piece_color(pc), piece_kind(pc));
+            ss << piece_char(piece_color(pc), piece_type_of(pc));
         }
         put_empty();
         if (r > RANK_1) ss << '/';
@@ -231,7 +231,7 @@ Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
 }
 
 void Position::set_from(const Position& other) {
-    std::copy_n(other.pieces_by_type, int(ALL_PIECES), pieces_by_type);
+    std::copy_n(other.pieces_by_type, int(PT_NONE), pieces_by_type);
     std::copy_n(other.pieces_by_color, int(NO_COLOR), pieces_by_color);
     std::copy_n(other.board, int(SQUARE_NONE), board);
     std::copy_n(other.king_square, int(NO_COLOR), king_square);
@@ -245,45 +245,59 @@ void Position::set_from(const Position& other) {
     root_history_size_ = other.root_history_size_;
 }
 
-// The checks on the side to move's king and the pieces that keep others off, from the king's own lines. The first
-// piece on each line: an enemy slider of the line's kind there gives check. Behind it, by x-ray (the first pieces
-// lifted), such a slider makes the first piece, of either colour, a blocker (block_checkers). The enemy king never
-// gives check.
+// The sliders of the other side that see c's king, from the king's own lines, and in `blockers` the pieces of either colour
+// that alone keep one off: the first piece on each line is lifted, and a slider of the line's kind that then sees the king
+// makes it a blocker
+Bitboard Position::sliders_on(Color c, Bitboard& blockers) const {
+    const Color them = Color(c ^ 1);
+    const Square ksq = king_square[c];
+    const Bitboard occupied = pieces(), straight = pieces(them, ROOK, QUEEN), diagonal = pieces(them, BISHOP, QUEEN);
+    const Bitboard first_straight = rook_attacks_bb(ksq, occupied) & occupied;
+    const Bitboard first_diagonal = bishop_attacks_bb(ksq, occupied) & occupied;
+    Bitboard behind = (rook_attacks_bb(ksq, occupied ^ first_straight) & ~first_straight & straight)
+                    | (bishop_attacks_bb(ksq, occupied ^ first_diagonal) & ~first_diagonal & diagonal);
+    Bitboard lifted = BB_EMPTY;
+    while (behind) lifted |= between_bb(ksq, pop_lsb(behind)) & occupied;
+    blockers = lifted;
+    return (first_straight & straight) | (first_diagonal & diagonal);
+}
+
+// The checks on the side to move's king and the pieces that keep others off. The enemy king never gives check
 void Position::set_check_info(StateInfo* si) {
     const Color us = side_to_move_, them = Color(us ^ 1);
     const Square ksq = king_square[us];
-    const Bitboard occupied = pieces();
-    const Bitboard straight = pieces(them, ROOK, QUEEN), diagonal = pieces(them, BISHOP, QUEEN);
-    const Bitboard first_straight = rook_attacks_bb(ksq, occupied) & occupied;
-    const Bitboard first_diagonal = bishop_attacks_bb(ksq, occupied) & occupied;
-    si->checkers = (first_straight & straight) | (first_diagonal & diagonal)
-                 | (pawn_attacks_bb(us, ksq) & pieces(them, PAWN)) | (knight_attacks_bb(ksq) & pieces(them, KNIGHT));
-
-    Bitboard behind = (rook_attacks_bb(ksq, occupied ^ first_straight) & ~first_straight & straight)
-                    | (bishop_attacks_bb(ksq, occupied ^ first_diagonal) & ~first_diagonal & diagonal);
-    Bitboard blockers = BB_EMPTY;
-    while (behind) blockers |= between_bb(ksq, pop_lsb(behind)) & occupied;   // the lifted piece
-    si->block_checkers = blockers;
+    si->checkers = sliders_on(us, si->block_checkers) | (pawn_attacks_bb(us, ksq) & pieces(them, PAWN))
+                 | (knight_attacks_bb(ksq) & pieces(them, KNIGHT));
+    si->theirs_known = false;
 }
 
-// Makes a move, or changes nothing and says false: with a full state stack, or for a move of no piece of the side to
-// move's. Every key is worked out in registers and stored once, and the child's hash entry loads as soon as its key is
-// known, so that the board, the checks and the network's update hide the wait for memory
+// The sliders of the other side among `present` that see c's king when the pieces stand as in occ
+inline Bitboard Position::on_king(Color c, Bitboard occ, Bitboard present) const {
+    const Bitboard others = pieces(Color(c ^ 1)) & present;
+    const Square ksq = king_square[c];
+    return others & ((rook_attacks_bb(ksq, occ) & (pieces(ROOK) | pieces(QUEEN)))
+                     | (bishop_attacks_bb(ksq, occ) & (pieces(BISHOP) | pieces(QUEEN))));
+}
+
+// Makes a legal move, or with a full state stack changes nothing and says false. Every key is worked out in registers
+// and stored once, and the child's hash entry loads as soon as its key is known, so that the board, the checks and the
+// network's update hide the wait for memory
 bool Position::do_move(Move m) {
+    if (st_ply >= MAX_STATES - 2) return false;
     const Square from = m.from(), to = m.to();
     const Piece pc = board[from], taken = board[to];   // an en passant capture takes nothing from its destination
     const Color us = side_to_move_, them = Color(us ^ 1);
-    if (st_ply >= MAX_STATES - 2 || pc == NO_PIECE || piece_color(pc) != us) return false;
+    assert(color_of_piece(pc) == us);
     assert(taken == NO_PIECE || (piece_color(taken) == them && m.is_capture()));   // as the generator and legal() have it
-    const PieceType pt = piece_kind(pc);
+    const PieceType pt = piece_type_of(pc), victim = piece_type_of(taken);
     const Bitboard from_bb = square_bb(from), to_bb = square_bb(to);
 
     const StateInfo& old = *st_;
     StateInfo& st = state_stack[++st_ply];
     st_ = &st;
     ++game_ply_;
-    st.captured_piece = piece_type_of(taken);
-    const bool starts_clock = (pt == PAWN) | (taken != NO_PIECE);   // of the 50-move rule, anew
+    st.captured_piece = victim;
+    const bool starts_clock = (pt == PAWN) | (victim != PT_NONE);   // of the 50-move rule, anew
     st.halfmove_clock = (old.halfmove_clock + 1) & (int(starts_clock) - 1);
 
     Key key = old.next_key, pawns = old.pawn_key, minor = old.minor_key, major = old.major_key;
@@ -297,8 +311,7 @@ bool Position::do_move(Move m) {
         major ^= squares & g.major;
     };
 
-    if (taken != NO_PIECE) {
-        const PieceType victim = piece_kind(taken);
+    if (victim != PT_NONE) {
         change(victim, theirs, Zobrist::psq[taken][to]);
         pieces_by_type[victim] ^= to_bb;
         pieces_by_color[them] ^= to_bb;
@@ -327,11 +340,11 @@ bool Position::do_move(Move m) {
                 move_rook(rook_from, rook_to);
             }
         } else if (m.is_en_passant()) {
-            const Square victim = Square(to - (us == WHITE ? 8 : -8));
-            change(PAWN, theirs, Zobrist::psq[make_piece(them, PAWN)][victim]);
-            pieces_by_type[PAWN] ^= square_bb(victim);
-            pieces_by_color[them] ^= square_bb(victim);
-            board[victim] = NO_PIECE;
+            const Square pawn = Square(to - (us == WHITE ? 8 : -8));
+            change(PAWN, theirs, Zobrist::psq[make_piece(them, PAWN)][pawn]);
+            pieces_by_type[PAWN] ^= square_bb(pawn);
+            pieces_by_color[them] ^= square_bb(pawn);
+            board[pawn] = NO_PIECE;
         }
     }
 
@@ -388,11 +401,11 @@ void Position::undo_move(Move m) {
     Piece pc = board[to];
     pieces_by_color[us] ^= from_bb | to_bb;
     if (m.is_promotion()) {
-        pieces_by_type[piece_kind(pc)] ^= to_bb;
+        pieces_by_type[piece_type_of(pc)] ^= to_bb;
         pieces_by_type[PAWN] ^= from_bb;
         pc = make_piece(us, PAWN);
     } else {
-        pieces_by_type[piece_kind(pc)] ^= from_bb | to_bb;
+        pieces_by_type[piece_type_of(pc)] ^= from_bb | to_bb;
     }
     board[from] = pc;
     board[to] = NO_PIECE;
@@ -403,7 +416,7 @@ void Position::undo_move(Move m) {
     } else if (m.is_en_passant()) {
         put_piece(them, PAWN, Square(to - (us == WHITE ? 8 : -8)));
     }
-    if (piece_kind(pc) == KING) {
+    if (piece_type_of(pc) == KING) {
         king_square[us] = from;
         if (m.is_castling()) {
             const auto [rook_from, rook_to] = castling_rook(to);
@@ -452,41 +465,36 @@ void Position::assert_consistency() const {
 #ifndef NDEBUG
     for (int s = A1; s <= H8; ++s) {
         const Piece pc = board[s];
-        assert(square_bb(Square(s)) & (pc == NO_PIECE ? ~pieces() : pieces(piece_color(pc), piece_kind(pc))));
+        assert(square_bb(Square(s)) & (pc == NO_PIECE ? ~pieces() : pieces(piece_color(pc), piece_type_of(pc))));
     }
 #endif
 }
 
-// Whether the exchanges on m's destination leave the side to move at least threshold. The sides take turns, each with
-// its least valuable piece, and each may stop where taking gains it nothing. Asked as a question the exchange needs no
-// sum (the chessprogramming wiki's swap algorithm with a threshold): the side whose piece stands on the square keeps
-// its claim when it can lose that piece outright, or when nothing can take it. Else the other side takes, and claims
-// the opposite. Attacks are looked up only as far as the least valuable piece, with the pieces that took lifted off,
-// so the lines behind them open by themselves.
-bool Position::see_ge(Move m, Value threshold) const {
-    static constexpr Value PIECE_VALUE[KING + 1] = {PAWN_VALUE, KNIGHT_VALUE, BISHOP_VALUE, ROOK_VALUE, QUEEN_VALUE, 0};
+// The exchange behind see_ge, once m is played: whether it leaves the side that moved what see_ge asked for. `stands` is
+// the piece on the square, a promoted pawn as what it became, and `room` what the side it belongs to may still lose. The
+// sides take turns, each with its least valuable piece, and each may stop where taking gains it nothing. Asked as a
+// question the exchange needs no sum (the chessprogramming wiki's swap algorithm with a threshold): the side whose piece
+// stands on the square keeps its claim when it can lose that piece outright, or when nothing can take it. Else the other
+// side takes, and claims the opposite. Attacks are looked up only as far as the least valuable piece, with the pieces
+// that took lifted off, so the lines behind them open by themselves.
+bool Position::exchange_holds(Move m, PieceType stands, Value room) const {
     const Square from = m.from(), to = m.to();
-    const PieceType victim = m.is_en_passant() ? PAWN : piece_type_on(to);
-    Value gain = victim == PT_NONE ? VALUE_ZERO : PIECE_VALUE[victim];
-    PieceType stands = piece_type_on(from);   // the piece on the square: a promoted pawn as what it became
-    if (m.is_promotion()) {
-        stands = m.promotion_type();
-        gain += PIECE_VALUE[stands] - PIECE_VALUE[PAWN];
-    } else if (stands == PT_NONE)
-        stands = PAWN;
-
-    // What the side whose piece stands on the square may still lose. No exchange adds to the first capture
-    Value room = gain - threshold;
-    if (room < 0) return false;
-    if (PIECE_VALUE[stands] <= room) return true;
-
-    Bitboard occ = pieces() ^ square_bb(from);
-    if (m.is_en_passant()) occ ^= square_bb(Square(to - (side_to_move_ == WHITE ? 8 : -8)));
-    const Color us = side_to_move_;
+    const Color us = side_to_move_, them = Color(us ^ 1);
     Color side = us;   // whose piece stands on the square
+    Bitboard came = square_bb(from);   // and where it came from, with the pawn that an en passant capture lifts
+    if (m.is_en_passant()) came |= square_bb(Square(to - (us == WHITE ? 8 : -8)));
+    Bitboard occ = pieces() ^ came;
+    Bitboard shields[NO_COLOR];
+    shields[us] = king_blockers(us);
+    shields[them] = king_blockers(them);
+    Bitboard pinned = BB_EMPTY;   // the taker's pieces found unable to take
     do {
         const Color taker = Color(side ^ 1);
-        const Bitboard own = pieces(taker) & occ;
+        Bitboard own = pieces(taker) & occ & ~pinned;
+        // Whatever stands on the square is taken, so the checks come from the sliders elsewhere
+        const Bitboard elsewhere = occ & ~square_bb(to);
+        // Where the piece has uncovered a check by coming, only the king answers it by taking here
+        if ((shields[taker] & came) && on_king(taker, occ | square_bb(to), elsewhere)) own &= pieces(KING);
         PieceType kind;
         Bitboard with;   // the taker's pieces of its least valuable kind that attacks the square
         if ((with = pawn_attacks_bb(side, to) & own & pieces(PAWN))) kind = PAWN;
@@ -509,10 +517,21 @@ bool Position::see_ge(Move m, Value threshold) const {
                 }
             }
         }
-        occ ^= with & -with;
+        // A piece that alone kept a slider off its own king before the move takes only along that line. Where one of these
+        // does not, the side looks again without it. Pins count in Stockfish's exchange since 2009 (Marco Costalba)
+        Bitboard held = BB_EMPTY;
+        for (Bitboard tied = with & shields[taker]; tied;) {
+            const Bitboard piece = square_bb(pop_lsb(tied));
+            if (on_king(taker, (occ ^ piece) | square_bb(to), elsewhere)) held |= piece;
+        }
+        pinned |= held;
+        if (held) continue;
+        came = with & -with;
+        occ ^= came;
         room = PIECE_VALUE[stands] - room - 1;
         stands = kind;
         side = taker;
+        pinned = BB_EMPTY;
     } while (PIECE_VALUE[stands] > room);
     return side == us;
 }
@@ -558,7 +577,7 @@ bool Position::pseudo_legal(Move m) const {
     const Color us = side_to_move_;
     const Bitboard from_bb = square_bb(from), to_bb = square_bb(to);
     if (!(pieces(us) & from_bb) || (pieces(us) & to_bb)) return false;
-    const PieceType pt = piece_kind(board[from]);
+    const PieceType pt = piece_type_of(board[from]);
     const uint16_t flags = m.flags();
 
     // legal() looks at the rook, the path and the attacked squares

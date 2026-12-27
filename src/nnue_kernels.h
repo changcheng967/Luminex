@@ -68,9 +68,9 @@ struct TailView {
     float out_b = 0.0f;
     bool l2_by_input = false;
     bool l3_batched = false;
-    // Groups: each 32-input chunk's slot in the activation bytes the kernel reads, and how many neighbouring slots
-    // are a group, whose products may meet in one int16 sum (1, 2, 4 or 8, group_chunks)
-    const uint8_t* l2_slot = nullptr;
+    // Groups: where each 32-input chunk's slot begins in the activation bytes the kernel reads, and how many neighbouring
+    // slots are a group, whose products may meet in one int16 sum (1, 2, 4 or 8, group_chunks)
+    const uint16_t* l2_slot = nullptr;
     int l2_group = 1;
 };
 
@@ -882,10 +882,13 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
     // bytes back to input order.
     for (int side = 0; side < 2; ++side) {
         const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
-        auto put = [&](int l, __m256i x0, __m256i x1) {
+#if defined(LK_L2_GROUPS)
+        const uint16_t* slot = t.l2_slot + side * L1 / 32;   // the next chunk's
+#endif
+        auto put = [&]([[maybe_unused]] int l, __m256i x0, __m256i x1) {
             const __m256i y = screlu_bytes(x0, x1);
 #if defined(LK_L2_GROUPS)
-            _mm256_storeu_si256((__m256i*)(h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32]), y);   // the chunk's slot
+            _mm256_storeu_si256((__m256i*)(h_i8 + *slot++), y);
 #else
             _mm256_storeu_si256((__m256i*)(h_i8 + side * L1 + l), _mm256_permute4x64_epi64(y, 0xD8));
 #endif
@@ -1083,8 +1086,9 @@ float forward_int8_impl(const int16_t* acc_stm, const int16_t* acc_nstm, [[maybe
     uint8_t h_i8[2 * NNUE_L1_MAX];
     for (int side = 0; side < 2; ++side) {
         const int16_t* acc = side == 0 ? acc_stm : acc_nstm;
+        const uint16_t* slot = t.l2_slot + side * L1 / 32;   // the next chunk's
         const auto put = [&](int l, auto lanes) {
-            uint8_t* out = h_i8 + 32 * t.l2_slot[(side * L1 + l) / 32];
+            uint8_t* out = h_i8 + *slot++;
             _mm_storeu_si128((__m128i*)out, screlu_bytes(lanes(l), lanes(l + 16)));
             _mm_storeu_si128((__m128i*)(out + 16), screlu_bytes(lanes(l + 8), lanes(l + 24)));
         };
