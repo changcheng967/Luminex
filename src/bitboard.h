@@ -39,12 +39,8 @@ constexpr Bitboard BB_FILE_F = 0x2020202020202020ULL;
 constexpr Bitboard BB_FILE_G = 0x4040404040404040ULL;
 constexpr Bitboard BB_FILE_H = 0x8080808080808080ULL;
 
-constexpr Bitboard BB_CENTER = (BB_FILE_D | BB_FILE_E) & (BB_RANK_4 | BB_RANK_5);
-
 // Bitboard utility functions. A square's bit is none for SQUARE_NONE
 constexpr Bitboard square_bb(Square s) { return Bitboard(is_ok(s)) << (s & 63); }
-constexpr Bitboard rank_bb(Rank r) { return BB_RANK_1 << 8 * r; }
-constexpr Bitboard file_bb(File f) { return BB_FILE_A << f; }
 // Bit scans and counts from <bit>: constexpr on every compiler, and one
 // instruction each with BMI1 and POPCNT (tzcnt and popcnt in x86-64-v3).
 constexpr Square lsb(Bitboard b) { return static_cast<Square>(std::countr_zero(b)); }

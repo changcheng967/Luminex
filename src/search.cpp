@@ -295,16 +295,13 @@ inline void prefetch_eval_cache(uint64_t key) {
 }
 
 // The uncorrected eval from the thread's cache, or computed and kept there.
-// tactical is the HCE's qsearch mode. The network gives both modes one value,
-// and where the HCE evaluates (no network, or UseNNUE off) their entries take
-// different checks. Every check is odd, so a slot never written, which holds 0,
-// matches no position.
-inline Value cached_evaluate(const Position& pos, bool tactical) {
+// Every check is odd, so a slot never written, which holds 0, matches no position.
+inline Value cached_evaluate(const Position& pos) {
     const uint64_t key = pos.key();
     EvalCacheEntry& e = worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
-    const uint32_t check = (uint32_t(key >> 32) ^ (tactical && !nnue::enabled() ? 0x9E3779B9u : 0u)) | 1u;
+    const uint32_t check = uint32_t(key >> 32) | 1u;
     if (e.check != check) {
-        e.value = int32_t(evaluate(pos, tactical));
+        e.value = int32_t(evaluate(pos));
         e.check = check;
     }
     return Value(e.value);
@@ -665,14 +662,14 @@ inline Value static_eval_of(const Position& pos, Value raw, int correction) {
 // The eval of a leaf that the captures search does not enter
 inline Value eval_cached(const Position& pos) {
     Value known;
-    return known_endgame(pos, known) ? known : Value(cached_evaluate(pos, false) + get_total_correction(pos));
+    return known_endgame(pos, known) ? known : Value(cached_evaluate(pos) + get_total_correction(pos));
 }
 
 // The root's static eval, written into the root's entry
 static void set_root_eval(const Position& pos, Stack* root) {
     root_eval_known = !pos.is_check();
     if (root_eval_known && !known_endgame(pos, root->static_eval))
-        root->static_eval = static_eval_of(pos, cached_evaluate(pos, false), get_total_correction(pos));
+        root->static_eval = static_eval_of(pos, cached_evaluate(pos), get_total_correction(pos));
 }
 
 // When the search began (go, or go ponder): thinking time on the move counts
@@ -1069,7 +1066,7 @@ inline int mvv_lva(const Position& pos, Move m) {
 Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // Check for max ply to prevent stack overflow
     if (ss->ply >= MAX_PLY) {
-        return evaluate(pos, true);
+        return evaluate(pos);
     }
     if (ss->ply > sel_depth) sel_depth = ss->ply;
 
@@ -1079,7 +1076,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (depth < -12) {
         ScoredMove evasions[MAX_MOVES];
         const bool mated = pos.is_check() && generate<MOVES_LEGAL>(pos, evasions) == evasions;
-        return mated ? -VALUE_MATE + ss->ply : evaluate(pos, true);
+        return mated ? -VALUE_MATE + ss->ply : evaluate(pos);
     }
     if (depth < -4 && !pos.is_check()) return eval_cached(pos);
 
@@ -1122,8 +1119,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     if (!in_check) {
         if (known_endgame(pos, eval)) tt_eval_store = eval;
         else {
-            // Qsearch reads and fills the cache in the HCE's tactical mode
-            tt_eval_store = tt_found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos, true);
+            tt_eval_store = tt_found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos);
             eval = static_eval_of(pos, tt_eval_store, get_total_correction(pos));
         }
 
@@ -1364,7 +1360,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         known_eg = known_endgame(pos, eval);
         if (known_eg) tt_store_eval = eval;
         else {
-            tt_store_eval = found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos, false);
+            tt_store_eval = found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos);
             correction = get_total_correction(pos);
             eval = static_eval_of(pos, tt_store_eval, correction);
         }
@@ -2024,14 +2020,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
                 (*it)->value += ORDER_CHECK * ODDS / 1000;
 
-        // Eval-change ordering, with the network and from depth 9: a quiet
-        // move's change of the raw static eval (the child's, from our side, less
-        // the node's) joins its score, clamped to 300 cp, up to 64 moves a node.
+        // Eval-change ordering from depth 9: a quiet move's change of the raw
+        // static eval (the child's, from our side, less the node's) joins its
+        // score, clamped to 300 cp, up to 64 moves a node.
         // Only children whose eval stands in their hash entry or in the eval
         // cache take part, since a fresh one costs more than the order gains.
         // key_after misses a new en passant square and lost castling rights, and
         // a child in check keeps no eval, so those children give none.
-        if (order_depth >= 9 && nnue::enabled() && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE) {
+        if (order_depth >= 9 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE) {
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if (it->move != tt_move && !it->move.is_castling()) {
                     const Key after = pos.key_after(it->move);
@@ -2202,7 +2198,7 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
 
 // A ponder or infinite search ends on the GUI's word only (UCI: "do not exit
 // the search in ponder mode, even if it's mate"). A reply ready early (the
-// depth limit, a forced mate, a book move) waits here for ponderhit or stop.
+// depth limit, a forced mate) waits here for ponderhit or stop.
 // After a ponderhit an infinite search still waits for stop.
 void hold_reply(const SearchBudget& request) {
     while (!g_stop_requested) {
@@ -2623,7 +2619,7 @@ void clear_learned() {
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         w->node_odds = NodeOdds();
         std::memset(w->corrections, 0, sizeof(w->corrections));
-        std::memset(w->eval_cache, 0, sizeof(w->eval_cache));   // its evals may be another evaluator's
+        std::memset(w->eval_cache, 0, sizeof(w->eval_cache));   // its evals may be another network's
     }
 }
 

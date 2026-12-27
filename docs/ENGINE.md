@@ -65,9 +65,10 @@ a bare king on one side, and a queen against a single rook, bishop or knight.
 
 ### Without a network
 
-With `UseNNUE` off, or when no network is found, the hand-crafted evaluation
-plays. It scores material, piece squares, mobility, pawn structure, passed
-pawns, king safety and known endgames.
+The engine does not play without a network. When it finds none, `go` prints an
+error and ends the program. Only `bench` searches without one, by a count of the
+men, each worth a little more near the middle of the board. So its node count
+tells one search from another and stays the same when the network changes.
 
 ## Search
 
@@ -303,7 +304,6 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 | `UCI_ShowWDL` | false | true, false | Adds win, draw and loss per mille to the info lines |
 | `Move Overhead` | 30 | 0 to 5000 | Milliseconds kept back on each move |
 | `Contempt` | 0 | -1000 to 1000 | Avoids draws, in internal units |
-| `BookFile` | empty | a file | Polyglot opening book |
 | `SyzygyPath` | empty | folders | Syzygy endgame tables |
 | `SyzygyProbeDepth` | 1 | 1 to 100 | Least depth at which the largest tables are asked |
 | `SyzygyProbeLimit` | 7 | 0 to 7 | Most men on the board when the tables are asked |
@@ -318,7 +318,6 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 
 | Option | Default | Values | What it does |
 |---|---|---|---|
-| `UseNNUE` | true | true, false | Evaluates with the network, or without it by hand-crafted rules |
 | `NNUEFile` | the built-in network | a file | Loads another network |
 | `SimdLevel` | auto | a kernel level | Forces `avx512vnni`, `avx512`, `avxvnni`, `avx2` or `base`, or on ARM `dotprod` or `base` |
 
@@ -479,12 +478,11 @@ src/
   tt.h/.cpp           the hash table
   largepages.h        large pages for the hash table, network and histories
   tbprobe.cpp         the Syzygy reader
-  book.h/.cpp         the Polyglot book
 
   nnue.h/.cpp         the network: loading, lanes, relations, kernel levels
   nnue_kernels.h      its SIMD kernels, written once for every level
-  evaluate.h          the hand-crafted evaluation's features and values
-  evaluation.cpp      the hand-crafted evaluation and the endings by rules
+  evaluate.h          what the search asks of the evaluation
+  evaluation.cpp      the endings by rules, and the count without a network
   kpk.cpp             the bitbase for king and pawn against king
 
 docs/ENGINE.md        this page
@@ -521,7 +519,6 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 
 - The correction history, its tables and what they look at
 - Stopping by the stability of the best move
-- The features of the hand-crafted evaluation
 
 ### From elsewhere
 
