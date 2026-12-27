@@ -214,7 +214,7 @@ struct SPSAParams {
 
     static constexpr int COUNT = 6;  // fields read from spsa_params.txt
 
-    // Reverse futility: extra margin when neither side's eval trend helps us
+    // Reverse futility: extra margin where the eval has not risen since our last move
     int rfp_not_improving = 26;
     // ProbCut: rbeta = beta + probcut_margin
     int probcut_margin   = 173;

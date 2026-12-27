@@ -22,8 +22,8 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
 
     // In check a piece other than the king must take the one checker or close its line
     Bitboard reach = BB_ALL;
-    if constexpr (T == MOVES_EVASIONS)
-        reach = more_than_one(pos.checkers()) ? BB_EMPTY : between_bb(ksq, lsb(pos.checkers())) | pos.checkers();
+    if (const Bitboard checkers = pos.checkers())
+        reach = more_than_one(checkers) ? BB_EMPTY : between_bb(ksq, lsb(checkers)) | checkers;
 
     // Writes a move and its place, which are one word
     static_assert(offsetof(ScoredMove, move) == 0 && offsetof(ScoredMove, place) == 2
@@ -112,7 +112,7 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
     add_all(KING, ksq, king_attacks_bb(ksq) & prey, king_attacks_bb(ksq) & empty);
 
     // Castling, out of check, with the king and the rook on their first squares. legal() checks the path
-    if constexpr (QUIETS && T != MOVES_EVASIONS) {
+    if constexpr (QUIETS) {
         if (pos.castling_rights() && !pos.checkers() && ksq == relative_square(us, E1)) {
             const Piece rook = make_piece(us, ROOK);
             if (pos.castling_allowed(us == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE)
@@ -129,20 +129,16 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
 
 template<MoveSet T>
 ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
-    if constexpr (T == MOVES_LEGAL) {
-        ScoredMove* const end = pos.is_check() ? generate_moves<MOVES_EVASIONS>(pos, moveList)
-                                               : generate_moves<MOVES_PSEUDO>(pos, moveList);
-        // Keep the legal ones, in generation order. A move is illegal only when
-        // the king makes it, a piece that shields the king does, or it takes en
-        // passant: the evasions answer the check already.
-        const Bitboard doubtful = pos.king_blockers() | square_bb(pos.king_sq(pos.side_to_move()));
-        return std::remove_if(moveList, end, [&](const ScoredMove& sm) {
-            const Move m = sm.move;
-            return ((doubtful & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true);
-        });
-    } else {
-        return generate_moves<T>(pos, moveList);
-    }
+    ScoredMove* const end = generate_moves<T>(pos, moveList);
+    if constexpr (T != MOVES_LEGAL) return end;
+    // Keep the legal ones, in generation order. A move is illegal only when
+    // the king makes it, a piece that shields the king does, or it takes en
+    // passant: in check the others answer the check already.
+    const Bitboard doubtful = pos.king_blockers() | square_bb(pos.king_sq(pos.side_to_move()));
+    return std::remove_if(moveList, end, [&](const ScoredMove& sm) {
+        const Move m = sm.move;
+        return ((doubtful & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true);
+    });
 }
 
 // Explicit template instantiations

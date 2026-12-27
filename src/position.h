@@ -24,6 +24,8 @@ struct StateInfo {
     Key major_key = 0;            // Major piece hash (rooks + queens)
     Bitboard checkers = 0;
     Bitboard block_checkers = 0;
+    Bitboard block_theirs = 0;    // the same before the other side's king, once theirs_known (Position::shields)
+    bool theirs_known = false;
     int castling_rights = 0;      // the CastlingRight bits of both sides
     int halfmove_clock = 0;  // Half-moves since last pawn push or capture (for 50-move rule)
     Square ep_square = SQUARE_NONE;
@@ -111,6 +113,9 @@ private:
     void assert_consistency() const;   // in debug builds the board and the bitboards agree
 
     void set_check_info(StateInfo* st);
+    Bitboard blockers_of(Color c) const;
+    Bitboard shields(Color c) const;
+    Bitboard on_king(Color c, Bitboard occ, Bitboard present) const;
 
     Bitboard pieces_by_type[ALL_PIECES] = {};
     Bitboard pieces_by_color[NO_COLOR] = {};

@@ -28,15 +28,13 @@ using Depth = int;
 constexpr int MAX_PLY = 246;
 constexpr int MAX_MOVES = 512;
 
-// The move sets the generator produces: legal moves, captures and
-// promotions, quiet moves, evasions of a check, and every pseudo-legal move
-// outside check
+// The move sets the generator produces: legal moves, captures and queen
+// promotions, and quiet moves. The last two are pseudo-legal, in check those
+// alone that answer it
 enum MoveSet : int {
     MOVES_LEGAL,
     MOVES_CAPTURES,
-    MOVES_QUIETS,
-    MOVES_EVASIONS,
-    MOVES_PSEUDO
+    MOVES_QUIETS
 };
 
 // Piece types

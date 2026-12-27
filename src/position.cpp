@@ -245,25 +245,49 @@ void Position::set_from(const Position& other) {
     root_history_size_ = other.root_history_size_;
 }
 
-// The checks on the side to move's king and the pieces that keep others off, from the king's own lines. The first
-// piece on each line: an enemy slider of the line's kind there gives check. Behind it, by x-ray (the first pieces
-// lifted), such a slider makes the first piece, of either colour, a blocker (block_checkers). The enemy king never
-// gives check.
+// The pieces of either colour that alone keep a slider of the other side off c's king, from the king's own lines: the
+// first piece on each line is lifted, and a slider of the line's kind that then sees the king makes it a blocker
+inline Bitboard Position::blockers_of(Color c) const {
+    const Color them = Color(c ^ 1);
+    const Square ksq = king_square[c];
+    const Bitboard occupied = pieces();
+    const Bitboard first_straight = rook_attacks_bb(ksq, occupied) & occupied;
+    const Bitboard first_diagonal = bishop_attacks_bb(ksq, occupied) & occupied;
+    Bitboard behind = (rook_attacks_bb(ksq, occupied ^ first_straight) & ~first_straight & pieces(them, ROOK, QUEEN))
+                    | (bishop_attacks_bb(ksq, occupied ^ first_diagonal) & ~first_diagonal & pieces(them, BISHOP, QUEEN));
+    Bitboard blockers = BB_EMPTY;
+    while (behind) blockers |= between_bb(ksq, pop_lsb(behind)) & occupied;   // the lifted piece
+    return blockers;
+}
+
+// The checks on the side to move's king and the pieces that keep others off. The enemy king never gives check
 void Position::set_check_info(StateInfo* si) {
     const Color us = side_to_move_, them = Color(us ^ 1);
     const Square ksq = king_square[us];
-    const Bitboard occupied = pieces();
-    const Bitboard straight = pieces(them, ROOK, QUEEN), diagonal = pieces(them, BISHOP, QUEEN);
-    const Bitboard first_straight = rook_attacks_bb(ksq, occupied) & occupied;
-    const Bitboard first_diagonal = bishop_attacks_bb(ksq, occupied) & occupied;
-    si->checkers = (first_straight & straight) | (first_diagonal & diagonal)
+    si->checkers = (rook_attacks_bb(ksq, pieces()) & pieces(them, ROOK, QUEEN))
+                 | (bishop_attacks_bb(ksq, pieces()) & pieces(them, BISHOP, QUEEN))
                  | (pawn_attacks_bb(us, ksq) & pieces(them, PAWN)) | (knight_attacks_bb(ksq) & pieces(them, KNIGHT));
+    si->block_checkers = blockers_of(us);
+    si->theirs_known = false;
+}
 
-    Bitboard behind = (rook_attacks_bb(ksq, occupied ^ first_straight) & ~first_straight & straight)
-                    | (bishop_attacks_bb(ksq, occupied ^ first_diagonal) & ~first_diagonal & diagonal);
-    Bitboard blockers = BB_EMPTY;
-    while (behind) blockers |= between_bb(ksq, pop_lsb(behind)) & occupied;   // the lifted piece
-    si->block_checkers = blockers;
+// The blockers before the king of c. Those of the side to move are known, the others are found when an exchange first
+// asks for them
+inline Bitboard Position::shields(Color c) const {
+    if (c == side_to_move_) return st_->block_checkers;
+    if (!st_->theirs_known) {
+        st_->block_theirs = blockers_of(c);
+        st_->theirs_known = true;
+    }
+    return st_->block_theirs;
+}
+
+// The sliders of the other side among `present` that see c's king when the pieces stand as in occ
+inline Bitboard Position::on_king(Color c, Bitboard occ, Bitboard present) const {
+    const Bitboard others = pieces(Color(c ^ 1)) & present;
+    const Square ksq = king_square[c];
+    return others & ((rook_attacks_bb(ksq, occ) & (pieces(ROOK) | pieces(QUEEN)))
+                     | (bishop_attacks_bb(ksq, occ) & (pieces(BISHOP) | pieces(QUEEN))));
 }
 
 // Makes a move, or changes nothing and says false: with a full state stack, or for a move of no piece of the side to
@@ -484,9 +508,19 @@ bool Position::see_ge(Move m, Value threshold) const {
     if (m.is_en_passant()) occ ^= square_bb(Square(to - (side_to_move_ == WHITE ? 8 : -8)));
     const Color us = side_to_move_;
     Color side = us;   // whose piece stands on the square
+    Bitboard came = square_bb(from);   // and where it came from
     do {
         const Color taker = Color(side ^ 1);
-        const Bitboard own = pieces(taker) & occ;
+        const Bitboard shield = shields(taker);
+        Bitboard own = pieces(taker) & occ;
+        // Where the piece has uncovered a check by coming, only the king answers it by taking here
+        if ((shield & came) && on_king(taker, occ | square_bb(to), occ)) own &= pieces(KING);
+        // And a piece that alone keeps a slider off its own king takes only along that line. Pins count in Stockfish's
+        // exchange since 2009 (Marco Costalba)
+        for (Bitboard tied = own & shield; tied;) {
+            const Bitboard piece = square_bb(pop_lsb(tied));
+            if (on_king(taker, (occ ^ piece) | square_bb(to), occ)) own ^= piece;
+        }
         PieceType kind;
         Bitboard with;   // the taker's pieces of its least valuable kind that attacks the square
         if ((with = pawn_attacks_bb(side, to) & own & pieces(PAWN))) kind = PAWN;
@@ -509,7 +543,8 @@ bool Position::see_ge(Move m, Value threshold) const {
                 }
             }
         }
-        occ ^= with & -with;
+        came = with & -with;
+        occ ^= came;
         room = PIECE_VALUE[stands] - room - 1;
         stands = kind;
         side = taker;

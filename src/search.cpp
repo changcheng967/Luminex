@@ -1305,19 +1305,23 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const bool bound_cuts = !pv_node && bounds_hold
                          && (tt_bound_probed & (tt_value >= beta ? BOUND_LOWER : BOUND_UPPER));
 
+    // A root that is not in check has a static eval, in its entry at ply -1. What looks one or two entries back for an
+    // eval then begins a ply nearer the root
+    const int root_reach = root_eval_known ? 1 : 0;
+
     // The entry is asked for the depth that the node would really be searched at,
     // after the ply of the hindsight rule and the one that it loses for want of a
     // hash move (both below). Else a node that lost a ply never cut on the entry
     // it had stored itself when it was asked again at the same depth. The two
     // matter to an entry of the node's depth or up to two plies less
     Depth asked = depth;
-    if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2) {
-        if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
+    if (bound_cuts && tt_depth <= depth && tt_depth >= depth - 2) {
+        if (ss->ply >= 1 - root_reach && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
             Value own_eval;   // as the node will have it
             if (!known_endgame(pos, own_eval)) own_eval = static_eval_of(pos, tt_entry.eval(), get_total_correction(pos));
             asked += hindsight(ss - 1, depth, own_eval);
         }
-        if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
+        if (tt_move == MOVE_NONE && !left_out && asked >= 4 && !ss->re_search) asked--;
     }
 
     if (bound_cuts && tt_depth >= asked) {
@@ -1380,19 +1384,11 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // A node in check has no static eval: eval stays 0 and nothing here prunes
     // on it. It passes on the one from two plies back, so the tests of the
     // nodes after it compare against an eval, not 0. Stockfish carries the
-    // eval through a check the same way. When the root has a static eval (its
-    // entry is at ply -1), each test below reaches one ply nearer the root: the
-    // root's eval is read from ply 0 (worsening) and 1 (improving, the in-check
-    // carry).
-    const int root_reach = root_eval_known ? 1 : 0;
+    // eval through a check the same way.
     ss->static_eval = pos.is_check() && ss->ply >= 2 - root_reach ? (ss - 2)->static_eval : eval;
 
     // A node in check is never improving (no eval of its own)
     ss->improving = (ss->ply >= 2 - root_reach && !pos.is_check() && eval > (ss - 2)->static_eval);
-
-    // Opponent worsening: their last move did not help them. A parent in check
-    // holds the eval it carried.
-    bool opponent_worsening = (ss->ply >= 1 - root_reach && eval > -(ss - 1)->static_eval);
 
     // The opponent's last move, when it was quiet, learns from the change it made to the static eval, seen from its own
     // side and before any search: every table that spoke for it, and the main history. Neither side in check, and once
@@ -1413,8 +1409,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // extensions miss
     ss->forced_ply_count = pos.is_check() ? (ss - 2)->forced_ply_count + 1 : 0;
 
-    // Hindsight depth, from ply 1: the rule reads only the parent
-    if (!pv_node && ss->ply >= 1 && !pos.is_check()) {
+    // Hindsight depth: the rule reads only the parent, which may be the root
+    if (!pv_node && ss->ply >= 1 - root_reach && !pos.is_check()) {
         depth += hindsight(ss - 1, depth, eval);
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
@@ -1436,11 +1432,11 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // It never falls below 0, where the options could take it, so a node cuts
     // only with its eval at beta or above. Not in a singular verification:
     // ProbCut and the null move skip it too, since pruning there shortcuts the
-    // measurement it exists to make
-    const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
-                                       + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
+    // measurement it exists to make. Nor in a null move's, which would repeat
+    // the eval that allowed the pass
+    const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + (ss->improving ? 0 : sp.rfp_not_improving)
                                        + (queens_on ? sp.queens_rfp : 0) + (popcount(pos.pieces()) <= 12 ? -30 : 0));
-    if (!pv_node && !pos.is_check() && depth <= 11 && refined_eval - rev_margin >= beta && !left_out) {
+    if (!pv_node && !pos.is_check() && depth <= 11 && refined_eval - rev_margin >= beta && !left_out && !ss->revisit) {
         // The static eval stays in the hash table where the node had no entry,
         // for its next visit and for the order of the quiet moves above it.
         // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
@@ -1457,7 +1453,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Shahin, 2024), so never two in a row, and not inside a verification
     // search's ply window. The side to move needs a piece of its own: with only
     // king and pawns, passing is the move zugzwang forbids. piece_count (both
-    // sides' pieces) still sizes R and the verification.
+    // sides' pieces) still sizes R.
     const int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
     const int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
@@ -1485,18 +1481,17 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // Distrust mate and table-win scores from null move
             if (null_value >= VALUE_TB_WIN_IN_MAX_PLY) null_value = beta;
 
-            // Verification: same position, nulls banned for the first
-            // 3/4 of the remaining depth. High depth always verifies, and low
-            // piece counts verify early (zugzwang-prone endgames).
-            bool holds = true;
-            if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
-                const int saved = std::exchange(worker->nmp_disabled_ply, ss->ply + 3 * (depth - R) / 4);
-                ss->revisit = true;
-                holds = search_worker(pos, ss, beta - 1, beta, depth - R, false) >= beta;
-                ss->revisit = false;
-                worker->nmp_disabled_ply = saved;
-            }
-            if (holds) return null_value;
+            // At high depth the cut is verified, against zugzwang: the same position by its moves, passes banned for the
+            // first 3/4 of the depth that is left. Two plies at the least, since a captures search would stand pat on
+            // the eval that allowed the pass
+            if (depth < 14) return null_value;
+            const int left = std::max(depth - R, 2);
+            const int saved = std::exchange(worker->nmp_disabled_ply, ss->ply + 3 * left / 4);
+            ss->revisit = true;
+            const Value verified = search_worker(pos, ss, beta - 1, beta, left, false);
+            ss->revisit = false;
+            worker->nmp_disabled_ply = saved;
+            if (verified >= beta) return null_value;
         }
     }
 
@@ -1565,6 +1560,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
+    bool node_deeper = false;   // whether the test gave every move of the node a ply
     if (tt_move != MOVE_NONE && !pv_node && tt_depth >= depth - 4 && depth >= 7 &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN
         // No singular test inside a verification search: the inner test's
@@ -1585,6 +1581,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             const int short_by = sBeta - singular_value;
             if (short_by > depth * sp.dext_margin / 16) singular_extension = short_by > 3 * depth ? 2 : 1;
             depth++;
+            node_deeper = true;
         } else if (singular_value >= beta) {
             // Multi-cut: other moves beat beta too
             return singular_value;
@@ -1664,9 +1661,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // those after it stand hardly better, and the list ends there. Ethereal ends its quiet moves so (Andrew Grant)
     bool list_ends = false;
 
-    // The squares whose pieces may have a pseudo-legal move that is illegal: the king's and those of the pieces that shield
-    // him, in check every one. An en passant capture is looked at in any case
-    const Bitboard may_be_illegal = pos.is_check() ? BB_ALL : pos.king_blockers() | square_bb(pos.king_sq(stm));
+    // The squares whose pieces may have a generated move that is illegal: the king's and those of the pieces that shield
+    // him. In check the lists hold the others' moves that answer it alone. An en passant capture is looked at in any case
+    const Bitboard may_be_illegal = pos.king_blockers() | square_bb(pos.king_sq(stm));
 
     // The squares that the other side attacks, and those that its sliders do. Every square until the quiet moves' order
     // works them out
@@ -1891,9 +1888,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             return false;
         }
 
-        // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more
+        // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more. The hash
+        // move's count the one that the singular test gave the whole node
         best_value = value;
-        ss->cutoff_count += pv_node || ext_count < 2 ? 1 : 0;
+        ss->cutoff_count += pv_node || ext_count + (node_deeper && m == tt_move ? 1 : 0) < 2 ? 1 : 0;
 
         // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth one higher
         // where the static eval did not foresee the cutoff, is larger for the hash move and grows with the moves that
@@ -2319,7 +2317,9 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 const int reduction = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)] + RANK_OFFSET - RANK_PV_NODE
                                     + RANK_ON_PV + LMR_OFFSET - LMR_ON_PV - LMR_RANK * rank;
                 const int first_depth = std::min(full_depth, std::max(1, full_depth - reduction / LMR_PLY) + 1);
+                worker->stack[0].reduction = full_depth - first_depth;   // the reply's hindsight rule reads it
                 value = search_child(best_alpha, best_alpha + 1, first_depth, true);
+                worker->stack[0].reduction = 0;
                 if (first_depth < full_depth && value > best_alpha) {
                     worker->stack[1].re_search = true;
                     value = search_child(best_alpha, best_alpha + 1, full_depth, true);
