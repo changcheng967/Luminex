@@ -73,6 +73,7 @@ class LargeArray {
                   "the elements are zeroed bytes, never constructed or destroyed");
 public:
     LargeArray() = default;
+    explicit LargeArray(std::size_t n) { reset(n); }
     ~LargeArray() { large_free(p_); }
     LargeArray(const LargeArray&) = delete;
     LargeArray& operator=(const LargeArray&) = delete;

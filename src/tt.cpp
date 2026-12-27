@@ -32,14 +32,11 @@ void TranspositionTable::resize(size_t mb) {
     // Exactly the Hash given, 16,384 clusters of 64 bytes a MB: cluster_of()
     // indexes any number of them, not only powers of two.
     const size_t clusters = mb * 1024 * 1024 / sizeof(TTCluster);
-    pow2_ = std::has_single_bit(clusters);
-    rot_ = clusters > 1 ? 64 - int(std::bit_width(clusters - 1)) : 0;
+    rot_ = 64 - int(std::bit_width(clusters - 1));
     table.reset(clusters);   // frees the old table first, the new one zeroed
 }
 
-void TranspositionTable::clear() {
-    if (!table.empty()) std::memset(table.data(), 0, table.size() * sizeof(TTCluster));
-}
+void TranspositionTable::clear() { std::memset(table.data(), 0, table.size() * sizeof(TTCluster)); }
 
 // The place of the first entry that holds the key's position, 3 for none. depth_ == 0 marks an empty slot (clear() zeroes
 // the table), and stored entries are depth + 127 >= 127. All three are asked at once, since no processor can guess which
@@ -54,12 +51,6 @@ static int place_of(const TTCluster& cluster, uint64_t key) {
 }
 
 TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
-    if (table.empty()) {
-        static TTEntry dummy;
-        found = false;
-        return &dummy;
-    }
-
     TTCluster& cluster = table[cluster_of(key)];
     if (const int place = place_of(cluster, key); place < 3) {
         TTEntry* entry = &cluster.entry[place];
@@ -86,7 +77,6 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
 }
 
 const TTEntry* TranspositionTable::peek(uint64_t key) const {
-    if (table.empty()) return nullptr;
     const TTCluster& cluster = table[cluster_of(key)];
     const int place = place_of(cluster, key);
     return place < 3 ? &cluster.entry[place] : nullptr;
@@ -97,7 +87,6 @@ const TTEntry* TranspositionTable::peek(uint64_t key) const {
 // tested apart, or the empty slots would count as full whenever the number of
 // the search wraps to 0.
 size_t TranspositionTable::hashfull() const {
-    if (table.empty()) return 0;
     const size_t sample = std::min<size_t>(334, table.size());
     int cnt = 0;
     for (size_t i = 0; i < sample; ++i)
@@ -105,11 +94,6 @@ size_t TranspositionTable::hashfull() const {
     return cnt * 1000 / (sample * 3);
 }
 
-void TranspositionTable::prefetch(uint64_t key) const {
-    // do_move prefetches before the table exists too (perft, bench's perft):
-    // an empty table has no entry to index.
-    if (!table.empty())
-        __builtin_prefetch(&table[cluster_of(key)], 0, 3);
-}
+void TranspositionTable::prefetch(uint64_t key) const { __builtin_prefetch(&table[cluster_of(key)], 0, 3); }
 
 } // namespace luminex

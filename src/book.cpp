@@ -218,7 +218,7 @@ uint64_t compute_polyglot_key(const Position& pos) {
     // Polyglot's kinds of pieces: 0 the black pawn, 1 the white one, 2 the black knight, and so on to the white king, 11
     for (int sq = 0; sq < 64; sq++)
         if (const Piece p = pos.piece_on(Square(sq)); p != NO_PIECE)
-            key ^= POLYGLOT_RANDOM[64 * (2 * piece_kind(p) + (piece_color(p) == WHITE)) + sq];
+            key ^= POLYGLOT_RANDOM[64 * (2 * piece_type_of(p) + (piece_color(p) == WHITE)) + sq];
 
     // Castling
     if (pos.castling_allowed(WHITE_KINGSIDE))  key ^= POLYGLOT_RANDOM[768 + 0];

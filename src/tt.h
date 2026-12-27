@@ -47,8 +47,8 @@ public:
     void resize(size_t mb);
     void clear();
     // Allocated on first use (isready or a search), not at startup, so a
-    // GUI's Hash setting is the only allocation.
-    void ensure_allocated() { if (table.empty()) resize(DEFAULT_MB); }
+    // GUI's Hash setting is the only allocation. Until then it is one cluster.
+    void ensure_allocated() { if (table.size() == 1) resize(DEFAULT_MB); }
     static constexpr size_t DEFAULT_MB = 256;
 
     TTEntry* probe(uint64_t key, bool& found);
@@ -66,24 +66,18 @@ public:
     size_t hashfull() const;
 
 private:
-    // The cluster that holds key, in a table of any size N. A power of two takes
-    // the key's low bits, as the table always has. Any other N takes the high
-    // half of rotl(key, 64 - k) * N, 2^k being the next power of two: the
-    // rotation puts those same k low bits on top with the key's high bits below
-    // them, so the product spreads keys evenly over all N clusters (and equals
-    // key & (N - 1) when N is 2^k). key32 checks the key's high 32 bits: the
-    // power-of-two index never reads them, the other reads them only to put a
-    // key on one side of a boundary between two clusters, which keeps a false
-    // match at 1 in 2^32 or rarer. (Past 2^32 clusters, Hash 262,144, index and
-    // key32 share bits either way.)
-    size_t cluster_of(uint64_t key) const {
-        return pow2_ ? size_t(key) & (table.size() - 1)
-                     : size_t((unsigned __int128)std::rotl(key, rot_) * table.size() >> 64);
-    }
+    // The cluster that holds key, in a table of any size N: the high half of
+    // rotl(key, 64 - k) * N, 2^k being the first power of two not below N. The
+    // rotation puts the key's low k bits on top with its high bits below them, so
+    // the product spreads keys evenly over all N clusters, and where N is 2^k it
+    // is those k bits. key32 checks the key's high 32 bits: they only put a key on
+    // one side of a boundary between two clusters, which keeps a false match at 1
+    // in 2^32 or rarer. (Past 2^32 clusters, Hash 262,144, index and key32 share
+    // bits.)
+    size_t cluster_of(uint64_t key) const { return size_t((unsigned __int128)std::rotl(key, rot_) * table.size() >> 64); }
 
-    LargeArray<TTCluster> table;   // 2 MiB pages where the system allows (LargeArray)
-    int rot_ = 0;                  // 64 - k
-    bool pow2_ = true;             // N is a power of two
+    LargeArray<TTCluster> table{1};   // 2 MiB pages where the system allows (LargeArray)
+    int rot_ = 64;                    // 64 - k
     uint8_t search_id8 = 0;
 };
 

@@ -134,7 +134,8 @@ ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
     // Keep the legal ones, in generation order. A move is illegal only when
     // the king makes it, a piece that shields the king does, or it takes en
     // passant: in check the others answer the check already.
-    const Bitboard doubtful = pos.king_blockers() | square_bb(pos.king_sq(pos.side_to_move()));
+    const Color us = pos.side_to_move();
+    const Bitboard doubtful = pos.king_blockers(us) | square_bb(pos.king_sq(us));
     return std::remove_if(moveList, end, [&](const ScoredMove& sm) {
         const Move m = sm.move;
         return ((doubtful & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true);

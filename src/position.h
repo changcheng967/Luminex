@@ -24,7 +24,7 @@ struct StateInfo {
     Key major_key = 0;            // Major piece hash (rooks + queens)
     Bitboard checkers = 0;
     Bitboard block_checkers = 0;
-    Bitboard block_theirs = 0;    // the same before the other side's king, once theirs_known (Position::shields)
+    Bitboard block_theirs = 0;    // the same before the other side's king, once theirs_known (king_blockers)
     bool theirs_known = false;
     int castling_rights = 0;      // the CastlingRight bits of both sides
     int halfmove_clock = 0;  // Half-moves since last pawn push or capture (for 50-move rule)
@@ -59,13 +59,22 @@ public:
 
     Piece piece_on(Square s) const { return is_ok(s) ? board[s] : NO_PIECE; }
     PieceType piece_type_on(Square s) const { return piece_type_of(piece_on(s)); }
+    // What m takes, PT_NONE for a quiet move
+    PieceType victim_of(Move m) const { return m.is_en_passant() ? PAWN : piece_type_on(m.to()); }
     Color side_to_move() const { return side_to_move_; }
 
     Bitboard checkers() const { return st_->checkers; }
     bool is_check() const { return checkers() != 0; }
-    // Pieces of either colour alone between the side to move's king and an
-    // enemy slider aimed at it (set_check_info computes them)
-    Bitboard king_blockers() const { return st_->block_checkers; }
+    // Pieces of either colour alone between c's king and an enemy slider aimed at it. Those before the side to move's king
+    // are known (set_check_info), the others are worked out at the first question
+    Bitboard king_blockers(Color c) const {
+        if (c == side_to_move_) return st_->block_checkers;
+        if (!st_->theirs_known) {
+            sliders_on(c, st_->block_theirs);
+            st_->theirs_known = true;
+        }
+        return st_->block_theirs;
+    }
 
     Square ep_square() const { return st_->ep_square; }
     Square king_sq(Color c) const { return king_square[c]; }
@@ -99,6 +108,7 @@ public:
     void do_null_move();
     void undo_null_move();
 
+    // Whether the exchanges on m's destination leave the side to move at least threshold
     bool see_ge(Move m, Value threshold = VALUE_ZERO) const;
 
     bool legal(Move m, bool skip_pseudo = false) const;
@@ -113,11 +123,11 @@ private:
     void assert_consistency() const;   // in debug builds the board and the bitboards agree
 
     void set_check_info(StateInfo* st);
-    Bitboard blockers_of(Color c) const;
-    Bitboard shields(Color c) const;
+    Bitboard sliders_on(Color c, Bitboard& blockers) const;
     Bitboard on_king(Color c, Bitboard occ, Bitboard present) const;
+    bool exchange_holds(Move m, PieceType stands, Value room) const;
 
-    Bitboard pieces_by_type[ALL_PIECES] = {};
+    Bitboard pieces_by_type[PT_NONE] = {};
     Bitboard pieces_by_color[NO_COLOR] = {};
     Piece board[SQUARE_NONE];  // Initialized in constructor to NO_PIECE
 
@@ -154,6 +164,15 @@ inline Key Position::key_after(Move m) const {
     const Square from = m.from(), to = m.to();
     const Key* const mover = Zobrist::psq[board[from]];
     return st_->next_key ^ mover[from] ^ mover[to] ^ Zobrist::psq[board[to]][to];
+}
+
+// Most questions are answered here, where they are asked: the first capture gains too little, or what takes may be lost
+// as well
+inline bool Position::see_ge(Move m, Value threshold) const {
+    const PieceType stands = m.is_promotion() ? m.promotion_type() : piece_type_on(m.from());
+    const Value gain = PIECE_VALUE[victim_of(m)] + (m.is_promotion() ? PIECE_VALUE[stands] - PAWN_VALUE : VALUE_ZERO);
+    const Value room = gain - threshold;
+    return room >= 0 && (PIECE_VALUE[stands] <= room || exchange_holds(m, stands, room));
 }
 
 } // namespace luminex
