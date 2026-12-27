@@ -1670,10 +1670,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // works them out
     Bitboard attacked = BB_ALL, on_open_lines = BB_ALL;
 
-    // What a quiet move may lose by exchange before it is pruned, by what the node is expected to do. This is ours: at an
-    // all node the dropped move may have been the one that beats alpha, and nobody looks again. At a cut node the first
-    // moves decide, and the parent checks an answer that fails low
-    const int quiet_exchange = all_node ? QUIET_EXCHANGE_ALL : cut_node ? QUIET_EXCHANGE_CUT : QUIET_EXCHANGE_PV;
+    // How bad the chance of a quiet move may be before it is pruned for any loss by exchange, by what the node is expected
+    // to do. At an all node the dropped move may have been the one that beats alpha, and nobody looks again. At a cut node
+    // the first moves decide, and the parent checks an answer that fails low
+    const int loss_bar = all_node ? QUIET_LOSS_BAR_ALL : cut_node ? QUIET_LOSS_BAR_CUT : QUIET_LOSS_BAR_PV;
 
     // Teaches the correction history how far the node's value lies from its eval. Not at a PV node or at depth 1, not in a
     // singular test, whose value omits the hash move, and nothing of known wins and known endgames
@@ -1687,7 +1687,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // each use
     auto search_move = [&, ss, beta, cut_node, left_out, tt_move, tt_value, tt_depth, tt_bound_probed, in_check, eval, pv_node,
                         on_pv, all_node, own_pieces, may_prune, may_be_illegal, singular_extension, gap_eval, rank_slope,
-                        rank_node_part, lmr_node_part, node_label, quiet_exchange](Move m, bool is_quiet) -> bool {
+                        rank_node_part, lmr_node_part, node_label, loss_bar](Move m, bool is_quiet) -> bool {
         if (stop.load(std::memory_order_relaxed) || m == left_out) return false;
 
         // Generated moves are pseudo-legal already, and most need no further look
@@ -1703,6 +1703,16 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         const bool gives_chk = check_squares->gives_check(pos, m, pt);
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
         const int odds = is_quiet ? find_voices(worker, ss, pawn_row, own_row, mover, m, ss->voices) : 0;
+        // And what the node says of it at its place among the searched ones: the first four apart, then to the 6th, the
+        // 9th, the 15th, and all later ones together
+        NodeVoices node_voices{};
+        if (is_quiet) {
+            static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
+            const int band = BAND[std::min(moves_played, 15)];
+            node_voices = {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
+                            &node_hash[m == tt_move ? 1 : 0],
+                            &node_odds.mover[pt][gives_chk ? 1 : 0]}};
+        }
         const QuietHistory history = is_quiet ? quiet_history(rows, pt, m) : QuietHistory{};
         const PieceType captured_pt = m.is_capture() ? pos.victim_of(m) : PT_NONE;
         int16_t* const take_entry = m.is_capture() ? &worker->capture_history[mover][m.to()][captured_pt] : nullptr;
@@ -1744,11 +1754,15 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                         return false;
                     }
                 }
-                // And when it loses more by exchange than that depth allows. Nothing can take it where the square it enters
-                // is not attacked and no slider looks through the one it leaves, and no more than the piece can be lost
-                const int plies = std::max(left, 0), may_lose = quiet_exchange * plies * plies / 10;
-                const bool in_reach = (attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from()));
-                if ((in_reach & (PIECE_VALUE[pt] > may_lose)) && !pos.see_ge(m, -may_lose)) return false;
+                // And when it loses more by exchange than its chance can bear. A loss of 110 centipawns takes a unit off the
+                // log odds, at every depth alike, counted in our own searches where the test was left out. What is left has
+                // to stand above a bar that falls with the depth. This is ours. Nothing can take the move where the square it
+                // enters is not attacked and no slider looks through the one it leaves, and no more than the piece can be lost
+                if ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from()))) {
+                    const int spare = odds_of(odds) + node_voices.sum() + (loss_bar + QUIET_LOSS_BAR_PLY * depth) * 65536 / 100;
+                    const int may_lose = QUIET_LOSS * std::max(spare / 1024, 0) / 64;
+                    if (PIECE_VALUE[pt] > may_lose && !pos.see_ge(m, -may_lose)) return false;
+                }
             }
         }
 
@@ -1813,17 +1827,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         ss->voices.speaks = is_quiet && !m.is_promotion();
         ss->move_count = moves_played + 1;
         ss->reduction = reduced ? full_depth - new_depth : 0;
-
-        // What the node says of a quiet move, found before the search counts the move
-        NodeVoices node_voices{};
-        if (is_quiet) {
-            // The first four searched moves apart, then to the 6th, the 9th, the 15th, and all later ones together
-            static constexpr uint8_t BAND[16] = {0, 1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 7};
-            const int band = BAND[std::min(moves_played, 15)];
-            node_voices = {{&node_odds.place[node_label][std::min(depth, 16) - 1][band], &node_gap, &node_line,
-                            &node_hash[m == tt_move ? 1 : 0],
-                            &node_odds.mover[pt][gives_chk ? 1 : 0]}};
-        }
 
         if (!pos.do_move(m)) return false;
         prefetch_eval_cache(pos.key());
