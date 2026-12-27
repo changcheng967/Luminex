@@ -248,6 +248,9 @@ struct SearchWorker {
     int16_t move_odds[2][64][64] = {};
     int16_t low_ply_odds[4][12][64] = {};
     NodeOdds node_odds;
+    // How far each root move, by its squares, ended below the best one when it was last searched, in centipawns, -1 before
+    // that. Emptied before every search
+    int16_t root_gap[64][64];
     // In correction_keys' order, 32 KiB each. Per worker: shared, every thread
     // would write six of their lines a node.
     CorrectionTable corrections[6];
@@ -1321,6 +1324,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         }
         if (tt_move == MOVE_NONE && !left_out && asked >= 4 && !ss->re_search) asked--;
     }
+    // Who asks decides too. From depth 9 on an answer has to be a ply deeper, since a wrong one costs the most there. A
+    // singular test, which only wants to know whether the node has another move, takes one a ply short
+    asked += int(depth >= 9) - int(left_out != MOVE_NONE);
 
     if (bound_cuts && tt_depth >= asked) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
@@ -1570,8 +1576,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
         Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin / 320);
         ss->excluded_move = tt_move;
-        // The verification searches this same node without its hash move, so it keeps the node's own label
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
+        // The verification searches this same node without its hash move, so it keeps the node's own label. It takes a
+        // sixth of all nodes, so it goes a ply less deep than half of the depth
+        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 3) / 2, cut_node);
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta) {
             // All moves of the node go a ply deeper, as in Stockfish, and the TT
@@ -2299,12 +2306,15 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
             // PVS: every move but the first gets a zero-window scout first. A late one is searched shallower, by what
             // its rank takes off at any PV node (the move loop's sum), and again in full where it beats alpha.
-            // Stockfish reduces at its root too
+            // Stockfish reduces at its root too. The gap is ours: a move that ended within 20 of the best one last time
+            // beats it in 0.8 of 100 cases, one that ended 40 and more behind in 0.1, so it goes up to a ply shallower
             Value value = VALUE_ZERO;
+            int16_t& gap = worker->root_gap[int(it->move.from())][int(it->move.to())];
             if (moves_searched > 0) {
                 const int rank = moves_searched + 1;
                 const int reduction = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)] + RANK_OFFSET - RANK_PV_NODE
-                                    + RANK_ON_PV + LMR_OFFSET - LMR_ON_PV - LMR_RANK * rank;
+                                    + RANK_ON_PV + LMR_OFFSET - LMR_ON_PV - LMR_RANK * rank
+                                    + (gap >= 0 ? std::clamp((gap - 30) * 10, -300, LMR_PLY) : 0);
                 const int first_depth = std::min(full_depth, std::max(1, full_depth - reduction / LMR_PLY) + 1);
                 worker->stack[0].reduction = full_depth - first_depth;   // the reply's hindsight rule reads it
                 value = search_child(best_alpha, best_alpha + 1, first_depth, true);
@@ -2320,6 +2330,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             pos.undo_move(it->move);
             if (stop.load(std::memory_order_relaxed)) break;   // a stopped search's value is not used
             ++moves_searched;
+            gap = int16_t(std::clamp(int(best_alpha) - int(value), 0, 9999));
 
             if (value > r.best_value) {
                 r.best_value = value;
@@ -2374,6 +2385,7 @@ static void begin_worker_search(SearchWorker* w, const Position& pos) {
     worker = w;
     local_nodes = last_reported_nodes = 0;
     std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
+    std::memset(w->root_gap, 0xFF, sizeof(w->root_gap));
     for (int i = 0; i < int(std::size(w->stack_room)); ++i) {
         Stack& entry = w->stack_room[i];
         entry.ply = i - SearchWorker::BEFORE_ROOT - 1;
