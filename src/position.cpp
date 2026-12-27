@@ -479,20 +479,22 @@ void Position::assert_consistency() const {
 // that took lifted off, so the lines behind them open by themselves.
 bool Position::exchange_holds(Move m, PieceType stands, Value room) const {
     const Square from = m.from(), to = m.to();
-    Bitboard occ = pieces() ^ square_bb(from);
-    if (m.is_en_passant()) occ ^= square_bb(Square(to - (side_to_move_ == WHITE ? 8 : -8)));
     const Color us = side_to_move_, them = Color(us ^ 1);
+    Color side = us;   // whose piece stands on the square
+    Bitboard came = square_bb(from);   // and where it came from, with the pawn that an en passant capture lifts
+    if (m.is_en_passant()) came |= square_bb(Square(to - (us == WHITE ? 8 : -8)));
+    Bitboard occ = pieces() ^ came;
     Bitboard shields[NO_COLOR];
     shields[us] = king_blockers(us);
     shields[them] = king_blockers(them);
-    Color side = us;   // whose piece stands on the square
-    Bitboard came = square_bb(from);   // and where it came from
     Bitboard pinned = BB_EMPTY;   // the taker's pieces found unable to take
     do {
         const Color taker = Color(side ^ 1);
         Bitboard own = pieces(taker) & occ & ~pinned;
+        // Whatever stands on the square is taken, so the checks come from the sliders elsewhere
+        const Bitboard elsewhere = occ & ~square_bb(to);
         // Where the piece has uncovered a check by coming, only the king answers it by taking here
-        if ((shields[taker] & came) && on_king(taker, occ | square_bb(to), occ)) own &= pieces(KING);
+        if ((shields[taker] & came) && on_king(taker, occ | square_bb(to), elsewhere)) own &= pieces(KING);
         PieceType kind;
         Bitboard with;   // the taker's pieces of its least valuable kind that attacks the square
         if ((with = pawn_attacks_bb(side, to) & own & pieces(PAWN))) kind = PAWN;
@@ -515,12 +517,12 @@ bool Position::exchange_holds(Move m, PieceType stands, Value room) const {
                 }
             }
         }
-        // A piece that alone keeps a slider off its own king takes only along that line. Where one of these does not, the
-        // side looks again without it. Pins count in Stockfish's exchange since 2009 (Marco Costalba)
+        // A piece that alone kept a slider off its own king before the move takes only along that line. Where one of these
+        // does not, the side looks again without it. Pins count in Stockfish's exchange since 2009 (Marco Costalba)
         Bitboard held = BB_EMPTY;
         for (Bitboard tied = with & shields[taker]; tied;) {
             const Bitboard piece = square_bb(pop_lsb(tied));
-            if (on_king(taker, (occ ^ piece) | square_bb(to), occ)) held |= piece;
+            if (on_king(taker, (occ ^ piece) | square_bb(to), elsewhere)) held |= piece;
         }
         pinned |= held;
         if (held) continue;

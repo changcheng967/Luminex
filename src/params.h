@@ -30,7 +30,7 @@ inline constexpr int LATE_COUNT = 4;              // moves
 inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
 inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
 
-// Pruning a quiet move by its log odds, by futility and by exchange
+// Pruning a quiet move by futility and by exchange, both at a depth that its log odds move
 inline constexpr int QUIET_ODDS = 166;            // weight of them in the depth it is judged at, percent
 inline constexpr int QUIET_ODDS_OFFSET = 3500;    // added to that, points of the tables
 inline constexpr int QUIET_ODDS_PLY = 3399;       // the points that move that depth by a ply

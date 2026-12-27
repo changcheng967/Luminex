@@ -1419,7 +1419,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // move only because its reduced search failed low and stored none. Nor in a
     // singular test: the node has a hash move, the one left out. Without a jump,
     // as in hindsight()
-    depth -= !pv_node & (tt_move == MOVE_NONE) & !left_out & (depth >= 4) & !ss->re_search;
+    const bool guesses = tt_move == MOVE_NONE;
+    depth -= !pv_node & guesses & !left_out & (depth >= 4) & !ss->re_search;
 
     // Tunable search constants (SPSAParams, params.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
@@ -1762,7 +1763,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Extensions, three plies at the most: the singular test's for the hash move, and a ply each for a check that wins
         // 123 and more by exchange, for a recapture at a PV node that loses nothing (the chessprogramming wiki's), and
         // where nothing else extends for every move of a side that is in check for the third time in a row, since late
-        // moves of such a line would be reduced. None from twice the iteration's depth on, so no line grows without end
+        // moves of such a line would be reduced. From twice the iteration's depth on a move gets none of them
         const bool may_grow = ss->ply < 2 * iter_depth;
         int ext_count = m == tt_move ? singular_extension : 0;
         if (gives_chk && pos.see_ge(m, Value(123))) ++ext_count;
