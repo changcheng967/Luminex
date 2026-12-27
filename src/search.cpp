@@ -3448,8 +3448,8 @@ Move search(Position& pos, const SearchBudget& request) {
     return best_move;
 }
 
-// The printed score and the win, draw and loss estimate come from an ordered logit fitted to 179,375 scored moves of
-// our own 40+0.4 games (OpenBench test 873, network gen1024w_02q). With u = ln(men / 32), the side to move wins at
+// The printed score and the win, draw and loss estimate come from an ordered logit fitted to 300,553 scored moves of
+// our own 40+0.4 games (OpenBench test 1160, network gen1024w_04q). With u = ln(men / 32), the side to move wins at
 // score x with chance 1/(1+exp((a-x)/b)) and loses with 1/(1+exp((a+x)/b)), where a and b are cubics in u. a is
 // the score at which the side to move wins half its games, so a score is printed as 100 x / a, and +1.00 means a
 // 50% chance to win at any material. Refit when the network changes.
@@ -3459,8 +3459,8 @@ struct WinModel {
 
 static WinModel win_model(const Position& pos) {
     const double u = std::log(std::clamp(popcount(pos.pieces()), 2, 32) / 32.0);
-    return {239.5360 + u * (-92.3755 + u * (1.7918 + u * -77.8359)),
-            91.5714 + u * (117.4721 + u * (157.3873 + u * 38.2290))};
+    return {242.5944 + u * (-19.0450 + u * (118.4603 + u * -48.0229)),
+            82.6434 + u * (119.7747 + u * (181.7252 + u * 49.2764))};
 }
 
 void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, int time_ms,

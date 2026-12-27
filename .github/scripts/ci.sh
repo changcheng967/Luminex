@@ -20,7 +20,7 @@
 # ----- the network pin
 # The network the release binaries carry. fetch-net downloads it and checks
 # its sha256, so every build embeds exactly the shipped file. The pin is
-# gen1024w_02q (luminex_gen1024w_02q_i8.nnue on the engine-archives
+# gen1024w_04q (luminex_gen1024w_04q_i8.nnue on the engine-archives
 # pre-release). Shipping a new network means attaching it to a release and
 # moving pin_url, pin_sha256 and pin_about here. The url's file name is the
 # network's real name and its only source: fetch-net saves the file under it,
@@ -29,9 +29,9 @@
 # the file under it (net fails a build that names another network).
 # pin_about, the network's name and a line on how it was made, goes into the
 # development build's notes (dev-release).
-pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen1024w_02q_i8.nnue
-pin_sha256=f1a2ec1d80676988938382e289589e70d247cff8c63b046e90ce33b4b5f73cec
-pin_about="gen1024w_02q: V8 (gen1024w, docs/NNUE.md), gen768u widened from 768 to 1,024 lanes, with eight readouts in place of sixteen and three more kinds of inputs: the pawns of three neighbouring files as they stand, the whole balance of material, and passed pawns with what stands before them. The file is LNT8 with 73,728 piece-square rows and 121,724 relation rows. It is gen768u_01's float network, given the new inputs and trained for 50,000 steps, widened and trained for 450,000, then for 1,350,000 more, on Leela data relabelled by BT4 (eleven months of test91 games, and test80 games of July 2023 to June 2024), with 3 percent of every batch from positions sampled inside Stockfish's search during its self-play and valued by BT4 (the set sf-searchtree-bt4 by xushawn, at the share of Stockfish's own recipe). Its readouts alone then learned the engine's rounding for 20,000 steps. Its output is scaled by 0.97 to keep the scale of the network before it"
+pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen1024w_04q_i8.nnue
+pin_sha256=0b05b5ff242d1aaedc572f72b4170555f26fa9a42d56dd9d72b58a03135db5c6
+pin_about="gen1024w_04q: V8 (gen1024w, docs/NNUE.md), the network gen1024w_02q trained on for 1.2 million steps. The file is LNT8 with 73,728 piece-square rows and 121,724 relation rows. It learned from Leela data relabelled by BT4: for 150,000 steps from eleven months of test91 games and test80 games of January to June 2024, for 257,000 at a constant rate with three quarters of the games from Leela's runs of 2021 to 2023, then for 800,000 at a falling rate from the newer games again. 3 percent of the weight lay on positions sampled inside Stockfish's search during its self-play (the set sf-searchtree-bt4 by xushawn, at the share of Stockfish's own recipe) and 4.5 percent in the first part and 3 in the last on positions one random quiet move away from Leela's games and on those behind the best answer (the set t80-randmove by xushawn), all of them valued by BT4. Its readouts alone then learned the engine's rounding for 20,000 steps. Its output is scaled by 0.94 to keep the scale of the network before it"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
@@ -760,7 +760,7 @@ fi
   echo
   echo "Every binary carries $net_line$net_since The same file is attached on its own as \`$net_name\`, for builds without a network inside: load it with the \`NNUEFile\` option."
   echo
-  echo "The network is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), the engine under GPL-3.0. It was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0), and on [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) by xushawn, positions from inside Stockfish's search valued by Leela's BT4 network, under the same license. The copyright notices are in [NOTICE]($url/blob/$sha/NOTICE)."
+  echo "The network is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), the engine under GPL-3.0. It was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0), and on [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) and [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove) by xushawn, positions from inside Stockfish's search and positions one random move away from Leela's games, valued by Leela's BT4 network, under the same license. The copyright notices are in [NOTICE]($url/blob/$sha/NOTICE)."
   echo
   echo "## Changes since $stable"
   echo
@@ -920,7 +920,7 @@ done
 # Training data, testing and attribution, then the license line. It names
 # both licenses, points to the copyright notices and carries the notice the
 # Open Database License asks of anything made from Leela's data and from the
-# set of searched positions. TAG is the release's own tag:
+# sets built on it. TAG is the release's own tag:
 #
 # > Luminex is licensed under GPL-3.0, and its networks under
 # > [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The
@@ -930,8 +930,10 @@ done
 # > [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/)
 # > (ODbL 1.0), and on
 # > [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
-# > by xushawn, positions from inside Stockfish's search valued by Leela's BT4
-# > network, under the same license. The copyright notices are in
+# > and [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove) by
+# > xushawn, positions from inside Stockfish's search and positions one random
+# > move away from Leela's games, valued by Leela's BT4 network, under the same
+# > license. The copyright notices are in
 # > [NOTICE](https://github.com/changcheng967/Luminex/blob/TAG/NOTICE).
 
 # ----- bench-line
