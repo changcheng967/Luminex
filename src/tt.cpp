@@ -9,7 +9,7 @@
 
 namespace luminex {
 
-void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g) {
+void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev) {
     // A store without a move (a fail-low node, a qsearch node with no capture
     // worth recording) keeps the move already saved for this position: that
     // move is still the best ordering hint the position has.
@@ -23,10 +23,7 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     // main-search node (depth >= 1) never takes a cutoff from a qsearch bound.
     // depth_ == 0 is the empty slot left by clear(), and 128 caps the uint8 range.
     depth_ = uint8_t(std::clamp<Depth>(d, 0, 128) + 127);
-    // g arrives pre-shifted (generation8 advances in steps of 4, keeping the
-    // low 2 bits free for the bound), so shifting again here would desynchronize
-    // save and probe encodings.
-    gen_bound = uint8_t(g | b);
+    bound_ = uint8_t(b);
     pv_flag = pv ? 1 : 0;
     search_id_ = TT.search_id();
 }
@@ -42,10 +39,6 @@ void TranspositionTable::resize(size_t mb) {
 
 void TranspositionTable::clear() {
     if (!table.empty()) std::memset(table.data(), 0, table.size() * sizeof(TTCluster));
-}
-
-void TranspositionTable::new_search() {
-    generation8 += 4;
 }
 
 // The place of the first entry that holds the key's position, 3 for none. depth_ == 0 marks an empty slot (clear() zeroes
@@ -70,9 +63,6 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
     TTCluster& cluster = table[cluster_of(key)];
     if (const int place = place_of(cluster, key); place < 3) {
         TTEntry* entry = &cluster.entry[place];
-        if ((entry->gen_bound & 0xFC) != generation8) {
-            entry->gen_bound = uint8_t(generation8 | (entry->gen_bound & 0x3));
-        }
         found = true;
         // Cross-search aging lowers the stored depth byte by a ply a search, so
         // an old entry drops out of both the cutoff check and the replacement ranking.
@@ -85,10 +75,9 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
         return entry;
     }
 
-    // Find the least valuable entry to replace. Old-generation entries are
-    // discounted first (they lose authority to anything current). Within the
-    // same generation the shallowest depth goes.
-    const auto worth = [&](const TTEntry& e) { return e.depth_ - ((e.gen_bound & 0xFC) == generation8 ? 0 : 127); };
+    // Find the least valuable entry to replace. Those that this search has
+    // neither written nor found go first, and of two alike the shallower.
+    const auto worth = [&](const TTEntry& e) { return e.depth_ - (e.search_id_ == search_id8 ? 0 : 127); };
     TTEntry* replace = &cluster.entry[0];
     for (int i = 1; i < 3; ++i)
         if (worth(cluster.entry[i]) < worth(*replace)) replace = &cluster.entry[i];
@@ -104,15 +93,15 @@ const TTEntry* TranspositionTable::peek(uint64_t key) const {
 }
 
 // The permille of the slots in the first clusters, about 1,000 slots, that this
-// search has written or refreshed. An empty slot (depth_ 0) has generation 0
-// too, so it is tested apart, or the empty slots would count as full whenever
-// the generation wraps to 0, one search in 64.
+// search has written or found. An empty slot (depth_ 0) names search 0, so it is
+// tested apart, or the empty slots would count as full whenever the number of
+// the search wraps to 0.
 size_t TranspositionTable::hashfull() const {
     if (table.empty()) return 0;
     const size_t sample = std::min<size_t>(334, table.size());
     int cnt = 0;
     for (size_t i = 0; i < sample; ++i)
-        for (const TTEntry& e : table[i].entry) cnt += e.depth_ != 0 && (e.gen_bound & 0xFC) == generation8;
+        for (const TTEntry& e : table[i].entry) cnt += e.depth_ != 0 && e.search_id_ == search_id8;
     return cnt * 1000 / (sample * 3);
 }
 

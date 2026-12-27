@@ -18,18 +18,18 @@ struct TTEntry {
     int32_t value_;  // as wide as Value, so nothing truncates
     int32_t eval_;
     uint8_t depth_;
-    uint8_t gen_bound;
+    uint8_t bound_;
     uint8_t pv_flag;    // 1 if this was a PV node, 0 if not
-    uint8_t search_id_; // which search wrote this entry (cross-search aging)
+    uint8_t search_id_; // the last search that wrote this entry or found it
 
     Move move() const { return Move(move16); }
     Depth depth() const { return Depth(depth_ - 127); }
-    Bound bound() const { return Bound(gen_bound & 0x3); }
+    Bound bound() const { return Bound(bound_); }
     bool is_pv() const { return pv_flag != 0; }
     Value value() const { return Value(value_); }
     Value eval() const { return Value(eval_); }
 
-    void save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev, uint8_t g);
+    void save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev);
 };
 
 // Transposition table cluster (cache line size = 64 bytes)
@@ -46,26 +46,21 @@ class TranspositionTable {
 public:
     void resize(size_t mb);
     void clear();
-    void new_search();
     // Allocated on first use (isready or a search), not at startup, so a
     // GUI's Hash setting is the only allocation.
     void ensure_allocated() { if (table.empty()) resize(DEFAULT_MB); }
     static constexpr size_t DEFAULT_MB = 256;
 
     TTEntry* probe(uint64_t key, bool& found);
-    // The entry for key, read only (no generation refresh, no ageing), or null
+    // The entry for key, read only (no ageing), or null
     const TTEntry* peek(uint64_t key) const;
     void prefetch(uint64_t key) const;
 
     // Store policy for probe-returned entries: always store on a miss (the
     // replacement victim was already chosen by probe). On a same-key hit keep
-    // the old entry unless this search is at least as deep or the entry is
-    // from an older search.
-    bool should_store(const TTEntry* tte, bool found, Depth d) const {
-        return !found || d >= tte->depth() || (tte->gen_bound & 0xFC) != generation8;
-    }
+    // the old entry unless this search is at least as deep.
+    static bool should_store(const TTEntry* tte, bool found, Depth d) { return !found || d >= tte->depth(); }
 
-    uint8_t generation() const { return generation8; }
     uint8_t search_id() const { return search_id8; }
     void begin_search() { ++search_id8; }  // once per "go": entry ages by 1/search
     size_t hashfull() const;
@@ -89,7 +84,6 @@ private:
     LargeArray<TTCluster> table;   // 2 MiB pages where the system allows (LargeArray)
     int rot_ = 0;                  // 64 - k
     bool pow2_ = true;             // N is a power of two
-    uint8_t generation8 = 0;
     uint8_t search_id8 = 0;
 };
 

@@ -31,8 +31,6 @@ inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number tha
 inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
 
 // Pruning a quiet move by its log odds, by futility and by exchange
-inline constexpr int QUIET_ODDS_FLOOR = 1000;     // how far below 0 they may lie at depth 0, thousandths of a unit
-inline constexpr int QUIET_ODDS_FLOOR_PLY = 1000; // more of it for each ply of depth, thousandths of a unit
 inline constexpr int QUIET_ODDS = 166;            // weight of them in the depth it is judged at, percent
 inline constexpr int QUIET_ODDS_OFFSET = 3500;    // added to that, points of the tables
 inline constexpr int QUIET_ODDS_PLY = 3399;       // the points that move that depth by a ply
@@ -237,10 +235,6 @@ struct SPSAParams {
     // this reaches the entry's (0 keeps only results as deep or deeper, and a
     // shallower search of the same position then loses its best move)
     int tt_store_slack = 7;
-    // No extension once a path is this many quarters of the iteration's
-    // depth long (0 = no cap): a line of checks and singular extensions
-    // could otherwise keep the depth from falling
-    int ext_path_cap = 10;
     // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
     // positive: a higher bar)
     int queens_rfp = -9, queens_pc = 83;
@@ -289,7 +283,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
-    {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };

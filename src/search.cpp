@@ -1175,7 +1175,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         best_value = std::max(best_value, value);
         alpha = std::max(alpha, value);
         if (value >= beta && TT.should_store(tte, tt_found, 0))
-            tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store, TT.generation());
+            tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store);
         return value >= beta;
     };
 
@@ -1220,7 +1220,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
     // The cutoffs stored their own lower bounds, so this value is an upper bound
     if (TT.should_store(tte, tt_found, 0))
-        tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0, MOVE_NONE, tt_eval_store, TT.generation());
+        tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0, MOVE_NONE, tt_eval_store);
     return best_value;
 }
 
@@ -1352,7 +1352,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
                 if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
                     tte->save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound,
-                              std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE, TT.generation());
+                              std::min(MAX_PLY - 1, depth + 6), MOVE_NONE, VALUE_INFINITE);
                     return value;
                 }
             }
@@ -1440,7 +1440,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // The static eval stays in the hash table where the node had no entry,
         // for its next visit and for the order of the quiet moves above it.
         // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
-        if (!found) tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
+        if (!found) tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval);
         return refined_eval;
     }
 
@@ -1518,9 +1518,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             if (!pos.do_move(m)) continue;
 
             // The capture must hold in qsearch first: one whose exchange does not
-            // reach ProbCut's beta there is not worth the reduced search
+            // reach ProbCut's beta there is not worth the reduced search, which at
+            // depths 4 and 5 has no depth and would only repeat it
             Value value = -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0);
-            if (value >= rbeta)
+            if (value >= rbeta && rdepth > 0)
                 value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
 
             pos.undo_move(m);
@@ -1529,8 +1530,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // The bound and the capture stay in the hash table, a ply deeper than
                 // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
                 if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, found, rdepth + 1))
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval,
-                              TT.generation());
+                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval);
                 return value;
             }
         }
@@ -1657,7 +1657,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         return !pos.is_check() && may_prune() && moves_met >= MOST_MOVES[improving][std::min(depth, 63)];
     };
 
-    // Set by the first quiet move that is dropped for its log odds or by futility. The order reads the same log odds, so
+    // Set by the first quiet move that futility drops. The order reads the same log odds as the depth it was judged at, so
     // those after it stand hardly better, and the list ends there. Ethereal ends its quiet moves so (Andrew Grant)
     bool list_ends = false;
 
@@ -1727,12 +1727,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                     && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024))))
                     return false;
             } else {
-                // Any other quiet move goes when its log odds are too bad for the depth
-                if (odds * 1000 < -(QUIET_ODDS_FLOOR + QUIET_ODDS_FLOOR_PLY * depth) * ODDS) {
-                    list_ends = true;
-                    return false;
-                }
-                // They then move the depth it is judged at, most at depths 8 and 9
+                // The log odds of any other quiet move move the depth it is judged at, most at depths 8 and 9
                 left += plies_of_odds(odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET, depth);
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
@@ -1756,14 +1751,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Extensions, three plies at the most: the singular test's for the hash move, and a ply each for a check that wins
         // 123 and more by exchange, for a recapture at a PV node that loses nothing (the chessprogramming wiki's), and
         // where nothing else extends for every move of a side that is in check for the third time in a row, since late
-        // moves of such a line would be reduced. None once the path is ext_path_cap quarters of the iteration's depth
+        // moves of such a line would be reduced. None from twice the iteration's depth on, so no line grows without end
+        const bool may_grow = ss->ply < 2 * iter_depth;
         int ext_count = m == tt_move ? singular_extension : 0;
         if (gives_chk && pos.see_ge(m, Value(123))) ++ext_count;
         if (pv_node && m.is_capture() && prev_move.is_capture() && m.to() == prev_move.to() && pos.see_ge(m, VALUE_ZERO))
             ++ext_count;
         if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) ++ext_count;
-        const bool past_path_cap = sp.ext_path_cap && 4 * ss->ply >= sp.ext_path_cap * iter_depth;
-        if (past_path_cap) ext_count = std::min(ext_count, 0);
+        if (!may_grow) ext_count = std::min(ext_count, 0);
         const int full_depth = depth - 1 + ext_count;
 
         // The depth of the move's first search. From depth 2 every move after the first is reduced, checks, captures
@@ -1798,10 +1793,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
-                // The plies added share the three of the extensions and end at twice the iteration's depth and at the
-                // path cap, so no line grows without end
-                const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
-                const int most = may_deepen ? std::min(3 - ext_count, LMR_DEEPER) : 0;
+                // The plies added share the three of the extensions and end where those do
+                const int most = may_grow ? std::min(3 - ext_count, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
@@ -1920,7 +1913,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         for (int i = 0; i < take_count; ++i) history_step(*takes_failed[i], -(penalty * PENALTY_CAPTURE / 100));
 
         if (TT.should_store(tte, found, depth + sp.tt_store_slack))
-            tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
+            tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval);
         // The node is worth at least `value`, so an eval below it was too low. What a capture wins says little of that
         if (value > eval) teach_eval(value, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
         return true;
@@ -2094,7 +2087,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // earlier search found (TTEntry::save)
     if (TT.should_store(tte, found, depth + sp.tt_store_slack))
         tte->save(node_key, value_to_tt(best_value, ss->ply), pv_node, failed_low ? BOUND_UPPER : BOUND_EXACT, depth,
-                  failed_low ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
+                  failed_low ? MOVE_NONE : best_move_found, tt_store_eval);
     if (left_out) return best_value;   // it omits the hash move, so it teaches nothing
 
     // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
@@ -2572,7 +2565,7 @@ Move search(Position& pos, const SearchBudget& request) {
             bool found;
             TTEntry* const tte = TT.probe(pos.key(), found);
             if (TT.should_store(tte, found, depth))
-                tte->save(pos.key(), iter.best_value, true, BOUND_EXACT, depth, best_move, VALUE_INFINITE, TT.generation());
+                tte->save(pos.key(), iter.best_value, true, BOUND_EXACT, depth, best_move, VALUE_INFINITE);
         }
 
         // The lines found lead the list, each with its score. With MultiPV,
@@ -2609,7 +2602,6 @@ Move search(Position& pos, const SearchBudget& request) {
 
 void clear_learned() {
     TT.clear();
-    TT.new_search();
     // Every worker persists across searches, the main one and the helpers'
     std::vector<SearchWorker*> workers = helper_workers;
     workers.push_back(main_search_worker);

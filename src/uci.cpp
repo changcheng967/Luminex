@@ -422,8 +422,6 @@ static void handle_go(const std::string& cmd) {
     ensure_net_loaded();
     print_net_report();
 
-    TT.new_search();
-
     // The go tokens. Only the side to move's clock is kept: the search never
     // needs the opponent's.
     std::istringstream ss(cmd);
