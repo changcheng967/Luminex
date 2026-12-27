@@ -170,8 +170,8 @@ else()
 
         # clang on Linux: no PIE, linked by lld. clang 23 + lld + no PIE is the
         # fastest build measured, +25% game speed and +16-22% bench over gcc 14
-        # on the molab SPRT workers (2026-11-17): a PIE reaches every table
-        # through position-independent addressing. lld also links clang's LTO.
+        # on the SPRT workers (2026-11-17): a PIE reaches every table through
+        # position-independent addressing. lld also links clang's LTO.
         if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             try_add_flag(-fno-pie)
             if(NOT LUMINEX_STATIC)   # -static alone links no PIE

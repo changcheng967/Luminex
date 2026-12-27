@@ -116,11 +116,13 @@ notices are in [NOTICE](NOTICE), so keep that file with any copy you pass on.
   ([license](https://storage.lczero.org/files/training_data/LICENSE.txt)) under
   the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/),
   its contents under the Database Contents License.
-- The networks also learn from
-  [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
-  by xushawn: positions from inside Stockfish's search, valued by Leela's BT4
-  network and made available under the Open Database License. The share of 3
-  percent is that of Stockfish's own training recipe.
+- The networks also learn from two sets by xushawn, valued by Leela's BT4 network
+  and made available under the Open Database License:
+  [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4),
+  positions from inside Stockfish's search, whose share of 3 percent is that of
+  Stockfish's own training recipe, and
+  [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove), positions
+  one random move away from Leela's games.
 - The endgame tables are Ronald de Man's
   [Syzygy](https://github.com/syzygy1/tb) tables. We learned their format from
   the reader in [python-chess](https://github.com/niklasf/python-chess) by
