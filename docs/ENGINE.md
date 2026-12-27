@@ -265,7 +265,7 @@ continues the budget instead of starting a new one.
 ## Networks
 
 The networks are trained with
-[Luminex-NNUE](https://github.com/changcheng967/Luminex-NNUE). It holds the GPU
+[Luminex-NNUE](https://github.com/changcheng967/Luminex-NNUE). It holds the
 trainer, quantization-aware training, the data converters, network forensics and
 a [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs/DEVLOG.md)
 of every run.

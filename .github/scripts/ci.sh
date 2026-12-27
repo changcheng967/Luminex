@@ -60,8 +60,8 @@ echo "$out (OpenBench id $(printf '%s' "${pin_sha256:0:8}" | tr a-f A-F)), sha25
 
 # ----- clang
 # clang 23, the compiler of every build: clang 23 + lld + no PIE is the fastest
-# build measured, +25% game speed and +16-22% bench over gcc 14 on the molab
-# SPRT workers (2026-11-17).
+# build measured, +25% game speed and +16-22% bench over gcc 14 on the SPRT
+# workers (2026-11-17).
 #
 #   ci.sh clang install     install clang 23 on this GitHub runner (by its OS)
 #   ci.sh clang check DIR   fail unless the compiler CMake found for DIR is clang 23
