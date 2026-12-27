@@ -239,9 +239,6 @@ inline std::ostream& operator<<(std::ostream& os, Move m) {
     return os << to_uci_string(m);
 }
 
-using Score = Value;
-using Sign = int;
-
 } // namespace luminex
 
 // C++20/23: enable std::format / std::print with luminex::Move (formats as the UCI string).

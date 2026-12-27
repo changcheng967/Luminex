@@ -2,7 +2,6 @@
 
 #include "types.h"
 
-#include <cstdio>
 #include <string>
 
 namespace luminex {
@@ -30,7 +29,7 @@ inline constexpr int LATE_COUNT = 4;              // moves
 inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
 inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
 
-// Pruning a quiet move by futility and by exchange, both at a depth that its log odds move
+// Pruning a quiet move by futility, at a depth that its log odds move, and by what its chance can bear in an exchange
 inline constexpr int QUIET_ODDS = 166;            // weight of them in the depth it is judged at, percent
 inline constexpr int QUIET_ODDS_OFFSET = 3500;    // added to that, points of the tables
 inline constexpr int QUIET_ODDS_PLY = 3399;       // the points that move that depth by a ply
@@ -199,9 +198,7 @@ inline constexpr int CORRECTION_LEAK = 150;       // what an entry gives back of
 // =====================================================================================================================
 
 // Runtime-tunable search constants. Each field is also a UCI spin option (see
-// uci.cpp), so OpenBench SPSA can tune it directly. A spsa_params.txt in the
-// working directory (the first 6 integers, one per line, in field order) is
-// read once at startup. UCI options set afterwards take precedence.
+// uci.cpp), so OpenBench SPSA can tune it directly.
 struct SPSAParams {
     // Null-move pruning reduction base: R = nmp_base + the depth and eval terms below
     int nmp_base         = 7;
@@ -214,9 +211,6 @@ struct SPSAParams {
     int aspiration_delta = 49;
     // Singular extension margin: sBeta = min(tt_value, beta) - depth * _singular_margin / 320
     int _singular_margin = 255;
-
-    static constexpr int COUNT = 6;  // fields read from spsa_params.txt
-
     // Reverse futility: extra margin where the eval has not risen since our last move
     int rfp_not_improving = 26;
     // ProbCut: rbeta = beta + probcut_margin
@@ -243,20 +237,6 @@ struct SPSAParams {
     // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
     // positive: a higher bar)
     int queens_rfp = -9, queens_pc = 83;
-
-    // Load from file (COUNT ints, one per line, in field order). Returns true if loaded.
-    bool load(const std::string& path) {
-        FILE* f = std::fopen(path.c_str(), "r");
-        if (!f) return false;
-        int* p[COUNT] = {&nmp_base, &razor_base, &razor_coeff,
-                         &rev_fut_coeff, &aspiration_delta, &_singular_margin};
-        int v[COUNT];
-        for (int i = 0; i < COUNT; ++i)
-            if (std::fscanf(f, "%d", &v[i]) != 1) { std::fclose(f); return false; }
-        std::fclose(f);
-        for (int i = 0; i < COUNT; ++i) *p[i] = v[i];
-        return true;
-    }
 
     static SPSAParams& get() {
         static SPSAParams instance;

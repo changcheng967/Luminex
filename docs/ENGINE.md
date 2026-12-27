@@ -65,9 +65,10 @@ a bare king on one side, and a queen against a single rook, bishop or knight.
 
 ### Without a network
 
-With `UseNNUE` off, or when no network is found, the hand-crafted evaluation
-plays. It scores material, piece squares, mobility, pawn structure, passed
-pawns, king safety and known endgames.
+The engine does not play without a network. When it finds none, `go` prints an
+error and ends the program. Only `bench` searches without one, by a count of the
+men, each worth a little more near the middle of the board. So its node count
+tells one search from another and stays the same when the network changes.
 
 ## Search
 
@@ -103,16 +104,16 @@ the shallower it is. This is ours.
 
 ### Skipping a move
 
-Once one move is searched and does not lose, others may be skipped. A move is
-judged at the depth its rank leaves it, which is the node's depth less what late
-moves are reduced by. Promotions are never skipped.
+Once one move is searched and does not lose, others may be skipped. Promotions
+never are.
 
 - No further quiet move is searched after a number of legal moves that grows
   with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
   smaller below, which is ours.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
-  reach alpha. The chance that its tables give a quiet move to beat alpha counts
-  as more or less depth there.
+  reach alpha. The margin grows with the depth that the move's rank leaves it,
+  which is the node's depth less what late moves are reduced by. The chance that
+  its tables give a quiet move to beat alpha counts as more or less depth there.
 - A move is skipped when it loses too much material by exchange. What a quiet
   move may lose follows from its chance to beat alpha, since each pawn that it
   loses makes that chance smaller by the same factor. It may lose more the
@@ -138,9 +139,11 @@ kind of move costs about the same number of misses for the nodes it saves.
 A node without a hash move is searched a ply shallower. A node whose move was
 reduced a lot gets a ply back when the opponent stands no worse than before, and
 one where the last two evals add up to much loses a ply. The hash table is asked
-for the depth that is left after these. Once a move has raised alpha on the
+for the depth that is left after these, from depth 9 on for a ply more, and by
+the singular test below for a ply less. Once a move has raised alpha on the
 principal variation, the other moves there are searched shallower. The root
-reduces its late moves by their rank.
+reduces its late moves by their rank and by how far they fell short of the best
+one last time. The gap is ours.
 
 ### Extensions
 
@@ -307,7 +310,6 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 | `UCI_ShowWDL` | false | true, false | Adds win, draw and loss per mille to the info lines |
 | `Move Overhead` | 30 | 0 to 5000 | Milliseconds kept back on each move |
 | `Contempt` | 0 | -1000 to 1000 | Avoids draws, in internal units |
-| `BookFile` | empty | a file | Polyglot opening book |
 | `SyzygyPath` | empty | folders | Syzygy endgame tables |
 | `SyzygyProbeDepth` | 1 | 1 to 100 | Least depth at which the largest tables are asked |
 | `SyzygyProbeLimit` | 7 | 0 to 7 | Most men on the board when the tables are asked |
@@ -322,7 +324,6 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 
 | Option | Default | Values | What it does |
 |---|---|---|---|
-| `UseNNUE` | true | true, false | Evaluates with the network, or without it by hand-crafted rules |
 | `NNUEFile` | the built-in network | a file | Loads another network |
 | `SimdLevel` | auto | a kernel level | Forces `avx512vnni`, `avx512`, `avxvnni`, `avx2` or `base`, or on ARM `dotprod` or `base` |
 
@@ -351,7 +352,7 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 | Command | What it does |
 |---|---|
 | `luminex bench [DEPTH]` | Searches 44 fixed positions, then prints the nodes and the speed. OpenBench runs it too |
-| `luminex nnuecheck [NETFILE]` | Evaluates a fixed set of games at every kernel level the CPU supports, and fails on any difference |
+| `luminex nnuecheck [NETFILE]` | Evaluates a fixed set of games at every kernel level the CPU supports, and fails on any difference or when the file does not load |
 | `go perft DEPTH` | Counts the positions behind each move, 1 to 8 plies deep |
 | `eval` | Prints the static evaluation in internal units, for the side to move |
 | `tbprobe` | Prints the WDL and DTZ values from the endgame tables |
@@ -483,12 +484,11 @@ src/
   tt.h/.cpp           the hash table
   largepages.h        large pages for the hash table, network and histories
   tbprobe.cpp         the Syzygy reader
-  book.h/.cpp         the Polyglot book
 
   nnue.h/.cpp         the network: loading, lanes, relations, kernel levels
   nnue_kernels.h      its SIMD kernels, written once for every level
-  evaluate.h          the hand-crafted evaluation's features and values
-  evaluation.cpp      the hand-crafted evaluation and the endings by rules
+  evaluate.h          what the search asks of the evaluation
+  evaluation.cpp      the endings by rules, and the count without a network
   kpk.cpp             the bitbase for king and pawn against king
 
 docs/ENGINE.md        this page
@@ -525,7 +525,6 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 
 - The correction history, its tables and what they look at
 - Stopping by the stability of the best move
-- The features of the hand-crafted evaluation
 
 ### From elsewhere
 
