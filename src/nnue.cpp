@@ -155,31 +155,6 @@ EmbeddedNet embedded_net();
 //                                   rebuilt from the board. The other perspective: the steps above
 //
 // A feature a move both adds and removes may be cancelled or applied twice: the sums are exact either way.
-//
-// Conformance. White's view, then Black's: active features of groups 2 and 3, and the sum of their indices.
-//
-//   active features / sum of indices: PPM = 0 White, Black and PPM = 1 White, Black
-//   start position:
-//       33 / 923,020, 33 / 923,020 and 69 / 2,897,986, 69 / 2,897,986
-//   r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq -:
-//       47 / 1,268,017, 47 / 1,275,960 and 77 / 2,913,373, 77 / 2,925,714
-//   2kr3r/ppp2ppp/2n1bn2/2b1p3/4P3/2NP1N2/PPPB1PPP/2KR1B1R b - - (both kings mirrored):
-//       34 / 762,273, 35 / 866,598 and 63 / 2,353,560, 64 / 2,457,869
-//   8/5pk1/6p1/8/3R4/6P1/r4PK1/8 w - -:
-//       5 / 250,781, 5 / 229,138 and 9 / 469,911, 9 / 448,268
-//
-// Single features, in the third position unless named:
-//
-//   Feature                                             View   Oriented    Block               base + off + rank
-//   Ne5 attacks pawn d7 (second position)               White  e5 to d7    own N to their P    2132 + 168 + 6 = 2306
-//   the same                                            Black  e4 to d2    their N to own P    27504 + 116 + 0 = 27620
-//   Bc5 attacks pawn f2                                 White  f5 to c2    their B to own P    30256 + 228 + 0 = 30484
-//   the same                                            Black  f4 to c7    own B to their P    6084 + 152 + 6 = 6242
-//   Rd1 defends Bd2                                     White  e1 to e2    own R to own B      10256 + 56 + 7 = 10319
-//   rooks d8 and h8 see each other                      Black  a1, e1      own R to own R      11152 + 0 + 3 = 11155
-//   the same                                            White  a8, e8      their R to their R  40448 + 420 + 3 = 40871
-//   pawns e4 and d5 attack each other (after 1. e4 d5)  White  ids 20, 75  pawn pair           54472 + 577 = 55049
-//   the same                                            Black  ids 19, 76  pawn pair           54472 + 552 = 55024
 
 namespace luminex::v5rel {
 
@@ -217,56 +192,11 @@ int enumerate(const Bd& b, int persp, int ppm, uint32_t* out);
 
 namespace luminex::nnue {
 
-// ---- profiling counters (NNUE_PROFILE) ----
-namespace { struct Stat { long long n = 0, cyc = 0; }; }
-
-static Stat st_eval, st_update, st_refresh, st_king_refresh, st_incremental;
-static Stat st_catchup;   // make_current: bringing a ply up to date before an evaluation
-static Stat st_rel_find, st_rel_apply, st_rel_rebuild;   // gen768t: rows found, rows applied, lanes rebuilt
-static long long g_rel_rows = 0, g_rel_plies = 0, g_rel_checks = 0, g_psq_checked = 0, g_psq_mismatch = 0;
-static long long g_act_nz = 0, g_act_tot = 0;   // activation sparsity (non-zero L1 outputs after SCReLU)
-static long long g_sat_events = 0;              // exact accumulator leaving int16 range (self-check only)
-static bool g_profile = false;
-static bool g_profile_inited = false;
-static inline bool profile_on() {
-    if (!g_profile_inited) { g_profile = (std::getenv("NNUE_PROFILE") != nullptr); g_profile_inited = true; }
-    return g_profile;
-}
-static inline long long rdtsc() {
-#if defined(__x86_64__) || defined(__i386__)
-    unsigned a, d; __asm__ __volatile__("rdtsc" : "=a"(a), "=d"(d));
-    return ((long long)d << 32) | a;
-#else
-    return 0;
-#endif
-}
-void print_stats() {
-    if (!profile_on()) return;
-    std::fprintf(stderr, "NNUE profile: evals=%lld (%.1fM cyc, %.0f cyc/eval) | updates=%lld (%.1fM cyc, %.0f cyc/upd) | king-refreshes=%lld (%.0f cyc/kr) | incrementals=%lld (%.0f cyc/inc) | refreshes=%lld (%.1fM cyc) | L1-act density=%.1f%% | sat_events=%lld | catch-ups=%lld (%.1fM cyc)\n",
-                 st_eval.n, st_eval.cyc/1000000.0, st_eval.n ? double(st_eval.cyc)/st_eval.n : 0.0,
-                 st_update.n, st_update.cyc/1000000.0, st_update.n ? double(st_update.cyc)/st_update.n : 0.0,
-                 st_king_refresh.n, st_king_refresh.n ? double(st_king_refresh.cyc)/st_king_refresh.n : 0.0,
-                 st_incremental.n, st_incremental.n ? double(st_incremental.cyc)/st_incremental.n : 0.0,
-                 st_refresh.n, st_refresh.cyc/1000000.0,
-                 g_act_tot ? 100.0*g_act_nz/g_act_tot : 0.0,
-                 g_sat_events,
-                 st_catchup.n, st_catchup.cyc/1000000.0);
-    if (g_rel_plies || st_rel_rebuild.n || g_rel_checks)
-        std::fprintf(stderr, "NNUE relation lanes: rows found for %lld plies (%.0f cyc/ply) | applied in %lld walks (%.0f cyc/walk): "
-                     "%lld perspective-plies, %.2f rows each | rebuilds=%lld (%.0f cyc) | checks=%lld | piece-square lanes checked=%lld, "
-                     "not exact=%lld\n",
-                     st_rel_find.n, st_rel_find.n ? double(st_rel_find.cyc)/st_rel_find.n : 0.0,
-                     st_rel_apply.n, st_rel_apply.n ? double(st_rel_apply.cyc)/st_rel_apply.n : 0.0, g_rel_plies,
-                     g_rel_plies ? double(g_rel_rows)/g_rel_plies : 0.0, st_rel_rebuild.n,
-                     st_rel_rebuild.n ? double(st_rel_rebuild.cyc)/st_rel_rebuild.n : 0.0, g_rel_checks,
-                     g_psq_checked, g_psq_mismatch);
-}
-
 constexpr int NUM_SQ = 64;
 constexpr int NUM_PLANES = 768;              // 64 sq * 12 piece types
 constexpr int NUM_INPUTS = NUM_PLANES * 32;  // 24576 per half (32 king buckets)
 constexpr int OUT_SCALE = 300;               // matches trainer's output *300
-constexpr int NNUE_MAX_PLY = 2048;           // MUST match Position::MAX_STATES (luminex.h)
+constexpr int NNUE_MAX_PLY = Position::MAX_STATES;
 
 // PB3 (V6): the feature table once per game phase. A PB3 net's header says
 // NI = 3 x NUM_INPUTS, and feature = block x NUM_INPUTS + the HalfKAv2_hm
@@ -313,7 +243,6 @@ static constexpr float FT_WSCALE = NNUE_FT_SCALE;
 static LargeArray<int16_t> ft_w;
 static std::vector<int32_t> ft_b_i32;   // integer-domain FT bias (b*FT_WSCALE)
 
-static std::vector<float> ft_b;   // (L1,)
 static std::vector<float> l2_w, l3_w, out_w;   // float dense weights (LNN1 nets)
 static bool g_int8 = false;
 static bool g_loaded = false;
@@ -364,9 +293,9 @@ static uint64_t shape_key_by_file(uint64_t key) {
     return v;
 }
 // LUMINEX_REL_CHECK (read at load): 1 = every evaluation rebuilds the relation lanes from the board and
-// aborts on a difference. 2 = also compares every piece-square lane with its exact int32 sum and counts the
-// differences (print_stats). 3 = also evaluates through the spec's formula for the relation term in plain
-// integers and aborts unless the output equals the kernel's. A test, not a timing.
+// aborts on a difference. 2 = also compares every piece-square lane with its exact int32 sum (check_psq_lanes). 3 = also
+// evaluates through the spec's formula for the relation term in plain integers and aborts unless the output equals the
+// kernel's. A test, not a timing.
 static int g_rel_check = 0;
 
 // The dense tail after the feature transformer: L2/L3/out biases, and for int8
@@ -397,9 +326,7 @@ static int g_buckets = 1;
 // Output bucket: (pieces on the board, kings included, minus 1) x buckets / 32,
 // so 8 buckets split 2-4, 5-8, ..., 29-32 pieces. The trainer uses the same rule.
 static inline int bucket_of(const Position& pos) {
-    if (g_buckets == 1) return 0;
-    int b = (popcount(pos.pieces()) - 1) * g_buckets / 32;
-    return b < 0 ? 0 : (b >= g_buckets ? g_buckets - 1 : b);
+    return std::min((popcount(pos.pieces()) - 1) * g_buckets / 32, g_buckets - 1);
 }
 
 static bool g_enabled = true;
@@ -463,14 +390,14 @@ static_assert(offsetof(PlyDelta, relc) == offsetof(PlyDelta, rebuild) + 6);
 // The board after a king move, which the deferred rebuild of the mover's side reads.
 struct KingBoard { Bitboard pieces[2][6]; };
 
-static inline PlyDelta* nnue_deltas() {
-    thread_local std::vector<PlyDelta> store(NNUE_MAX_PLY);
+// This thread's record of a kind for every state ply
+template <class T>
+static inline T* per_ply() {
+    thread_local std::vector<T> store(NNUE_MAX_PLY);
     return store.data();
 }
-static inline KingBoard* nnue_king_boards() {
-    thread_local std::vector<KingBoard> store(NNUE_MAX_PLY);
-    return store.data();
-}
+static inline PlyDelta* nnue_deltas() { return per_ply<PlyDelta>(); }
+static inline KingBoard* nnue_king_boards() { return per_ply<KingBoard>(); }
 
 // gen768t: per ply, both sides' relation lanes (T int16 each) and the board after the ply's move (a move's rows
 // are found from the board before it). Allocated on a thread's first use, for the loaded net's T.
@@ -482,10 +409,7 @@ static inline int16_t* rel_lane_stack() {
     return store.data();
 }
 static inline int16_t* rel_side(int16_t* stack, int ply, int p) { return stack + (size_t(ply) * 2 + size_t(p)) * size_t(g_rel_T); }
-static inline v5rel::Bd* rel_boards() {
-    thread_local std::vector<v5rel::Bd> store(NNUE_MAX_PLY);
-    return store.data();
-}
+static inline v5rel::Bd* rel_boards() { return per_ply<v5rel::Bd>(); }
 static inline v5rel::RowLists* rel_buf() {
     thread_local std::vector<v5rel::RowLists> store(REL_WALK);
     return store.data();
@@ -503,9 +427,6 @@ void set_enabled(bool on) { g_enabled = on; }
 // SimdLevel option asks for. The choice is made once, before the first network
 // is arranged for it, and again only when SimdLevel changes.
 #if defined(LUMINEX_NNUE_DISPATCH)
-#if !defined(__GNUC__) && !defined(__clang__)
-#error "LUMINEX_DISPATCH needs GCC or Clang (clang-cl included): cpuid and xgetbv below are GNU inline assembly"
-#endif
 static const Kernels* const LEVELS[] = {
 #if defined(__aarch64__)
     &k_dotprod::kernels, &k_base::kernels,
@@ -970,8 +891,6 @@ static bool load_stream(std::istream& f, const std::string& name) {
         if (!read_count(L1, "bias")) return false;
         ft_b_i32.resize(L1);
         f.read(reinterpret_cast<char*>(ft_b_i32.data()), std::streamsize(sizeof(int32_t) * size_t(L1)));
-        ft_b.resize(L1);
-        for (int l = 0; l < L1; ++l) ft_b[l] = float(ft_b_i32[l]) / FT_WSCALE;
         if (!read_count(rh[1] * rh[0], "relation table")) return false;
         const size_t T = size_t(rh[0]);
         std::vector<int8_t> rows(size_t(rh[1]) * T);
@@ -1019,19 +938,19 @@ static bool load_stream(std::istream& f, const std::string& name) {
             if (!f || at != rh[1]) { std::fprintf(stderr, "nnue: LNT8 layout 2 whose row families do not fill its table\n"); return false; }
         }
     } else {
-    std::vector<float> ft_w_raw;
-    if (!read_tensor(f, ft_w_raw, L1 * NUM_INPUTS)) return false;
-    ft_w.reset(static_cast<size_t>(NUM_INPUTS) * L1);
-    // int16 at x2048 holds |w| < 16.0. Clamp instead of letting the cast wrap.
-    for (int i = 0; i < NUM_INPUTS; ++i)
-        for (int l = 0; l < L1; ++l) {
-            long long q = std::llround(ft_w_raw[l * NUM_INPUTS + i] * FT_WSCALE);
-            if (q > 32767 || q < -32767) { q = q > 0 ? 32767 : -32767; ++clamped; }
-            ft_w[i * L1 + l] = (int16_t)q;
-        }
-    if (!read_tensor(f, ft_b, L1)) return false;
-    ft_b_i32.resize(L1);
-    for (int l = 0; l < L1; ++l) ft_b_i32[l] = std::lround(ft_b[l] * FT_WSCALE);
+        std::vector<float> weights, bias;
+        if (!read_tensor(f, weights, L1 * NUM_INPUTS)) return false;
+        ft_w.reset(static_cast<size_t>(NUM_INPUTS) * L1);
+        // int16 at x2048 holds |w| < 16.0. Clamp instead of letting the cast wrap.
+        for (int i = 0; i < NUM_INPUTS; ++i)
+            for (int l = 0; l < L1; ++l) {
+                long long q = std::llround(weights[l * NUM_INPUTS + i] * FT_WSCALE);
+                if (q > 32767 || q < -32767) { q = q > 0 ? 32767 : -32767; ++clamped; }
+                ft_w[i * L1 + l] = (int16_t)q;
+            }
+        if (!read_tensor(f, bias, L1)) return false;
+        ft_b_i32.resize(L1);
+        for (int l = 0; l < L1; ++l) ft_b_i32[l] = std::lround(bias[l] * FT_WSCALE);
     }
     if (g_int8) {
         // LNI8 / LNB8: per tail, int8 weights + float bias + float scale per layer.
@@ -1054,22 +973,15 @@ static bool load_stream(std::istream& f, const std::string& name) {
             }
             return f.good(); };
         for (DenseTail& t : g_tails) {
-        if (!read_i8(t.l2_w_file, L2 * 2 * L1)) return false;
-        if (!read_tensor(f, t.l2_b, L2)) return false;
-        if (!read_scales(t.ics2, L2, rows)) return false;
-        if (!read_i8(t.l3_w_file, L3 * L2)) return false;
-        if (!read_tensor(f, t.l3_b, L3)) return false;
-        if (!read_scales(t.ics3, L3, rows)) return false;
-        if (!read_i8(t.out_w_i8, L3)) return false;
-        std::vector<float> ob;
-        if (!read_tensor(f, ob, 1)) return false;
-        t.out_b = ob[0];
-        {   // the output layer has one row: its scale is a single float in every format
-            std::vector<float> ico;
-            if (!read_scales(ico, 1, false)) return false;
-            t.icso = ico[0];
-        }
-        if (!f) { std::fprintf(stderr, "nnue: truncated dense tail\n"); return false; }
+            std::vector<float> out_b, icso;   // the output layer has one row: its scale is a single float in every format
+            if (!read_i8(t.l2_w_file, L2 * 2 * L1) || !read_tensor(f, t.l2_b, L2) || !read_scales(t.ics2, L2, rows)
+                || !read_i8(t.l3_w_file, L3 * L2) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, rows)
+                || !read_i8(t.out_w_i8, L3) || !read_tensor(f, out_b, 1) || !read_scales(icso, 1, false)) {
+                std::fprintf(stderr, "nnue: truncated dense tail\n");
+                return false;
+            }
+            t.out_b = out_b[0];
+            t.icso = icso[0];
         }
     } else {
         DenseTail& t = g_tails[0];
@@ -1077,27 +989,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
         if (!read_tensor(f, t.l2_b, L2)) return false;
         if (!read_tensor(f, l3_w, L3 * L2)) return false;
         if (!read_tensor(f, t.l3_b, L3)) return false;
-        std::vector<float> out_w_raw;
-        if (!read_tensor(f, out_w_raw, L3)) return false;
-        out_w = out_w_raw;
-        int32_t ob_n;
-        f.read(reinterpret_cast<char*>(&ob_n), 4);
-        if (ob_n != 1) { std::fprintf(stderr, "nnue: out.bias size %d\n", ob_n); return false; }
-        f.read(reinterpret_cast<char*>(&t.out_b), sizeof(float));
-    }
-    // An optional DOSL linear head (a LINH section of float weights), which this engine skips.
-    {
-        char tag[4] = {0,0,0,0};
-        std::streampos save = f.tellg();
-        f.read(tag, 4);
-        if (f.gcount() == 4 && tag[0]=='L' && tag[1]=='I' && tag[2]=='N' && tag[3]=='H') {
-            int32_t n = 0; f.read(reinterpret_cast<char*>(&n), 4);
-            if (n > 0 && n <= NUM_INPUTS) {
-                f.seekg(static_cast<long>(n) * 4, std::ios::cur);
-            }
-        } else {
-            f.seekg(save);   // not a LINH section, so rewind (older net format)
-        }
+        std::vector<float> out_b;
+        if (!read_tensor(f, out_w, L3) || !read_tensor(f, out_b, 1)) return false;
+        t.out_b = out_b[0];
     }
     choose_kernels();
     if (lnt8) {
@@ -1144,30 +1038,6 @@ bool load(const std::string& path) {
     return load_stream(f, path);
 }
 
-namespace {
-// Read-only stream buffer over bytes already in memory, seekable because the
-// loader probes for an optional trailing section and rewinds when it is absent.
-class MemoryBuffer : public std::streambuf {
-public:
-    MemoryBuffer(const unsigned char* data, std::size_t size) {
-        char* p = reinterpret_cast<char*>(const_cast<unsigned char*>(data));
-        setg(p, p, p + size);
-    }
-
-protected:
-    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode which) override {
-        if (!(which & std::ios_base::in)) return pos_type(off_type(-1));
-        char* from = dir == std::ios_base::beg ? eback() : dir == std::ios_base::cur ? gptr() : egptr();
-        if (off < eback() - from || off > egptr() - from) return pos_type(off_type(-1));
-        setg(eback(), from + off, egptr());
-        return pos_type(off_type(gptr() - eback()));
-    }
-    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override {
-        return seekoff(off_type(pos), std::ios_base::beg, which);
-    }
-};
-} // namespace
-
 bool has_embedded() { return embedded_net().size > 0; }
 
 std::string take_report() {
@@ -1178,8 +1048,14 @@ std::string take_report() {
 bool load_embedded() {
     const EmbeddedNet net = embedded_net();
     if (net.size == 0) return false;
-    MemoryBuffer buf(net.data, net.size);
-    std::istream f(&buf);
+    // A stream over bytes already in memory (not every library has C++23's std::ispanstream)
+    struct Bytes : std::streambuf {
+        explicit Bytes(const EmbeddedNet& n) {
+            char* const p = reinterpret_cast<char*>(const_cast<unsigned char*>(n.data));
+            setg(p, p, p + n.size);
+        }
+    } bytes(net);
+    std::istream f(&bytes);
 #ifdef LUMINEX_EMBED_NAME
     return load_stream(f, std::string("built-in ") + LUMINEX_EMBED_NAME);   // the built-in file's own name
 #else
@@ -1190,23 +1066,6 @@ bool load_embedded() {
 static inline const int16_t* feature_row(bool white_pov, int ksq, int sq, Piece piece, int block) {
     return &ft_w[(static_cast<size_t>(block) * NUM_INPUTS + static_cast<size_t>(halfka_idx(white_pov, ksq, sq, piece)))
                  * g_L1];
-}
-
-// Rebuild side p's lanes from the board: the bias, then every piece's row in
-// square order, in wrapping int16 arithmetic (refresh_lanes): the exact sum
-// whenever it fits int16.
-static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
-    bool white_pov = (p == 0);
-    int ksq = static_cast<int>(pos.king_sq(white_pov ? WHITE : BLACK));
-    const int block = phase_block(popcount(pos.pieces()));
-    const int16_t* rows[NUM_SQ];
-    int n = 0;
-    for (int sq = 0; sq < NUM_SQ; ++sq) {
-        Piece pc = pos.piece_on(Square(sq));
-        if (pc == NO_PIECE) continue;
-        rows[n++] = feature_row(white_pov, ksq, sq, pc, block);
-    }
-    NNUE_K(refresh_lanes)(a.v[p], ft_b_i32.data(), rows, n, g_L1);
 }
 
 // Refresh cache: per perspective, own-king square and phase block, the lanes
@@ -1235,7 +1094,7 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
     bool white_pov = (p == 0);
     RefreshEntry& e = refresh_cache()[(block * 2 + p) * NUM_SQ + ksq];
     if (e.net_id != g_net_id) {
-        NNUE_K(refresh_lanes)(e.acc, ft_b_i32.data(), nullptr, 0, g_L1);
+        for (int l = 0; l < g_L1; ++l) e.acc[l] = int16_t(std::clamp(ft_b_i32[l], -32768, 32767));
         std::memset(e.pieces, 0, sizeof(e.pieces));
         e.net_id = g_net_id;
     }
@@ -1255,6 +1114,18 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
             e.pieces[c][pt] = now;
         }
     NNUE_K(refresh_cached)(e.acc, gone_rows, ngone, added_rows, nadded, a.v[p], g_L1);
+}
+
+static void note_board(const Position& pos, KingBoard& b) {
+    for (int c = 0; c < 2; ++c)
+        for (int pt = PAWN; pt <= KING; ++pt) b.pieces[c][pt] = pos.pieces(Color(c), PieceType(pt));
+}
+
+// The same for the position as it stands
+static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
+    KingBoard b;
+    note_board(pos, b);
+    refresh_from_board(b.pieces, pos.king_sq(Color(p)), a, p, phase_block(popcount(pos.pieces())));
 }
 
 // Sides [p_begin, p_end) of `child` from those of `parent` and the move
@@ -1355,10 +1226,7 @@ struct OwnRows {
     Bitboard passed;      // both sides' passed pawns on their fifth to seventh ranks (passed_rows)
     uint32_t pawns[2];    // what a view's balance reads of the pawns: their part of its key, then from bit 16 on that of its second key
 };
-static inline OwnRows* own_stack() {
-    thread_local std::vector<OwnRows> store(NNUE_MAX_PLY);
-    return store.data();
-}
+static inline OwnRows* own_stack() { return per_ply<OwnRows>(); }
 struct OwnKept {
     static constexpr size_t PAWNS = 1024, BALANCES = 1024;   // about one in four is worked out again
     struct Pawns { uint64_t key = 0; OwnRows rows; };                // by the pawns and the kings' halves, no balance in the rows
@@ -1425,6 +1293,12 @@ static int balance_row(uint64_t pieces, uint32_t pawns) {
     return g_balance_first + (row < 0 ? g_balance_keys : row);
 }
 
+// Both views' rows, `pieces` with White's first
+static void balance_rows(uint64_t pieces, const uint32_t (&pawns)[2], uint32_t (&rows)[2]) {
+    rows[0] = uint32_t(balance_row(pieces, pawns[0]));
+    rows[1] = uint32_t(balance_row((pieces >> 7 & 0x7F) | (pieces & 0x7F) << 7 | (pieces & 1 << 14), pawns[1]));
+}
+
 // Puts the balance's rows into a record that has everything else
 static void put_balance(const v5rel::Bd& b, OwnRows& o) {
     const uint64_t pieces = balance_pieces(b);
@@ -1432,8 +1306,7 @@ static void put_balance(const v5rel::Bd& b, OwnRows& o) {
     OwnKept::Balance& k = own_kept().balances[(key * 0x9E3779B97F4A7C15ULL >> 40) % OwnKept::BALANCES];
     if (k.key != key) {
         k.key = key;
-        k.row[0] = uint32_t(balance_row(pieces, o.pawns[0]));
-        k.row[1] = uint32_t(balance_row((pieces >> 7 & 0x7F) | (pieces & 0x7F) << 7 | (pieces & 1 << 14), o.pawns[1]));
+        balance_rows(pieces, o.pawns, k.row);
     }
     for (int p = 0; p < 2; ++p) o.row[p][1] = (o.row[p][1] & 0xFFFFFFFF) | uint64_t(k.row[p]) << 32;
 }
@@ -1500,6 +1373,14 @@ static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, const OwnRows
     rel_apply(zero, lanes, active, n, nullptr, 0);
 }
 
+// Does side c attack square s? A slider's view is worked out only where one stands on a line through s
+static bool attacked_by(const Position& pos, Color c, Square s, Bitboard occ) {
+    if ((pawn_attacks_bb(Color(c ^ 1), s) & pos.pieces(c, PAWN)) | (knight_attacks_bb(s) & pos.pieces(c, KNIGHT))
+        | (king_attacks_bb(s) & square_bb(pos.king_sq(c)))) return true;
+    const Bitboard straight = rook_attacks_bb(s) & pos.pieces(c, ROOK, QUEEN), diagonal = bishop_attacks_bb(s) & pos.pieces(c, BISHOP, QUEEN);
+    return (straight && (rook_attacks_bb(s, occ) & straight)) || (diagonal && (bishop_attacks_bb(s, occ) & diagonal));
+}
+
 // gen768w: one table row for each passed pawn on its fifth rank or further (OwnRows::passed). A row binds what decides
 // whether the pawn queens, all of it seen from the pawn's side: its rank and its file by the distance from the edge, its
 // stop square (0 free, 1 free but attacked by the enemy, 2 an own piece on it, 3 an enemy piece on it), whether the
@@ -1508,27 +1389,6 @@ static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, const OwnRows
 // view's own pawns have the first half of the rows, the other side's the second. rows[p] gets the rows of side p's
 // view, in one order for both. Returns how many there are.
 constexpr int MAX_PASSED = 48;   // a pawn on every square of those ranks, since a position set by hand may have more than sixteen
-
-// Every square's diagonals on an empty board
-constexpr auto DIAGONALS = [] {
-    std::array<Bitboard, 64> t{};
-    for (int s = 0; s < 64; ++s)
-        for (int q = 0; q < 64; ++q) {
-            const int df = (s & 7) - (q & 7), dr = (s >> 3) - (q >> 3);
-            if (s != q && (df == dr || df == -dr)) t[size_t(s)] |= 1ULL << q;
-        }
-    return t;
-}();
-
-// Does side c attack square s? The sliders' tables, which cost a cache miss, are read only where a slider stands on a
-// line through s.
-static bool attacked_by(const Position& pos, Color c, Square s, Bitboard occ) {
-    if ((pawn_attacks_bb(Color(c ^ 1), s) & pos.pieces(c, PAWN)) | (knight_attacks_bb(s) & pos.pieces(c, KNIGHT))
-        | (king_attacks_bb(s) & square_bb(pos.king_sq(c)))) return true;
-    const Bitboard straight = rook_attacks_bb(s) & pos.pieces(c, ROOK, QUEEN), diagonal = DIAGONALS[size_t(s)] & pos.pieces(c, BISHOP, QUEEN);
-    return (straight && (rook_attacks_bb(s, occ) & straight)) || (diagonal && (bishop_attacks_bb(s, occ) & diagonal));
-}
-
 static int passed_rows(const Position& pos, Bitboard both, uint32_t (&rows)[2][MAX_PASSED]) {
     int n = 0;
     for (const Color us : {WHITE, BLACK}) {
@@ -1601,7 +1461,7 @@ static void ply_rows(int i, const v5rel::Bd* boards, PlyDelta* ds, const bool ne
 }
 
 // Before the piece-square work: which plies each side's relation lanes need, and their rows.
-static void rel_plan(int ply, PlyDelta* ds, RelPlan& rp, bool pr) {
+static void rel_plan(int ply, PlyDelta* ds, RelPlan& rp) {
     rp.lo = ply + 1;
     rp.buffered = false;
     for (int p = 0; p < 2; ++p) {
@@ -1616,7 +1476,6 @@ static void rel_plan(int ply, PlyDelta* ds, RelPlan& rp, bool pr) {
         rp.lo = std::min(rp.lo, j + 1);
     }
     if (rp.lo > ply || ply - rp.lo + 1 > REL_WALK) return;
-    const long long t0 = pr ? rdtsc() : 0;
     v5rel::RowLists* const buf = rel_buf();
     const v5rel::Bd* const boards = rel_boards();
     for (int i = rp.lo; i <= ply; ++i) {
@@ -1625,34 +1484,28 @@ static void rel_plan(int ply, PlyDelta* ds, RelPlan& rp, bool pr) {
         ply_rows(i, boards, ds, need, buf[i - rp.lo]);
     }
     rp.buffered = true;
-    if (pr) { st_rel_find.cyc += rdtsc() - t0; st_rel_find.n += ply - rp.lo + 1; }
 }
 
 // After the piece-square work: bring this ply's relation lanes up to date.
-static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan& rp, bool pr) {
+static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan& rp) {
     int16_t* const R = rel_lane_stack();
     OwnRows* const S = own_stack();
     v5rel::Bd* const boards = rel_boards();
     for (int p = 0; p < 2; ++p) {
         if (!rp.todo[p]) continue;
         if (rp.cold[p]) {
-            const long long t0 = pr ? rdtsc() : 0;
             rel_snapshot(pos, boards[ply]);
             if (g_own_rows) own_rows(boards[ply], S[ply]);
             rel_rebuild(boards[ply], p, rel_side(R, ply, p), S[ply]);
             ds[ply].relc[p] = ds[ply].own = true;
-            if (pr) { st_rel_rebuild.cyc += rdtsc() - t0; st_rel_rebuild.n++; }
             continue;
         }
         const int j = rp.start[p];
         if (!ds[j].relc[p]) {   // this side's king crossed d/e at j: every row changed
-            const long long t0 = pr ? rdtsc() : 0;
             if (g_own_rows) own_rows_at(j, boards, ds, S);
             rel_rebuild(boards[j], p, rel_side(R, j, p), S[j]);
             ds[j].relc[p] = true;
-            if (pr) { st_rel_rebuild.cyc += rdtsc() - t0; st_rel_rebuild.n++; }
         }
-        const long long t0 = pr ? rdtsc() : 0;
         for (int i = j + 1; i <= ply; ++i) {
             if (g_own_rows) own_rows_at(i, boards, ds, S);
             if (ds[i].null_move) std::memcpy(rel_side(R, i, p), rel_side(R, i - 1, p), sizeof(int16_t) * size_t(g_rel_T));
@@ -1666,36 +1519,55 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
                     L = &local;
                 }
                 rel_apply(rel_side(R, i - 1, p), rel_side(R, i, p), *L, p);
-                if (pr) { g_rel_rows += L->add.n[p] + L->sub.n[p]; ++g_rel_plies; }
             }
             ds[i].relc[p] = true;
         }
-        if (pr) { st_rel_apply.cyc += rdtsc() - t0; st_rel_apply.n++; }
     }
 }
 
-// LUMINEX_REL_CHECK: the lanes kept move by move against a rebuild from the board (relation lanes, exact: abort on
-// a difference) and, at 2, every piece-square lane against its exact int32 sum (counted, for print_stats).
-// LUMINEX_REL_CHECK=3: the kernel's combination against the spec's formula, lane by lane in plain integers, both
+// The spec's formula for a lane l < g_rel_T as the forward pass reads it, in plain integers
+static int lane_with_rel(int psq, int rel) {
+    return std::clamp(psq + std::clamp(rel, -NNUE_REL_L, NNUE_REL_L) * (1 << g_rel_rs), -32768, 32767);
+}
+
+// LUMINEX_REL_CHECK=3: the kernel's combination against the spec's formula, both
 // through the same tail: the outputs must be the same float. Out of line, to keep it out of evaluate()'s code.
 [[gnu::noinline]] static void rel_check_output(const Position& pos, const int16_t* acc_stm, const int16_t* acc_nstm,
                                                const RelLanes& rel, const TailView& tail, float ov) {
     alignas(64) int16_t cs[NNUE_L1_MAX], cn[NNUE_L1_MAX];
     for (int l = 0; l < g_L1; ++l) {
-        cs[l] = acc_stm[l];
-        cn[l] = acc_nstm[l];
-        if (l < g_rel_T) {
-            cs[l] = int16_t(std::clamp(int(acc_stm[l]) + std::clamp<int>(rel.stm[l], -NNUE_REL_L, NNUE_REL_L) * (1 << g_rel_rs), -32768, 32767));
-            cn[l] = int16_t(std::clamp(int(acc_nstm[l]) + std::clamp<int>(rel.nstm[l], -NNUE_REL_L, NNUE_REL_L) * (1 << g_rel_rs), -32768, 32767));
-        }
+        cs[l] = l < g_rel_T ? int16_t(lane_with_rel(acc_stm[l], rel.stm[l])) : acc_stm[l];
+        cn[l] = l < g_rel_T ? int16_t(lane_with_rel(acc_nstm[l], rel.nstm[l])) : acc_nstm[l];
     }
-    const float ref = NNUE_K(forward_int8)(cs, cn, tail, g_L1, g_L2, g_L3, nullptr);
+    const float ref = NNUE_K(forward_int8)(cs, cn, tail, g_L1, g_L2, g_L3);
     if (ref != ov) {
         std::fprintf(stderr, "NNUE RELATION COMBINATION MISMATCH kernel=%.9g formula=%.9g fen=%s\n", ov, ref, pos.fen().c_str());
         std::abort();
     }
 }
 
+// Every piece-square lane kept move by move against its sum from the board. It must be the exact sum whenever that fits
+// int16: the updates wrap, so a partial sum that left int16 on the way cannot have changed it. A lane whose sum does not
+// fit wraps until the sum is back in range, and is not compared.
+static void check_psq_lanes(const Position& pos) {
+    const Accumulator& a = nnue_acc_stack()[pos.state_ply()];
+    for (int p = 0; p < 2; ++p) {
+        std::vector<int32_t> sum = ft_b_i32;
+        for (Bitboard b = pos.pieces(); b;) {
+            const Square sq = pop_lsb(b);
+            const int16_t* const row = feature_row(p == 0, pos.king_sq(Color(p)), sq, pos.piece_on(sq), phase_block(popcount(pos.pieces())));
+            for (int l = 0; l < g_L1; ++l) sum[l] += row[l];
+        }
+        for (int l = 0; l < g_L1; ++l)
+            if (sum[l] >= -32768 && sum[l] <= 32767 && sum[l] != a.v[p][l]) {
+                std::fprintf(stderr, "NNUE ACC MISMATCH ply=%d p=%d l=%d ref=%d inc=%d fen=%s\n", pos.state_ply(), p, l, int(sum[l]),
+                             int(a.v[p][l]), pos.fen().c_str());
+                std::abort();
+            }
+    }
+}
+
+// The relation lanes kept move by move against a rebuild from the board
 static void rel_check(const Position& pos) {
     v5rel::Bd b;
     rel_snapshot(pos, b);
@@ -1704,9 +1576,9 @@ static void rel_check(const Position& pos) {
     OwnRows own;   // worked out here, not looked up
     find_pawn_rows(b, own);
     if (g_balance) {
-        const uint64_t pieces = balance_pieces(b);
-        own.row[0][1] |= uint64_t(balance_row(pieces, own.pawns[0])) << 32;
-        own.row[1][1] |= uint64_t(balance_row((pieces >> 7 & 0x7F) | (pieces & 0x7F) << 7 | (pieces & 1 << 14), own.pawns[1])) << 32;
+        uint32_t rows[2];
+        balance_rows(balance_pieces(b), own.pawns, rows);
+        for (int p = 0; p < 2; ++p) own.row[p][1] |= uint64_t(rows[p]) << 32;
     }
     if (g_own_rows && own.passed != own_stack()[ply].passed) {
         std::fprintf(stderr, "NNUE PASSED PAWNS MISMATCH ply=%d fen=%s\n", ply, pos.fen().c_str());
@@ -1724,22 +1596,17 @@ static void rel_check(const Position& pos) {
             std::abort();
         }
     }
-    ++g_rel_checks;
-    if (g_rel_check < 2) return;
-    const Accumulator& a = nnue_acc_stack()[ply];
-    for (int p = 0; p < 2; ++p) {
-        const bool white_pov = (p == 0);
-        const int ksq = static_cast<int>(pos.king_sq(white_pov ? WHITE : BLACK));
-        std::vector<int32_t> ref(ft_b_i32.begin(), ft_b_i32.end());
-        for (int sq = 0; sq < NUM_SQ; ++sq) {
-            const Piece pc = pos.piece_on(Square(sq));
-            if (pc == NO_PIECE) continue;
-            const int16_t* row = feature_row(white_pov, ksq, sq, pc, phase_block(popcount(pos.pieces())));
-            for (int l = 0; l < g_L1; ++l) ref[l] += row[l];
-        }
-        for (int l = 0; l < g_L1; ++l)
-            if (ref[l] >= -32768 && ref[l] <= 32767) { ++g_psq_checked; g_psq_mismatch += (ref[l] != a.v[p][l]); }
-    }
+}
+
+// Whether every evaluation checks its lanes: in debug builds, and in releases with -DNNUE_FORCE_SELFCHECK
+#if !defined(NDEBUG) || defined(NNUE_FORCE_SELFCHECK)
+constexpr bool SELFCHECK = true;
+#else
+constexpr bool SELFCHECK = false;
+#endif
+[[gnu::noinline]] static void check_lanes(const Position& pos) {
+    if (SELFCHECK || g_rel_check >= 2) check_psq_lanes(pos);
+    if (g_rel_T) rel_check(pos);
 }
 
 // The most frequent catch-up, about four in five: the ply before is computed whole, this one not at all, and its move is
@@ -1773,12 +1640,10 @@ static void make_current(const Position& pos) {
     const int ply = pos.state_ply();
     PlyDelta* const ds = nnue_deltas();
     if (ds[ply].current[0] && ds[ply].current[1] && (!g_rel_T || (ds[ply].relc[0] && ds[ply].relc[1]))) return;
-    const bool pr = profile_on();
-    if (g_rel_T && !pr && one_step(ds, ply)) return;
-    const long long t0 = pr ? rdtsc() : 0;
+    if (g_rel_T && one_step(ds, ply)) return;
     Accumulator* const acc_stack = nnue_acc_stack();
     RelPlan relp;
-    if (g_rel_T) rel_plan(ply, ds, relp, pr);
+    if (g_rel_T) rel_plan(ply, ds, relp);
     int start[2];
     for (int p = 0; p < 2; ++p) {
         int j = ply;
@@ -1791,10 +1656,8 @@ static void make_current(const Position& pos) {
                 ds[ply].current[p] = true;
                 j = ply;
             } else {
-                const long long kr_t0 = pr ? rdtsc() : 0;
                 refresh_from_board(nnue_king_boards()[j].pieces, ds[j].ksq[p], acc_stack[j], p, ds[j].block);
                 ds[j].current[p] = true;
-                if (pr) { st_king_refresh.cyc += rdtsc() - kr_t0; st_king_refresh.n++; }
             }
         }
         start[p] = j;
@@ -1802,23 +1665,17 @@ static void make_current(const Position& pos) {
     for (int i = std::min(start[0], start[1]) + 1; i <= ply; ++i) {
         const int p_begin = start[0] < i ? 0 : 1;
         const int p_end   = start[1] < i ? 2 : 1;
-        const long long inc_t0 = pr ? rdtsc() : 0;
         apply_delta(ds[i], acc_stack[i - 1], acc_stack[i], p_begin, p_end);
         // Two stores, not a loop over [p_begin, p_end), which clang turns into a call to memset.
         if (p_begin == 0) ds[i].current[0] = true;
         if (p_end == 2) ds[i].current[1] = true;
-        if (pr) { st_incremental.cyc += rdtsc() - inc_t0; st_incremental.n += p_end - p_begin; }
     }
-    if (g_rel_T) rel_finish(pos, ply, ds, relp, pr);
-    if (pr) { st_catchup.cyc += rdtsc() - t0; st_catchup.n++; }
+    if (g_rel_T) rel_finish(pos, ply, ds, relp);
 }
 
 void refresh(Position& pos) {
-    if (!g_loaded) return;
-    bool pr = profile_on();
-    long long t0 = pr ? rdtsc() : 0;
-    Accumulator* const acc_stack = nnue_acc_stack();
-    Accumulator& a = acc_stack[pos.state_ply()];
+    if (!g_loaded || pos.king_sq(WHITE) == SQUARE_NONE) return;   // no net, or no position was set yet
+    Accumulator& a = nnue_acc_stack()[pos.state_ply()];
     refresh_perspective(pos, a, 0);
     refresh_perspective(pos, a, 1);
     PlyDelta& d = nnue_deltas()[pos.state_ply()];
@@ -1837,7 +1694,6 @@ void refresh(Position& pos) {
         d.relc[0] = d.relc[1] = d.own = true;
         d.relflip[0] = d.relflip[1] = false;
     }
-    if (pr) { st_refresh.cyc += rdtsc() - t0; st_refresh.n++; }
 }
 
 void copy_for_null(Position& pos) {
@@ -1859,9 +1715,6 @@ void copy_for_null(Position& pos) {
 
 void update(Position& pos, Move m, Piece moved, PieceType captured) {
     if (!g_loaded) return;
-
-    bool pr = profile_on();
-    long long t0 = pr ? rdtsc() : 0;
     const int ply = pos.state_ply();
     const Color us = color_of_piece(moved);
     const PieceType moved_pt = piece_type_of(moved);
@@ -1890,15 +1743,8 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
         d.relflip[0] = d.relflip[1] = false;
         if (moved_pt == KING && ((int(m.from()) & 7) < 4) != ((int(m.to()) & 7) < 4)) d.relflip[us == WHITE ? 0 : 1] = true;
     }
-    if (d.rebuild) {
-        KingBoard& kb = nnue_king_boards()[ply];
-        for (int c = 0; c < 2; ++c)
-            for (int pt = PAWN; pt <= KING; ++pt)
-                kb.pieces[c][pt] = pos.pieces(Color(c), PieceType(pt));
-    }
-
+    if (d.rebuild) note_board(pos, nnue_king_boards()[ply]);
     // No prefetch of the delta's feature rows here: the catch-up loads them only when an evaluation needs them.
-    if (pr) { st_update.cyc += rdtsc() - t0; st_update.n++; }
 }
 
 // std::llround (half away from zero) without the libm call: the same result for every finite x
@@ -1911,79 +1757,26 @@ static inline long long round_half_away(float x) {
 }
 
 Value evaluate(const Position& pos) {
-    // Bring this ply's accumulator up to date first (lazy updates). Its cost is
-    // timed apart from st_eval, so cyc/eval stays the forward pass alone.
-    make_current(pos);
-    bool pr = profile_on();
-    long long t0 = pr ? rdtsc() : 0;
-    Accumulator* const acc_stack = nnue_acc_stack();
-#if !defined(NDEBUG) || defined(NNUE_FORCE_SELFCHECK)
-    // Self-check (debug builds, or release with -DNNUE_FORCE_SELFCHECK): recompute the
-    // accumulator from scratch and compare to the incrementally-maintained one. Catches
-    // any bug in update()'s feature deltas immediately.
-    if (g_loaded) {
-        const Accumulator& inc = acc_stack[pos.state_ply()];
-        for (int p = 0; p < 2; ++p) {
-            bool white_pov = (p == 0);
-            int ksq = static_cast<int>(pos.king_sq(white_pov ? WHITE : BLACK));
-            for (int l = 0; l < g_L1; ++l) {
-                int32_t ref = ft_b_i32[l];
-                for (int sq = 0; sq < NUM_SQ; ++sq) {
-                    Piece pc = pos.piece_on(Square(sq));
-                    if (pc == NO_PIECE) continue;
-                    ref += feature_row(white_pov, ksq, sq, pc, phase_block(popcount(pos.pieces())))[l];
-                }
-                // The lane must be the exact sum whenever that fits int16: the
-                // updates wrap, so a partial sum that left int16 on the way
-                // cannot have changed it. g_sat_events counts sums that do not
-                // fit. Such a lane wraps until its sum is back in range, and is
-                // not compared.
-                if (ref < -32768 || ref > 32767) { ++g_sat_events; continue; }
-                if (inc.v[p][l] != ref) {
-                    std::fprintf(stderr, "NNUE ACC MISMATCH ply=%d p=%d l=%d ref=%d inc=%d\n",
-                                 pos.state_ply(), p, l, int(ref), int(inc.v[p][l]));
-                    std::abort();
-                }
-            }
-        }
-    }
-#endif
-    const Accumulator& a = acc_stack[pos.state_ply()];
-    bool stm_white = (pos.side_to_move() == WHITE);
-    const int16_t* acc_stm  = stm_white ? a.v[0] : a.v[1];
-    const int16_t* acc_nstm = stm_white ? a.v[1] : a.v[0];
-    RelLanes rel{};
-    const RelLanes* relp = nullptr;
-    alignas(64) int16_t with_passed[2][NNUE_L1_MAX];   // relation_lanes()'s, written only where a position needs it
-    if (g_rel_T) {
-        const int16_t* lanes[2];
-        relation_lanes(pos, lanes, with_passed);
-        rel.stm  = lanes[stm_white ? 0 : 1];
-        rel.nstm = lanes[stm_white ? 1 : 0];
-        rel.T = g_rel_T;
-        rel.rs = g_rel_rs;
-        relp = &rel;
-#if !defined(NDEBUG) || defined(NNUE_FORCE_SELFCHECK)
-        rel_check(pos);   // debug builds check every evaluation, as the piece-square self-check above does
-#else
-        if (g_rel_check) rel_check(pos);
-#endif
-    }
+    make_current(pos);   // this ply's lanes first (lazy updates)
+    if (SELFCHECK || g_rel_check) check_lanes(pos);
+    const Accumulator& a = nnue_acc_stack()[pos.state_ply()];
+    const int us = pos.side_to_move(), them = us ^ 1;
     // This position's dense tail (the only one unless the net has output
     // buckets), as the kernels read it.
     const TailView& tail = g_tails[bucket_of(pos)].view;
     float ov;
-    if (g_int8) {
-        ov = relp ? NNUE_K(forward_int8_rel)(acc_stm, acc_nstm, *relp, tail, g_L1, g_L2, g_L3, pr ? &g_act_nz : nullptr)
-                  : NNUE_K(forward_int8)(acc_stm, acc_nstm, tail, g_L1, g_L2, g_L3, pr ? &g_act_nz : nullptr);
-        if (pr) g_act_tot += 2 * g_L1;
-        if (relp && g_rel_check >= 3) rel_check_output(pos, acc_stm, acc_nstm, rel, tail, ov);
-    } else {
-        ov = NNUE_K(forward_float)(acc_stm, acc_nstm, tail, g_L1, g_L2, g_L3);
-    }
-    Value v = static_cast<Value>(round_half_away(ov * OUT_SCALE));
-    if (pr) { st_eval.cyc += rdtsc() - t0; st_eval.n++; }
-    return v;
+    if (g_rel_T) {
+        alignas(64) int16_t with_passed[2][NNUE_L1_MAX];   // relation_lanes()'s, written only where a position needs it
+        const int16_t* lanes[2];
+        relation_lanes(pos, lanes, with_passed);
+        const RelLanes rel = {lanes[us], lanes[them], g_rel_T, g_rel_rs};
+        ov = NNUE_K(forward_int8_rel)(a.v[us], a.v[them], rel, tail, g_L1, g_L2, g_L3);
+        if (g_rel_check >= 3) rel_check_output(pos, a.v[us], a.v[them], rel, tail, ov);
+    } else if (g_int8)
+        ov = NNUE_K(forward_int8)(a.v[us], a.v[them], tail, g_L1, g_L2, g_L3);
+    else
+        ov = NNUE_K(forward_float)(a.v[us], a.v[them], tail, g_L1, g_L2, g_L3);
+    return static_cast<Value>(round_half_away(ov * OUT_SCALE));
 }
 
 // ---- gen768t debugging: the relrows and lanes UCI commands ----
@@ -2015,12 +1808,8 @@ std::string lane_dump(const Position& pos) {
     std::string out;
     for (int p = 0; p < 2; ++p) {
         out += "lanes " + std::to_string(p);
-        for (int l = 0; l < g_L1; ++l) {
-            int v = a.v[p][l];
-            if (l < g_rel_T)
-                v = std::clamp(v + std::clamp<int>(rel[p][l], -NNUE_REL_L, NNUE_REL_L) * (1 << g_rel_rs), -32768, 32767);
-            out += " " + std::to_string(v);
-        }
+        for (int l = 0; l < g_L1; ++l)
+            out += " " + std::to_string(l < g_rel_T ? lane_with_rel(a.v[p][l], rel[p][l]) : a.v[p][l]);
         out += "\n";
         if (g_rel_T) {
             out += "rel " + std::to_string(p);
@@ -2124,7 +1913,7 @@ struct RoundingCheck {
 };
 RoundingCheck check_bias_rounding(const Kernels& soft, const Kernels& hard) {
     RoundingCheck res;
-    auto bits = [](float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; };
+    const auto bits = [](float x) { return std::bit_cast<uint32_t>(x); };
     auto test = [&](float b, int32_t d, float s) {
         ++res.cases;
         const float want = hard.bias_add(b, d, s), got = soft.bias_add(b, d, s);
@@ -2161,9 +1950,7 @@ RoundingCheck check_bias_rounding(const Kernels& soft, const Kernels& hard) {
                         const int32_t d = sign * int32_t(a);
                         const float s = std::ldexp(float(c), e - 71);
                         const double r = double(float(d)) * double(s) + double(b);
-                        uint64_t u;
-                        std::memcpy(&u, &r, sizeof u);
-                        if ((u & 0x1FFFFFFFull) == 0x10000000ull) {
+                        if ((std::bit_cast<uint64_t>(r) & 0x1FFFFFFFull) == 0x10000000ull) {
                             ++res.halfway;
                             if (bits(float(r)) != bits(hard.bias_add(b, d, s))) ++res.naive_wrong;
                         }

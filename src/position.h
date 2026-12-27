@@ -6,9 +6,13 @@
 // The position
 // =====================================================================================================================
 
+#include <algorithm>
+#include <iterator>
 #include <string>
 
 namespace luminex {
+
+inline constexpr char START_FEN[] = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 // Position state for undo
 struct StateInfo {
@@ -28,13 +32,14 @@ struct StateInfo {
 
 class Position {
 public:
-    Position() : st_(&dummy_state) {
-        // An empty board is NO_PIECE everywhere (0 is WHITE_PAWN), and its kings stand on no square (0 is A1)
-        for (int i = 0; i < SQUARE_NONE; ++i) {
-            board[i] = NO_PIECE;
-        }
+    static constexpr int MAX_STATES = 2048;   // moves made one after another, those of a long game included
+
+    // An empty board is NO_PIECE everywhere (0 is WHITE_PAWN), and its kings stand on no square (0 is A1)
+    Position() {
+        std::fill(std::begin(board), std::end(board), NO_PIECE);
         king_square[WHITE] = king_square[BLACK] = SQUARE_NONE;
     }
+    Position(const Position&) = delete;   // the copy's state would be the other one's: set_from
 
     void set(const std::string& fen);
     // Becomes a copy of other that can make moves from there and take them back. The states before its last one stay
@@ -42,40 +47,42 @@ public:
     void set_from(const Position& other);
     std::string fen() const;
 
-    Bitboard pieces() const;
-    Bitboard pieces(Color c) const;
-    Bitboard pieces(PieceType pt) const;
-    Bitboard pieces(Color c, PieceType pt) const;
-    Bitboard pieces(Color c, PieceType pt1, PieceType pt2) const;
+    Bitboard pieces() const { return pieces_by_color[WHITE] | pieces_by_color[BLACK]; }
+    Bitboard pieces(Color c) const { return pieces_by_color[c]; }
+    Bitboard pieces(PieceType pt) const { return pieces_by_type[pt]; }
+    Bitboard pieces(Color c, PieceType pt) const { return pieces_by_color[c] & pieces_by_type[pt]; }
+    Bitboard pieces(Color c, PieceType pt1, PieceType pt2) const {
+        return pieces_by_color[c] & (pieces_by_type[pt1] | pieces_by_type[pt2]);
+    }
 
-    Piece piece_on(Square s) const;
-    PieceType piece_type_on(Square s) const;
-    Color color_of_piece(Piece p) const;
-    Color side_to_move() const;
+    Piece piece_on(Square s) const { return is_ok(s) ? board[s] : NO_PIECE; }
+    PieceType piece_type_on(Square s) const { return piece_type_of(piece_on(s)); }
+    Color side_to_move() const { return side_to_move_; }
 
-    Bitboard checkers() const;
+    Bitboard checkers() const { return st_->checkers; }
+    bool is_check() const { return checkers() != 0; }
     // Pieces of either colour alone between the side to move's king and an
     // enemy slider aimed at it (set_check_info computes them)
-    Bitboard king_blockers() const;
+    Bitboard king_blockers() const { return st_->block_checkers; }
 
-    Square ep_square() const;
-    Square king_sq(Color c) const;
+    Square ep_square() const { return st_->ep_square; }
+    Square king_sq(Color c) const { return king_square[c]; }
     int state_ply() const { return st_ply; }   // current state-stack index (NNUE indexes its accumulator by this)
     const Piece* mailbox() const { return board; }   // the 64 squares' pieces (NNUE's relation rows read it)
-    bool castling_allowed(Color c, CastlingRight cr) const;
 
-    int game_ply() const;
-    int halfmove_clock() const;
+    int game_ply() const { return game_ply_; }
+    int halfmove_clock() const { return st_->halfmove_clock; }
     int castling_rights() const { return st_->castling_rights; }   // the CastlingRight bits still held
+    bool castling_allowed(CastlingRight cr) const { return st_->castling_rights & cr; }
     // What the last move took from its destination square: PT_NONE for en passant, as for a move that took nothing
     PieceType captured_type() const { return st_->captured_piece; }
 
-    Key key() const;
+    Key key() const { return st_->key; }
     Key key_after(Move m) const;   // the key m leads to, nearly: for prefetching the child's hash entry
-    Key pawn_key() const;
-    Key nonpawn_key(Color c) const;
-    Key minor_key() const;
-    Key major_key() const;
+    Key pawn_key() const { return st_->pawn_key; }
+    Key nonpawn_key(Color c) const { return st_->nonpawn_key[c]; }
+    Key minor_key() const { return st_->minor_key; }
+    Key major_key() const { return st_->major_key; }
 
     bool is_draw() const;
     // Whether a position since the last capture or pawn move occurred twice
@@ -83,7 +90,6 @@ public:
     // The search root's place in the history: a repetition of a position
     // from before the search needs a second earlier occurrence (is_draw)
     void mark_root() { root_history_size_ = history_size; }
-    bool is_check() const;
 
     bool do_move(Move m);  // Returns true if move executed, false if failed
     void undo_move(Move m);
@@ -94,19 +100,15 @@ public:
     bool see_ge(Move m, Value threshold = VALUE_ZERO) const;
 
     bool legal(Move m, bool skip_pseudo = false) const;
-    bool pseudo_legal(const Move m) const;
+    bool pseudo_legal(Move m) const;
 
-    Direction pawn_push(Color c) const;
-    void assert_consistency(const char* location);  // Debug: check board consistency
-
-    Bitboard attackers_to(Square s) const;
+    Bitboard attackers_to(Square s) const { return attackers_to(s, pieces()); }
     Bitboard attackers_to(Square s, Bitboard occupied) const;
-
-    static constexpr int MAX_MOVES = 256;
 
 private:
     void put_piece(Color c, PieceType pt, Square s);
     void move_rook(Square from, Square to);   // castling's
+    void assert_consistency() const;   // in debug builds the board and the bitboards agree
 
     void set_check_info(StateInfo* st);
 
@@ -114,54 +116,20 @@ private:
     Bitboard pieces_by_color[NO_COLOR] = {};
     Piece board[SQUARE_NONE];  // Initialized in constructor to NO_PIECE
 
-    Square king_square[NO_COLOR] = {};
+    Square king_square[NO_COLOR];
 
     Color side_to_move_ = WHITE;
-    StateInfo* st_ = nullptr;
+    StateInfo* st_ = state_stack;
     int game_ply_ = 0;
     int st_ply = 0;  // Index into state_stack
-
-    static constexpr int MAX_STATES = 2048;  // Must support long games (not just search depth)
     StateInfo state_stack[MAX_STATES] = {};
-    StateInfo dummy_state;  // For default initialization
 
-    // Keys for repetition detection, as deep as the state stack so every do_move
+    // Keys for repetition detection, as deep as the state stack: every do_move
     // records its key and every undo_move removes one
-    static constexpr int MAX_HISTORY = MAX_STATES;
-    Key position_history[MAX_HISTORY];
+    Key position_history[MAX_STATES];
     int history_size = 0;
     int root_history_size_ = 0;
 };
-
-inline Bitboard Position::pieces() const { return pieces_by_color[WHITE] | pieces_by_color[BLACK]; }
-inline Bitboard Position::pieces(Color c) const { return pieces_by_color[c]; }
-inline Bitboard Position::pieces(PieceType pt) const { return pieces_by_type[pt]; }
-inline Bitboard Position::pieces(Color c, PieceType pt) const { return pieces_by_color[c] & pieces_by_type[pt]; }
-inline Bitboard Position::pieces(Color c, PieceType pt1, PieceType pt2) const { return pieces_by_color[c] & (pieces_by_type[pt1] | pieces_by_type[pt2]); }
-
-inline Piece Position::piece_on(Square s) const { return is_ok(s) ? board[s] : NO_PIECE; }
-inline PieceType Position::piece_type_on(Square s) const { return is_ok(s) ? piece_type_of(board[s]) : PT_NONE; }
-inline Color Position::color_of_piece(Piece p) const { return luminex::color_of_piece(p); }
-inline Color Position::side_to_move() const { return side_to_move_; }
-
-inline Bitboard Position::checkers() const { return st_->checkers; }
-inline Bitboard Position::king_blockers() const { return st_->block_checkers; }
-
-inline Square Position::ep_square() const { return st_->ep_square; }
-inline Square Position::king_sq(Color c) const { return king_square[c]; }
-inline bool Position::castling_allowed([[maybe_unused]] Color c, CastlingRight cr) const { return st_->castling_rights & cr; }
-
-inline int Position::game_ply() const { return game_ply_; }
-
-inline int Position::halfmove_clock() const { return st_->halfmove_clock; }
-
-inline Key Position::key() const { return st_->key; }
-inline Key Position::pawn_key() const { return st_->pawn_key; }
-inline Key Position::nonpawn_key(Color c) const { return st_->nonpawn_key[int(c)]; }
-inline Key Position::minor_key() const { return st_->minor_key; }
-inline Key Position::major_key() const { return st_->major_key; }
-
-inline bool Position::is_check() const { return checkers() != 0; }
 
 // Zobrist hash keys
 namespace Zobrist {
@@ -182,13 +150,5 @@ inline Key Position::key_after(Move m) const {
     const Key* const mover = Zobrist::psq[board[from]];
     return st_->next_key ^ mover[from] ^ mover[to] ^ Zobrist::psq[board[to]][to];
 }
-
-void init_zobrist();
-
-// Direction constants for pawn push
-enum : Direction {
-    NORTH = 8,
-    SOUTH = -8
-};
 
 } // namespace luminex

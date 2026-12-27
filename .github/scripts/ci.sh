@@ -5,6 +5,7 @@
 #   musl start | musl COMMAND ARGS    clang 23 with musl in an Alpine container, and a command run there
 #   fetch-net [DIR]                   the pinned network, downloaded into DIR (net) and its sha256 checked
 #   isa BINARY LEVEL                  the binary's own code needs no more than LEVEL
+#   bench BINARY                      the binary's bench, its node count written to $GITHUB_OUTPUT as bench=N
 #   name BINARY NAME                  the binary reports itself as Luminex NAME (a build's id, or a version)
 #   net [--no-embed] BINARY           the built-in network loads and is the pinned one
 #   simd BINARY [--net FILE] [CPU "LEVELS"]   every kernel level evaluates alike
@@ -292,6 +293,14 @@ case $want in
   dotprod) check 'NEON dot-product instructions' 'sdot' present ;;
   *) echo "unknown level: $want" >&2; exit 2 ;;
 esac
+}
+
+# ----- bench
+cmd_bench() {
+set -euo pipefail
+out=$("$1" bench) || { printf '%s\n' "$out"; exit 1; }
+printf '%s\n' "$out" | grep -v '^info ' | tail -n 9
+echo "bench=$(printf '%s\n' "$out" | sed -n 's/^Nodes searched //p' | tail -n 1)" >> "$GITHUB_OUTPUT"
 }
 
 # ----- name
@@ -690,13 +699,8 @@ pattern='^luminex-dev-[0-9]{8}-[0-9a-f]{8}$'
 # attached under, so the notes and the file say which network it is.
 here=$(dirname "$0")
 net_name=${pin_url##*/}
-net_about=$pin_about
 net_id=$(sha256sum "$dir/$net_name" | cut -c1-8 | tr a-f A-F)
-if [ -n "$net_about" ]; then
-  net_line="the network ${net_about%%: *} (OpenBench id \`$net_id\`): ${net_about#*: }."
-else
-  net_line="the network \`$net_name\` (OpenBench id \`$net_id\`)."
-fi
+net_line="the network ${pin_about%%: *} (OpenBench id \`$net_id\`): ${pin_about#*: }."
 
 # Every build job's binary, and the network on its own
 assets=(luminex-linux-x86-64 luminex-windows-x86-64.exe luminex-macos-arm64 luminex-linux-arm64 "$net_name")
@@ -1221,6 +1225,6 @@ PY
 cmd=${1:-}
 shift || true
 case "$cmd" in
-    clang|musl|fetch-net|pgo-train|isa|name|net|simd|android|sde|dev-release|deps|bench-line) "cmd_${cmd//-/_}" "$@" ;;
-    *) sed -n '2,18p' "$0" >&2; exit 2 ;;
+    clang|musl|fetch-net|pgo-train|isa|bench|name|net|simd|android|sde|dev-release|deps|bench-line) "cmd_${cmd//-/_}" "$@" ;;
+    *) sed -n '2,19p' "$0" >&2; exit 2 ;;
 esac

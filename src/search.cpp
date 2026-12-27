@@ -31,7 +31,6 @@ static SearchBudget budget;   // this search's "go" (search() takes a copy)
 SearchParams params;
 std::atomic<uint64_t> nodes;
 std::atomic<bool> stop;
-int root_depth;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
 // The root's static eval sits in stack[0], the root's entry, so the improving and worsening tests of plies 0 to 3
@@ -131,12 +130,11 @@ int tb_rank_root(Position& pos, int& best) {
     const int n = int(searchmoves_filter(list, generate<MOVES_LEGAL>(pos, list)) - list);
     const int clock = pos.halfmove_clock();
     const bool repeated = pos.repeated_since_zeroing();
-    constexpr int SURE = TB_SURE;
     int rank[MAX_MOVES];
     int how = 2;
     bool ok = true;
     for (int i = 0; i < n && ok; ++i) {
-        rank[i] = -2 * SURE;
+        rank[i] = -2 * TB_SURE;
         if (!pos.do_move(list[i].move)) continue;
         int dtz;   // the plies from the root to the next zeroing move of the line that keeps the value
         if (pos.halfmove_clock() == 0) {
@@ -153,15 +151,15 @@ int tb_rank_root(Position& pos, int& best) {
             if (generate<MOVES_LEGAL>(pos, replies) == replies) dtz = 1;
         }
         pos.undo_move(list[i].move);
-        rank[i] = dtz > 0 ? (dtz + clock <= 99 && !repeated ? SURE : SURE / 2 - (dtz + clock))
-                : dtz < 0 ? (-dtz * 2 + clock < 100 ? -SURE : -SURE / 2 + (-dtz + clock))
+        rank[i] = dtz > 0 ? (dtz + clock <= 99 && !repeated ? TB_SURE : TB_SURE / 2 - (dtz + clock))
+                : dtz < 0 ? (-dtz * 2 + clock < 100 ? -TB_SURE : -TB_SURE / 2 + (-dtz + clock))
                           : 0;
     }
     if (!ok) {
         how = 1;
         ok = true;
         for (int i = 0; i < n && ok; ++i) {
-            rank[i] = -2 * SURE;
+            rank[i] = -2 * TB_SURE;
             if (!pos.do_move(list[i].move)) continue;
             rank[i] = pos.is_draw() ? 0 : -tb::probe_wdl(pos, ok);
             pos.undo_move(list[i].move);
@@ -182,8 +180,6 @@ inline void history_step(int16_t& entry, int step) {
     step = std::clamp(step, -HISTORY_MAX, HISTORY_MAX);
     entry += step - entry * std::abs(step) / HISTORY_MAX;
 }
-
-constexpr int MAX_PLY_PLUS_6 = MAX_PLY + 6;
 
 // The correction history (from Stash): six tables learn the eval errors tied to one
 // part of the position each, and their sum corrects the eval (teach_correction
@@ -229,10 +225,11 @@ struct NodeOdds {
 
 // Per-thread search state for lazy SMP
 struct SearchWorker {
-    // The search stack, whose entries before the root's hold no move ever: the nodes near the root find them where they
-    // look for the moves that led to them, up to six plies back
+    // The search stack. stack[0] is the root's entry at ply -1, stack[1] that of the root moves' children at ply 0. The
+    // entries before the root's hold no move ever: the nodes near the root find them where they look for the moves that
+    // led to them, up to six plies back
     static constexpr int BEFORE_ROOT = 6;
-    Stack stack_room[BEFORE_ROOT + MAX_PLY_PLUS_6];
+    Stack stack_room[BEFORE_ROOT + MAX_PLY + 6];
     Stack* const stack = stack_room + BEFORE_ROOT;
     // 16 bits suffice (history_step). The main history is indexed by the side
     // to move and the move's from and to squares: the reply tables already
@@ -256,7 +253,7 @@ struct SearchWorker {
     CorrectionTable corrections[6];
     // Per worker: shared, every miss write would bounce cache lines across
     // threads, and the TT already shares evals between threads. It keeps its
-    // entries from one search to the next (clear_search_history clears it).
+    // entries from one search to the next (clear_learned clears it).
     EvalCacheEntry eval_cache[EVAL_CACHE_SIZE] = {};
     // Ply below which null moves are banned while a null-move verification
     // search is running (0 = no ban)
@@ -334,6 +331,7 @@ inline uint32_t& correction_entry(CorrectionTable& table, Color stm, uint64_t ke
 }
 inline uint8_t correction_tag(uint64_t key) { return uint8_t(key >> CORRECTION_BITS); }
 
+// What the correction history adds to the position's eval, 200 centipawns at the most
 inline int get_total_correction(const Position& pos) {
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
@@ -343,7 +341,7 @@ inline int get_total_correction(const Position& pos) {
         const uint32_t entry = correction_entry(tables[i], stm, keys[i]);
         sum += uint8_t(entry) == correction_tag(keys[i]) ? int32_t(entry) >> 16 : 0;
     }
-    return sum / 256;
+    return std::clamp(sum / 256, -200, 200);
 }
 
 // An entry keeps its variance in a byte, 32 steps to a doubling, from 4 square
@@ -406,6 +404,12 @@ inline void teach_correction(const Position& pos, int error, int noise) {
 // Thread-local node counter to avoid atomic overhead on every node
 static thread_local uint64_t local_nodes = 0;
 static thread_local uint64_t last_reported_nodes = 0;
+
+// Adds the nodes that this thread has not reported yet to every thread's sum
+static void report_nodes() {
+    nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
+    last_reported_nodes = local_nodes;
+}
 
 static constexpr int LMR_PLY = 1024;   // a ply in the units of the reductions
 // The logarithms of the depth and of a move's rank, whose product the rank
@@ -652,34 +656,23 @@ inline void teach_by_search(const Voices& v, const NodeVoices& node, bool beat_a
     teach_voices(v, error, beat_alpha ? weight * LESSON_SUCCESS / 100 : weight);
 }
 
+// The static eval of a node not in check, by the raw eval that the tables keep: every read adds the current correction, and
+// an eval counts for less as the 50-move draw nears. A known endgame takes neither, which would blur its way to the mate
+inline Value static_eval_of(const Position& pos, Value raw, int correction) {
+    return Value((raw + correction) * (200 - pos.halfmove_clock()) / 200);
+}
+
+// The eval of a leaf that the captures search does not enter
 inline Value eval_cached(const Position& pos) {
-    // Known endgames are taken as they are: no cache, and no correction, whose
-    // hashed keys would add position-dependent noise to the mating gradient
     Value known;
-    if (known_endgame(pos, known)) return known;
-
-    const Value eval = cached_evaluate(pos, false);
-    return Value(eval + std::clamp(get_total_correction(pos), -200, 200));
+    return known_endgame(pos, known) ? known : Value(cached_evaluate(pos, false) + get_total_correction(pos));
 }
 
-// The eval cache's value without the correction: the TT keeps the
-// uncorrected eval, and every read adds the current correction
-inline Value eval_cached_raw(const Position& pos) {
-    return cached_evaluate(pos, false);
-}
-
-// The root's static eval, built as search_worker's prologue builds any node's (the cached evaluation plus the
-// clamped correction, then the draw-clock damping, a known endgame as it is), written into the root's entry
+// The root's static eval, written into the root's entry
 static void set_root_eval(const Position& pos, Stack* root) {
     root_eval_known = !pos.is_check();
-    if (!root_eval_known) return;
-    Value known;
-    if (known_endgame(pos, known)) {
-        root->static_eval = known;
-        return;
-    }
-    const Value base = Value(eval_cached_raw(pos) + std::clamp(get_total_correction(pos), -200, 200));
-    root->static_eval = pos.halfmove_clock() > 0 ? Value(base * (200 - pos.halfmove_clock()) / 200) : base;
+    if (root_eval_known && !known_endgame(pos, root->static_eval))
+        root->static_eval = static_eval_of(pos, cached_evaluate(pos, false), get_total_correction(pos));
 }
 
 // When the search began (go, or go ponder): thinking time on the move counts
@@ -711,6 +704,10 @@ static int ms_since(std::chrono::steady_clock::time_point t) {
 // draw at -contempt/2 for it, wherever the draw is found. Set by search()
 // before any helper thread starts.
 static std::atomic<int> root_side{WHITE};
+inline Value draw_value(const Position& pos) {
+    const int held = params.contempt / 2;
+    return VALUE_DRAW - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? held : -held);
+}
 
 // Set when the first iteration has finished: until then a clock limit does not
 // stop the search, so the move played is always one the search has scored.
@@ -721,46 +718,31 @@ static std::atomic<bool> depth1_done{false};
 static int ideal_time = 0;  // Ideal time to use for this search
 static int max_time = 0;    // Maximum time to use
 
-// Value-weighted horizon for the controls without a per-move increment to
-// pace the late game (TimeZeroInc, TimeMovesToGo): the expected number of own
-// moves still to be played from own move m through own move last (0 = to the
-// end of the game), each weighted by what thinking time is worth there
-// relative to move m. Value of time: tempered phase values, linear between the
-// phase midpoints. Survival: the game ends after own move k with probability
-// 3.2% scaled by (k-20)/50 clamped to [0, 1], fitted to game lengths. last is
-// 64-bit, since a movestogo near the int range puts its block's last move past it.
-static double value_horizon(int m, int64_t last) {
-    static constexpr double AT[] = {8, 23, 40, 65, 100};
-    static constexpr double BV[] = {1.25, 1.55, 0.80, 0.60, 0.60};
-    auto value = [](int64_t k) {
-        if (k <= AT[0]) return BV[0];
-        for (int i = 1; i < 5; ++i)
-            if (k <= AT[i])
-                return BV[i - 1] + (BV[i] - BV[i - 1]) * (k - AT[i - 1]) / (AT[i] - AT[i - 1]);
-        return BV[4];
-    };
-    m = std::max(1, m);
-    const int64_t end = last > 0 ? last : int64_t(m) + 400;
-    double h = 0.0, survive = 1.0, vm = value(m);
-    for (int64_t j = m; j <= end && survive > 1e-4; ++j) {
-        h += survive * value(j) / vm;
-        survive *= 1.0 - 0.032 * std::clamp((j - 20) / 50.0, 0.0, 1.0);
-    }
-    return std::max(1.0, h);
+// What thinking time is worth at own move k: values of the phases, linear between their midpoints
+static double value_of_time(int64_t k) {
+    static constexpr double AT[] = {8, 23, 40, 65};
+    static constexpr double VALUE[] = {1.25, 1.55, 0.80, 0.60};
+    if (k <= AT[0]) return VALUE[0];
+    for (int i = 1; i < 4; ++i)
+        if (k <= AT[i]) return VALUE[i - 1] + (VALUE[i] - VALUE[i - 1]) * (k - AT[i - 1]) / (AT[i] - AT[i - 1]);
+    return VALUE[3];
 }
 
-// The same survival model without the value weights: the expected number of own
-// moves still to be played from own move m, this one included (72.6 at move 1,
-// 31.25 from move 70 on).
-static double moves_horizon(int m) {
-    m = std::max(1, m);
-    double h = 0.0, survive = 1.0;
-    for (int j = m; j <= m + 400 && survive > 1e-4; ++j) {
-        h += survive;
-        survive *= 1.0 - 0.032 * std::clamp((j - 20) / 50.0, 0.0, 1.0);
+// The own moves still to be played from own move m through own move last (0 = to the end of the game), this one included:
+// how many are expected (72.6 at move 1, 31.25 from move 70 on), and the same with each weighted by what thinking time is
+// worth there relative to move m. The game ends after own move k with probability 3.2% scaled by (k-20)/50 clamped to
+// [0, 1], fitted to game lengths. last is 64-bit, since a movestogo near the int range puts its block's last move past it.
+struct Horizon {
+    double moves = 0, weighted = 0;
+    Horizon(int m, int64_t last) {
+        double survive = 1;
+        for (int64_t k = m; k <= (last ? last : m + 400) && survive > 1e-4; ++k) {
+            moves += survive;
+            weighted += survive * value_of_time(k) / value_of_time(m);
+            survive *= 1 - 0.032 * std::clamp((k - 20) / 50.0, 0.0, 1.0);
+        }
     }
-    return h;
-}
+};
 
 // The clock's lag: what the clock loses on an own move beyond the engine's own
 // thinking (the GUI's or the server's round trip). A sample is the previous own
@@ -781,21 +763,10 @@ static struct {
     int64_t sample = 0;   // 64-bit: a clock near the int range plus its increment passes that range
     bool timed = false, valid = false, has_sample = false;
 } pending_clock;
-static double lag_ms = 0.0;
-static int lag_samples = 0;
-
-static int lag_estimate() { return lag_samples > 0 ? int(lag_ms + 0.5) : 0; }
-
-static void reset_clock_lag() {
-    prev_clock = {};
-    pending_clock = {};
-    lag_ms = 0.0;
-    lag_samples = 0;
-}
+static double lag_ms = 0.0;   // the estimate
 
 static void add_lag_sample(int64_t sample) {
     lag_ms += (std::clamp<int64_t>(sample, 0, LAG_SAMPLE_CAP_MS) - lag_ms) / 8.0;
-    ++lag_samples;
 }
 
 // At the start of a search: the previous own move's sample when there is one
@@ -810,6 +781,69 @@ static void note_clock(const Position& pos, const SearchBudget& request) {
     pending_clock = {time_left, inc, pos.game_ply(), sample, timed, true, has_sample && request.ponder};
     if (has_sample && !request.ponder)
         add_lag_sample(sample);
+}
+
+// Sets ideal_time and max_time for a search on the clock. In 64 bits: the clock, the increment and the moves to go each
+// reach the int range, and the sums and products below pass it from a few hours of clock on (target * 116 from 5.1 hours).
+// The budgets are held to the clock at the end, so they fit the int limits exactly.
+static void set_time_budget(const Position& pos) {
+    const int64_t time_left = std::max(0, budget.clock_ms);
+    const int64_t time_inc  = std::max(0, budget.increment_ms);
+    const int64_t overhead  = std::max(0, params.move_overhead_ms);
+    const int move_no = std::max(1, pos.game_ply() / 2 + 1);
+    // A move costs the clock its thinking and the lag, so of the increment
+    // it can spend what the lag leaves, and lag beyond the increment is a loss
+    // on every move.
+    const int64_t lag  = int64_t(lag_ms + 0.5);
+    const int64_t gain = std::max<int64_t>(0, time_inc - lag);
+    const int64_t loss = std::max<int64_t>(0, lag - time_inc);
+    // The clock above a floor of ten increments. Below the floor it counts
+    // as 0 while more than a second is left, so a game that starts there
+    // plays on its increments. With less it is negative, so that the clock
+    // climbs back.
+    const int64_t above = std::max(time_left - overhead - 10 * time_inc, std::min<int64_t>(0, time_left - overhead - 1000));
+
+    int64_t target, hard, least = time_inc + 50;   // the time to aim at, and the most and the least of the hard limit
+    if (budget.moves_to_go > 0) {
+        // Moves to go: the clock above a small reserve (it refills after
+        // this block, 0.1 s at the default overhead) and the loss of the
+        // block's moves spread over the value-weighted horizon to its last
+        // move, plus 90% of what a move gains. Before that last move, one
+        // takes at most 2/3 of the excess.
+        const int64_t mtg    = budget.moves_to_go;
+        const int64_t excess = std::max<int64_t>(0, time_left - overhead - std::max<int64_t>(100, 3 * overhead) - loss * mtg);
+        target = int64_t(excess / Horizon(move_no, move_no + mtg - 1).weighted) + gain * 9 / 10;
+        hard   = (mtg > 1 ? excess * 2 / 3 : excess) + gain * 9 / 10;
+    } else if (gain == 0) {
+        // No increment, or none that the lag leaves: the clock above a
+        // reserve spread over the value-weighted horizon to the end of the
+        // game. The reserve pays for a long game's tail at about 12 ms a
+        // move: 1 s, or 30 move overheads if more. The moves still expected
+        // pay their loss first, and the tail reserve grows to
+        // 1 s x (12 + loss) / 12.
+        const Horizon horizon(move_no, 0);
+        const int64_t tail   = std::max<int64_t>({1000, 30 * overhead, 1000 * (12 + loss) / 12});
+        const int64_t excess = std::max<int64_t>(0, time_left - overhead - tail - int64_t(loss * horizon.moves));
+        target = int64_t(excess / horizon.weighted);
+        hard   = excess / 2;
+        least  = 50;
+    } else {
+        // Solved schedule (dynamic programming over move number and clock,
+        // with a floor of ten increments). The clock above the floor is
+        // spread over a horizon (in moves, x100 here) that shrinks with the
+        // move number, plus 90% of what a move gains.
+        target = above * 100 / std::max(1000, 4200 - 120 * move_no) + gain * 9 / 10;
+        hard   = above / 2 + gain * 9 / 10;
+    }
+    // The stop rule spends about 0.86 of the ideal time on average, hence the 116/100. A move thinks for 10 ms at
+    // least while the clock can pay for it: with what a move gains and a fortieth of what stands above the floor, or less a
+    // tenth of what is missing
+    int64_t ideal = std::min(target * 116 / 100, hard);
+    const int64_t maximum = std::min(hard, std::max(ideal * 2, least));
+    ideal = std::max(std::clamp<int64_t>(gain * 9 / 10 + above / (above > 0 ? 40 : 10), 1, 10), ideal);
+    const int64_t cap = std::max<int64_t>(1, time_left - overhead);
+    ideal_time = int(std::min(ideal, cap));
+    max_time   = int(std::min(std::max(ideal, maximum), cap));
 }
 
 // The ponderhit: the opponent played the predicted move. The own clock starts
@@ -831,129 +865,52 @@ static bool take_ponderhit() {
     return true;
 }
 
-
-// Whether the search must stop: `stop` already set (by a limit or the UCI
-// reader), or a limit reached now, which sets it
-bool check_time() {
-    if (stop.load(std::memory_order_relaxed)) {
-        return true;
-    }
-
-    // A node limit, like a clock, lets depth 1 finish: `go nodes 1` would
-    // otherwise play the first legal move, never searched
-    if (budget.max_nodes && nodes >= budget.max_nodes && depth1_done.load(std::memory_order_relaxed)) {
-        stop = true;
-        return true;
-    }
-
-    // No limit stops a ponder search. The main thread takes the ponderhit
+// Whether a limit of this search is reached
+static bool limit_reached() {
+    if (budget.max_nodes && nodes >= budget.max_nodes) return true;
+    // No other limit stops a ponder search. The main thread takes the ponderhit
     // (helpers stay in ponder mode until its release store), which starts the
     // own clock. The stop rule then counts pondering as thinking time: an
     // iteration it would not have started (begun past the limit, or a forced
     // reply) is dropped and the last finished iteration's move is played.
     if (ponder_mode.load(std::memory_order_acquire)) {
-        if (worker != main_search_worker || !take_ponderhit())
-            return false;
-        if (budget.on_clock() && depth1_done.load(std::memory_order_relaxed) && past_soft_limit) {
-            stop = true;
-            return true;
-        }
+        if (worker != main_search_worker || !take_ponderhit()) return false;
+        if (budget.on_clock() && past_soft_limit) return true;
     }
+    if (budget.move_time_ms) return ms_since(clock_start) >= budget.move_time_ms;
+    return budget.on_clock() && ms_since(clock_start) >= max_time;
+}
 
-    if (budget.move_time_ms) {
-        int elapsed = ms_since(clock_start);
-        if (elapsed >= budget.move_time_ms && depth1_done.load(std::memory_order_relaxed)) {
-            stop = true;
-            return true;
-        }
-    }
-
-    if (budget.on_clock()) {
-        int elapsed = ms_since(clock_start);
-        // Hard limit on the own clock
-        if (elapsed >= max_time && depth1_done.load(std::memory_order_relaxed)) {
-            stop = true;
-            return true;
-        }
-    }
-
-    // SAFETY: For depth-only searches (not infinite), add a 30-minute maximum
-    if (!budget.infinite && !budget.move_time_ms && !budget.on_clock() && budget.max_nodes == 0) {
-        auto now = std::chrono::steady_clock::now();
-        int elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - search_start).count());
-        if (elapsed >= 1800000) {  // 30 minutes
-            stop = true;
-            return true;
-        }
-    }
-
-    return false;
+// Whether the search must stop: `stop` already set (by a limit or the UCI
+// reader), or a limit reached now, which sets it. A limit lets depth 1 finish:
+// `go nodes 1` would otherwise play the first legal move, never searched
+bool check_time() {
+    if (!stop.load(std::memory_order_relaxed) && limit_reached() && depth1_done.load(std::memory_order_relaxed)) stop = true;
+    return stop.load(std::memory_order_relaxed);
 }
 
 // Whether a pseudo-legal move gives check: direct, discovered (en passant too), by the castling rook, or as the
 // promoted piece, worked out on the board after the move. CheckSquares below answers for most moves at once.
 static bool move_gives_check(const Position& pos, Move m) {
-    Color us = pos.side_to_move();
-    Color them = Color(us ^ 1);
-    Square opp_ksq = pos.king_sq(them);
-    Bitboard occ = pos.pieces();
-    Square from = m.from();
-    Square to = m.to();
-
-    // Occupancy after the move
-    Bitboard occ_after = (occ ^ square_bb(from)) | square_bb(to);
-    if (m.is_en_passant()) {
-        occ_after ^= square_bb(Square(to - (us == WHITE ? 8 : -8)));
-    }
+    const Color us = pos.side_to_move();
+    const Square from = m.from(), to = m.to(), ksq = pos.king_sq(Color(us ^ 1));
+    const PieceType pt = m.is_promotion() ? m.promotion_type() : pos.piece_type_on(from);
+    // The board after the move, and our pieces on it that attack along lines
+    Bitboard occ = (pos.pieces() ^ square_bb(from)) | square_bb(to);
+    Bitboard rooks = pos.pieces(us, ROOK, QUEEN) & ~square_bb(from);
+    Bitboard bishops = pos.pieces(us, BISHOP, QUEEN) & ~square_bb(from);
+    if (pt == ROOK || pt == QUEEN) rooks |= square_bb(to);
+    if (pt == BISHOP || pt == QUEEN) bishops |= square_bb(to);
+    if (m.is_en_passant()) occ ^= square_bb(Square(to - (us == WHITE ? 8 : -8)));
     if (m.is_castling()) {
-        // The rook moves too, so approximate by removing both and adding
-        // the king and rook destinations
-        Square rfrom, rto;
-        if (to > from) { rfrom = Square(from + 3); rto = Square(from + 1); }
-        else            { rfrom = Square(from - 4); rto = Square(from - 1); }
-        occ_after ^= square_bb(rfrom) | square_bb(rto);
+        const Bitboard rook = to > from ? square_bb(Square(from + 3)) | square_bb(Square(from + 1))
+                                        : square_bb(Square(from - 4)) | square_bb(Square(from - 1));
+        occ ^= rook;
+        rooks ^= rook;
     }
-
-    Bitboard our_bishops = pos.pieces(us, BISHOP, QUEEN) & ~square_bb(from);
-    Bitboard our_rooks   = pos.pieces(us, ROOK, QUEEN) & ~square_bb(from);
-    // The castling rook has left its start square, so it gives no
-    // discovered check from there
-    if (m.is_castling())
-        our_rooks &= ~square_bb(to > from ? Square(from + 3) : Square(from - 4));
-
-    // Direct check by the moved piece (promotions check as the new
-    // type, and castling is handled separately below via the rook square)
-    PieceType pt = m.is_promotion() ? m.promotion_type()
-                  : piece_type_of(pos.piece_on(from));
-
-    bool direct = false;
-    if (pt == PAWN) {
-        direct = (pawn_attacks_bb(us, to) & square_bb(opp_ksq)) != 0;
-    } else if (pt == KNIGHT) {
-        direct = (knight_attacks_bb(to) & square_bb(opp_ksq)) != 0;
-    } else if (pt == BISHOP) {
-        direct = (bishop_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
-    } else if (pt == ROOK) {
-        direct = (rook_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
-    } else if (pt == QUEEN) {
-        direct = (bishop_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0
-               || (rook_attacks_bb(to, occ_after) & square_bb(opp_ksq)) != 0;
-    }
-    // Castling: the rook (not the king) may give check from its
-    // destination square
-    if (m.is_castling() && !direct) {
-        Square rto = Square(to + (to > from ? -1 : 1));
-        direct = (rook_attacks_bb(rto, occ_after) & square_bb(opp_ksq)) != 0;
-    }
-    if (direct) return true;
-
-    // Discovered check: another slider now attacks the king through
-    // the vacated from-square (or the EP-captured pawn's square)
-    Bitboard bishop_snipers = bishop_attacks_bb(opp_ksq, occ_after) & our_bishops;
-    Bitboard rook_snipers   = rook_attacks_bb(opp_ksq, occ_after) & our_rooks;
-
-    return bishop_snipers != 0 || rook_snipers != 0;
+    return (pt == PAWN && (pawn_attacks_bb(us, to) & square_bb(ksq)))
+        || (pt == KNIGHT && (knight_attacks_bb(to) & square_bb(ksq)))
+        || (rook_attacks_bb(ksq, occ) & rooks) || (bishop_attacks_bb(ksq, occ) & bishops);
 }
 
 // Check seen from the enemy king's square, one look at the board for every move of a node: the squares from which
@@ -973,9 +930,8 @@ struct CheckSquares {
         from[ROOK] = rook_attacks_bb(ksq, occ);
         from[QUEEN] = from[BISHOP] | from[ROOK];
         from[KING] = 0;
-        Bitboard snipers = (rook_attacks_bb(ksq) & pos.pieces(us, ROOK, QUEEN))
-                         | (bishop_attacks_bb(ksq) & pos.pieces(us, BISHOP, QUEEN));
-        while (snipers) {
+        for (Bitboard snipers = (rook_attacks_bb(ksq) & pos.pieces(us, ROOK, QUEEN))
+                              | (bishop_attacks_bb(ksq) & pos.pieces(us, BISHOP, QUEEN)); snipers;) {
             const Bitboard b = between_bb(ksq, pop_lsb(snipers)) & occ;
             if (b && !more_than_one(b) && (b & pos.pieces(us))) blockers |= b;
         }
@@ -999,7 +955,6 @@ struct CheckSquares {
 // are written out, without a jump.
 template <int LENGTH = 0>
 static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
-#if defined(__GNUC__) || defined(__clang__)
     static_assert(sizeof(ScoredMove) == 8 && offsetof(ScoredMove, value) == 4, "a score is its move's second half");
     if (const int n = LENGTH ? LENGTH : int(end - it); n >= 8) {
         typedef int32_t I32x8 __attribute__((vector_size(32)));
@@ -1029,7 +984,6 @@ static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
         const int64_t key = two[0] > two[1] ? two[0] : two[1];
         return it + int(~uint32_t(key));
     }
-#endif
     ScoredMove* best = it;
     for (ScoredMove* jt = it + 1; jt != end; ++jt)
         if (jt->value > best->value) best = jt;
@@ -1081,54 +1035,34 @@ template <int ROWS>
 // move_gives_check says so.
 static ScoredMove* gen_quiet_checks(const Position& pos, ScoredMove* list) {
     const Color us = pos.side_to_move();
-    const Bitboard occ = pos.pieces();
-    const Bitboard empty = ~occ;
+    const Bitboard occ = pos.pieces(), empty = ~occ;
     const CheckSquares cs(pos);
-    const Bitboard blockers = cs.blockers;
-    const Bitboard to_knight = cs.from[KNIGHT] & empty;
-    const Bitboard to_bishop = cs.from[BISHOP] & empty;
-    const Bitboard to_rook = cs.from[ROOK] & empty;
-    const Bitboard to_pawn = cs.from[PAWN] & empty;
-    auto emit = [&](Square from, Bitboard targets, Bitboard checks) {
-        const bool blocker = blockers & square_bb(from);
-        Bitboard b = blocker ? targets : targets & checks;
-        while (b) {
-            const Move m(from, pop_lsb(b), MF_QUIET);
+    const auto emit = [&](PieceType pt, Square from, Bitboard targets, uint16_t flags = MF_QUIET) {
+        const bool blocker = cs.blockers & square_bb(from);
+        for (Bitboard b = blocker ? targets : targets & cs.from[pt]; b;) {
+            const Move m(from, pop_lsb(b), flags);
             if (!blocker || move_gives_check(pos, m)) (list++)->move = m;
         }
     };
     const int up = us == WHITE ? 8 : -8;
-    Bitboard pawns = pos.pieces(us, PAWN);
-    while (pawns) {
-        const Square from = pop_lsb(pawns);
-        const Square to = Square(from + up);
+    for (Bitboard pawns = pos.pieces(us, PAWN); pawns;) {
+        const Square from = pop_lsb(pawns), to = Square(from + up);
         if ((occ & square_bb(to)) || relative_rank(us, to) == RANK_8) continue;
-        const bool blocker = blockers & square_bb(from);
-        const Move one(from, to, MF_QUIET);
-        if ((to_pawn & square_bb(to)) || (blocker && move_gives_check(pos, one))) (list++)->move = one;
-        if (relative_rank(us, from) == RANK_2) {
-            const Square to2 = Square(from + 2 * up);
-            const Move two(from, to2, MF_DOUBLE_PAWN);
-            if (!(occ & square_bb(to2))
-                && ((to_pawn & square_bb(to2)) || (blocker && move_gives_check(pos, two))))
-                (list++)->move = two;
+        emit(PAWN, from, square_bb(to));
+        if (relative_rank(us, from) == RANK_2) emit(PAWN, from, square_bb(Square(to + up)) & empty, MF_DOUBLE_PAWN);
+    }
+    for (const PieceType pt : {KNIGHT, BISHOP, ROOK, QUEEN, KING})   // the king only uncovers checks
+        for (Bitboard pieces = pos.pieces(us, pt); pieces;) {
+            const Square from = pop_lsb(pieces);
+            emit(pt, from, attacks_bb(pt, from, occ) & empty);
         }
-    }
-    Bitboard pieces = pos.pieces(us, KNIGHT);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, knight_attacks_bb(s) & empty, to_knight); }
-    pieces = pos.pieces(us, BISHOP);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, bishop_attacks_bb(s, occ) & empty, to_bishop); }
-    pieces = pos.pieces(us, ROOK);
-    while (pieces) { const Square s = pop_lsb(pieces); emit(s, rook_attacks_bb(s, occ) & empty, to_rook); }
-    pieces = pos.pieces(us, QUEEN);
-    while (pieces) {
-        const Square s = pop_lsb(pieces);
-        emit(s, queen_attacks_bb(s, occ) & empty, to_bishop | to_rook);
-    }
-    // The king gives no direct check, but may uncover one
-    const Square own_king = pos.king_sq(us);
-    if (blockers & square_bb(own_king)) emit(own_king, king_attacks_bb(own_king) & empty, 0);
     return list;
+}
+
+// The order of captures: by what they take, then by the least taker (the chessprogramming wiki's MVV-LVA)
+constexpr int ORDER_VALUE[] = {100, 320, 330, 500, 900, 20000};
+inline int mvv_lva(const Position& pos, Move m) {
+    return ORDER_VALUE[m.is_en_passant() ? PAWN : pos.piece_type_on(m.to())] * 10 - ORDER_VALUE[pos.piece_type_on(m.from())];
 }
 
 // Quiescence search
@@ -1143,34 +1077,19 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // evasions go on to the hard cap at -12, where a side with no legal
     // evasion must score as mated, not by its eval.
     if (depth < -12) {
-        if (pos.is_check()) {
-            ScoredMove cap_moves[MAX_MOVES];
-            ScoredMove* cap_end = generate<MOVES_LEGAL>(pos, cap_moves);
-            if (cap_moves == cap_end) {
-                return -VALUE_MATE + ss->ply;
-            }
-        }
-        return evaluate(pos, true);
+        ScoredMove evasions[MAX_MOVES];
+        const bool mated = pos.is_check() && generate<MOVES_LEGAL>(pos, evasions) == evasions;
+        return mated ? -VALUE_MATE + ss->ply : evaluate(pos, true);
     }
-    if (depth < -4 && !pos.is_check()) {
-        return eval_cached(pos);
-    }
+    if (depth < -4 && !pos.is_check()) return eval_cached(pos);
 
-    if (stop.load(std::memory_order_relaxed)) {
-        return VALUE_ZERO;
-    }
-
+    if (stop.load(std::memory_order_relaxed)) return VALUE_ZERO;
     ++local_nodes;
 
-    if (pos.is_draw()) {
-        Value draw_noise = (local_nodes & 2) - 1;
-        const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
-        // A draw returns its own value (contempt and noise) even at or below
-        // alpha, so the bound its parent gets is the draw's, not alpha
-        return draw_value;
-    }
+    // A draw returns its own value, with a little noise, even at or below alpha
+    if (pos.is_draw()) return draw_value(pos) + int(local_nodes & 2) - 1;
 
-    // TT probe. An entry of depth 0 or more is at least as deep as qsearch.
+    // TT probe. Every entry is at least as deep as qsearch.
     bool tt_found = false;
     TTEntry* tte = TT.probe(pos.key(), tt_found);
     // Read the slot once: helper threads may rewrite it at any moment, so
@@ -1183,60 +1102,30 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     bool in_check = pos.is_check();
 
     if (tt_found) {
-        Move m = tt_entry.move();
         // A colliding entry's move may not fit here. Out of check only a
         // capture or a promotion is taken: a quiet check in the entry is
-        // searched in its own stage at qsearch's first ply, and not deeper
-        if (m && pos.legal(m)
-            && (in_check || m.is_capture() || m.is_promotion())) {
-            tt_move = m;
-        }
+        // searched in its own stage at qsearch's second ply alone
+        const Move m = tt_entry.move();
+        if ((in_check || m.is_capture() || m.is_promotion()) && pos.legal(m)) tt_move = m;
         // Mate-range values need repetition context qsearch cannot verify,
         // so cutoffs are restricted to bounded non-mate scores
-        if (tt_entry.depth() >= 0 && std::abs(tt_value) < VALUE_KNOWN_WIN) {
+        if (std::abs(tt_value) < VALUE_KNOWN_WIN) {
             if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
             if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
         }
     }
 
-    // raw_eval is corrected, tt_eval_store is what the cache and TT hold, and
-    // the damped eval is what stand pat sees.
-    // The node fails soft: it returns the best value it found (the stand pat
-    // or a searched move), not alpha, so a node that fails low reports how far
-    // below the window it lies. In check there is no stand pat.
-    Value best_value = -VALUE_INFINITE;
-    Value eval = VALUE_ZERO;
-    Value raw_eval = VALUE_ZERO;
-    Value tt_eval_store = VALUE_ZERO;   // what the TT keeps: the uncorrected eval
-    Value known_value = VALUE_ZERO;
-    const bool known_eg = !in_check && known_endgame(pos, known_value);
-
+    // The node fails soft: it returns the best value it found, not alpha, so a node that fails low reports how far below the
+    // window it lies. In check there is no stand pat
+    Value best_value = -VALUE_INFINITE, eval = VALUE_ZERO;
+    Value tt_eval_store = VALUE_INFINITE;   // the raw eval, for the TT, none in check
     if (!in_check) {
-        if (known_eg) {
-            // A known endgame's score, without correction (see eval_cached)
-            raw_eval = known_value;
-            tt_eval_store = raw_eval;
-        } else if (tt_found && tt_entry.eval() != VALUE_INFINITE) {
-            // The stored eval is uncorrected, so each read adds the current
-            // correction
-            raw_eval = tt_entry.eval();
-            tt_eval_store = raw_eval;
-            raw_eval = Value(raw_eval + std::max(-200, std::min(200, get_total_correction(pos))));
-        } else {
+        if (known_endgame(pos, eval)) tt_eval_store = eval;
+        else {
             // Qsearch reads and fills the cache in the HCE's tactical mode
-            raw_eval = cached_evaluate(pos, true);
-            tt_eval_store = raw_eval;   // uncorrected
-            int correction = get_total_correction(pos);
-            correction = std::max(-200, std::min(200, correction));
-            raw_eval = Value(raw_eval + correction);
+            tt_eval_store = tt_found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos, true);
+            eval = static_eval_of(pos, tt_eval_store, get_total_correction(pos));
         }
-
-        // Draw-clock damping: a decisive eval counts for less as the
-        // 50-move draw approaches. Not in a known endgame: there it scales the
-        // whole known-win score, so one ply of leaf depth moves it by more than
-        // the mating gradient does, and the search follows leaf depth instead.
-        // At clock 0 this is the eval itself, so nothing asks whether it is 0.
-        eval = known_eg ? raw_eval : Value(raw_eval * (200 - pos.halfmove_clock()) / 200);
 
         // The node stands pat on the hash value where its bound says more than
         // the static eval. Known from Stockfish (Lucas Braesch, 2013)
@@ -1246,190 +1135,92 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 
         // Stand pat returns halfway from beta to the eval (beta itself near
         // known-win scores). The shape is Stockfish's (sf_18)
-        if (eval >= beta) {
-            if (std::abs(int(eval)) < VALUE_KNOWN_WIN && std::abs(int(beta)) < VALUE_KNOWN_WIN)
-                return Value((int(eval) + int(beta)) / 2);
-            return beta;
-        }
+        if (eval >= beta)
+            return std::abs(eval) < VALUE_KNOWN_WIN && std::abs(beta) < VALUE_KNOWN_WIN ? (eval + beta) / 2 : beta;
         best_value = eval;
-        if (eval > alpha) {
-            alpha = eval;
-        }
+        alpha = std::max(alpha, eval);
     }
 
-    // Captures, or every evasion (king moves and blocks too) when in check
+    // Captures by MVV-LVA, or in check every evasion, captures first and then the rest by history. The TT move leads
     MoveStorage<MAX_MOVES> move_storage;
     ScoredMove* const moves = move_storage.data();
-    ScoredMove* end;
-    if (in_check) {
-        end = generate<MOVES_LEGAL>(pos, moves);
-    } else {
-        end = generate<MOVES_CAPTURES>(pos, moves);
+    ScoredMove* end = in_check ? generate<MOVES_LEGAL>(pos, moves) : generate<MOVES_CAPTURES>(pos, moves);
+    const QuietRows rows(worker, ss, pos.side_to_move());
+    for (ScoredMove* it = moves; it != end; ++it) {
+        const Move m = it->move;
+        if (m == tt_move)
+            it->value = 4000000;
+        else if (m.is_capture())
+            it->value = 2000000 + mvv_lva(pos, m) + (!in_check && m.is_promotion() ? ORDER_VALUE[m.promotion_type()] : 0);
+        else if (m.is_promotion())   // a queen, between a pawn that takes a queen and one that takes a rook
+            it->value = in_check ? 1900000 : 2000000 + (ORDER_VALUE[QUEEN] - ORDER_VALUE[PAWN]) * 10 - ORDER_VALUE[PAWN];
+        else
+            it->value = combined_history(quiet_history(rows, pos.piece_type_on(m.from()), m));
     }
 
     int moves_searched = 0;
-
-    // Captures by MVV-LVA, the TT move first
-    if (!in_check) {
-        for (ScoredMove* it = moves; it != end; ++it) {
-            static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
-            if (it->move.is_capture()) {
-                PieceType captured = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
-                PieceType attacker = pos.piece_type_on(it->move.from());
-                it->value = pv[captured] * 10 - pv[attacker];
-                if (it->move.is_promotion()) it->value += pv[it->move.promotion_type()];
-            } else {
-                // Quiet queen promotion: ordered by its material gain (Q - P),
-                // between a pawn capturing a queen and one capturing a rook
-                it->value = (pv[QUEEN] - pv[PAWN]) * 10 - pv[PAWN];
-            }
-            if (it->move == tt_move) it->value += 1000000;
+    // Searches one move. Whether it ends the node: by a cut, whose bound and move stay in the hash table for the next
+    // visit, or by a stop, whose value is not used
+    const auto search_ends = [&](Move m) -> bool {
+        note_move(worker, ss, in_check, m, pos.piece_on(m.from()));
+        if (!pos.do_move(m)) return false;   // refused, and the position is unchanged: nothing to undo
+        prefetch_eval_cache(pos.key());
+        moves_searched++;
+        const Value value = -qsearch(pos, ss + 1, -beta, -alpha, depth - 1);
+        pos.undo_move(m);
+        if (stop.load(std::memory_order_relaxed)) {
+            best_value = VALUE_ZERO;
+            return true;
         }
-    } else {
-        // Evasions: the TT move, then captures by MVV-LVA, then the rest by
-        // history
-        static constexpr int pv[] = {100, 320, 330, 500, 900, 20000, 0};
-        const QuietRows rows(worker, ss, pos.side_to_move());
-        for (ScoredMove* it = moves; it != end; ++it) {
-            const Move m = it->move;
-            if (m == tt_move)
-                it->value = 4000000;
-            else if (m.is_capture()) {
-                PieceType captured = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
-                it->value = 2000000 + pv[captured] * 10 - pv[pos.piece_type_on(m.from())];
-            } else if (m.is_promotion())
-                it->value = 1900000;
-            else
-                it->value = combined_history(quiet_history(rows, pos.piece_type_on(m.from()), m));
-        }
-    }
+        best_value = std::max(best_value, value);
+        alpha = std::max(alpha, value);
+        if (value >= beta && TT.should_store(tte, tt_found, 0))
+            tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store, TT.generation());
+        return value >= beta;
+    };
 
     for (ScoredMove* it = moves; it != end; ++it) {
-        if (stop.load(std::memory_order_relaxed)) break;
-
-        // Pick-best: swap the highest-scored remaining move to the front
-        ScoredMove* best = it;
-        for (ScoredMove* jt = it + 1; jt != end; ++jt) {
-            if (jt->value > best->value) best = jt;
-        }
-        if (best != it) {
-            ScoredMove tmp = *it;
-            *it = *best;
-            *best = tmp;
-        }
-
-        if (in_check) {
-            // For evasions, legal() check already done by MOVES_LEGAL
-        } else if (!pos.legal(it->move, true)) {
-            continue;
-        }
+        std::swap(*it, *best_scored(it, end));
+        if (!in_check && !pos.legal(it->move, true)) continue;
         TT.prefetch(pos.key_after(it->move));   // loads during the exchange test below
 
-        // Skip captures that fail the SEE threshold (never promotions or
-        // evasions). The threshold falls with depth, tolerating worse captures.
-        if (!in_check && !it->move.is_promotion()
-            && !pos.see_ge(it->move, Value(SPSAParams::get().qs_see_coeff * depth))) {
-            continue;
-        }
+        // Evasions and promotions are searched in any case
+        if (!in_check && !it->move.is_promotion()) {
+            // Skip captures that fail the SEE threshold, which falls with depth, tolerating worse captures
+            if (!pos.see_ge(it->move, Value(SPSAParams::get().qs_see_coeff * depth))) continue;
 
-        // Two captures are enough, as in Stockfish (Michael Chaly, 2020), and one
-        // whose victim and a margin do not lift the eval to alpha is not tried. The
-        // node still claims that sum (the chessprogramming wiki's delta pruning, in
-        // Stockfish from the start). A promotion, a check and a recapture are tried
-        // all the same
-        if (!in_check && !it->move.is_promotion() && best_value > -VALUE_KNOWN_WIN
-            && it->move.to() != (ss - 1)->current_move.to()) {
-            const PieceType victim = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
-            const Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim]);
-            if ((moves_searched >= 2 || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
-                if (moves_searched < 2) best_value = std::max(best_value, most);
-                continue;
+            // Two captures are enough, as in Stockfish (Michael Chaly, 2020), and one
+            // whose victim and a margin do not lift the eval to alpha is not tried. The
+            // node still claims that sum (the chessprogramming wiki's delta pruning, in
+            // Stockfish from the start). A check and a recapture are tried all the same
+            if (best_value > -VALUE_KNOWN_WIN && it->move.to() != (ss - 1)->current_move.to()) {
+                const PieceType victim = it->move.is_en_passant() ? PAWN : pos.piece_type_on(it->move.to());
+                const Value most = Value(eval + 240 + CAPTURE_FUT_VICTIM[victim]);
+                if ((moves_searched >= 2 || most <= alpha) && !CheckSquares(pos).gives_check(pos, it->move)) {
+                    if (moves_searched < 2) best_value = std::max(best_value, most);
+                    continue;
+                }
             }
         }
 
-        note_move(worker, ss, in_check, it->move, pos.piece_on(it->move.from()));
-
-        if (!pos.do_move(it->move)) {
-            continue;   // refused, and the position is unchanged: nothing to undo
-        }
-        prefetch_eval_cache(pos.key());
-
-        moves_searched++;
-
-        Value value = -qsearch(pos, ss + 1, -beta, -alpha, depth - 1);
-
-        // A stopped search's value is not used
-        if (stop.load(std::memory_order_relaxed)) {
-            pos.undo_move(it->move);
-            return VALUE_ZERO;
-        }
-
-        pos.undo_move(it->move);
-
-        if (value >= beta) {
-            // A cutoff proves a lower bound and names the move that proved
-            // it: keep both, so the next visit cuts on the bound or tries that
-            // move first.
-            if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-                tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0,
-                          it->move, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
-            }
-            return value;  // fail-soft
-        }
-        if (value > best_value) {
-            best_value = value;
-            if (value > alpha) alpha = value;
-        }
+        if (search_ends(it->move)) return best_value;
     }
 
     // Quiet checks at qsearch's second ply, outside check: after the captures, a
     // quiet move that gives check and loses nothing by exchange is searched (the
-    // chessprogramming wiki's checks in quiescence). Its child is in check and
-    // searches its evasions. The moves come straight from the enemy king's square,
-    // so finding them costs little. The capture list's storage is reused. At the
-    // first ply they brought nothing in games
-    if (!in_check && depth == -1 && !stop.load(std::memory_order_relaxed)) {
+    // chessprogramming wiki's checks in quiescence). At the first ply they brought
+    // nothing in games. The capture list's storage is reused
+    if (!in_check && depth == -1) {
         end = gen_quiet_checks(pos, moves);
-        for (ScoredMove* it = moves; it != end; ++it) {
-            const Move m = it->move;
-            if (!pos.legal(m, true) || !pos.see_ge(m, VALUE_ZERO))
-                continue;
-            note_move(worker, ss, false, m, pos.piece_on(m.from()));
-            if (!pos.do_move(m)) {
-                continue;   // refused, and the position is unchanged: nothing to undo
-            }
-            prefetch_eval_cache(pos.key());
-            moves_searched++;
-            Value value = -qsearch(pos, ss + 1, -beta, -alpha, depth - 1);
-            if (stop.load(std::memory_order_relaxed)) {
-                pos.undo_move(m);
-                return VALUE_ZERO;
-            }
-            pos.undo_move(m);
-            if (value >= beta) {
-                if (TT.should_store(tte, tt_found, 0))
-                    tte->save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, 0, m, tt_eval_store,
-                              TT.generation());
-                return value;  // fail-soft
-            }
-            if (value > best_value) {
-                best_value = value;
-                if (value > alpha) alpha = value;
-            }
-        }
+        for (ScoredMove* it = moves; it != end; ++it)
+            if (pos.legal(it->move, true) && pos.see_ge(it->move, VALUE_ZERO) && search_ends(it->move)) return best_value;
     }
 
-    if (in_check && moves_searched == 0) {
-        return -VALUE_MATE + ss->ply;
-    }
+    if (in_check && moves_searched == 0) return -VALUE_MATE + ss->ply;
 
-    // should_store keeps deeper entries. The cutoffs above stored their own
-    // lower bounds, so this value is below beta: an upper bound.
-    if (!stop.load(std::memory_order_relaxed) && TT.should_store(tte, tt_found, 0)) {
-        tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0,
-                  MOVE_NONE, in_check ? Value(VALUE_INFINITE) : tt_eval_store, TT.generation());
-    }
-
+    // The cutoffs stored their own lower bounds, so this value is an upper bound
+    if (TT.should_store(tte, tt_found, 0))
+        tte->save(pos.key(), value_to_tt(best_value, ss->ply), false, BOUND_UPPER, 0, MOVE_NONE, tt_eval_store, TT.generation());
     return best_value;
 }
 
@@ -1445,60 +1236,36 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     return int(deeper) - int(shallower & !deeper);
 }
 
-// Main search function (internal worker)
-[[maybe_unused]] static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
-    Value original_alpha = alpha;
+// The search of every node but the root (root_iteration)
+static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
+    const Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
 
     // Check for max ply to prevent stack overflow
-    if (ss->ply >= MAX_PLY) {
-        return eval_cached(pos);
-    }
+    if (ss->ply >= MAX_PLY) return eval_cached(pos);
     if (ss->ply > sel_depth) sel_depth = ss->ply;
 
-    if (stop.load(std::memory_order_relaxed)) {
-        return VALUE_ZERO;
-    }
-
-    if (pos.is_draw()) {
-        Value draw_noise = (local_nodes & 2) - 1;
-        const Value draw_value = VALUE_DRAW + draw_noise - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
-        // A draw returns its own value (contempt and noise) even at or below
-        // alpha, so the bound its parent gets is the draw's, not alpha
-        return draw_value;
-    }
+    if (stop.load(std::memory_order_relaxed)) return VALUE_ZERO;
+    if (pos.is_draw()) return draw_value(pos) + int(local_nodes & 2) - 1;   // as in qsearch
 
     // A horizon node (depth <= 0) is counted by qsearch, which it calls below: count it once
-    if (depth > 0) {
-        ++local_nodes;
+    if (depth > 0) ++local_nodes;
+
+    // Report the node count and check the time every 1024 nodes
+    if (local_nodes - last_reported_nodes >= 1024) {
+        report_nodes();
+        if (check_time()) return VALUE_ZERO;
     }
 
-    // Flush the node count and check the time every 1024 nodes
-    if ((local_nodes - last_reported_nodes) >= 1024) {
-        nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
-        last_reported_nodes = local_nodes;
-        if (check_time()) {
-            return VALUE_ZERO;
-        }
-    }
-
-    const bool pv_node = (beta - alpha > 1);
+    const bool pv_node = beta - alpha > 1;
 
     // Mate distance pruning
-    alpha = std::max(Value(-VALUE_MATE + ss->ply), alpha);
-    beta = std::min(Value(VALUE_MATE - ss->ply - 1), beta);
-    if (alpha >= beta) {
-        return alpha;
-    }
-
-    if (stop.load(std::memory_order_relaxed)) {
-        return VALUE_ZERO;
-    }
+    alpha = std::max(-VALUE_MATE + ss->ply, alpha);
+    beta = std::min(VALUE_MATE - ss->ply - 1, beta);
+    if (alpha >= beta) return alpha;
 
     // Quiescence search at depth 0
-    if (depth <= 0) {
-        return qsearch(pos, ss, alpha, beta, 0);
-    }
+    if (depth <= 0) return qsearch(pos, ss, alpha, beta, 0);
 
     // The cutoffs two plies down are counted from this node's entry (the stack has six entries to spare)
     (ss + 2)->cutoff_count = 0;
@@ -1519,13 +1286,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     found = found && tt_entry.key32 == uint32_t(node_key >> 32);
 
     // A colliding entry's move may not fit here: check it in full
-    Move tt_move = MOVE_NONE;
-    if (found) {
-        Move m = tt_entry.move();
-        if (m && m.from() < SQUARE_NONE && m.to() < SQUARE_NONE && pos.legal(m)) {
-            tt_move = m;
-        }
-    }
+    const Move tt_move = found && pos.legal(tt_entry.move()) ? tt_entry.move() : MOVE_NONE;
     Value tt_value = found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     // probe() ages depth() by a ply per search since the store, so stale
     // entries lose cutoff authority and replacement priority together.
@@ -1552,11 +1313,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     Depth asked = depth;
     if (bound_cuts && !left_out && tt_depth <= depth && tt_depth >= depth - 2) {
         if (ss->ply >= 1 && !pos.is_check() && tt_entry.eval() != VALUE_INFINITE) {
-            // The eval as the node will have it, neither corrected nor damped in a known endgame
-            Value own_eval;
-            if (!known_endgame(pos, own_eval))
-                own_eval = Value((tt_entry.eval() + std::clamp(get_total_correction(pos), -200, 200))
-                                 * (200 - pos.halfmove_clock()) / 200);
+            Value own_eval;   // as the node will have it
+            if (!known_endgame(pos, own_eval)) own_eval = static_eval_of(pos, tt_entry.eval(), get_total_correction(pos));
             asked += hindsight(ss - 1, depth, own_eval);
         }
         if (tt_move == MOVE_NONE && asked >= 4 && !ss->re_search) asked--;
@@ -1597,32 +1355,19 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         }
     }
 
-    // Static evaluation. tt_store_eval is the undamped value saved to the TT,
-    // while eval is draw-clock damped and drives pruning decisions.
-    Value eval = VALUE_ZERO;
-    Value tt_store_eval = VALUE_INFINITE;
-    // A known endgame (a bare king on one side) is scored as it is: no damping,
-    // no correction, and it teaches the correction history nothing
+    // Static evaluation: eval drives the pruning, tt_store_eval is the raw one for the TT. An entry that holds it spares the
+    // cache probe and the network. A known endgame teaches the correction history nothing
+    Value eval = VALUE_ZERO, tt_store_eval = VALUE_INFINITE;
     bool known_eg = false;
     int correction = 0;   // what the correction history adds to the eval (0 in check and in a known endgame)
     if (!pos.is_check()) {
-        Value known_value;
-        known_eg = known_endgame(pos, known_value);
-        // A stored TT eval skips the cache probe and the NNUE call
-        // (VALUE_INFINITE: none stored). It is uncorrected, and every read adds
-        // the current correction.
-        Value base_eval;   // the static eval before damping
-        if (known_eg) {
-            tt_store_eval = known_value;
-            base_eval = known_value;
-        } else {
-            tt_store_eval = (found && tt_entry.eval() != VALUE_INFINITE) ? tt_entry.eval() : eval_cached_raw(pos);
-            correction = std::clamp(get_total_correction(pos), -200, 200);
-            base_eval = Value(tt_store_eval + correction);
+        known_eg = known_endgame(pos, eval);
+        if (known_eg) tt_store_eval = eval;
+        else {
+            tt_store_eval = found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos, false);
+            correction = get_total_correction(pos);
+            eval = static_eval_of(pos, tt_store_eval, correction);
         }
-        // Draw-clock damping: decisive evals count for less as the 50-move
-        // draw nears. Caches and the TT keep the undamped value.
-        eval = known_eg ? base_eval : Value(base_eval * (200 - pos.halfmove_clock()) / 200);
     }
     // What reverse futility and razoring read: the static eval, or the hash
     // value where its bound says more. So a position that a search found lost is
@@ -1652,27 +1397,21 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // The opponent's last move, when it was quiet, learns from the change it made to the static eval, seen from its own
     // side and before any search: every table that spoke for it, and the main history. Neither side in check, and once
     // a visit. The rule is Stockfish's (Guenther Demetz, 2020)
-    if (!pos.is_check() && ss->ply >= 1 - root_reach && !ss->excluded_move && !ss->revisit
-        && (ss - 1)->forced_ply_count == 0) {
-        const Move prev_move = (ss - 1)->current_move;
-        const Piece prev_pc = (ss - 1)->moved_piece;
-        const int change = -(int(eval) + int((ss - 1)->static_eval));
+    const Move prev_move = (ss - 1)->current_move;
+    const Piece prev_pc = (ss - 1)->moved_piece;   // none after a pass
+    const bool parent_eval_known = ss->ply >= 1 - root_reach && (ss - 1)->forced_ply_count == 0;   // its own, not a carried one
+    if (!pos.is_check() && parent_eval_known && !left_out && !ss->revisit) {
+        const int change = -(eval + (ss - 1)->static_eval);
         if ((ss - 1)->voices.speaks) teach_by_eval((ss - 1)->voices, change);
-        if (prev_move != MOVE_NONE && prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion())
+        if (prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion())
             history_step(main_history(worker, prev_pc, prev_move),
                          (EVAL_CHANGE_CP * std::clamp(change, EVAL_CHANGE_MIN, EVAL_CHANGE_MAX) + EVAL_CHANGE_OFFSET)
                          * EVAL_CHANGE_WEIGHT / 1024);
     }
 
-    // Forcing line tracking: a run of checks extends as a whole (below), which
-    // single check extensions miss.
-    ss->forced_ply_count = 0;
-
-    if (pos.is_check()) {
-        // Counted over the checked side's nodes: the parent is the checking
-        // side's, rarely in check itself
-        ss->forced_ply_count = ss->ply >= 2 ? (ss - 2)->forced_ply_count + 1 : 1;
-    }
+    // How many times in a row this side is in check now. A run of checks extends as a whole (below), which single check
+    // extensions miss
+    ss->forced_ply_count = pos.is_check() ? (ss - 2)->forced_ply_count + 1 : 0;
 
     // Hindsight depth, from ply 1: the rule reads only the parent
     if (!pv_node && ss->ply >= 1 && !pos.is_check()) {
@@ -1686,66 +1425,47 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // zero-window re-search after a reduced fail-high: that child lacks a hash
     // move only because its reduced search failed low and stored none. Nor in a
     // singular test: the node has a hash move, the one left out
-    if (!pv_node && tt_move == MOVE_NONE && !left_out && depth >= 4 && !ss->re_search) {
-        depth--;
-    }
+    if (!pv_node && tt_move == MOVE_NONE && !left_out && depth >= 4 && !ss->re_search) depth--;
 
     // Tunable search constants (SPSAParams, params.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
-    // An ending: 12 men or fewer, kings and pawns counted
-    const bool ending = popcount(pos.pieces()) <= 12;
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
-    // tighter, and in an ending 30 tighter. It never falls below 0, where the
-    // options could take it, so a node cuts only with its eval at beta or above.
-    {
-        const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
-                                           + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
-                                           + (queens_on ? sp.queens_rfp : 0) + (ending ? -30 : 0));
-        // Not in a singular verification: ProbCut and the null move skip it too,
-        // since pruning there shortcuts the measurement it exists to make
-        if (!pv_node && !pos.is_check() && depth <= 11 && refined_eval - rev_margin >= beta && !ss->excluded_move) {
-            // The static eval stays in the hash table where the node had no entry,
-            // for its next visit and for the order of the quiet moves above it.
-            // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
-            if (!found)
-                tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
-            return refined_eval;
-        }
+    // tighter, and in an ending (12 men or fewer, kings and pawns counted) 30.
+    // It never falls below 0, where the options could take it, so a node cuts
+    // only with its eval at beta or above. Not in a singular verification:
+    // ProbCut and the null move skip it too, since pruning there shortcuts the
+    // measurement it exists to make
+    const int rev_margin = std::max(0, sp.rev_fut_coeff * depth
+                                       + ((ss->improving | opponent_worsening) ? 0 : sp.rfp_not_improving)
+                                       + (queens_on ? sp.queens_rfp : 0) + (popcount(pos.pieces()) <= 12 ? -30 : 0));
+    if (!pv_node && !pos.is_check() && depth <= 11 && refined_eval - rev_margin >= beta && !left_out) {
+        // The static eval stays in the hash table where the node had no entry,
+        // for its next visit and for the order of the quiet moves above it.
+        // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
+        if (!found) tte->save(pos.key(), tt_store_eval, false, BOUND_NONE, 0, MOVE_NONE, tt_store_eval, TT.generation());
+        return refined_eval;
     }
 
-    // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm
-    if (!pv_node && !pos.is_check() && depth <= 4) {
-        Value razor_margin = sp.razor_base + depth * depth * sp.razor_coeff;
-        if (refined_eval + razor_margin < alpha) {
-            // qsearch fail-high against the (alpha-1, alpha) window returns
-            // exactly alpha, which is an upper bound, not a confirmed fail-low
-            Value qsearch_value = qsearch(pos, ss, alpha - 1, alpha, 0);
-            if (qsearch_value < alpha) {
-                return qsearch_value;  // Confirmed losing, prune
-            }
-        }
-    }
+    // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm. What it returns at alpha is an upper
+    // bound and confirms nothing
+    if (!pv_node && !pos.is_check() && depth <= 4 && refined_eval + sp.razor_base + depth * depth * sp.razor_coeff < alpha)
+        if (const Value value = qsearch(pos, ss, alpha - 1, alpha, 0); value < alpha) return value;
 
     // Null move pruning, at expected cut nodes alone, as in Stockfish (Shahin M.
-    // Shahin, 2024). No second null in a row, and none inside a verification
+    // Shahin, 2024), so never two in a row, and not inside a verification
     // search's ply window. The side to move needs a piece of its own: with only
     // king and pawns, passing is the move zugzwang forbids. piece_count (both
     // sides' pieces) still sizes R and the verification.
-    int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
+    const int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
-    int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
-    bool null_move_ok = cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 &&
-                          eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) &&
-                          !ss->excluded_move &&
-                          (ss - 1)->current_move != MOVE_NULL &&
-                          ss->ply >= worker->nmp_disabled_ply;
-
-    if (null_move_ok) {
-        // The child reads this ply as its (ss-1): MOVE_NULL bans a second null,
-        // a pass has no replies to learn or to read and no place among the moves,
-        // and no LMR reduction was applied to reach it.
+    const int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
+    if (cut_node && !pos.is_check() && depth >= 2 && own_pieces >= 1 && !left_out && ss->ply >= worker->nmp_disabled_ply
+        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)) {
+        // The child reads this ply as its (ss-1): a pass has no replies to learn
+        // or to read and no place among the moves, and no LMR reduction was
+        // applied to reach it.
         ss->current_move = MOVE_NULL;
         ss->moved_piece = NO_PIECE;
         ss->replies = &no_replies;
@@ -1754,14 +1474,10 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         ss->reduction = 0;
         pos.do_null_move();
 
-        int margin = std::max(int(eval) - int(beta), 0);
-        int R = sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min(margin / sp.nmp_eval_div, 3);
-
-        if (piece_count < 4) R -= 1;
-
         // The child may have no depth left. Then it is a quiescence search, as in
         // Stockfish
-        R = std::max(2, std::min(R, int(depth)));
+        const int R = std::min(sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min((eval - beta) / sp.nmp_eval_div, 3)
+                               - (piece_count < 4 ? 1 : 0), depth);
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
 
@@ -1772,45 +1488,32 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // Verification: same position, nulls banned for the first
             // 3/4 of the remaining depth. High depth always verifies, and low
             // piece counts verify early (zugzwang-prone endgames).
+            bool holds = true;
             if (depth >= 14 || (piece_count < 4 && depth >= 6)) {
-                int saved_disable_ply = worker->nmp_disabled_ply;
-                worker->nmp_disabled_ply = ss->ply + 3 * (depth - R) / 4;
+                const int saved = std::exchange(worker->nmp_disabled_ply, ss->ply + 3 * (depth - R) / 4);
                 ss->revisit = true;
-                Value verify = search_worker(pos, ss, beta - 1, beta, depth - R, false);
+                holds = search_worker(pos, ss, beta - 1, beta, depth - R, false) >= beta;
                 ss->revisit = false;
-                worker->nmp_disabled_ply = saved_disable_ply;
-                if (verify >= beta) {
-                    return null_value;
-                }
-            } else {
-                return null_value;
+                worker->nmp_disabled_ply = saved;
             }
+            if (holds) return null_value;
         }
     }
 
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
     // higher.
-    if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !ss->excluded_move) {
-        Value rbeta = std::min(beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0), VALUE_INFINITE - 200);
-        int rdepth = depth - 5;
-
-        // Dynamic SEE threshold: capture must gain enough to reach rbeta from eval
-        Value see_threshold = Value(std::max(int(rbeta - eval), 0));
+    if (!pv_node && depth >= 4 && !pos.is_check() && ss->ply >= 1 && !left_out) {
+        const Value rbeta = beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0);
+        const int rdepth = depth - 5;
 
         MoveStorage<MAX_MOVES> probcut_storage;
         ScoredMove* const probcut_moves = probcut_storage.data();
-        ScoredMove* probcut_end = generate<MOVES_CAPTURES>(pos, probcut_moves);
-
+        ScoredMove* const probcut_end = generate<MOVES_CAPTURES>(pos, probcut_moves);
         for (ScoredMove* it = probcut_moves; it != probcut_end; ++it) {
-            if (stop.load(std::memory_order_relaxed)) break;
-
-            Move m = it->move;
-
-            // Skip captures that can't reach rbeta
-            if (!pos.see_ge(m, see_threshold)) continue;
-
-            if (!pos.legal(m)) continue;
+            // The capture must gain enough by exchange to reach rbeta from the eval
+            const Move m = it->move;
+            if (!pos.see_ge(m, std::max(rbeta - eval, 0)) || !pos.legal(m, true)) continue;
 
             // The child's (ss-1) must describe this capture, not a stale move. It
             // counts as a first move
@@ -1855,19 +1558,14 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     int moves_played = 0;
     int moves_met = 0;   // the legal moves met, pruned ones too: a move's rank
 
-    // Track quiet moves for history gravity (penalizing non-cutoff moves)
-    Move quiets_searched[64];
-    int quiet_count = 0;
-
-    // Track captures for capture history malus (penalizing fail-low captures)
-    Move capturesSearched[64];
-    Piece capturesSearched_piece[64];
-    PieceType capturesSearched_cap[64];
-    int capturesSearched_count = 0;
+    // For the histories after a cutoff: the quiet moves searched without one, and the entries of such captures
+    Move quiets_failed[63];
+    int16_t* takes_failed[64];
+    int quiet_count = 0, take_count = 0;
 
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
-    if (tt_move != MOVE_NONE && !pv_node && found && tt_depth >= depth - 4 && depth >= 7 &&
+    if (tt_move != MOVE_NONE && !pv_node && tt_depth >= depth - 4 && depth >= 7 &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -1881,20 +1579,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 1) / 2, cut_node);
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta) {
-            singular_extension = 1;
-            // Two plies when the rivals fail well below the singular bound
-            if (singular_value < sBeta - depth * sp.dext_margin / 16) {
-                singular_extension = 2;
-                // Three when they fail by more than three plies' worth (depth * 48 / 16)
-                if (singular_value < sBeta - depth * 48 / 16)
-                    singular_extension = 3;
-            }
-            // The node's other moves go a ply deeper too, and the TT move's
-            // extension drops by one so its depth stays, unless an extension
-            // cap clipped it or the forcing-line extension applies. Stockfish
-            // raises the node's depth here too.
+            // All moves of the node go a ply deeper, as in Stockfish, and the TT
+            // move by one more where the rivals fail well below the bound, by two
+            // where they fail by more than three centipawns a ply
+            const int short_by = sBeta - singular_value;
+            if (short_by > depth * sp.dext_margin / 16) singular_extension = short_by > 3 * depth ? 2 : 1;
             depth++;
-            singular_extension--;
         } else if (singular_value >= beta) {
             // Multi-cut: other moves beat beta too
             return singular_value;
@@ -1917,8 +1607,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // By how many nodes at the children's ply have cut, three and more alike
     const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
-    const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100
-                            - (on_pv ? LMR_ON_PV + (pv_node ? LMR_PV_NODE : 0) : 0)
+    const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? LMR_ON_PV : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
     const QuietRows rows(worker, ss, stm);
@@ -1933,9 +1622,8 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     const int node_label = (pv_node ? 2 : cut_node ? 1 : 0) + (pos.is_check() ? 3 : 0);
     const int from_beta = pos.is_check() ? 0 : std::clamp(int(eval) - int(beta), -400, 400);
     int32_t& node_gap = node_odds.gap[node_label][(from_beta + 425) / 50];
-    int32_t& node_line = node_odds.line[PARENT_RANK[std::min(int((ss - 1)->move_count), 16)]]
-                                       [((ss - 1)->current_move.is_capture() ? 1 : 0) + (ss->improving ? 2 : 0)
-                                        + (on_pv ? 4 : 0)];
+    int32_t& node_line = node_odds.line[PARENT_RANK[std::min((ss - 1)->move_count, 16)]]
+                                       [(prev_move.is_capture() ? 1 : 0) + (ss->improving ? 2 : 0) + (on_pv ? 4 : 0)];
     int32_t (&node_hash)[2] = node_odds.hash[(tt_move != MOVE_NONE ? 2 : 0)
                                              + (!found ? 0 : 1 + (tt_bound_probed & BOUND_LOWER ? 4 : 0)
                                                              + (tt_bound_probed & BOUND_UPPER ? 8 : 0)
@@ -1949,11 +1637,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         return check_squares->gives_check(pos, m);
     };
 
-    // A move may be pruned once a searched one is not lost, and while the side to move has a piece. With king and pawns
-    // alone every move may matter (zugzwang)
-    auto may_prune = [&]() -> bool {
-        return moves_played > 0 && best_value > -VALUE_TB_WIN_IN_MAX_PLY && own_pieces >= 1;
-    };
+    // A move may be pruned once a searched one is not lost (before the first, best_value is as low as it can be), and while
+    // the side to move has a piece. With king and pawns alone every move may matter (zugzwang)
+    auto may_prune = [&]() -> bool { return best_value > -VALUE_TB_WIN_IN_MAX_PLY && own_pieces >= 1; };
 
     // Late move pruning: no quiet move is searched once the node has met this many legal moves. Not in check. A node
     // that has reached the count stays past it, since the moves met and the best value only grow and a raised alpha
@@ -1991,21 +1677,17 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // moves decide, and the parent checks an answer that fails low
     const int quiet_exchange = all_node ? QUIET_EXCHANGE_ALL : cut_node ? QUIET_EXCHANGE_CUT : QUIET_EXCHANGE_PV;
 
+    // Teaches the correction history how far the node's value lies from its eval. Not at a PV node or at depth 1, not in a
+    // singular test, whose value omits the hash move, and nothing of known wins and known endgames
+    const auto teach_eval = [&](Value value, int noise) {
+        if (!pv_node && !left_out && !pos.is_check() && !known_eg && depth >= 2 && std::abs(value) < VALUE_KNOWN_WIN
+            && std::abs(eval) < VALUE_KNOWN_WIN)
+            teach_correction(pos, value - eval, noise);
+    };
+
     // Searches one move. Returns true on a beta cutoff
     auto search_move = [&](Move m, bool is_quiet) -> bool {
-        if (stop.load(std::memory_order_relaxed)) return false;
-
-        // Skip excluded move (used by singular extension)
-        if (m == ss->excluded_move) return false;
-
-        // Save captured piece type before do_move (for capture history update)
-        // EP captures have the captured pawn on a different square than m.to()
-        PieceType captured_pt = PT_NONE;
-        if (m.is_en_passant()) {
-            captured_pt = PAWN;
-        } else if (m.is_capture()) {
-            captured_pt = pos.piece_type_on(m.to());
-        }
+        if (stop.load(std::memory_order_relaxed) || m == left_out) return false;
 
         // Generated moves are pseudo-legal already, and most need no further look
         if (((may_be_illegal & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true)) return false;
@@ -2019,8 +1701,9 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
         const int odds = is_quiet ? find_voices(worker, ss, pawn_row, own_row, mover, m, ss->voices) : 0;
         const QuietHistory history = is_quiet ? quiet_history(rows, piece_kind(mover), m) : QuietHistory{};
-        const int cap_hist = m.is_capture()
-                           ? worker->capture_history[int(mover)][int(m.to())][int(captured_pt)] : 0;
+        const PieceType captured_pt = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());   // PT_NONE for a quiet move
+        int16_t* const take_entry = m.is_capture() ? &worker->capture_history[mover][m.to()][captured_pt] : nullptr;
+        const int cap_hist = take_entry ? *take_entry : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[std::min(moves_met, 255)];
         const int rank_reduction = log_product * rank_slope / 512 + rank_node_part;
 
@@ -2073,36 +1756,17 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             }
         }
 
-        // Extensions
-        int ext_count = 0;
-        if (m == tt_move) {
-            ext_count += singular_extension;
-        }
-        // Only a check whose exchange gains at least 123 is extended: a check
-        // whose piece is simply taken, or barely holds, leaves little forcing to
-        // look deeper into.
-        if (gives_chk && pos.see_ge(m, Value(123))) {
-            ext_count++;
-        }
-        // At a PV node a recapture on the square the opponent just captured on
-        // that loses nothing by exchange is a ply deeper (the chessprogramming
-        // wiki's recapture extension)
-        if (pv_node && m.is_capture() && (ss - 1)->current_move.is_capture()
-            && m.to() == (ss - 1)->current_move.to() && pos.see_ge(m, VALUE_ZERO)) {
-            ext_count++;
-        }
-        // Forcing line extension, when nothing else extends: LMR would reduce a
-        // long run of checks as late moves
-        if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) {
-            ext_count++;
-        }
-        // At most three plies a node, so the triple extension survives but a
-        // line cannot extend faster than depth shrinks
-        if (ext_count > 3) ext_count = 3;
-        // No extension once the path is ext_path_cap/4 of the iteration's depth
+        // Extensions, three plies at the most: the singular test's for the hash move, and a ply each for a check that wins
+        // 123 and more by exchange, for a recapture at a PV node that loses nothing (the chessprogramming wiki's), and
+        // where nothing else extends for every move of a side that is in check for the third time in a row, since late
+        // moves of such a line would be reduced. None once the path is ext_path_cap quarters of the iteration's depth
+        int ext_count = m == tt_move ? singular_extension : 0;
+        if (gives_chk && pos.see_ge(m, Value(123))) ++ext_count;
+        if (pv_node && m.is_capture() && prev_move.is_capture() && m.to() == prev_move.to() && pos.see_ge(m, VALUE_ZERO))
+            ++ext_count;
+        if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) ++ext_count;
         const bool past_path_cap = sp.ext_path_cap && 4 * ss->ply >= sp.ext_path_cap * iter_depth;
-        if (past_path_cap && ext_count > 0) ext_count = 0;
-        // Every full-depth search keeps the extension
+        if (past_path_cap) ext_count = std::min(ext_count, 0);
         const int full_depth = depth - 1 + ext_count;
 
         // The depth of the move's first search. From depth 2 every move after the first is reduced, checks, captures
@@ -2126,14 +1790,12 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             r += cutoffs_part[std::min(child_cutoffs, 3)];
             if (m == tt_move && child_cutoffs <= 1) r -= LMR_HASH_MOVE;
             if (is_quiet) {
-                r -= (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024
-                   * LMR_HISTORY / 100;
+                r -= (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024;
                 // How far the eval falls short of alpha
-                if (std::abs(int(alpha)) < VALUE_TB_WIN_IN_MAX_PLY)
-                    r += LMR_ALPHA_GAP * std::clamp(int(alpha) - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
+                if (std::abs(alpha) < VALUE_TB_WIN_IN_MAX_PLY)
+                    r += LMR_ALPHA_GAP * std::clamp(alpha - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
             } else if (m.is_capture()) {
-                r -= LMR_VICTIM[captured_pt] * LMR_VICTIM_WEIGHT / 100
-                   + LMR_CAPTURE_HIST * cap_hist / 1024 * LMR_HISTORY / 100;
+                r -= LMR_VICTIM[captured_pt] + LMR_CAPTURE_HIST * cap_hist / 1024;
             }
             if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
@@ -2142,7 +1804,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 // The plies added share the three of the extensions and end at twice the iteration's depth and at the
                 // path cap, so no line grows without end
                 const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
-                const int most = may_deepen ? std::clamp(3 - ext_count, 0, LMR_DEEPER) : 0;
+                const int most = may_deepen ? std::min(3 - ext_count, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
@@ -2169,9 +1831,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                             &node_odds.mover[piece_type_of(mover)][gives_chk ? 1 : 0]}};
         }
 
-        if (!pos.do_move(m)) {
-            return false;
-        }
+        if (!pos.do_move(m)) return false;
         prefetch_eval_cache(pos.key());
 
         Value value;
@@ -2180,10 +1840,6 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // first move did not cut is acting as an all node, and an all node's children are cut nodes (Knuth and
             // Moore's node types, as the chessprogramming wiki gives them)
             value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, new_depth, true);
-            if (stop.load(std::memory_order_relaxed)) {
-                pos.undo_move(m);
-                return false;
-            }
             // A reduced move that beats alpha is searched again unreduced
             // with a zero window. Its depth follows the reduced score: far
             // above the current best earns a ply more, barely above it a
@@ -2194,165 +1850,88 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
                 const int r_depth = full_depth
                                   + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
                                   - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
-                // Not at a depth the reduced search already ran, and not after one
-                // that was not shallower than the full depth. The flag keeps the
+                // Not at a depth the reduced search already ran. The flag keeps the
                 // child from its internal iterative reduction
-                if (r_depth > new_depth && new_depth < full_depth) {
+                if (r_depth > new_depth) {
                     (ss + 1)->re_search = true;
                     value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, !cut_node);
                     (ss + 1)->re_search = false;
                 }
-                if (stop.load(std::memory_order_relaxed)) {
-                    pos.undo_move(m);
-                    return false;
-                }
-                if (pv_node && value > alpha && value < beta) {
+                if (pv_node && value > alpha && value < beta)
                     value = -search_worker(pos, ss + 1, -beta, -alpha, r_depth, false);
-                    if (stop.load(std::memory_order_relaxed)) {
-                        pos.undo_move(m);
-                        return false;
-                    }
-                }
             }
         } else if (moves_played > 0) {
             // PVS: at depth 1, where no move is reduced, the moves after the first get a zero-window scout search
             value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, full_depth, !cut_node);
-            if (stop.load(std::memory_order_relaxed)) {
-                pos.undo_move(m);
-                return false;
-            }
-            // Re-search with full window if scout found improvement
-            if (value > alpha && value < beta) {
-                value = -search_worker(pos, ss + 1, -beta, -alpha, full_depth, false);
-                if (stop.load(std::memory_order_relaxed)) {
-                    pos.undo_move(m);
-                    return false;
-                }
-            }
-        } else {
-            // First move: full window search. At a non-PV node the child is
-            // the opposite node type
+            if (value > alpha && value < beta) value = -search_worker(pos, ss + 1, -beta, -alpha, full_depth, false);
+        } else
+            // First move: full window search. At a non-PV node the child is the opposite node type
             value = -search_worker(pos, ss + 1, -beta, -alpha, new_depth, all_node);
-            if (stop.load(std::memory_order_relaxed)) {
-                pos.undo_move(m);
-                return false;
-            }
-        }
 
         pos.undo_move(m);
+        if (stop.load(std::memory_order_relaxed)) return false;   // a stopped search's value is not used
 
         if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
 
-        int moves_played_before = moves_played;
-        moves_played++;
-
-        // Track quiet moves for history gravity
-        if (is_quiet && quiet_count < 64) {
-            quiets_searched[quiet_count++] = m;
-        }
-
-        // Track captures for capture history malus
-        if (!is_quiet && captured_pt != PT_NONE && capturesSearched_count < 64) {
-            capturesSearched[capturesSearched_count] = m;
-            capturesSearched_piece[capturesSearched_count] = pos.piece_on(m.from());
-            capturesSearched_cap[capturesSearched_count] = captured_pt;
-            capturesSearched_count++;
-        }
-
-        if (value > best_value) {
-            best_value = value;
-            best_move_found = m;
-
+        if (value < beta) {
+            ++moves_played;
+            if (is_quiet && quiet_count < int(std::size(quiets_failed))) quiets_failed[quiet_count++] = m;
+            if (take_entry && take_count < int(std::size(takes_failed))) takes_failed[take_count++] = take_entry;
+            if (value > best_value) {
+                best_value = value;
+                best_move_found = m;
+            }
             if (value > alpha) {
                 alpha = value;
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
-                if (value < beta && depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH
-                    && std::abs(int(value)) < VALUE_TB_WIN_IN_MAX_PLY)
+                if (depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH && std::abs(value) < VALUE_TB_WIN_IN_MAX_PLY)
                     depth -= RAISED_PLIES;
-
-                if (value >= beta) {
-                // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more
-                ss->cutoff_count += pv_node || ext_count < 2 ? 1 : 0;
-
-                // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth
-                // one higher where the static eval did not foresee the cutoff, is larger for the hash move and grows
-                // with the moves that failed. The penalty is far larger, and falls by a tenth with each failed quiet
-                // move. The quiet moves pay only where a quiet move cuts, since a capture that cuts says nothing of
-                // which quiet move was right. The reply tables learn about seven times slower than the main one. The
-                // shape and the rates are Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and
-                // KazApps (2025), the falling penalty by Michael Chaly (2025) and the higher depth by Shreeyans Dodda
-                // (2026)
-                const int learn_depth = depth + (!pos.is_check() && eval <= value ? 1 : 0);
-                int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX)
-                          + (m == tt_move ? BONUS_HASH_MOVE : 0);
-                bonus += bonus * moves_played_before / BONUS_FAILED;
-                const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
-                if (is_quiet) {
-                    const bool in_check = pos.is_check();
-                    teach_quiet(worker, ss, in_check, mover, m, bonus * BONUS_MAIN / 100,
-                                (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
-                                bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
-                    // The quiet moves before it pay in their order. The last one searched is the cutoff move
-                    int malus = -(penalty * PENALTY_MAIN / 100);
-                    for (int i = 0; i < quiet_count - 1; ++i) {
-                        const Move qm = quiets_searched[i];
-                        malus = malus * PENALTY_FADE / 100;
-                        teach_quiet(worker, ss, in_check, pos.piece_on(qm.from()), qm, malus,
-                                    malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100,
-                                    malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
-                    }
-                } else if (captured_pt != PT_NONE)
-                    history_step(worker->capture_history[int(mover)][int(m.to())][int(captured_pt)],
-                                 bonus * BONUS_CAPTURE / 100);
-
-                // Every capture searched is penalized except the cutoff move, when
-                // it is the last capture searched (a non-capture promotion is not
-                // in the list)
-                int cap_malus_end = (!is_quiet && capturesSearched_count > 0 && capturesSearched[capturesSearched_count - 1] == m)
-                                  ? capturesSearched_count - 1 : capturesSearched_count;
-                const int cap_malus = -(penalty * PENALTY_CAPTURE / 100);
-                for (int i = 0; i < cap_malus_end; ++i)
-                    history_step(worker->capture_history[int(capturesSearched_piece[i])][int(capturesSearched[i].to())]
-                                                        [int(capturesSearched_cap[i])], cap_malus);
-
-                if (!stop.load(std::memory_order_relaxed)
-                    && TT.should_store(tte, found, depth + sp.tt_store_slack)) {
-                    tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
-                }
-                // A cutoff proves the node is worth at least `value`. Above the
-                // static eval, that says the eval was too low here, so cut nodes
-                // teach the correction history too, not only fail-low ends. What
-                // a capture wins says little about the eval, so it teaches little.
-                if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move && !pv_node
-                    && !pos.is_check() && value > eval && !known_eg
-                    && std::abs(value) < VALUE_KNOWN_WIN && std::abs(eval) < VALUE_KNOWN_WIN
-                    && depth >= 2) {
-                    teach_correction(pos, value - eval, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
-                }
-                return true;  // beta cutoff
-                }
             }
+            return false;
         }
-        return false;  // no cutoff
+
+        // One cutoff more at this ply, unless a non-PV node had it from a move extended by two plies or more
+        best_value = value;
+        ss->cutoff_count += pv_node || ext_count < 2 ? 1 : 0;
+
+        // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth one higher
+        // where the static eval did not foresee the cutoff, is larger for the hash move and grows with the moves that
+        // failed. The penalty is far larger, and falls by a tenth with each failed quiet move. The quiet moves pay only
+        // where a quiet move cuts, since a capture that cuts says nothing of which quiet move was right. The reply tables
+        // learn about seven times slower than the main one. The shape and the rates are Stockfish's, in these tables'
+        // units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and
+        // the higher depth by Shreeyans Dodda (2026)
+        const int learn_depth = depth + (!pos.is_check() && eval <= value ? 1 : 0);
+        int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
+        bonus += bonus * moves_played / BONUS_FAILED;
+        const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
+        if (is_quiet) {
+            teach_quiet(worker, ss, pos.is_check(), mover, m, bonus * BONUS_MAIN / 100,
+                        (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
+                        bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
+            int malus = -(penalty * PENALTY_MAIN / 100);
+            for (int i = 0; i < quiet_count; ++i) {
+                const Move failed = quiets_failed[i];
+                malus = malus * PENALTY_FADE / 100;
+                teach_quiet(worker, ss, pos.is_check(), pos.piece_on(failed.from()), failed, malus,
+                            malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100, malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
+            }
+        } else if (take_entry)
+            history_step(*take_entry, bonus * BONUS_CAPTURE / 100);
+        for (int i = 0; i < take_count; ++i) history_step(*takes_failed[i], -(penalty * PENALTY_CAPTURE / 100));
+
+        if (TT.should_store(tte, found, depth + sp.tt_store_slack))
+            tte->save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, TT.generation());
+        // The node is worth at least `value`, so an eval below it was too low. What a capture wins says little of that
+        if (value > eval) teach_eval(value, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
+        return true;
     };
 
-    // ========================================
-    // PHASE 1: TT move (already known, free)
-    // ========================================
-    if (tt_move != MOVE_NONE) {
-        bool tt_is_quiet = !tt_move.is_capture() && !tt_move.is_promotion();
-        if (search_move(tt_move, tt_is_quiet)) {
-            if (!stop.load(std::memory_order_relaxed)) {
-                return best_value;
-            }
-        }
-    }
+    // Phase 1: the TT move
+    if (tt_move && search_move(tt_move, !tt_move.is_capture() && !tt_move.is_promotion())) return best_value;
 
-    // ========================================
-    // PHASE 2: Good captures + promotions (SEE >= -70)
-    // Bad captures (SEE < -70) deferred to Phase 4 (after quiets)
-    // ========================================
+    // Phase 2: promotions and good captures, which lose at most 70 by exchange. The others wait for phase 4
     MoveStorage<64> bad_storage;
     ScoredMove* const bad_captures = bad_storage.data();
     int bad_cap_count = 0;
@@ -2361,72 +1940,30 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     {
         MoveStorage<MAX_MOVES> capture_storage;
         ScoredMove* const captures = capture_storage.data();
-        ScoredMove* cap_end = generate<MOVES_CAPTURES>(pos, captures);
-
-        // Score captures: MVV-LVA + SEE classification
-        // Separate good (SEE >= -70) from bad (SEE < -70)
-        static constexpr int piece_value[] = {100, 320, 330, 500, 900, 20000, 0};
+        ScoredMove* const cap_end = generate<MOVES_CAPTURES>(pos, captures);
         for (ScoredMove* it = captures; it != cap_end; ++it) {
-            Move m = it->move;
-            int score = 0;
-
-            if (m == tt_move) {
-                score = -1;  // Already searched in Phase 1, skip
-            } else if (m.is_promotion()) {
-                score = 1800000 + m.promotion_type() * 10000;
-            } else {
-                // EP target square is empty. Treat the victim as a pawn so
-                // the 7-entry value/history tables stay in bounds.
-                PieceType captured = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
-                PieceType attacker = pos.piece_type_on(m.from());
-                int mvv_lva = piece_value[captured] * 10 - piece_value[attacker];
-                int cap_hist = worker->capture_history[int(pos.piece_on(m.from()))][int(m.to())][int(captured)];
-                if (pos.see_ge(m, Value(-70))) {
-                    score = 1500000 + mvv_lva + cap_hist;
-                } else {
-                    // Bad capture: defer to Phase 4 (after quiets)
-                    if (bad_cap_count < 64) {
-                        bad_captures[bad_cap_count].move = m;
-                        bad_captures[bad_cap_count].value = mvv_lva + cap_hist / 2;
-                        bad_cap_count++;
-                    }
-                    score = -2;  // Skip in this phase
-                }
+            const Move m = it->move;
+            it->value = -1;   // the TT move, already searched, and those that wait
+            if (m == tt_move) continue;
+            if (m.is_promotion()) {
+                it->value = 1800000 + m.promotion_type() * 10000;
+                continue;
             }
-            it->value = score;
+            const PieceType captured = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
+            const int cap_hist = worker->capture_history[pos.piece_on(m.from())][m.to()][captured];
+            if (pos.see_ge(m, Value(-70)))
+                it->value = 1500000 + mvv_lva(pos, m) + cap_hist;
+            else if (bad_cap_count < 64)
+                bad_captures[bad_cap_count++] = {m, it->place, mvv_lva(pos, m) + cap_hist / 2};
         }
-
-        // Pick-best through good captures only
         for (ScoredMove* it = captures; it != cap_end; ++it) {
-            if (stop.load(std::memory_order_relaxed)) break;
-
-            // Pick best remaining
-            {
-                ScoredMove* best = it;
-                for (ScoredMove* jt = it + 1; jt != cap_end; ++jt) {
-                    if (jt->value > best->value) best = jt;
-                }
-                if (best != it) {
-                    ScoredMove tmp = *it;
-                    *it = *best;
-                    *best = tmp;
-                }
-            }
-
-            // Skip TT move and deferred bad captures
-            if (it->value == -1 || it->value == -2) continue;
-
-            if (search_move(it->move, false)) {
-                if (!stop.load(std::memory_order_relaxed)) {
-                    return best_value;
-                }
-            }
+            std::swap(*it, *best_scored(it, cap_end));
+            if (it->value < 0) break;
+            if (search_move(it->move, false)) return best_value;
         }
     }
 
-    // PHASE 3: Quiet moves (only if no cutoff from good captures, and not once
-    // late move pruning's count is reached)
-    // ========================================
+    // Phase 3: quiet moves, not once late move pruning's count is reached
     if (!quiet_moves_done()) {
         // The rows of the tables that order the quiet moves, beside the one by the move's squares: what is known of the
         // replies one, two, three and four plies back, the side to move's half of the pawn structure's row and of its own
@@ -2519,8 +2056,6 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
         // Pick-best through quiets
         const bool is_short = quiet_end - quiets <= SHORT_LIST;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
-            if (stop.load(std::memory_order_relaxed)) break;
-
             if (quiet_moves_done()) break;
 
             // Pick best remaining
@@ -2530,135 +2065,149 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
             // Skip TT move (already searched in Phase 1)
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
 
-            if (search_move(it->move, true)) {
-                if (!stop.load(std::memory_order_relaxed)) {
-                    return best_value;
-                }
-            }
+            if (search_move(it->move, true)) return best_value;
             if (list_ends) break;
         }
     }
 
-    // ========================================
-    // PHASE 4: Bad captures (SEE < -70), deferred from Phase 2
-    // Search after quiets: many will be pruned by cutoffs from earlier phases
-    // ========================================
+    // Phase 4: the captures that wait
     for (int i = 0; i < bad_cap_count; ++i) {
-        if (stop.load(std::memory_order_relaxed)) break;
-
-        // Pick best remaining bad capture
-        {
-            int best_idx = i;
-            for (int j = i + 1; j < bad_cap_count; ++j) {
-                if (bad_captures[j].value > bad_captures[best_idx].value) best_idx = j;
-            }
-            if (best_idx != i) {
-                ScoredMove tmp = bad_captures[i];
-                bad_captures[i] = bad_captures[best_idx];
-                bad_captures[best_idx] = tmp;
-            }
-        }
-
-        if (search_move(bad_captures[i].move, false)) {
-            if (!stop.load(std::memory_order_relaxed)) {
-                return best_value;
-            }
-        }
+        std::swap(bad_captures[i], *best_scored(bad_captures + i, bad_captures + bad_cap_count));
+        if (search_move(bad_captures[i].move, false)) return best_value;
     }
 
-    // Checkmate/stalemate detection: only when NO legal moves exist
-    if (moves_met == 0 && !stop.load(std::memory_order_relaxed)) {
-        // In a singular verification search the excluded TT move was the only
-        // legal move: that move is singular, the position is no mate or stalemate.
-        if (ss->excluded_move) return alpha;
-        if (pos.is_check()) {
-            return -VALUE_MATE + ss->ply;
-        }
-        return VALUE_DRAW - (int(pos.side_to_move()) == root_side.load(std::memory_order_relaxed) ? params.contempt / 2 : -params.contempt / 2);
-    }
+    // A stopped search's result is incomplete: nothing below may store it or learn from it
+    if (stop.load(std::memory_order_relaxed)) return VALUE_ZERO;
+
+    // Checkmate or stalemate, unless a singular test left out the only legal move, which is singular then
+    if (moves_met == 0) return left_out ? alpha : pos.is_check() ? -VALUE_MATE + ss->ply : draw_value(pos);
 
     // No legal move could be made (do_move refuses one when its state stack is full): the eval, never -INFINITE
-    if (moves_played == 0 && !stop.load(std::memory_order_relaxed)) return eval;
+    if (moves_played == 0) return eval;
 
-    // A stopped search's result is incomplete and is not stored. A singular
-    // test's result omits the hash move, so it goes into the test's own entry
-    // alone and teaches neither the histories nor the correction.
-    if (!stop.load(std::memory_order_relaxed)) {
-        Bound bound;
-        if (best_value >= beta) bound = BOUND_LOWER;
-        else if (best_value > original_alpha) bound = BOUND_EXACT;  // PV node improved alpha
-        else bound = BOUND_UPPER;
-        // Where every move failed low the node says and stores a value drawn toward alpha, the more the shallower it is,
-        // since a shallow search knows little of how far its moves fall short. This is ours. Stockfish draws the value of
-        // a cutoff toward beta (Michael Chaly, 2024). Not in a singular test, whose extension hangs on that distance
-        if (bound == BOUND_UPPER && !left_out && std::abs(int(best_value)) < VALUE_KNOWN_WIN
-            && std::abs(int(original_alpha)) < VALUE_KNOWN_WIN)
-            best_value = Value((int(best_value) * (depth + 2) + int(original_alpha)) / (depth + 3));
-        // A fail-low node has no best move: every move failed, and the one that
-        // failed least is noise. It stores none, so the entry keeps the move an
-        // earlier search found (TTEntry::save preserves it).
-        if (TT.should_store(tte, found, depth + sp.tt_store_slack))
-            tte->save(node_key, value_to_tt(best_value, ss->ply), pv_node, bound, depth,
-                      bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
-        if (left_out) return best_value;
+    // A cutoff has returned already, so either a move raised alpha, at a PV node, or every move failed low. Then the node
+    // says and stores a value drawn toward alpha, the more the shallower it is, since a shallow search knows little of how
+    // far its moves fall short. This is ours. Stockfish draws the value of a cutoff toward beta (Michael Chaly, 2024). Not
+    // in a singular test, whose extension hangs on that distance
+    const bool failed_low = best_value <= original_alpha;
+    if (failed_low && !left_out && std::abs(best_value) < VALUE_KNOWN_WIN && std::abs(original_alpha) < VALUE_KNOWN_WIN)
+        best_value = (best_value * (depth + 2) + original_alpha) / (depth + 3);
+    // It has no best move, since the one that failed least is noise. It stores none, so the entry keeps the move an
+    // earlier search found (TTEntry::save)
+    if (TT.should_store(tte, found, depth + sp.tt_store_slack))
+        tte->save(node_key, value_to_tt(best_value, ss->ply), pv_node, failed_low ? BOUND_UPPER : BOUND_EXACT, depth,
+                  failed_low ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
+    if (left_out) return best_value;   // it omits the hash move, so it teaches nothing
 
-        // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
-        // capture earns a fixed step. A quiet move earns more with the depth and with how much better it did than
-        // expected: it came late among its node's searched moves, or the value here lies well below the static eval of
-        // this node or of its own. At shallow depth it takes one of those to earn any. The rule is Stockfish's
-        // (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe, 2025)
-        const Move prev_move = (ss - 1)->current_move;
-        const Piece prev_pc = (ss - 1)->moved_piece;
-        if (bound == BOUND_UPPER && prev_move != MOVE_NONE && prev_pc != NO_PIECE) {
-            if (prev_move.is_capture()) {
-                const PieceType victim = prev_move.is_en_passant() ? PAWN : pos.captured_type();
-                if (victim != PT_NONE)
-                    history_step(worker->capture_history[int(prev_pc)][int(prev_move.to())][int(victim)], HELD_CAPTURE);
-            } else if (!prev_move.is_promotion()) {
-                // The parent's own static eval counts unless it was in check, or is a root's that is not known
-                const bool parent_eval_known = ss->ply >= 1 - root_reach && (ss - 1)->forced_ply_count == 0;
-                int weight = HELD_OFFSET + std::min(HELD_PLY * depth, HELD_PLY_MAX);
-                if ((ss - 1)->move_count >= HELD_LATE_RANK) weight += HELD_LATE;
-                if (!pos.is_check() && best_value <= eval - HELD_EVAL_GAP) weight += HELD_BELOW_EVAL;
-                if (parent_eval_known && best_value <= -(ss - 1)->static_eval - HELD_PARENT_GAP)
-                    weight += HELD_BELOW_PARENT;
-                const int gain = std::clamp(HELD_BONUS_PLY * depth - HELD_BONUS_OFFSET, 0, HELD_BONUS_MAX)
-                               * std::max(0, weight) * HELD_STEP / 100;
-                if (gain > 0)
-                    teach_quiet(worker, ss - 1, (ss - 1)->forced_ply_count > 0, prev_pc, prev_move,
-                                gain * HELD_MAIN / 10000, gain * HELD_ONE_PLY / 10000, gain * HELD_TWO_PLY / 10000);
-            }
-        }
-
-        // Every move failed low here, so best_value is only an upper bound: it
-        // proves the eval too high when below it and nothing when above. The
-        // best move is only the least bad, so whether it captures says nothing.
-        if (!pv_node && !pos.is_check() && best_value < eval && !known_eg
-            && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
-            && moves_played > 0 && depth >= 2) {
-            teach_correction(pos, best_value - eval, CORRECTION_NOISE_LOW);
+    // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
+    // capture earns a fixed step. A quiet move earns more with the depth and with how much better it did than
+    // expected: it came late among its node's searched moves, or the value here lies well below the static eval of
+    // this node or of its own. At shallow depth it takes one of those to earn any. The rule is Stockfish's
+    // (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe, 2025)
+    if (failed_low && prev_pc != NO_PIECE) {
+        if (prev_move.is_capture()) {
+            const PieceType victim = prev_move.is_en_passant() ? PAWN : pos.captured_type();
+            history_step(worker->capture_history[prev_pc][prev_move.to()][victim], HELD_CAPTURE);
+        } else if (!prev_move.is_promotion()) {
+            int weight = HELD_OFFSET + std::min(HELD_PLY * depth, HELD_PLY_MAX);
+            if ((ss - 1)->move_count >= HELD_LATE_RANK) weight += HELD_LATE;
+            if (!pos.is_check() && best_value <= eval - HELD_EVAL_GAP) weight += HELD_BELOW_EVAL;
+            if (parent_eval_known && best_value <= -(ss - 1)->static_eval - HELD_PARENT_GAP) weight += HELD_BELOW_PARENT;
+            const int gain = std::clamp(HELD_BONUS_PLY * depth - HELD_BONUS_OFFSET, 0, HELD_BONUS_MAX) * std::max(0, weight);
+            if (gain > 0)
+                teach_quiet(worker, ss - 1, (ss - 1)->forced_ply_count > 0, prev_pc, prev_move,
+                            gain * HELD_MAIN / 10000, gain * HELD_ONE_PLY / 10000, gain * HELD_TWO_PLY / 10000);
         }
     }
 
+    // best_value is only an upper bound here: it proves the eval too high when below it and nothing when above. The best
+    // move is only the least bad, so whether it captures says nothing
+    if (best_value < eval) teach_eval(best_value, CORRECTION_NOISE_LOW);
     return best_value;
 }
 
 } // namespace
+
+// The printed score and the win, draw and loss estimate come from an ordered logit fitted to 300,553 scored moves of
+// our own 40+0.4 games (OpenBench test 1160, network gen1024w_04q). With u = ln(men / 32), the side to move wins at
+// score x with chance 1/(1+exp((a-x)/b)) and loses with 1/(1+exp((a+x)/b)), where a and b are cubics in u. a is
+// the score at which the side to move wins half its games, so a score is printed as 100 x / a, and +1.00 means a
+// 50% chance to win at any material. Refit when the network changes.
+struct WinModel {
+    double a, b;
+};
+
+static WinModel win_model(const Position& pos) {
+    const double u = std::log(std::clamp(popcount(pos.pieces()), 2, 32) / 32.0);
+    return {242.5944 + u * (-19.0450 + u * (118.4603 + u * -48.0229)),
+            82.6434 + u * (119.7747 + u * (181.7252 + u * 49.2764))};
+}
+
+// Prints the info line of a root move, with the nodes and the time of now and the PV. lower_bound marks its score as one
+static void uci_info(const Position& pos, int depth, Value score, Move move, int multipv = 1, bool lower_bound = false) {
+    line_since_hit = true;
+    if (multipv == 1) last_line = {depth, score, move, lower_bound};
+    if (tb_root_shown && std::abs(score) < VALUE_MATE_IN_MAX_PLY) score = tb_root_value;
+
+    // seldepth is the deepest ply this thread's iteration reached. In MultiPV mode every line names its index, the best
+    // one too (UCI: "for the best move/pv add multipv 1 in the string"). With one line, none does
+    std::string line = std::format("info depth {} seldepth {}", depth, std::max(sel_depth, depth));
+    if (params.multi_pv > 1) line += std::format(" multipv {}", multipv);
+
+    const char* const bound = lower_bound ? " lowerbound" : "";
+    if (std::abs(score) >= VALUE_MATE_IN_MAX_PLY) {
+        // In moves. Root moves are searched at ply 0, so a mate found at ply p is p + 1 plies from the root position
+        const int mate_in = score > 0 ? (VALUE_MATE - score + 2) / 2 : -(VALUE_MATE + score + 1) / 2;
+        line += std::format(" score mate {}{}", mate_in, bound);
+    } else {
+        // The side to move's score on the fitted scale. Known wins and sure table results are printed as they are, far
+        // above any fitted score
+        const WinModel wm = win_model(pos);
+        line += std::format(" score cp {}{}", std::abs(score) < VALUE_KNOWN_WIN ? int(std::lround(100.0 * score / wm.a)) : score,
+                            bound);
+        if (params.show_wdl) {
+            const int win = int(std::lround(1000 / (1 + std::exp((wm.a - score) / wm.b))));
+            const int loss = std::min(int(std::lround(1000 / (1 + std::exp((wm.a + score) / wm.b)))), 1000 - win);
+            line += std::format(" wdl {} {} {}", win, 1000 - win - loss, loss);
+        }
+    }
+
+    // hashfull is the hash table's use in permille (a sample of its clusters), time the milliseconds since the search began
+    const uint64_t node_count = nodes.load(std::memory_order_relaxed);
+    const int time_ms = ms_since(search_start);
+    line += std::format(" nodes {} nps {} hashfull {}", node_count, time_ms > 0 ? node_count * 1000 / time_ms : 0, TT.hashfull());
+    if (tb::max_men()) line += std::format(" tbhits {}", tb_hits.load(std::memory_order_relaxed));
+    line += std::format(" time {} pv {}", time_ms, move);
+
+    // The rest of the PV comes from the hash table. The printed line stops at the first position where the game is over
+    // by the 50-move rule, repetition or insufficient material: moves past it are what fastchess reports as "PV
+    // continues after fifty-move rule". The walk itself runs on, because its probes refresh the entries' ages and
+    // stopping it early would change later searches
+    static thread_local const std::unique_ptr<Position> walk = std::make_unique<Position>();
+    walk->set_from(pos);
+    Key seen[33] = {pos.key()};
+    walk->do_move(move);
+    bool over = walk->is_draw();
+    for (int n = 1; n < int(std::size(seen)); ++n) {
+        bool found;
+        const Move next = TT.probe(walk->key(), found)->move();
+        if (!found || !walk->legal(next) || std::find(seen, seen + n, walk->key()) != seen + n) break;
+        seen[n] = walk->key();
+        if (!over) line += std::format(" {}", next);
+        if (!walk->do_move(next)) break;
+        over = over || walk->is_draw();
+    }
+    safe_output(line + "\n");
+}
 
 // A ponder or infinite search ends on the GUI's word only (UCI: "do not exit
 // the search in ponder mode, even if it's mate"). A reply ready early (the
 // depth limit, a forced mate, a book move) waits here for ponderhit or stop.
 // After a ponderhit an infinite search still waits for stop.
 void hold_reply(const SearchBudget& request) {
-    for (;;) {
-        if (g_stop_requested)
-            return;
-        if (ponder_mode.load(std::memory_order_acquire)) {
-            if (take_ponderhit() && !request.infinite)
-                return;
-        } else if (!request.infinite) {
-            return;
-        }
+    while (!g_stop_requested) {
+        const bool own_clock = !ponder_mode.load(std::memory_order_acquire) || take_ponderhit();
+        if (own_clock && !request.infinite) return;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
@@ -2670,10 +2219,8 @@ void hold_reply(const SearchBudget& request) {
 // finished iteration, whose move it plays, with the nodes and time of now.
 // Without a ponderhit nothing is printed.
 void report_after_hit(const Position& root) {
-    if (!hit_taken || line_since_hit || last_line.move == MOVE_NONE)
-        return;
-    uci_info(root, last_line.depth, last_line.value, nodes.load(std::memory_order_relaxed),
-             ms_since(search_start), 1, last_line.move, last_line.lower);
+    if (hit_taken && !line_since_hit && last_line.move)
+        uci_info(root, last_line.depth, last_line.value, last_line.move, 1, last_line.lower);
 }
 
 // After the reply is released: a played move's clock becomes the record the
@@ -2690,44 +2237,21 @@ void finish_clock(const SearchBudget& request) {
     pending_clock.has_sample = false;
 }
 
-// Root move order for one iteration: the previous iteration's best move first,
-// then captures by MVV-LVA, promotions, and quiet moves by history. The main
-// thread and every helper order their roots this way.
-static void order_root_moves(const Position& pos, ScoredMove* moves, ScoredMove* end, int depth,
-                             Move pv_move, const SearchWorker* w) {
+// The root moves of one iteration, in the order that the main thread and every helper search them: the previous
+// iteration's best move, captures by MVV-LVA, promotions, and quiet moves by history. Returns the list's end
+static ScoredMove* ordered_root_moves(const Position& pos, ScoredMove* moves, Move best_before) {
+    ScoredMove* const end = generate_root_moves(pos, moves);
     for (ScoredMove* it = moves; it != end; ++it) {
-        Move m = it->move;
-        int score = 0;
-
-        // The previous iteration's best move goes first
-        if (depth > 1 && m == pv_move) {
-            score = 2000000;
-        }
-        // Prioritize winning captures (MVV-LVA)
-        else if (m.is_capture()) {
-            PieceType captured = m.is_en_passant() ? PAWN : pos.piece_type_on(m.to());
-            PieceType attacker = pos.piece_type_on(m.from());
-            static constexpr int piece_value[] = {100, 320, 330, 500, 900, 20000, 0};
-            score = 1000000 + piece_value[captured] * 10 - piece_value[attacker];
-        }
-        // Promotions
-        else if (m.is_promotion()) {
-            score = 900000 + m.promotion_type() * 10000;
-        }
-        // Quiet moves: by history
-        else {
-            Piece pc = pos.piece_on(m.from());
-            if (pc != NO_PIECE) score = w->history[int(color_of_piece(pc))][int(m.from())][int(m.to())];
-        }
-
-        it->value = score;
+        const Move m = it->move;
+        it->value = m == best_before ? 2000000
+                  : m.is_capture() ? 1000000 + mvv_lva(pos, m)
+                  : m.is_promotion() ? 900000 + m.promotion_type() * 10000
+                                     : main_history(worker, pos.piece_on(m.from()), m);
     }
-
     // Stable, so equal scores keep the generation order: std::sort orders ties
     // differently in libc++ and libstdc++, and the trees would differ
-    std::stable_sort(moves, end, [](const ScoredMove& a, const ScoredMove& b) {
-        return a.value > b.value;
-    });
+    std::stable_sort(moves, end, [](const ScoredMove& a, const ScoredMove& b) { return a.value > b.value; });
+    return end;
 }
 
 // The result of one root iteration (root_iteration below).
@@ -2744,157 +2268,110 @@ struct RootIteration {
     uint64_t nodes_on_best = 0;           // node effort of the best move's subtree
 };
 
-// One root iteration at `depth`: the aspiration loop around a root PVS. The
-// main thread and every helper run it, so a helper's hash entries are the ones
-// the main thread probes for.
-static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove* end, int depth,
-                                    Value alpha, Value beta, int aspiration_delta) {
+// One root iteration at `depth`: the aspiration loop around a root PVS, whose window opens around `last`, the score of
+// the iteration before, from depth 4 on, and in full where that is no score (-VALUE_INFINITE) or a known win. The main
+// thread and every helper run it, so a helper's hash entries are the ones the main thread probes for.
+static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove* end, int depth, Value last) {
     RootIteration r;
+    Value alpha = -VALUE_INFINITE, beta = VALUE_INFINITE;
+    int delta = SPSAParams::get().aspiration_delta;
+    if (depth >= 4 && std::abs(last) < VALUE_KNOWN_WIN) {
+        alpha = last - delta;
+        beta = last + delta;
+    }
     int fail_high_streak = 0;
     iter_depth = depth;
     sel_depth = 0;
     while (true) {
         r.aspiration_attempts++;
-        // Reset on each aspiration iteration to avoid stale values
         r.best_value = -VALUE_INFINITE;
         r.best_move = MOVE_NONE;
-        if (r.aspiration_attempts > 5) {
-            alpha = -VALUE_INFINITE;
-            beta = VALUE_INFINITE;
-        }
-        // Repeated fail-highs re-search one ply shallower per streak:
+        // Repeated fail-highs re-search one ply shallower per streak, up to three:
         // the position is clearly winning, only the exact height of the
         // bound is in question, and proving it at full depth is waste.
-        int asp_depth = depth - 1
-                      - (fail_high_streak >= 2 ? std::min(fail_high_streak - 1, 3) : 0);
-        // A run of fail highs never takes the re-search below depth 1 (the
-        // depth-1 iteration itself searches the root's children at depth 0)
-        asp_depth = std::max(asp_depth, std::min(depth - 1, 1));
+        // Never below depth 1 (the depth-1 iteration itself searches the root's children at depth 0)
+        const int full_depth = std::max(depth - 1 - std::clamp(fail_high_streak - 1, 0, 3), std::min(depth - 1, 1));
 
         // The nodes at ply 0 read the cutoffs of ply 1, which every other node clears two plies down
         worker->stack[2].cutoff_count = 0;
 
-        // Search all root moves with current bounds
-        int root_moves_searched = 0;
-        Value running_alpha = alpha;  // PVS window only, NOT the aspiration bound
-
+        int moves_searched = 0;
+        Value best_alpha = alpha;   // the PVS window's, raised by the moves, where alpha stays the aspiration window's
         for (ScoredMove* it = moves; it != end; ++it) {
-            if (stop.load(std::memory_order_relaxed)) break;
             if (check_time()) break;
 
             // The root's stack entry holds the move it searches, as every
             // node's entry holds its move, for the replies' histories
             note_move(worker, &worker->stack[0], pos.is_check(), it->move, pos.piece_on(it->move.from()));
-            worker->stack[0].move_count = root_moves_searched + 1;
+            worker->stack[0].move_count = moves_searched + 1;
             if (!pos.do_move(it->move)) continue;
-            uint64_t nodes_before_move = nodes.load(std::memory_order_relaxed);
+            const uint64_t nodes_before = nodes.load(std::memory_order_relaxed);
+            const auto search_child = [&](Value low, Value high, int child_depth, bool cut_node) -> Value {
+                return -search_worker(pos, worker->stack + 1, -high, -low, child_depth, cut_node);
+            };
 
-            if (stop.load(std::memory_order_relaxed)) {
-                pos.undo_move(it->move);
-                break;
-            }
-
-            Value value;
-            // PVS: first move gets full window, rest get zero-window scout
-            if (root_moves_searched == 0) {
-                value = -search_worker(pos, worker->stack + 1, -beta, -running_alpha,
-                                       asp_depth, false);
-            } else {
-                // Zero-window scout search. A late root move is searched shallower first, by what its rank takes off
-                // at any PV node (the move loop's sum), and again in full where it beats alpha. Stockfish reduces at
-                // its root too
-                const int rank = root_moves_searched + 1;
-                const int r = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)]
-                            + RANK_OFFSET - RANK_PV_NODE + RANK_ON_PV
-                            + LMR_OFFSET - LMR_ON_PV - LMR_PV_NODE - LMR_RANK * rank;
-                const int first_depth = std::min(asp_depth, std::max(1, asp_depth - r / LMR_PLY) + 1);
-                value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
-                                       first_depth, true);
-                if (first_depth < asp_depth && value > running_alpha && !stop.load(std::memory_order_relaxed)) {
+            // PVS: every move but the first gets a zero-window scout first. A late one is searched shallower, by what
+            // its rank takes off at any PV node (the move loop's sum), and again in full where it beats alpha.
+            // Stockfish reduces at its root too
+            Value value = VALUE_ZERO;
+            if (moves_searched > 0) {
+                const int rank = moves_searched + 1;
+                const int reduction = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)] + RANK_OFFSET - RANK_PV_NODE
+                                    + RANK_ON_PV + LMR_OFFSET - LMR_ON_PV - LMR_RANK * rank;
+                const int first_depth = std::min(full_depth, std::max(1, full_depth - reduction / LMR_PLY) + 1);
+                value = search_child(best_alpha, best_alpha + 1, first_depth, true);
+                if (first_depth < full_depth && value > best_alpha) {
                     worker->stack[1].re_search = true;
-                    value = -search_worker(pos, worker->stack + 1, -running_alpha - 1, -running_alpha,
-                                           asp_depth, true);
+                    value = search_child(best_alpha, best_alpha + 1, full_depth, true);
                     worker->stack[1].re_search = false;
                 }
-                // A stopped scout's value is not used
-                if (stop.load(std::memory_order_relaxed)) {
-                    pos.undo_move(it->move);
-                    break;
-                }
-                // Re-search with full window only if scout found something better
-                if (value > running_alpha && value < beta) {
-                    value = -search_worker(pos, worker->stack + 1, -beta, -running_alpha,
-                                           asp_depth, false);
-                }
             }
-
-            // Nor is a stopped search's
-            if (stop.load(std::memory_order_relaxed)) {
-                pos.undo_move(it->move);
-                break;
-            }
+            if (moves_searched == 0 || (value > best_alpha && value < beta)) value = search_child(best_alpha, beta, full_depth, false);
 
             pos.undo_move(it->move);
-            root_moves_searched++;
-
-            // No clock check here: it would throw away the move just finished.
-            // The check at the top of the loop stops before the next one.
-
-            // Track node effort per root move
-            uint64_t nodes_spent_on_move = nodes.load(std::memory_order_relaxed) - nodes_before_move;
+            if (stop.load(std::memory_order_relaxed)) break;   // a stopped search's value is not used
+            ++moves_searched;
 
             if (value > r.best_value) {
                 r.best_value = value;
                 r.best_move = it->move;
-                r.nodes_on_best = nodes_spent_on_move;
+                r.nodes_on_best = nodes.load(std::memory_order_relaxed) - nodes_before;
             }
-            if (value > running_alpha) {
-                running_alpha = value;
-            }
-            if (value >= beta) break;  // Beta cutoff
+            best_alpha = std::max(best_alpha, value);
+            if (value >= beta) break;
         }
 
-        // Check if time ran out during search: a move that beat this attempt's
-        // alpha in a finished search is proven better than the previous best
+        // Where the clock ran out, a move that beat this attempt's alpha in a
+        // finished search is proven better than the previous best
         if (stop.load(std::memory_order_relaxed)) {
-            if (r.best_move != MOVE_NONE && r.best_value > alpha) {
+            if (r.best_value > alpha) {
                 r.proven_move = r.best_move;
                 r.proven_value = r.best_value;
             }
             break;
         }
 
-        // Aspiration window check uses ORIGINAL alpha (not running_alpha).
         // A score equal to alpha is an upper bound (fail-hard returns land
-        // exactly on the bound), so it fails low as well.
+        // exactly on the bound), so it fails low as well
         if (r.best_value <= alpha && alpha > -VALUE_INFINITE) {
             // Fail low: widen downward and pull beta halfway down, but not below
             // the old alpha, since the fail-low refuted nothing above it
             fail_high_streak = 0;
             const Value old_alpha = alpha;
-            alpha = std::max(Value(-VALUE_INFINITE),
-                             Value(r.best_value - aspiration_delta));
-            beta = Value((int(alpha) + int(beta)) / 2);
-            if (beta < old_alpha) beta = old_alpha;
-            aspiration_delta += aspiration_delta / 2;
+            alpha = std::max(-VALUE_INFINITE, r.best_value - delta);
+            beta = std::max((alpha + beta) / 2, old_alpha);
         } else if (r.best_value >= beta) {
-            // Fail high: widen upward (raise beta only, keep alpha)
+            // Fail high: raise beta only, and the move that failed high leads the re-search
+            fail_high_streak++;
             r.proven_move = r.best_move;
             r.proven_value = r.best_value;
-            fail_high_streak++;
-            // The move that failed high leads the re-search
-            for (ScoredMove* it = moves + 1; it != end; ++it)
-                if (it->move == r.best_move) { std::rotate(moves, it, it + 1); break; }
-            beta = std::min(Value(VALUE_INFINITE),
-                            Value(r.best_value + aspiration_delta));
-            aspiration_delta += aspiration_delta / 2;
-        } else {
-            // Score inside window: accept result
-            break;
-        }
-
-        // Safety: if delta is huge, use full window
-        if (aspiration_delta > 1200) {
+            ScoredMove* const best = std::find_if(moves, end, [&](const ScoredMove& sm) { return sm.move == r.best_move; });
+            std::rotate(moves, best, best + 1);
+            beta = std::min(VALUE_INFINITE, r.best_value + delta);
+        } else
+            break;   // the score stands inside the window
+        delta += delta / 2;
+        if (r.aspiration_attempts == 5) {
             alpha = -VALUE_INFINITE;
             beta = VALUE_INFINITE;
         }
@@ -2902,26 +2379,27 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     return r;
 }
 
-// Readies a worker that persists across searches: its tables keep all they know
-// but what they learned near the last root.
-static void begin_worker_search(SearchWorker* w) {
+// Readies this thread to search pos with a worker, which persists across searches: its tables keep all they know but
+// what they learned near the last root
+static void begin_worker_search(SearchWorker* w, const Position& pos) {
+    worker = w;
+    local_nodes = last_reported_nodes = 0;
     std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
+    for (int i = 0; i < int(std::size(w->stack_room)); ++i) {
+        Stack& entry = w->stack_room[i];
+        entry.ply = i - SearchWorker::BEFORE_ROOT - 1;
+        entry.current_move = MOVE_NONE;
+        entry.moved_piece = NO_PIECE;
+        entry.replies = &no_replies;
+    }
+    set_root_eval(pos, &w->stack[0]);
 }
 
 // The last iteration the search may start: "go depth", else MAX_PLY. "go mate
 // N" sets no depth: a selective search's nominal depth does not bound the
 // mates it can prove, so it searches until an iteration proves a mate in N
-// (mate_proven) or the GUI stops it.
-static int depth_limit() {
-    return budget.max_depth == 0 ? MAX_PLY : budget.max_depth;
-}
-
-// "go mate N": v proves a mate in N moves or fewer for the side to move (the
-// move count its info line prints)
-static bool mate_proven(Value v) {
-    return budget.mate > 0 && v >= VALUE_MATE_IN_MAX_PLY && v < VALUE_INFINITE
-        && (VALUE_MATE - v + 2) / 2 <= budget.mate;
-}
+// or the GUI stops it.
+static int depth_limit() { return budget.max_depth ? budget.max_depth : MAX_PLY; }
 
 // Lazy SMP helper: the main thread's iterative deepening without its clock
 // decisions or output. A helper never starts an iteration below the main
@@ -2930,58 +2408,19 @@ static bool mate_proven(Value v) {
 static void helper_thread_func(Position& pos_copy, int thread_id) {
     // Seed this thread's NNUE accumulator (each thread has its own, which holds its last search's positions).
     if (nnue::loaded()) nnue::refresh(pos_copy);
-    SearchWorker* w = helper_workers[thread_id];   // persistent (search() made it)
-    worker = w;
-    local_nodes = 0;
-    last_reported_nodes = 0;
-    begin_worker_search(w);
+    begin_worker_search(helper_workers[thread_id], pos_copy);
 
-    // Initialize stack
-    for (int i = -SearchWorker::BEFORE_ROOT; i < MAX_PLY_PLUS_6; ++i) {
-        w->stack[i].ply = i - 1;
-        w->stack[i].current_move = MOVE_NONE;
-        w->stack[i].moved_piece = NO_PIECE;
-        w->stack[i].replies = &no_replies;
-    }
-    set_root_eval(pos_copy, &w->stack[0]);
-
-    Move prev_best = MOVE_NONE;
-    Value prev_value = -VALUE_INFINITE;
-    const int effective_depth = depth_limit();
-
-    for (int d = 1; d <= effective_depth; ) {
-        if (stop.load(std::memory_order_relaxed)) break;
-
-        // The main thread's aspiration window around this helper's last score
-        Value alpha = -VALUE_INFINITE;
-        Value beta = VALUE_INFINITE;
-        const int aspiration_delta = SPSAParams::get().aspiration_delta;
-        if (d >= 4 && prev_value > -VALUE_KNOWN_WIN && prev_value < VALUE_KNOWN_WIN) {
-            alpha = std::max(Value(-VALUE_INFINITE), Value(prev_value - aspiration_delta));
-            beta = std::min(Value(VALUE_INFINITE), Value(prev_value + aspiration_delta));
-        }
-
+    // It stores no root hash entry: the root is never searched, so only the main
+    // thread's PV print reads that entry, and a helper's deeper one would
+    // start the printed PV with a move the main thread does not play.
+    RootIteration last;
+    for (int d = 1; d <= depth_limit() && !stop.load(std::memory_order_relaxed);
+         d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1))) {
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* end = generate_root_moves(pos_copy, moves);
-        order_root_moves(pos_copy, moves, end, d, prev_best, w);
-        const RootIteration r = root_iteration(pos_copy, moves, end, d, alpha, beta, aspiration_delta);
-        if (stop.load(std::memory_order_relaxed)) break;
-
-        // No root hash entry: the root is never searched, so only the main
-        // thread's PV print reads that entry, and a helper's deeper one would
-        // start the printed PV with a move the main thread does not play.
-        if (r.best_move != MOVE_NONE) {
-            prev_best = r.best_move;
-            prev_value = r.best_value;
-        }
-
-        d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1));
+        ScoredMove* const end = ordered_root_moves(pos_copy, moves, last.best_move);
+        last = root_iteration(pos_copy, moves, end, d, last.best_value);
     }
-
-    // Flush final node count
-    nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
-    last_reported_nodes = local_nodes;
-    worker = nullptr;
+    report_nodes();
 }
 
 // Root search with iterative deepening
@@ -2994,8 +2433,6 @@ Move search(Position& pos, const SearchBudget& request) {
     depth1_done.store(false, std::memory_order_relaxed);
     nodes = 0;
     tb_hits = 0;
-    local_nodes = 0;
-    last_reported_nodes = 0;
 
     // Track search start time for time management. While pondering the own
     // clock has not started, and take_ponderhit() starts it.
@@ -3004,24 +2441,10 @@ Move search(Position& pos, const SearchBudget& request) {
     hit_taken = false;
     last_line = {};
 
-    Move best_move = MOVE_NONE;
-    Value best_value = -VALUE_INFINITE;
-    int best_move_stability = 0;  // How many consecutive iterations best move stayed the same
-    bool score_dropped_sharply = false;  // Score drop extension flag
-
-    // Check if we have any legal moves at all
     ScoredMove initial_moves[MAX_MOVES];
     ScoredMove* initial_end = generate<MOVES_LEGAL>(pos, initial_moves);
-
     if (initial_moves == initial_end) {
-        // No legal moves for us: we are checkmated or stalemated
-        bool is_checkmate = pos.is_check();
-        if (is_checkmate) {
-            uci_safe_output("info depth 1 score mate 0 nodes 0 nps 0\n");
-        } else {
-            uci_safe_output("info depth 1 score cp 0 nodes 0 nps 0\n");
-        }
-
+        safe_output(std::format("info depth 1 score {} 0 nodes 0 nps 0\n", pos.is_check() ? "mate" : "cp"));
         return MOVE_NONE;
     }
     // The moves the search may play: "go searchmoves" can allow fewer (the
@@ -3040,9 +2463,8 @@ Move search(Position& pos, const SearchBudget& request) {
         // Shown: a sure win or loss as the tables score it, one the 50-move
         // rule may yet turn as half a pawn
         tb_root_shown = how == 2;
-        tb_root_value = best_rank >= TB_SURE ? Value(VALUE_TB - 1) : best_rank > 0 ? Value(PAWN_VALUE / 2)
-                      : best_rank <= -TB_SURE ? Value(-VALUE_TB + 1) : best_rank < 0 ? Value(-PAWN_VALUE / 2)
-                      : VALUE_DRAW;
+        const Value size = std::abs(best_rank) >= TB_SURE ? VALUE_TB - 1 : PAWN_VALUE / 2;
+        tb_root_value = best_rank > 0 ? size : best_rank < 0 ? -size : VALUE_DRAW;
     }
     // A forced reply gains nothing from thought
     const bool single_reply = (tb_root_count >= 0 ? tb_root_count : int(initial_end - initial_moves)) == 1;
@@ -3052,117 +2474,14 @@ Move search(Position& pos, const SearchBudget& request) {
     TT.ensure_allocated();
     TT.begin_search();
 
-    // Reuse or create persistent main worker (history persists across searches)
-    if (!main_search_worker) {
-        main_search_worker = new_worker();
-    }
-    worker = main_search_worker;
-
-    // The search stack: stack[0] is the root's entry at ply -1 (it holds the
-    // root move being searched), stack[1] the root moves' children at ply 0
-    for (int i = -SearchWorker::BEFORE_ROOT; i < MAX_PLY_PLUS_6; ++i) {
-        worker->stack[i].ply = i - 1;
-        worker->stack[i].current_move = MOVE_NONE;
-        worker->stack[i].moved_piece = NO_PIECE;
-        worker->stack[i].replies = &no_replies;
-    }
-    set_root_eval(pos, &worker->stack[0]);
+    if (!main_search_worker) main_search_worker = new_worker();
+    begin_worker_search(main_search_worker, pos);
 
     // Time management comes before the helpers are spawned: check_time() polls
     // max_time on every node, so every worker must start with this search's
     // budget, not the previous one's.
     note_clock(pos, budget);
-    if (budget.on_clock()) {
-        // In 64 bits: the clock, the increment and the moves to go each reach
-        // the int range, and the sums and products below pass it from a few
-        // hours of clock on (target * 116 from 5.1 hours). The budgets are
-        // held to the clock at the end, so they fit the int limits exactly.
-        const int64_t time_left = std::max(0, budget.clock_ms);
-        const int64_t time_inc  = std::max(0, budget.increment_ms);
-        const int64_t overhead  = std::max(0, params.move_overhead_ms);
-        const int move_no = pos.game_ply() / 2 + 1;
-        // A move costs the clock its thinking and the lag (TimeLag), so of the
-        // increment it can spend what the lag leaves, and lag beyond the
-        // increment is a loss on every move.
-        const int64_t lag  = params.time_lag > 0 ? lag_estimate() : 0;
-        const int64_t gain = std::max<int64_t>(0, time_inc - lag);
-        const int64_t loss = std::max<int64_t>(0, lag - time_inc);
-        // The clock above a floor of ten increments. Below the floor it counts
-        // as 0 while more than a second is left, so a game that starts there
-        // plays on its increments. With less it is negative, so that the clock
-        // climbs back.
-        const int64_t above = std::max(time_left - overhead - 10 * time_inc,
-                                       std::min<int64_t>(0, time_left - overhead - 1000));
-        int64_t ideal = 0, maximum = 0;
-
-        if (budget.moves_to_go > 0 && params.time_moves_to_go > 0) {
-            // Moves to go: the clock above a small reserve (it refills after
-            // this block, 0.1 s at the default overhead) and the loss of the
-            // block's moves spread over the value-weighted horizon to its last
-            // move, plus 90% of what a move gains. Before that last move, one
-            // takes at most 2/3 of the excess.
-            const int64_t mtg    = std::max(1, budget.moves_to_go);
-            const int64_t excess = std::max<int64_t>(0, time_left - overhead - std::max<int64_t>(100, 3 * overhead)
-                                                        - loss * mtg);
-            const int64_t target = int64_t(excess / value_horizon(move_no, move_no + mtg - 1)) + gain * 9 / 10;
-            const int64_t hard   = (mtg > 1 ? excess * 2 / 3 : excess) + gain * 9 / 10;
-            ideal   = std::min(target * 116 / 100, hard);
-            maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
-        } else if (budget.moves_to_go > 0) {
-            const int64_t mtg = std::max(1, budget.moves_to_go);
-            ideal   = time_left / mtg + gain - overhead;
-            maximum = time_left / std::max<int64_t>(1, mtg / 2) + gain - overhead;
-        } else if (gain == 0 && params.time_zero_inc > 0) {
-            // No increment, or none that the lag leaves: the clock above a
-            // reserve spread over the value-weighted horizon to the end of the
-            // game. The reserve pays for a long game's tail at about 12 ms a
-            // move: 1 s, or 30 move overheads if more. The moves still expected
-            // pay their loss first (loss x moves_horizon()), and the tail
-            // reserve grows to 1 s x (12 + loss) / 12.
-            const int64_t tail   = std::max<int64_t>({1000, 30 * overhead, 1000 * (12 + loss) / 12});
-            const int64_t excess = std::max<int64_t>(0, time_left - overhead - tail
-                                                        - int64_t(loss * moves_horizon(move_no)));
-            const int64_t target = int64_t(excess / value_horizon(move_no, 0));
-            const int64_t hard   = excess / 2;
-            ideal   = std::min(target * 116 / 100, hard);
-            maximum = std::min(hard, std::max<int64_t>(ideal * 2, 50));
-        } else if (time_inc > 0 && params.time_schedule > 0) {
-            // Solved schedule (dynamic programming over move number and clock,
-            // with a floor of ten increments). The clock above the floor is
-            // spread over a horizon (in moves, x100 here) that shrinks with the
-            // move number, plus 90% of what a move gains. The stop rule spends
-            // about 0.86 of ideal_time on average, hence the 116/100.
-            const int horizon    = params.time_schedule == 1 ? std::max(800, 5200 - 72 * move_no)
-                                                             : std::max(1000, 4200 - 120 * move_no);
-            const int64_t target = above * 100 / horizon + gain * 9 / 10;
-            const int64_t hard   = above / 2 + gain * 9 / 10;
-            ideal   = std::min(target * 116 / 100, hard);
-            maximum = std::min(hard, std::max(ideal * 2, time_inc + 50));
-        } else {
-            // Sudden death with a reserve that scales with the increment,
-            // floored at time_left/6 so zero-increment formats also hold back
-            // ~17% of the clock. max_time is independently capped at usable/2.
-            const int64_t mtg     = 30;
-            const int64_t reserve = std::max(std::min(time_left / 3, 20 * time_inc + 300), time_left / 6);
-            const int64_t usable  = std::max<int64_t>(1, time_left - overhead - reserve);
-
-            const int64_t opt_time = (usable + time_inc * mtg * 3 / 4) / mtg;
-            ideal   = std::min(opt_time, usable / 3);
-            maximum = std::min(usable / 2, std::max(ideal * 2, time_inc + 50));
-        }
-
-        // A move thinks for 10 ms at least while the clock can pay for it: with
-        // what a move gains and a fortieth of what stands above the floor, or
-        // less a tenth of what is missing.
-        ideal = std::max(std::clamp<int64_t>(gain * 9 / 10 + above / (above > 0 ? 40 : 10), 1, 10), ideal);
-        maximum = std::max(ideal, maximum);
-        const int64_t cap = std::max<int64_t>(1, time_left - overhead);
-        ideal_time = int(std::min(ideal, cap));
-        max_time   = int(std::min(maximum, cap));
-    } else {
-        ideal_time = 0;
-        max_time = 0;
-    }
+    if (budget.on_clock()) set_time_budget(pos);
 
     // Start the helpers for lazy SMP (after the time budget is published).
     // Their workers persist across searches like the main worker (each helper
@@ -3176,419 +2495,142 @@ Move search(Position& pos, const SearchBudget& request) {
     for (int i = 1; i < num_threads; ++i) {
         std::unique_ptr<SearchThread>& thread = helper_threads[i - 1];
         if (!thread) thread = std::make_unique<SearchThread>();
-        auto copy = std::make_shared<Position>(pos);
+        const auto copy = std::make_shared<Position>();
+        copy->set_from(pos);
         thread->run([copy, i] { helper_thread_func(*copy, i); });
     }
 
-    begin_worker_search(worker);
+    Move best_move = MOVE_NONE;
+    // What the stop rule knows of the last finished iteration: its result, its nodes, its time, for how many iterations
+    // its best move has held and whether its score dropped sharply
+    RootIteration last;
+    uint64_t last_nodes = 0;
+    int last_ms = 0, stability = 0;
+    bool score_dropped = false;
 
-    // Iterative deepening, to the requested depth or MAX_PLY
-    int effective_depth = depth_limit();
-    int start_depth = 1;
-    int last_aspiration_attempts = 1;  // root sharpness signal for time mgmt
-    // Node-effort signals of the previous finished iteration, carried across
-    // the loop boundary
-    uint64_t prev_depth_nodes = 0;
-    uint64_t prev_best_nodes = 0;
-    int last_iteration_ms = 0;  // wall time of the last completed iteration
-
-    for (root_depth = start_depth; root_depth <= effective_depth; ++root_depth) {
-        if (stop.load(std::memory_order_relaxed)) {
-            break;
-        }
-
-        // Node-effort tracking for time management (published to the
-        // prev_* pair at the end of the iteration)
-        uint64_t nodes_at_depth_start = nodes.load(std::memory_order_relaxed);
-        uint64_t nodes_spent_on_best = 0;
-
+    for (int depth = 1; depth <= depth_limit(); ++depth) {
         // The stop rule, before a new iteration. While pondering its limit is
         // computed (a ponderhit applies it, check_time()) but nothing stops the
         // search. The limit is on thinking time, pondering included, and the
         // hard limit on the own clock, from the ponderhit.
-        if (budget.on_clock() && root_depth > 1) {
+        const bool pondering = ponder_mode.load(std::memory_order_relaxed);
+        if (budget.on_clock() && depth > 1) {
             const auto now = std::chrono::steady_clock::now();
-            const int elapsed = ms_between(search_start, now);
-            const int own = ms_between(clock_start, now);
-            const bool pondering = ponder_mode.load(std::memory_order_relaxed);
-            // Solved schedules: a forced reply moves at once, and an iteration
-            // that would end past the hard limit even if it took no longer
-            // than the last one is not started (it would be cut off there and
-            // its result thrown away)
-            if (!pondering && params.time_schedule > 0
-                && (single_reply || int64_t(own) + last_iteration_ms > max_time)) {
-                break;
-            }
-            // Reduce ideal time when best move is very stable. In 64 bits, as
-            // the budget is: the factors below take a clock near the int range
-            // past it.
-            int64_t stability_reduction = (best_move_stability >= 4) ? int64_t(ideal_time) * 3 / 5
-                                        : (best_move_stability >= 3) ? int64_t(ideal_time) * 3 / 4
-                                        : int64_t(ideal_time);
-            if (params.time_stability > 0) {
-                // Measured stop rule: the soft limit follows the square root of
-                // what doubling the time gains as the best move holds (moves
-                // scored by Stockfish 19). Beyond 400 cp it gains nothing.
-                static constexpr int STAB_PCT[] = {240, 170, 140, 105, 90, 90, 50};
-                stability_reduction = int64_t(ideal_time) * STAB_PCT[std::min(best_move_stability, 6)] / 100;
-                if (std::abs(int(best_value)) > 4 * PAWN_VALUE)
-                    stability_reduction /= 2;   // decided: more time changes nothing
-            }
-            // Node-effort: if the best move dominated the PREVIOUS
-            // iteration's effort (>80%), this position is easy, so save time
-            if (prev_depth_nodes > 0 && prev_best_nodes * 100 / prev_depth_nodes > 80) {
-                stability_reduction = stability_reduction * 3 / 4;
-            }
-            // Score-drop extension: when eval drops sharply, spend more time investigating
-            if (score_dropped_sharply) {
-                stability_reduction = std::min<int64_t>(stability_reduction * 3 / 2, max_time);
-            }
-            // Sharp-root extension: repeated aspiration widening at the last
-            // depth means the top moves are close
-            if (last_aspiration_attempts >= 3) {
-                stability_reduction = std::min<int64_t>(stability_reduction * 3 / 2, max_time);
-            }
-            past_soft_limit = (params.time_schedule > 0 && single_reply) || elapsed > stability_reduction;
-            if (!pondering && elapsed > stability_reduction) {
-                break;
-            }
+            // A forced reply moves at once, and an iteration that would end past
+            // the hard limit even if it took no longer than the last one is not
+            // started (it would be cut off there and its result thrown away)
+            if (!pondering && (single_reply || int64_t(ms_between(clock_start, now)) + last_ms > max_time)) break;
+            // The soft limit follows the square root of what doubling the time
+            // gains as the best move holds (moves scored by Stockfish 19).
+            // Beyond 400 cp it gains nothing. In 64 bits, as the budget is: the
+            // factors take a clock near the int range past it.
+            static constexpr int STABILITY_PCT[] = {240, 170, 140, 105, 90, 90, 50};
+            int64_t soft_limit = int64_t(ideal_time) * STABILITY_PCT[std::min(stability, 6)] / 100;
+            if (std::abs(last.best_value) > 4 * PAWN_VALUE) soft_limit /= 2;
+            // Less where the best move took more than 80% of the nodes (an easy
+            // position), more where the score dropped sharply, and more where the
+            // window was widened again and again (the top moves are close)
+            if (last_nodes > 0 && last.nodes_on_best * 100 / last_nodes > 80) soft_limit = soft_limit * 3 / 4;
+            if (score_dropped) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
+            if (last.aspiration_attempts >= 3) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
+            past_soft_limit = single_reply || ms_between(search_start, now) > soft_limit;
+            if (!pondering && past_soft_limit) break;
         }
         // Movetime: no iteration starts past 70% of the budget, but only once
         // depth 1 has finished, or a tiny budget would play an unsearched move.
-        if (budget.move_time_ms && depth1_done.load(std::memory_order_relaxed)
-            && !ponder_mode.load(std::memory_order_relaxed)) {
-            if (ms_since(clock_start) >= int64_t(budget.move_time_ms) * 7 / 10) {
-                break;
-            }
-        }
+        if (budget.move_time_ms && depth > 1 && !pondering && ms_since(clock_start) >= int64_t(budget.move_time_ms) * 7 / 10)
+            break;
+        if (check_time()) break;
 
-        // Check time before starting a new depth
-        check_time();
-        if (stop.load(std::memory_order_relaxed)) break;
-        const int iteration_start_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - search_start).count());
-
-        // Aspiration window around the previous depth's score, from depth 4
-        Value alpha = -VALUE_INFINITE;
-        Value beta = VALUE_INFINITE;
-        int aspiration_delta = SPSAParams::get().aspiration_delta;
-
-        if (root_depth >= 4 && best_value > -VALUE_KNOWN_WIN && best_value < VALUE_KNOWN_WIN) {
-            alpha = std::max(Value(-VALUE_INFINITE), Value(best_value - aspiration_delta));
-            beta = std::min(Value(VALUE_INFINITE), Value(best_value + aspiration_delta));
-        }
-
-        // The depth the helpers keep up with (helper_thread_func)
-        main_depth.store(root_depth, std::memory_order_relaxed);
-
-        // Generate moves and order them for the root
+        const int began_ms = ms_since(search_start);
+        const uint64_t nodes_before = nodes.load(std::memory_order_relaxed);
+        main_depth.store(depth, std::memory_order_relaxed);   // the helpers keep up with it (helper_thread_func)
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* end = generate_root_moves(pos, moves);
-        order_root_moves(pos, moves, end, root_depth, best_move, worker);
-
-        // The aspiration loop with root PVS (root_iteration, which the helpers
-        // run too). With MultiPV this is the first line, the others follow below.
-        const RootIteration iter = root_iteration(pos, moves, end, root_depth, alpha, beta, aspiration_delta);
-        Value depth_best_value = iter.best_value;
-        Move depth_best_move = iter.best_move;
-        const Move proven_move = iter.proven_move;
-        const Value proven_value = iter.proven_value;
-        const int aspiration_attempts = iter.aspiration_attempts;
-        nodes_spent_on_best = iter.nodes_on_best;
-
-        // Check time after all moves searched. An iteration that finished
-        // before the clock tripped keeps its result: only a stop inside it
-        // leaves it unfinished
-        const bool stopped_inside = stop.load(std::memory_order_relaxed);
-        check_time();
-        if (stopped_inside) {
-            if (proven_move != MOVE_NONE) {
-                // This move is played. The last PV printed is the previous
-                // iteration's. When it starts with another move, print the
-                // move played, its score a lower bound of the unfinished
-                // iteration's.
-                if (proven_move != best_move) {
-                    nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
-                    last_reported_nodes = local_nodes;
-                    const int t_ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - search_start).count());
-                    uci_info(pos, root_depth, proven_value, nodes.load(std::memory_order_relaxed), t_ms,
-                             1, proven_move, true);
-                    last_line = {root_depth, proven_value, proven_move, true};
-                }
-                best_move = proven_move;
-                best_value = proven_value;
+        ScoredMove* const end = ordered_root_moves(pos, moves, best_move);
+        const RootIteration iter = root_iteration(pos, moves, end, depth, last.best_value);
+        if (stop.load(std::memory_order_relaxed)) {
+            // Unfinished, but a move that it has proven better is played all the
+            // same. The last line printed is the previous iteration's, so one
+            // that starts with this move follows it, its score a lower bound.
+            if (iter.proven_move && iter.proven_move != best_move) {
+                best_move = iter.proven_move;
+                report_nodes();
+                uci_info(pos, depth, iter.proven_value, best_move, 1, true);
             }
             break;
         }
+        if (!iter.best_move) break;   // the state stack is full and no move can be made
+        check_time();   // the iteration has finished, so its result stands even if the time is over
 
-        // Update overall best with this depth's result
-        if (depth_best_move != MOVE_NONE) {
-            // Track best-move stability for time management
-            if (depth_best_move == best_move) {
-                best_move_stability++;
-            } else {
-                best_move_stability = 0;
-            }
-            // Score-drop extension: detect sharp eval drops between iterations
-            score_dropped_sharply = (root_depth > 2 && depth_best_value < best_value - 30);
-            // Root sharpness for the stop rule
-            last_aspiration_attempts = aspiration_attempts;
-            best_value = depth_best_value;
-            best_move = depth_best_move;
-            depth1_done.store(true, std::memory_order_relaxed);
+        stability = iter.best_move == best_move ? stability + 1 : 0;
+        score_dropped = depth > 2 && iter.best_value < last.best_value - 30;
+        last_nodes = nodes.load(std::memory_order_relaxed) - nodes_before;
+        last = iter;
+        best_move = iter.best_move;
+        depth1_done.store(true, std::memory_order_relaxed);
+        if (!stop.load(std::memory_order_relaxed)) {
+            bool found;
+            TTEntry* const tte = TT.probe(pos.key(), found);
+            if (TT.should_store(tte, found, depth))
+                tte->save(pos.key(), iter.best_value, true, BOUND_EXACT, depth, best_move, VALUE_INFINITE, TT.generation());
         }
 
-        // Save root position to TT for PV extraction
-        if (depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
-            bool root_found;
-            TTEntry* root_tte = TT.probe(pos.key(), root_found);
-            if (TT.should_store(root_tte, root_found, root_depth))
-                root_tte->save(pos.key(), depth_best_value, true, BOUND_EXACT,
-                               root_depth, depth_best_move, VALUE_INFINITE, TT.generation());
-        }
-
-        // Publish this iteration's node-effort numbers for the next
-        // iteration's time-management check
-        prev_depth_nodes = nodes.load(std::memory_order_relaxed) - nodes_at_depth_start;
-        prev_best_nodes = nodes_spent_on_best;
-
-        // MultiPV: lines 2..N are the same root search over the moves no
+        // The lines found lead the list, each with its score. With MultiPV,
+        // lines 2..N are the same root search over the moves no
         // earlier line took, each with a full window, so each is the best of
         // the rest. The stop rule reads the first line alone, as with one line.
         // A stop inside these lines keeps the lines already found.
-        Move line_move[MAX_MOVES];
-        Value line_value[MAX_MOVES];
         int lines = 0;
-        if (params.multi_pv > 1 && depth_best_move != MOVE_NONE && !stop.load(std::memory_order_relaxed)) {
-            for (ScoredMove* it = moves; it != end; ++it)
-                if (it->move == depth_best_move) { std::swap(*moves, *it); break; }
-            line_move[0] = depth_best_move;
-            line_value[0] = depth_best_value;
-            lines = 1;
-            const int want = std::min(params.multi_pv, int(end - moves));
-            while (lines < want) {
-                const RootIteration line = root_iteration(pos, moves + lines, end, root_depth,
-                                                          -VALUE_INFINITE, VALUE_INFINITE, aspiration_delta);
-                if (stop.load(std::memory_order_relaxed) || line.best_move == MOVE_NONE) break;
-                for (ScoredMove* it = moves + lines; it != end; ++it)
-                    if (it->move == line.best_move) { std::swap(moves[lines], *it); break; }
-                line_move[lines] = line.best_move;
-                line_value[lines] = line.best_value;
-                ++lines;
-            }
+        const auto add_line = [&](const RootIteration& line) {
+            std::swap(moves[lines], *std::find_if(moves + lines, end, [&](const ScoredMove& sm) { return sm.move == line.best_move; }));
+            moves[lines++].value = line.best_value;
+        };
+        add_line(iter);
+        while (lines < std::min(params.multi_pv, int(end - moves)) && !stop.load(std::memory_order_relaxed)) {
+            const RootIteration line = root_iteration(pos, moves + lines, end, depth, -VALUE_INFINITE);
+            if (stop.load(std::memory_order_relaxed)) break;
+            add_line(line);
         }
+        report_nodes();
+        last_ms = ms_since(search_start) - began_ms;
+        for (int i = 0; i < lines; ++i) uci_info(pos, depth, moves[i].value, moves[i].move, i + 1);
 
-        // Flush local node count to atomic for accurate reporting
-        nodes.fetch_add(local_nodes - last_reported_nodes, std::memory_order_relaxed);
-        last_reported_nodes = local_nodes;
-
-        // Calculate elapsed time for NPS
-        auto search_end = std::chrono::steady_clock::now();
-        int time_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(search_end - search_start).count());
-        last_iteration_ms = time_ms - iteration_start_ms;
-
-        // Send UCI info (global counter: helpers' nodes must be included).
-        // The PV starts with this iteration's move rather than the root's
-        // hash entry, which may hold an older search's deeper result.
-        if (lines > 1) {
-            const uint64_t total_nodes = nodes.load(std::memory_order_relaxed);
-            for (int k = 0; k < lines; ++k)
-                uci_info(pos, root_depth, line_value[k], total_nodes, time_ms, k + 1, line_move[k]);
-        } else {
-            uci_info(pos, root_depth, depth_best_value, nodes.load(std::memory_order_relaxed), time_ms,
-                     1, depth_best_move);
-        }
-        last_line = {root_depth, depth_best_value, depth_best_move, false};
-
-        // "go mate N": a finished iteration proved the mate
-        if (mate_proven(depth_best_value)) break;
+        // "go mate N": a finished iteration proved a mate in N moves or fewer
+        if (budget.mate && iter.best_value >= VALUE_MATE_IN_MAX_PLY && (VALUE_MATE - iter.best_value + 2) / 2 <= budget.mate) break;
     }
 
-    // Fallback: if best_move is still MOVE_NONE, use the first legal move we found
-    if (best_move == MOVE_NONE) {
-        if (initial_end > initial_moves) {
-            best_move = tb_root_count > 0 ? tb_root_moves[0] : initial_moves[0].move;
-        } else {
-            return MOVE_NONE;  // No legal moves
-        }
-    }
+    // Stopped before the first iteration ended
+    if (!best_move) best_move = tb_root_count > 0 ? tb_root_moves[0] : initial_moves[0].move;
 
-    // Final safety: verify best_move is actually in the legal move list
-    if (best_move != MOVE_NONE) {
-        ScoredMove verify_moves[MAX_MOVES];
-        ScoredMove* verify_end = generate<MOVES_LEGAL>(pos, verify_moves);
-        bool found_in_legal = false;
-        for (ScoredMove* vit = verify_moves; vit != verify_end; ++vit) {
-            if (vit->move.raw() == best_move.raw()) {
-                found_in_legal = true;
-                break;
-            }
-        }
-        if (!found_in_legal) {
-            // Fallback to first legal move
-            if (verify_end > verify_moves) {
-                best_move = verify_moves[0].move;
-            } else {
-                best_move = MOVE_NONE;
-            }
-        }
-    }
-
-    // Signal and stop helper threads
-    stop.store(true, std::memory_order_relaxed);
+    stop.store(true, std::memory_order_relaxed);   // for the helpers
     for (const auto& thread : helper_threads) thread->wait();
-
-    // This search's own time (for the next own move's lag sample) is taken
-    // when its reply is released: finish_clock(), after hold_reply()
-
-    // Keep main worker alive, so history persists for next search in same game
-    worker = nullptr;
-
     return best_move;
 }
 
-// The printed score and the win, draw and loss estimate come from an ordered logit fitted to 300,553 scored moves of
-// our own 40+0.4 games (OpenBench test 1160, network gen1024w_04q). With u = ln(men / 32), the side to move wins at
-// score x with chance 1/(1+exp((a-x)/b)) and loses with 1/(1+exp((a+x)/b)), where a and b are cubics in u. a is
-// the score at which the side to move wins half its games, so a score is printed as 100 x / a, and +1.00 means a
-// 50% chance to win at any material. Refit when the network changes.
-struct WinModel {
-    double a, b;
-};
-
-static WinModel win_model(const Position& pos) {
-    const double u = std::log(std::clamp(popcount(pos.pieces()), 2, 32) / 32.0);
-    return {242.5944 + u * (-19.0450 + u * (118.4603 + u * -48.0229)),
-            82.6434 + u * (119.7747 + u * (181.7252 + u * 49.2764))};
-}
-
-void uci_info(const Position& pos, int depth, Value score, uint64_t node_count, int time_ms,
-              int multipv, Move seed_move, bool lower_bound) {
-    line_since_hit = true;
-    std::string line;
-    uint64_t nps = time_ms > 0 ? node_count * 1000 / uint64_t(time_ms) : 0;
-    // In MultiPV mode every line names its index, the best one too (UCI: "for
-    // the best move/pv add multipv 1 in the string"). With one line, none does
-    const bool mpv = params.multi_pv > 1;
-    const std::string mpv_tag = mpv ? std::format(" multipv {}", multipv) : "";
-    const char* bound = lower_bound ? " lowerbound" : "";
-    const std::string tbhits = tb::max_men() ? std::format(" tbhits {}", tb_hits.load(std::memory_order_relaxed)) : "";
-    // seldepth is the deepest ply this thread's iteration reached, hashfull the hash table's use in permille (a sample
-    // of its clusters), and time the milliseconds since the search started
-    const std::string sel = std::format(" seldepth {}", std::max(sel_depth, depth));
-    const std::string tail = std::format(" hashfull {}{} time {}", TT.hashfull(), tbhits, time_ms);
-    if (tb_root_shown && std::abs(score) < VALUE_MATE_IN_MAX_PLY) score = tb_root_value;
-
-    // Handle mate scores
-    // Note: -VALUE_INFINITE is not a mate score, it means no valid search result
-    if (score >= VALUE_MATE_IN_MAX_PLY && score < VALUE_INFINITE) {
-        // Root moves are searched at ply 0, so a mate found at ply p is p + 1
-        // plies from the root position.
-        int mate_in = (VALUE_MATE - score + 2) / 2;                       // Mate in N moves
-        std::format_to(std::back_inserter(line), "info depth {}{}{} score mate {}{} nodes {} nps {}{} pv", depth, sel,
-                       mpv_tag, mate_in, bound, node_count, nps, tail);
-    } else if (score <= -VALUE_MATE_IN_MAX_PLY && score > -VALUE_INFINITE) {
-        int mate_in = -(VALUE_MATE + score + 1) / 2;                      // Being mated in N moves
-        std::format_to(std::back_inserter(line), "info depth {}{}{} score mate {}{} nodes {} nps {}{} pv", depth, sel,
-                       mpv_tag, mate_in, bound, node_count, nps, tail);
-    } else {
-        // The side to move's score on the fitted scale (win_model above). Known wins and sure table results are
-        // printed as they are, far above any fitted score
-        const WinModel wm = win_model(pos);
-        const int score_cp = std::abs(score) < VALUE_KNOWN_WIN ? int(std::lround(100.0 * score / wm.a))
-                                                               : score * 100 / PAWN_VALUE;
-        std::string wdl;
-        if (params.show_wdl) {
-            const double win = 1.0 / (1.0 + std::exp((wm.a - score) / wm.b));
-            const double loss = 1.0 / (1.0 + std::exp((wm.a + score) / wm.b));
-            const int w = int(std::lround(win * 1000));
-            const int l = std::min(int(std::lround(loss * 1000)), 1000 - w);
-            wdl = std::format(" wdl {} {} {}", w, 1000 - w - l, l);
-        }
-        std::format_to(std::back_inserter(line), "info depth {}{}{} score cp {}{}{} nodes {} nps {}{} pv", depth, sel,
-                       mpv_tag, score_cp, bound, wdl, node_count, nps, tail);
-    }
-
-    // The PV from the TT. A MultiPV line is seeded with its own root move.
-    // The printed line stops at the first position where the game is over by
-    // the 50-move rule, repetition or insufficient material: moves past it are
-    // what fastchess reports as "PV continues after fifty-move rule". The walk
-    // itself runs on unchanged, because its TT probes refresh entry ages and
-    // stopping it early would change later searches.
-    static thread_local const std::unique_ptr<Position> walk = std::make_unique<Position>();
-    Position& pv_pos = *walk;
-    pv_pos.set_from(pos);
-    int pv_count = 0;
-    uint64_t pv_keys[64];
-    bool pv_game_over = false;
-
-    if (seed_move != MOVE_NONE) {
-        pv_keys[0] = pv_pos.key();
-        pv_count = 1;
-        std::format_to(std::back_inserter(line), " {}", seed_move);
-        pv_pos.do_move(seed_move);
-        pv_game_over = pv_pos.is_draw();
-    }
-
-    for (int i = 0; i < 64 - pv_count; ++i) {
-        bool found;
-        TTEntry* pv_tte = TT.probe(pv_pos.key(), found);
-        if (!found || pv_tte->move() == MOVE_NONE) break;
-
-        Move m = pv_tte->move();
-        // Validate move is legal
-        if (!pv_pos.legal(m)) break;
-
-        // Cycle detection
-        for (int j = 0; j < pv_count; ++j) {
-            if (pv_keys[j] == pv_pos.key()) { pv_count = -1; break; }
-        }
-        if (pv_count < 0) break;
-
-        pv_keys[pv_count++] = pv_pos.key();
-        if (!pv_game_over) std::format_to(std::back_inserter(line), " {}", m);
-        if (!pv_pos.do_move(m)) break;
-        if (!pv_game_over) pv_game_over = pv_pos.is_draw();
-    }
-
-    line += "\n";
-
-    // Thread-safe output
-    uci_safe_output(line);
-}
-
-void clear_correction_history() {
-    // Tables live per-worker, and every worker persists across searches (the
-    // main one and the helpers'), so all of them are cleared between games.
-    auto clear = [](SearchWorker* w) {
-        std::memset(w->corrections, 0, sizeof(w->corrections));
-    };
-    if (main_search_worker) clear(main_search_worker);
-    for (SearchWorker* w : helper_workers)
-        if (w) clear(w);
-}
-
-void clear_search_history() {
-    auto clear = [](SearchWorker* w) {
+void clear_learned() {
+    TT.clear();
+    TT.new_search();
+    // Every worker persists across searches, the main one and the helpers'
+    std::vector<SearchWorker*> workers = helper_workers;
+    workers.push_back(main_search_worker);
+    for (SearchWorker* w : workers) {
+        if (!w) continue;
         std::memset(w->history, 0, sizeof(w->history));
         std::memset(w->capture_history, 0, sizeof(w->capture_history));
         std::memset(w->replies.data(), 0, w->replies.size() * sizeof(ReplyRows));
         std::memset(w->pawn_odds.data(), 0, w->pawn_odds.size() * sizeof(PieceToHistory));
         std::memset(w->own_odds.data(), 0, w->own_odds.size() * sizeof(PieceToHistory));
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
-        std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
         w->node_odds = NodeOdds();
-        // Its evals may be another evaluator's: every change of the network comes here too
-        std::memset(w->eval_cache, 0, sizeof(w->eval_cache));
-    };
-    if (main_search_worker) clear(main_search_worker);
-    for (SearchWorker* w : helper_workers)
-        if (w) clear(w);
+        std::memset(w->corrections, 0, sizeof(w->corrections));
+        std::memset(w->eval_cache, 0, sizeof(w->eval_cache));   // its evals may be another evaluator's
+    }
 }
 
 void clear_clock_lag() {
-    reset_clock_lag();
+    prev_clock = {};
+    pending_clock = {};
+    lag_ms = 0;
 }
 
 } // namespace luminex

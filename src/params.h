@@ -61,7 +61,6 @@ inline constexpr int LMR_OFFSET = 47;             // added for every move
 inline constexpr int LMR_RANK = 32;               // taken off for each legal move met, the move itself included
 inline constexpr int LMR_CORRECTION = 195;        // taken off for each centipawn of the eval's correction, hundredths
 inline constexpr int LMR_ON_PV = 1968;            // taken off on the PV
-inline constexpr int LMR_PV_NODE = 0;             // taken off there too at a PV node itself
 inline constexpr int LMR_HASH_ABOVE = 889;        // taken off there too where the hash value beats alpha
 inline constexpr int LMR_HASH_DEEP = 834;         // taken off there too where the entry is as deep as the node
 inline constexpr int LMR_HASH_DEEP_CUT = 1077;    // and more of that at a cut node
@@ -76,9 +75,7 @@ inline constexpr int LMR_MAIN = 103;              // taken off for 1024 points o
 inline constexpr int LMR_ONE_PLY = 223;           // and of its one-ply reply history
 inline constexpr int LMR_TWO_PLY = 208;           // and of its two-ply reply history
 inline constexpr int LMR_CAPTURE_HIST = 68;       // taken off for 1024 points of a capture's history
-inline constexpr int LMR_HISTORY = 100;           // weight of those four, percent
 inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken off for the piece a capture takes
-inline constexpr int LMR_VICTIM_WEIGHT = 100;     // weight of that, percent
 inline constexpr int LMR_ALPHA_GAP = 984;         // added for each centipawn the eval lies below alpha, hundredths
 inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts between these, centipawns
 inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
@@ -150,7 +147,6 @@ inline constexpr int HELD_BONUS_MAX = 1217;       // the most the two give
 inline constexpr int HELD_MAIN = 147;             // main history, points for 10000 of the product
 inline constexpr int HELD_ONE_PLY = 71;           // one-ply reply table, points for 10000 of it
 inline constexpr int HELD_TWO_PLY = 49;           // two-ply reply table, points for 10000 of it
-inline constexpr int HELD_STEP = 100;             // weight of the three, percent
 inline constexpr int HELD_CAPTURE = 1300;         // capture history when that move was a capture, points
 
 // The tables that order and prune the quiet moves: what they hold and how they learn, all by one rule (search.cpp explains

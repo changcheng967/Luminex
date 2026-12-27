@@ -1,26 +1,10 @@
 #include "luminex.h"
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cctype>
-#include <cstdlib>
-#include <fstream>
-#include <iostream>
 #include <sstream>
-
-namespace {
-#ifndef NDEBUG
-// Global debug log for board corruption (debug builds only)
-std::ofstream board_debug_log;
-bool board_debug_initialized = false;
-
-void init_board_debug() {
-    if (!board_debug_initialized) {
-        board_debug_log.open("board_corruption.txt", std::ios::out | std::ios::trunc);
-        board_debug_initialized = true;
-    }
-}
-#endif
-}
+#include <string_view>
 
 namespace luminex {
 
@@ -45,23 +29,14 @@ void init() {
     };
 
     // Eight kinds a side are drawn and six kept, so that every key stays what it always was
-    for (int c = 0; c < 2; ++c) {
-        for (int pt = 0; pt < 8; ++pt) {
+    for (int c = 0; c < 2; ++c)
+        for (int pt = 0; pt < 8; ++pt)
             for (int s = 0; s < 64; ++s) {
                 const Key k = next();
                 if (pt <= KING) psq[make_piece(Color(c), PieceType(pt))][s] = k;
             }
-        }
-    }
-
-    for (int f = 0; f < 8; ++f) {
-        en_passant[f] = next();
-    }
-
-    for (int i = 0; i < 4; ++i) {
-        castling[i] = next();
-    }
-
+    for (Key& k : en_passant) k = next();
+    for (Key& k : castling) k = next();
     side = next();
 }
 
@@ -105,59 +80,30 @@ constexpr RookMove castling_rook(Square king_to) {
 // Position implementation
 
 void Position::set(const std::string& fen) {
-    for (int i = 0; i < SQUARE_NONE; ++i) {
-        board[i] = NO_PIECE;
-    }
-    for (int i = 0; i < ALL_PIECES; ++i) {
-        pieces_by_type[i] = 0;
-    }
-    for (int i = 0; i < NO_COLOR; ++i) {
-        pieces_by_color[i] = 0;
-    }
-
-    // No king squares until the FEN places the kings
-    king_square[WHITE] = SQUARE_NONE;
-    king_square[BLACK] = SQUARE_NONE;
+    std::fill(std::begin(board), std::end(board), NO_PIECE);
+    std::fill(std::begin(pieces_by_type), std::end(pieces_by_type), BB_EMPTY);
+    std::fill(std::begin(pieces_by_color), std::end(pieces_by_color), BB_EMPTY);
+    king_square[WHITE] = king_square[BLACK] = SQUARE_NONE;   // until the FEN places the kings
 
     std::istringstream ss(fen);
     std::string token;
 
-    // Piece placement
+    // Piece placement, from the eighth rank down. A letter that names no piece and a piece off the board are skipped
     ss >> token;
-    int sq = 56; // A8
-
+    int sq = A8;
     for (char c : token) {
-        if (c == '/') {
-            sq -= 16; // Move to start of next rank
-            continue;
-        }
-
-        if (std::isdigit(c)) {
-            sq += (c - '0'); // Skip empty squares
-            continue;
-        }
-
-        Color color = islower(c) ? BLACK : WHITE;
-        PieceType pt = PT_NONE;
-
-        switch (toupper(c)) {
-            case 'P': pt = PAWN; break;
-            case 'N': pt = KNIGHT; break;
-            case 'B': pt = BISHOP; break;
-            case 'R': pt = ROOK; break;
-            case 'Q': pt = QUEEN; break;
-            case 'K': pt = KING; break;
-        }
-
-        put_piece(color, pt, Square(sq));
-        sq++;
+        if (c == '/')
+            sq -= 16;   // to the start of the next rank
+        else if (std::isdigit(c))
+            sq += c - '0';
+        else if (const size_t kind = std::string_view("PNBRQK").find(char(std::toupper(c))); kind <= KING && is_ok(Square(sq)))
+            put_piece(std::islower(c) ? BLACK : WHITE, PieceType(kind), Square(sq++));
     }
 
     // Side to move
     ss >> token;
     side_to_move_ = (token == "w") ? WHITE : BLACK;
 
-    // Initialize state stack
     st_ply = 0;
     st_ = &state_stack[0];
     *st_ = StateInfo{};
@@ -184,21 +130,10 @@ void Position::set(const std::string& fen) {
         st_->ep_square = SQUARE_NONE;
     }
 
-    // Halfmove clock (for 50-move rule)
-    int halfmove = 0;
-    if (ss >> halfmove) {
-        st_->halfmove_clock = halfmove;
-    } else {
-        st_->halfmove_clock = 0;
-    }
-
-    // Fullmove number, which sets game_ply_
-    int fullmove = 1;
-    if (ss >> fullmove) {
-        game_ply_ = (fullmove - 1) * 2 + (side_to_move_ == BLACK ? 1 : 0);
-    } else {
-        game_ply_ = 0;
-    }
+    // The clock of the 50-move rule and the move number, which sets game_ply_. Either is 0 where the FEN lacks it
+    int fullmove = 0;
+    ss >> st_->halfmove_clock;
+    game_ply_ = ss >> fullmove ? (fullmove - 1) * 2 + (side_to_move_ == BLACK) : 0;
 
     set_check_info(st_);
 
@@ -206,8 +141,7 @@ void Position::set(const std::string& fen) {
     Key k = (side_to_move_ == BLACK) ? Zobrist::side : 0;
 
     // The keys of the pawns, of each side's other pieces, of the knights and bishops, and of the rooks and queens
-    Bitboard b = pieces();
-    while (b) {
+    for (Bitboard b = pieces(); b;) {
         const Square s = pop_lsb(b);
         const Piece pc = board[s];
         const KeyGroups& g = KEY_GROUPS[piece_kind(pc)];
@@ -226,16 +160,12 @@ void Position::set(const std::string& fen) {
     // ep_square is only ever set when capturable (see FEN parse and
     // do_move), so its key contribution is unconditional here.
     st_->next_key = k ^ Zobrist::side;
-    if (st_->ep_square != SQUARE_NONE) {
-        k ^= Zobrist::en_passant[file_of(st_->ep_square)];
-    }
+    if (st_->ep_square != SQUARE_NONE) k ^= Zobrist::en_passant[file_of(st_->ep_square)];
     st_->key = k;
 
-    // game_ply_ keeps the value set from the FEN's move number above (fen() prints it)
-
-    // Initialize position history for repetition detection
-    history_size = 0;
-    position_history[history_size++] = st_->key;
+    // The history for the repetitions
+    position_history[0] = k;
+    history_size = 1;
 
     // Seed the NNUE accumulator for the root position (full rebuild), last, since it reads the pawn key too. No-op if no
     // net loaded.
@@ -246,29 +176,20 @@ std::string Position::fen() const {
     std::ostringstream ss;
 
     // Piece placement
-    int empty = 0;
-    for (int r = int(RANK_8); r >= int(RANK_1); --r) {
-        for (int f = int(FILE_A); f <= int(FILE_H); ++f) {
-            Square s = make_square(File(f), Rank(r));
-            Piece pc = board[s];
-
+    for (int r = RANK_8; r >= RANK_1; --r) {
+        int empty = 0;
+        const auto put_empty = [&] { if (empty) ss << std::exchange(empty, 0); };
+        for (int f = FILE_A; f <= FILE_H; ++f) {
+            const Piece pc = board[make_square(File(f), Rank(r))];
             if (pc == NO_PIECE) {
                 ++empty;
-            } else {
-                if (empty > 0) {
-                    ss << empty;
-                    empty = 0;
-                }
-                ss << piece_char(piece_color(pc), piece_kind(pc));
+                continue;
             }
+            put_empty();
+            ss << piece_char(piece_color(pc), piece_kind(pc));
         }
-        if (empty > 0) {
-            ss << empty;
-            empty = 0;
-        }
-        if (r > int(RANK_1)) {
-            ss << '/';
-        }
+        put_empty();
+        if (r > RANK_1) ss << '/';
     }
 
     // Side to move
@@ -279,48 +200,16 @@ std::string Position::fen() const {
         if (st_->castling_rights >> i & 1) ss << "KQkq"[i];
     if (!st_->castling_rights) ss << '-';
 
-    // En passant
-    ss << ' ' << (st_->ep_square == SQUARE_NONE ? "-" : std::string(1, file_char(file_of(st_->ep_square))) + std::string(1, rank_char(rank_of(st_->ep_square))));
-
-    // Halfmove and fullmove clocks
-    ss << " " << st_->halfmove_clock << " " << (1 + game_ply_ / 2);
-
+    // En passant, and the halfmove and fullmove clocks
+    ss << ' ' << st_->ep_square << ' ' << st_->halfmove_clock << ' ' << 1 + game_ply_ / 2;
     return ss.str();
 }
 
 void Position::put_piece(Color c, PieceType pt, Square s) {
-#ifndef NDEBUG
-    // The square must be empty
-    if (board[s] != NO_PIECE) {
-        init_board_debug();
-        board_debug_log << "\n=== PUT_PIECE CORRUPTION ===\n";
-        board_debug_log << "Square " << s << " already has piece " << int(board[s]);
-        board_debug_log << ", trying to put " << int(make_piece(c, pt)) << "\n";
-        board_debug_log << "FEN: " << fen() << "\n";
-        board_debug_log << "================================\n";
-        board_debug_log.flush();
-    }
-#endif
-
     board[s] = make_piece(c, pt);
     pieces_by_type[pt] |= square_bb(s);
     pieces_by_color[c] |= square_bb(s);
-
-    if (pt == KING) {
-#ifndef NDEBUG
-        // One king a side
-        if (king_square[int(c)] != SQUARE_NONE && king_square[int(c)] != s) {
-            init_board_debug();
-            board_debug_log << "\n=== DUPLICATE KING DETECTED ===\n";
-            board_debug_log << "Color " << c << " already has king at " << king_square[int(c)];
-            board_debug_log << ", trying to put another at " << s << "\n";
-            board_debug_log << "FEN: " << fen() << "\n";
-            board_debug_log << "==============================\n";
-            board_debug_log.flush();
-        }
-#endif
-        king_square[int(c)] = s;
-    }
+    if (pt == KING) king_square[c] = s;
 }
 
 void Position::move_rook(Square from, Square to) {
@@ -330,10 +219,6 @@ void Position::move_rook(Square from, Square to) {
     pieces_by_type[ROOK] ^= both;
     board[from] = NO_PIECE;
     board[to] = rook;
-}
-
-Bitboard Position::attackers_to(Square s) const {
-    return attackers_to(s, pieces());
 }
 
 Bitboard Position::attackers_to(Square s, Bitboard occupied) const {
@@ -388,22 +273,8 @@ bool Position::do_move(Move m) {
     const Square from = m.from(), to = m.to();
     const Piece pc = board[from], taken = board[to];   // an en passant capture takes nothing from its destination
     const Color us = side_to_move_, them = Color(us ^ 1);
-    if (st_ply >= MAX_STATES - 2 || pc == NO_PIECE || piece_color(pc) != us) {
-#ifndef NDEBUG
-        if (pc == NO_PIECE) std::cerr << "do_move: no piece moves by " << m << " in " << fen() << "\n";
-#endif
-        return false;
-    }
-#ifndef NDEBUG
-    // Debug builds check the capture flag against the board (release trusts the generator and legal()). Setting
-    // NNUE_VERBOSE_MOVE_ERR prints the details
-    if (taken != NO_PIECE && (piece_color(taken) == us || !m.is_capture())) {
-        if (std::getenv("NNUE_VERBOSE_MOVE_ERR"))
-            std::cerr << "do_move: " << m << (piece_color(taken) == us ? " takes a piece of its own side in "
-                                                                       : " takes without the capture flag in ") << fen() << "\n";
-        return false;
-    }
-#endif
+    if (st_ply >= MAX_STATES - 2 || pc == NO_PIECE || piece_color(pc) != us) return false;
+    assert(taken == NO_PIECE || (piece_color(taken) == them && m.is_capture()));   // as the generator and legal() have it
     const PieceType pt = piece_kind(pc);
     const Bitboard from_bb = square_bb(from), to_bb = square_bb(to);
 
@@ -501,23 +372,12 @@ bool Position::do_move(Move m) {
     if (nnue::loaded())
         nnue::update(*this, m, pc, st.captured_piece);
 
-#ifndef NDEBUG
-    assert_consistency("do_move");
-#endif
-
-    // Record position for repetition detection
-    if (history_size < MAX_HISTORY) {
-        position_history[history_size++] = key;
-    }
-
+    assert_consistency();
+    position_history[history_size++] = key;   // for the repetitions
     return true;
 }
 
 void Position::undo_move(Move m) {
-    if (st_ply <= 0) {
-        return;
-    }
-
     const Square from = m.from(), to = m.to();
     const Color them = side_to_move_, us = Color(them ^ 1);   // us: the side that made the move
     const Bitboard from_bb = square_bb(from), to_bb = square_bb(to);
@@ -553,14 +413,8 @@ void Position::undo_move(Move m) {
 
     st_ = &state_stack[--st_ply];
     --game_ply_;
-
-#ifndef NDEBUG
-    assert_consistency("undo_move");
-#endif
-
-    if (history_size > 0) {
-        history_size--;
-    }
+    --history_size;
+    assert_consistency();
 }
 
 void Position::do_null_move() {
@@ -589,65 +443,16 @@ void Position::do_null_move() {
 }
 
 void Position::undo_null_move() {
-    st_ply--;
-    st_ = &state_stack[st_ply];
+    st_ = &state_stack[--st_ply];
     side_to_move_ = Color(side_to_move_ ^ 1);
     --game_ply_;
 }
 
-// Debug builds, after every do_move and undo_move: the board array and the
-// bitboards must agree (a mismatch is reported, not fatal)
-void Position::assert_consistency([[maybe_unused]] const char* location) {
+void Position::assert_consistency() const {
 #ifndef NDEBUG
-    for (int sq = 0; sq < 64; ++sq) {
-        Piece p = board[sq];
-        bool mailbox_has = (p != NO_PIECE);
-
-        Bitboard all_pieces = pieces_by_color[WHITE] | pieces_by_color[BLACK];
-        bool bitboard_has = (all_pieces & (1ULL << sq)) != 0;
-
-        if (mailbox_has != bitboard_has) {
-            std::cerr << "\n=== BOARD STATE DESYNC DETECTED ===\n";
-            std::cerr << "Location: " << location << "\n";
-            std::cerr << "Square: " << sq << "\n";
-            std::cerr << "Mailbox says: " << (mailbox_has ? "HAS PIECE " : "EMPTY");
-            if (mailbox_has) {
-                std::cerr << int(p) << "\n";
-            } else {
-                std::cerr << "\n";
-            }
-            std::cerr << "Bitboard says: " << (bitboard_has ? "HAS PIECE" : "EMPTY") << "\n";
-            std::cerr << "All pieces bitboard: 0x" << std::hex << all_pieces << std::dec << "\n";
-            std::cerr << "White pieces: 0x" << std::hex << pieces_by_color[WHITE] << std::dec << "\n";
-            std::cerr << "Black pieces: 0x" << std::hex << pieces_by_color[BLACK] << std::dec << "\n";
-            std::cerr << "FEN: " << fen() << "\n";
-            std::cerr << "====================================\n";
-            std::cerr.flush();
-        }
-    }
-
-
-    // board[] must match the bitboards of each piece type
-    for (int sq = 0; sq < 64; ++sq) {
-        Piece p = board[sq];
-        if (p != NO_PIECE) {
-            Color c = color_of_piece(p);
-            PieceType pt = piece_type_of(p);
-            Bitboard expected_bb = pieces_by_color[c] & pieces_by_type[pt];
-            if ((expected_bb & (1ULL << sq)) == 0) {
-                std::ofstream err_log("board_corruption.txt", std::ios::app);
-                err_log << "\n=== PIECE TYPE MISMATCH ===\n";
-                err_log << "Location: " << location << "\n";
-                err_log << "Square: " << sq << " (" << char('a' + (sq % 8)) << char('1' + (sq / 8)) << ")\n";
-                err_log << "board[] has: " << int(p) << " (" << (c == WHITE ? "W" : "B") << "PNBRQK"[pt] << ")\n";
-                err_log << "But bitboards don't have this piece type at this square!\n";
-                err_log << "pieces_by_color[" << c << "]: 0x" << std::hex << pieces_by_color[c] << std::dec << "\n";
-                err_log << "pieces_by_type[" << pt << "]: 0x" << std::hex << pieces_by_type[pt] << std::dec << "\n";
-                err_log << "FEN: " << fen() << "\n";
-                err_log << "=============================\n";
-                err_log.flush();
-            }
-        }
+    for (int s = A1; s <= H8; ++s) {
+        const Piece pc = board[s];
+        assert(square_bb(Square(s)) & (pc == NO_PIECE ? ~pieces() : pieces(piece_color(pc), piece_kind(pc))));
     }
 #endif
 }
@@ -713,66 +518,21 @@ bool Position::see_ge(Move m, Value threshold) const {
 }
 
 bool Position::legal(Move m, bool skip_pseudo) const {
-    if (!m) return false;
+    // The generator's moves need no look at the pseudo-legal rules
+    if (!m || (!skip_pseudo && !pseudo_legal(m))) return false;
 
-    // For moves from the generator, we can skip the expensive pseudo_legal check
- if (!skip_pseudo && !pseudo_legal(m)) return false;
+    const Square from = m.from(), to = m.to();
+    const Color us = side_to_move_, them = Color(us ^ 1);
+    const Square ksq = king_square[us];
 
-    Square from = m.from();
-    Square to = m.to();
-
-    Color us = side_to_move_;
-    Color them = Color(us ^ 1);
-    Square ksq = king_square[us];
-
-    // King moves: check destination and distance to opponent king
-    if (piece_type_on(from) == KING) {
-        Square opp_king = king_square[them];
-        if (distance(to, opp_king) <= 1) {
-            return false;  // Kings cannot be adjacent
-        }
-        // The destination must be safe with the king gone from 'from', so a
-        // slider's line through the king counts
-        Bitboard occ = pieces();
-        occ ^= square_bb(from);
-        Piece captured_piece = piece_on(to);
-        if (captured_piece != NO_PIECE) {
-            occ ^= square_bb(to);
-        }
-        Bitboard attacks = attackers_to(to, occ);
-
-        Bitboard enemy_pieces = pieces(them);
-
-        if (attacks & enemy_pieces) {
-            return false;
-        }
-        // Castling needs special handling
-        if (m.is_castling()) {
-            // King cannot castle out of check
-            if ((attackers_to(from) & pieces(them)) != 0) return false;
-
-            if (to == (us == WHITE ? G1 : G8)) {
-                // Kingside castling: check f1/g1 squares AND rook on h1/h8
-                Square rook_sq = Square(us == WHITE ? H1 : H8);
-                if (piece_on(rook_sq) != make_piece(us, ROOK)) return false;
-                Square s1 = Square((us == WHITE ? F1 : F8));
-                Square s2 = Square((us == WHITE ? G1 : G8));
-                if ((pieces() & (square_bb(s1) | square_bb(s2))) != 0) return false;
-                if ((attackers_to(s1) & pieces(them)) != 0) return false;
-                if ((attackers_to(s2) & pieces(them)) != 0) return false;
-            } else {
-                // Queenside castling: check b1/c1/d1 squares AND rook on a1/a8
-                Square rook_sq = Square(us == WHITE ? A1 : A8);
-                if (piece_on(rook_sq) != make_piece(us, ROOK)) return false;
-                Square s1 = Square((us == WHITE ? C1 : C8));
-                Square s2 = Square((us == WHITE ? D1 : D8));
-                Square s3 = Square((us == WHITE ? B1 : B8));
-                if ((pieces() & (square_bb(s1) | square_bb(s2) | square_bb(s3))) != 0) return false;
-                if ((attackers_to(s1) & pieces(them)) != 0) return false;
-                if ((attackers_to(s2) & pieces(them)) != 0) return false;
-            }
-        }
-        return true;
+    if (from == ksq) {
+        // The destination must be safe with the king gone, so that a slider's line through him counts
+        if (attackers_to(to, pieces() ^ square_bb(from)) & pieces(them)) return false;
+        if (!m.is_castling()) return true;
+        // Not out of a check, nor over an attacked square, and with nothing between him and his rook
+        const auto [rook, passed] = castling_rook(to);
+        return !is_check() && !(attackers_to(passed) & pieces(them)) && board[rook] == make_piece(us, ROOK)
+            && !(between_bb(from, rook) & pieces());
     }
 
     // Any other piece, by the checks and the shields worked out with the position (set_check_info). A shield never
@@ -792,90 +552,32 @@ bool Position::legal(Move m, bool skip_pseudo) const {
     return !(attackers_to(ksq, occ_after) & pieces(them) & ~square_bb(victim));
 }
 
-bool Position::pseudo_legal(const Move m) const {
-    Square from = m.from();
-    Square to = m.to();
-
-    PieceType pt = piece_type_on(from);
-
-    if (pt == PT_NONE) return false;
-    if (piece_color(board[from]) != side_to_move_) return false;
-    if (pieces(side_to_move_) & square_bb(to)) return false;
-
-    // Castling: rights, king home square and destination. legal() checks the
-    // rook, the path and the attacked squares.
-    if (m.is_castling()) {
-        if (pt != KING || from != Square(side_to_move_ == WHITE ? E1 : E8)) return false;
-        bool kingside  = to == Square(side_to_move_ == WHITE ? G1 : G8);
-        bool queenside = to == Square(side_to_move_ == WHITE ? C1 : C8);
-        if (m.flags() != (kingside ? MF_CASTLING_KING : queenside ? MF_CASTLING_QUEEN : 0xFFFF))
-            return false;
-        CastlingRight cr = side_to_move_ == WHITE ? (kingside ? WHITE_KINGSIDE : WHITE_QUEENSIDE)
-                                                  : (kingside ? BLACK_KINGSIDE : BLACK_QUEENSIDE);
-        return castling_allowed(side_to_move_, cr);
-    }
-
-    // En passant: a pawn attacking the current ep square
-    if (m.is_en_passant()) {
-        return pt == PAWN && to == st_->ep_square
-            && (pawn_attacks_bb(side_to_move_, from) & square_bb(to)) != 0;
-    }
-
-    // The flags must be the generator's encoding: the capture flag describes
-    // the board (undo_move restores a victim only for capture-flagged moves),
-    // only pawns promote, the double-push flag marks exactly the two-square
-    // pawn push, and 0x6000/0x7000 are unused.
+// Whether the generator could make m here, flags and all
+bool Position::pseudo_legal(Move m) const {
+    const Square from = m.from(), to = m.to();
+    const Color us = side_to_move_;
+    const Bitboard from_bb = square_bb(from), to_bb = square_bb(to);
+    if (!(pieces(us) & from_bb) || (pieces(us) & to_bb)) return false;
+    const PieceType pt = piece_kind(board[from]);
     const uint16_t flags = m.flags();
-    if (flags == 0x6000 || flags == 0x7000) return false;
-    if (m.is_capture() != (piece_on(to) != NO_PIECE)) return false;
-    if (m.is_promotion() && pt != PAWN) return false;
-    bool two_square = pt == PAWN && (int(to) - int(from) == 16 || int(from) - int(to) == 16);
-    if ((flags == MF_DOUBLE_PAWN) != two_square) return false;
 
-    // Pawn moves
-    if (pt == PAWN) {
-        Rank r2 = relative_rank(side_to_move_, to);
-        Rank r1 = relative_rank(side_to_move_, from);
-
-        if (m.is_promotion()) {
-            if (r2 != RANK_8) return false;
-        } else if (r2 == RANK_8) {
-            return false;
-        }
-
-        Direction d = pawn_push(side_to_move_);
-
-        // Single pawn push
-        if (to == Square(from + d)) {
-            return piece_on(to) == NO_PIECE;
-        }
-
-        // Double pawn push
-        if (to == Square(from + d * 2)) {
-            if (r1 != RANK_2) return false;
-            return piece_on(to) == NO_PIECE && piece_on(Square(from + d)) == NO_PIECE;
-        }
-
-        // Pawn capture (the attack table keeps edge files from wrapping)
-        if (pawn_attacks_bb(side_to_move_, from) & square_bb(to)) {
-            return color_of_piece(piece_on(to)) == Color(side_to_move_ ^ 1);
-        }
-
-        return false;
+    // legal() looks at the rook, the path and the attacked squares
+    if (m.is_castling()) {
+        const bool kingside = flags == MF_CASTLING_KING;
+        return pt == KING && from == relative_square(us, E1) && to == relative_square(us, kingside ? G1 : C1)
+            && castling_allowed(us == WHITE ? (kingside ? WHITE_KINGSIDE : WHITE_QUEENSIDE)
+                                            : (kingside ? BLACK_KINGSIDE : BLACK_QUEENSIDE));
     }
+    if (m.is_en_passant()) return pt == PAWN && to == st_->ep_square && (pawn_attacks_bb(us, from) & to_bb);
+    // The capture flag tells what stands there, since undo_move puts back what a capture took. Two flags are unused
+    if (flags == 0x6000 || flags == 0x7000 || m.is_capture() != (board[to] != NO_PIECE)) return false;
 
-    // Normal piece moves
-    Bitboard attacks = BB_EMPTY;
-    switch (pt) {
-        case KNIGHT: attacks = knight_attacks_bb(from); break;
-        case BISHOP: attacks = bishop_attacks_bb(from, pieces()); break;
-        case ROOK: attacks = rook_attacks_bb(from, pieces()); break;
-        case QUEEN: attacks = queen_attacks_bb(from, pieces()); break;
-        case KING: attacks = king_attacks_bb(from); break;
-        default: break;
-    }
-
-    return (attacks & square_bb(to)) != 0;
+    if (pt != PAWN) return !m.is_promotion() && flags != MF_DOUBLE_PAWN && (attacks_bb(pt, from, pieces()) & to_bb);
+    if (m.is_promotion() != (relative_rank(us, to) == RANK_8)) return false;
+    if (m.is_capture()) return pawn_attacks_bb(us, from) & to_bb;
+    const int up = us == WHITE ? 8 : -8;
+    return flags == MF_DOUBLE_PAWN ? to == from + 2 * up && relative_rank(us, from) == RANK_2 && board[from + up] == NO_PIECE
+                                   : to == from + up;
 }
 
 bool Position::is_draw() const {
@@ -889,52 +591,19 @@ bool Position::is_draw() const {
         return generate<MOVES_LEGAL>(*this, evasions) != evasions;
     }
 
-    // Insufficient material detection
-    // K vs K, K+B vs K, K+N vs K are all draws
-    int total = popcount(pieces());
-    if (total <= 3) {
-        if (total == 2) return true;  // K vs K
+    // No mating material: the bare kings, or one knight or bishop beside them
+    if (popcount(pieces()) <= 3 && !(pieces(PAWN) | pieces(ROOK) | pieces(QUEEN))) return true;
 
-        // 3 pieces: one side has only a king, the other has K + minor
-        int wp = popcount(pieces(WHITE, PAWN));
-        int bp = popcount(pieces(BLACK, PAWN));
-        int wr = popcount(pieces(WHITE, ROOK));
-        int br = popcount(pieces(BLACK, ROOK));
-        int wq = popcount(pieces(WHITE, QUEEN));
-        int bq = popcount(pieces(BLACK, QUEEN));
-
-        // If no pawns, rooks, or queens exist, only kings and minors remain
-        if (wp == 0 && bp == 0 && wr == 0 && br == 0 && wq == 0 && bq == 0) {
-            // K+B vs K or K+N vs K: no mating material
-            return true;
-        }
+    // Repetitions, back to the last pawn move or capture, of positions with the same side to move. One inside the search
+    // is a draw, one of a position from before it (the root included) only where that one had occurred before as well,
+    // since the game does not end on a twofold
+    bool seen = false;
+    for (int back = 4; back <= std::min(st_->halfmove_clock, history_size - 1); back += 2) {
+        const int at = history_size - 1 - back;
+        if (position_history[at] != st_->key) continue;
+        if (seen || at >= root_history_size_) return true;
+        seen = true;
     }
-
-    // Repetitions: only back to the last pawn move or capture, and only
-    // positions with the same side to move (step by 2)
-    if (history_size >= 5 && st_->halfmove_clock >= 4) {
-        int limit = std::min(st_->halfmove_clock, history_size - 1);
-        Key k = st_->key;
-
-        for (int i = 4; i <= limit; i += 2) {
-            int idx = history_size - 1 - i;
-            if (idx < 0) break;
-            if (position_history[idx] == k) {
-                // A repetition inside the search is a draw, but one with a position
-                // from before the root (the root included) is a draw only when
-                // that position also occurred earlier: a single earlier
-                // occurrence is a twofold, which the game does not end on
-                if (idx >= root_history_size_) return true;
-                for (int j = i + 2; j <= limit; j += 2) {
-                    const int idx2 = history_size - 1 - j;
-                    if (idx2 < 0) break;
-                    if (position_history[idx2] == k) return true;
-                }
-                return false;
-            }
-        }
-    }
-
     return false;
 }
 
@@ -946,14 +615,6 @@ bool Position::repeated_since_zeroing() const {
             if (position_history[history_size - 1 - b] == k) return true;
     }
     return false;
-}
-
-void init_zobrist() {
-    Zobrist::init();
-}
-
-Direction Position::pawn_push(Color c) const {
-    return c == WHITE ? NORTH : SOUTH;
 }
 
 } // namespace luminex

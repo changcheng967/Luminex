@@ -108,11 +108,7 @@ jobs:
       run: bash .github/scripts/ci.sh isa build/luminex universal
     - name: Run Bench
       id: bench
-      shell: bash
-      run: |
-        out=$(./build/luminex bench) || { printf '%s\n' "$out"; exit 1; }
-        printf '%s\n' "$out" | grep -v '^info ' | tail -n 9
-        echo "bench=$(printf '%s\n' "$out" | sed -n 's/^Nodes searched //p' | tail -n 1)" >> "$GITHUB_OUTPUT"
+      run: bash .github/scripts/ci.sh bench build/luminex
     - name: Check the built-in network
       run: bash .github/scripts/ci.sh net build/luminex
     - name: Check the engine name
@@ -202,10 +198,7 @@ jobs:
     - name: Run Bench
       id: bench
       shell: bash
-      run: |
-        out=$(build/luminex.exe bench) || { printf '%s\n' "$out"; exit 1; }
-        printf '%s\n' "$out" | grep -v '^info ' | tail -n 9
-        echo "bench=$(printf '%s\n' "$out" | sed -n 's/^Nodes searched //p' | tail -n 1)" >> "$GITHUB_OUTPUT"
+      run: bash .github/scripts/ci.sh bench build/luminex.exe
     - name: Check the built-in network
       shell: bash
       run: bash .github/scripts/ci.sh net build/luminex.exe
@@ -271,11 +264,7 @@ jobs:
       run: bash .github/scripts/ci.sh isa build/luminex dotprod
     - name: Run Bench
       id: bench
-      shell: bash
-      run: |
-        out=$(./build/luminex bench) || { printf '%s\n' "$out"; exit 1; }
-        printf '%s\n' "$out" | grep -v '^info ' | tail -n 9
-        echo "bench=$(printf '%s\n' "$out" | sed -n 's/^Nodes searched //p' | tail -n 1)" >> "$GITHUB_OUTPUT"
+      run: bash .github/scripts/ci.sh bench build/luminex
     - name: Check the built-in network
       run: bash .github/scripts/ci.sh net build/luminex
     - name: Check the engine name
@@ -335,11 +324,7 @@ jobs:
       run: bash .github/scripts/ci.sh isa build/luminex universal-arm
     - name: Run Bench
       id: bench
-      shell: bash
-      run: |
-        out=$(./build/luminex bench) || { printf '%s\n' "$out"; exit 1; }
-        printf '%s\n' "$out" | grep -v '^info ' | tail -n 9
-        echo "bench=$(printf '%s\n' "$out" | sed -n 's/^Nodes searched //p' | tail -n 1)" >> "$GITHUB_OUTPUT"
+      run: bash .github/scripts/ci.sh bench build/luminex
     - name: Check the built-in network
       run: bash .github/scripts/ci.sh net build/luminex
     - name: Check the engine name
@@ -393,11 +378,7 @@ jobs:
       run: bash .github/scripts/ci.sh clang check build-openbench
     - name: Run Bench
       id: bench
-      shell: bash
-      run: |
-        out=$(./luminex bench) || { printf '%s\n' "$out"; exit 1; }
-        printf '%s\n' "$out" | grep -v '^info ' | tail -n 9
-        echo "bench=$(printf '%s\n' "$out" | sed -n 's/^Nodes searched //p' | tail -n 1)" >> "$GITHUB_OUTPUT"
+      run: bash .github/scripts/ci.sh bench ./luminex
     - name: Check the default network name
       run: bash .github/scripts/ci.sh net --no-embed ./luminex
     - name: Fetch the network

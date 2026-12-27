@@ -389,15 +389,6 @@ if(LUMINEX_BUILD_ID)
     message(STATUS "Development build ${LUMINEX_BUILD_ID}")
 endif()
 
-# Optimize for the BUILD machine. The NNUE AVX-512/VNNI paths only compile in
-# with the right -march level; measured +12% nps on Xeon 2.6GHz (688K -> 770K).
-option(LUMINEX_NATIVE "Optimize for the build machine (-march=native)" OFF)
-if(LUMINEX_NATIVE AND LUMINEX_DISPATCH)
-    message(FATAL_ERROR "LUMINEX_NATIVE builds for this machine, LUMINEX_DISPATCH for every CPU of its architecture: choose one")
-elseif(LUMINEX_NATIVE)
-    target_compile_options(luminex PRIVATE -march=native)
-endif()
-
 # Link pthreads explicitly: glibc >= 2.34 folds it into libc so CI never
 # noticed it was missing, but older sysroots (conda-forge toolchains target
 # 2.28) keep it separate and std::thread fails at link time without this.

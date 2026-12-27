@@ -1,13 +1,11 @@
-# OpenBench build shim for Luminex.
-#
-# Copy this file to the ROOT of the Luminex repository (next to CMakeLists.txt).
-# OpenBench clients invoke, from the directory given by EngineConfig.build_path:
+# OpenBench's build of Luminex. Its clients run, in this folder,
 #
 #     make -j EXE=<binary-name> [CC=<cc>] [CXX=<cxx>] [EVALFILE=<net>]
 #
-# and then expect the binary to exist at <build_path>/<binary-name>.
+# and then expect the binary there. EVALFILE= is accepted and ignored: the
+# binary carries no network and loads one through the NNUEFile option.
 #
-# Luminex upstream builds with CMake only, so this wraps it. Note OpenBench's
+# Luminex builds with CMake only, so this wraps it. Note OpenBench's
 # makefile_command() passes no target, no CPU flags and no system name: the ISA
 # is decided here, per worker, which is why MARCH defaults to a fixed level
 # rather than "native" (see the note below).
@@ -75,12 +73,6 @@ ifeq ($(shell test $(GCC_MAJOR) -ge 13 2>/dev/null && echo ok),)
 endif
 endif
 
-# EVALFILE is accepted and ignored: this build carries no network inside
-# (CMake's LUMINEX_EMBED_NET stays empty) and loads the .nnue at runtime
-# through the NNUEFile UCI option. The OpenBench client is patched to inject
-# that option (see ../LUMINEX_INTEGRATION.md).
-EVALFILE  ?=
-
 .PHONY: all clean
 
 # The build runs its own make with -j, outside this make's jobserver: given
@@ -90,8 +82,7 @@ all:
 	@cmake -S . -B $(BUILD_DIR) \
 		-DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_CXX_COMPILER=$(CXX) \
-		-DLUMINEX_MARCH=$(MARCH) \
-		-DLUMINEX_NATIVE=OFF
+		-DLUMINEX_MARCH=$(MARCH)
 	@MAKEFLAGS= MFLAGS= cmake --build $(BUILD_DIR) --target luminex -j
 	@cp -f $(BUILD_DIR)/luminex ./$(EXE)
 	@echo "built $(EXE)"

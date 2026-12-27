@@ -501,6 +501,14 @@ const uint8_t* align(const uint8_t* base, const uint8_t* p, int to) {
     return base + ((uint64_t(p - base) + uint64_t(to) - 1) & ~uint64_t(to - 1));
 }
 
+// The coders' parts from p on: every index, then every list of sizes, then their blocks, each on 64 bytes. The byte after
+const uint8_t* place_parts(const std::vector<Coder*>& coders, const uint8_t* base, const uint8_t* p) {
+    for (Coder* c : coders) c->index = p, p += c->index_bytes;
+    for (Coder* c : coders) c->sizes = p, p += c->size_bytes;
+    for (Coder* c : coders) c->blocks = align(base, p, 64), p = c->blocks + c->block_bytes;
+    return p;
+}
+
 bool open_wdl(Table& t) {
     if (t.wdl_path.empty() || !t.wdl.open(t.wdl_path)) return false;
     const uint8_t* const d = t.wdl.data;
@@ -515,26 +523,13 @@ bool open_wdl(Table& t) {
         for (int s = 0; s < 2; ++s)
             if (!valid(t, t.wdl_layout[f][s], t.wdl_key)) return false;
     p = align(d, p, 2);
-    for (int f = 0; f < files; ++f)
-        for (int s = 0; s < t.wdl_sides; ++s)
-            if (!(p = setup(t.wdl_coder[f][s], p, end, t.wdl_layout[f][s].size, true))) return false;
+    std::vector<Coder*> coders;
     for (int f = 0; f < files; ++f)
         for (int s = 0; s < t.wdl_sides; ++s) {
-            t.wdl_coder[f][s].index = p;
-            p += t.wdl_coder[f][s].index_bytes;
+            coders.push_back(&t.wdl_coder[f][s]);
+            if (!(p = setup(*coders.back(), p, end, t.wdl_layout[f][s].size, true))) return false;
         }
-    for (int f = 0; f < files; ++f)
-        for (int s = 0; s < t.wdl_sides; ++s) {
-            t.wdl_coder[f][s].sizes = p;
-            p += t.wdl_coder[f][s].size_bytes;
-        }
-    for (int f = 0; f < files; ++f)
-        for (int s = 0; s < t.wdl_sides; ++s) {
-            p = align(d, p, 64);
-            t.wdl_coder[f][s].blocks = p;
-            p += t.wdl_coder[f][s].block_bytes;
-        }
-    return p <= end;
+    return place_parts(coders, d, p) <= end;
 }
 
 bool open_dtz(Table& t) {
@@ -549,8 +544,11 @@ bool open_dtz(Table& t) {
     for (int f = 0; f < files; ++f)
         if (!valid(t, t.dtz_layout[f], t.dtz_key)) return false;
     p = align(d, p, 2);
-    for (int f = 0; f < files; ++f)
-        if (!(p = setup(t.dtz_coder[f], p, end, t.dtz_layout[f].size, false))) return false;
+    std::vector<Coder*> coders;
+    for (int f = 0; f < files; ++f) {
+        coders.push_back(&t.dtz_coder[f]);
+        if (!(p = setup(*coders.back(), p, end, t.dtz_layout[f].size, false))) return false;
+    }
     // The maps from a stored value to plies, per WDL value: win, loss, cursed win, blessed loss
     t.dtz_maps = p;
     for (int f = 0; f < files; ++f) {
@@ -568,21 +566,7 @@ bool open_dtz(Table& t) {
             }
         }
     }
-    p = align(d, p, 2);
-    for (int f = 0; f < files; ++f) {
-        t.dtz_coder[f].index = p;
-        p += t.dtz_coder[f].index_bytes;
-    }
-    for (int f = 0; f < files; ++f) {
-        t.dtz_coder[f].sizes = p;
-        p += t.dtz_coder[f].size_bytes;
-    }
-    for (int f = 0; f < files; ++f) {
-        p = align(d, p, 64);
-        t.dtz_coder[f].blocks = p;
-        p += t.dtz_coder[f].block_bytes;
-    }
-    return p <= end;
+    return place_parts(coders, d, align(d, p, 2)) <= end;
 }
 
 // Opens a table's file on its first probe
@@ -704,7 +688,7 @@ Found read_table(const Position& pos, bool dtz, int wdl, int& out) {
 // move is a winning capture, which makes the DTZ one ply.
 int settle(Position& pos, int alpha, int beta, bool& ok, bool* capture_wins) {
     if (popcount(pos.pieces()) == 2) return 0;
-    ScoredMove list[Position::MAX_MOVES];
+    ScoredMove list[MAX_MOVES];
     const ScoredMove* end = generate<MOVES_LEGAL>(pos, list);
     for (const ScoredMove* it = list; it != end; ++it) {
         const Move m = it->move;
@@ -736,7 +720,7 @@ int settle(Position& pos, int alpha, int beta, bool& ok, bool* capture_wins) {
 int en_passant(Position& pos, bool& ok, bool& only) {
     int best = -3;
     only = true;
-    ScoredMove list[Position::MAX_MOVES];
+    ScoredMove list[MAX_MOVES];
     const ScoredMove* end = generate<MOVES_LEGAL>(pos, list);
     for (const ScoredMove* it = list; it != end; ++it) {
         const Move m = it->move;
@@ -766,7 +750,7 @@ int wdl_full(Position& pos, bool& ok) {
 int dtz_before_zeroing(int wdl) { return wdl == 2 ? 1 : wdl == 1 ? 101 : wdl == -1 ? -101 : wdl == -2 ? -1 : 0; }
 
 bool mated(const Position& pos) {
-    ScoredMove list[Position::MAX_MOVES];
+    ScoredMove list[MAX_MOVES];
     return pos.is_check() && generate<MOVES_LEGAL>(pos, list) == list;
 }
 
@@ -777,7 +761,7 @@ int dtz_no_ep(Position& pos, bool& ok) {
     const int wdl = settle(pos, -2, 2, ok, &capture_wins);
     if (!ok || wdl == 0) return 0;
     if (capture_wins) return dtz_before_zeroing(wdl);
-    ScoredMove list[Position::MAX_MOVES];
+    ScoredMove list[MAX_MOVES];
     const ScoredMove* end = generate<MOVES_LEGAL>(pos, list);
     if (wdl > 0)   // a pawn move that keeps the win zeroes at once
         for (const ScoredMove* it = list; it != end; ++it) {

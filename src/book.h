@@ -5,6 +5,7 @@
 // =====================================================================================================================
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 namespace luminex {
@@ -25,7 +26,6 @@ private:
         uint64_t key;
         uint16_t move;
         uint16_t weight;
-        uint32_t learn;
     };
 
     Entry read_entry(int index);
@@ -36,7 +36,6 @@ private:
 };
 
 extern Book g_book;
-extern std::string g_book_path;
 
 // Compute Polyglot hash for a position
 uint64_t compute_polyglot_key(const Position& pos);
