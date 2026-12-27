@@ -491,7 +491,7 @@ src/
   nnue_kernels.h      its SIMD kernels, written once for every level
   evaluate.h          the hand-crafted evaluation's features and values
   evaluation.cpp      the hand-crafted evaluation and the endings by rules
-  kpk.cpp             the bitbase for king and pawn against king
+  kpk.cpp             king and pawn against king, solved at the first question
 
 docs/ENGINE.md        this page
 docs/NNUE.md          the network specifications, V1 to V8

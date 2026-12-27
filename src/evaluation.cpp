@@ -1,6 +1,5 @@
 #include "luminex.h"
-// The KPK bitbase (kpk.cpp).
-bool kpk_white_wins(int wk, int bk, int pawn, int stm_white);
+bool kpk_white_wins(int wk, int bk, int pawn, int stm_white);   // kpk.cpp
 #include <cstring>
 
 namespace luminex {
@@ -231,8 +230,7 @@ inline int edge_drive(Square k) {
 // The attacking king brought to the defending one: 0 at the greatest distance, 100 in opposition
 inline int kings_close(Square strong_k, Square weak_k) { return 20 * (7 - distance(strong_k, weak_k)); }
 
-// K+P vs K from the exact WDL bitbase (retrograde, verified against the lichess tablebase): a win scores
-// more the further the pawn has run, a draw scores 0. Side-to-move relative.
+// K+P vs K, solved exactly: a win scores more the further the pawn has run, a draw scores 0. Side-to-move relative.
 Value kpk_value(const Position& pos) {
     bool wp = (pos.pieces(WHITE, PAWN) != 0);
     int wksq = (int)pos.king_sq(WHITE), bksq = (int)pos.king_sq(BLACK);
