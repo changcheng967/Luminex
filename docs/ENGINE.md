@@ -113,9 +113,11 @@ moves are reduced by. Promotions are never skipped.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
   reach alpha. The chance that its tables give a quiet move to beat alpha counts
   as more or less depth there.
-- A move is skipped when it loses too much material by exchange. A quiet move
-  may lose more where the node is expected to fail low, since nobody looks again
-  at what is skipped there, and less where it is expected to cut. This is ours.
+- A move is skipped when it loses too much material by exchange. What a quiet
+  move may lose follows from its chance to beat alpha, since each pawn that it
+  loses makes that chance smaller by the same factor. It may lose more the
+  deeper the node, and most where the node is expected to fail low, since nobody
+  looks again at what is skipped there. This is ours.
 
 The quiet moves come in the order of that chance. So the first one that is
 skipped for the static eval ends them.
