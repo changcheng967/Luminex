@@ -256,7 +256,8 @@ static void print_net_report() {
 
 // luminex nnuecheck [NETFILE]: the nnuecheck command from the command line,
 // with NETFILE or the default network (the built-in one, or the file of its
-// name) loaded as NNUEFile would load it. True when every level agrees.
+// name) loaded as NNUEFile would load it. True when every level agrees, unless
+// NETFILE did not load and the default network was looked at in its place.
 bool run_nnuecheck(const std::string& net_file) {
     g_net_option = net_file;
     ensure_net_loaded(true);
@@ -264,7 +265,7 @@ bool run_nnuecheck(const std::string& net_file) {
     std::string report;
     const bool ok = nnue::check_simd(report);
     safe_output(report + "\n");
-    return ok;
+    return ok && names_net_in_use(net_file);
 }
 
 // The engine's spin options. "uci" prints this table and "setoption" clamps a
