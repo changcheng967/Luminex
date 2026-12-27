@@ -1,5 +1,4 @@
 #include "luminex.h"
-#include "book.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -120,18 +119,12 @@ static void end_search() {
 }
 
 // The legal move that text names in coordinates (e2e4, e7e8q), or MOVE_NONE.
-// Castling may also be written as the king taking its own rook (e1h1, e8a8), as
-// Polyglot books always write it: the rook's corner is one file past g, two
-// before c.
 static Move find_legal_move(const Position& pos, std::string text) {
     std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
     ScoredMove moves[MAX_MOVES];
     const ScoredMove* const end = generate<MOVES_LEGAL>(pos, moves);
-    for (const ScoredMove* it = moves; it != end; ++it) {
-        const Move m = it->move;
-        const Square corner = Square(m.to() + (file_of(m.to()) == FILE_G ? 1 : -2));
-        if (to_uci_string(m) == text || (m.is_castling() && to_uci_string(Move(m.from(), corner)) == text)) return m;
-    }
+    for (const ScoredMove* it = moves; it != end; ++it)
+        if (to_uci_string(it->move) == text) return it->move;
     return MOVE_NONE;
 }
 
@@ -140,19 +133,12 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     // positions. Seed it here (the main thread's Position::set refreshed only the main thread's).
     if (nnue::loaded()) nnue::refresh(pos_copy);
 
-    // No book move when the GUI restricted the moves (searchmoves) or asked for a mate
-    Move best_move = MOVE_NONE;
-    if (request.search_moves.empty() && !request.mate) best_move = find_legal_move(pos_copy, g_book.probe(pos_copy));
-
-    const bool from_book = best_move != MOVE_NONE;
-    if (!from_book)
-        best_move = search(pos_copy, request);
+    const Move best_move = search(pos_copy, request);
 
     // A ponder or infinite search replies only on ponderhit or stop, however
-    // early its move was ready (a book move, a forced mate, the depth limit)
+    // early its move was ready (a forced mate, the depth limit)
     hold_reply(request);
-    if (!from_book)
-        report_after_hit(pos_copy);
+    report_after_hit(pos_copy);
     finish_clock(request);
 
     // The reply expected of the opponent, from the hash table. The entry may be a
@@ -242,7 +228,7 @@ static void ensure_net_loaded(bool force = false) {
         return;
     }
     if (!nnue::loaded())
-        safe_output("info string no NNUE network loaded, using the classical evaluation\n");
+        safe_output("info string no NNUE network loaded, only counting the men\n");
 }
 
 // The net's load report, printed by the commands that use the net (go, eval,
@@ -306,7 +292,6 @@ static void handle_uci() {
     safe_output("option name Ponder type check default false\n");
     safe_output("option name UCI_ShowWDL type check default false\n");
     safe_output("option name Clear Hash type button\n");
-    safe_output("option name BookFile type string default <empty>\n");
     safe_output("option name SyzygyPath type string default <empty>\n");
     // Search constants (SPSAParams, params.h), exposed for OpenBench SPSA tuning
     for (const SPSAOption& o : SPSA_OPTIONS)
@@ -314,7 +299,7 @@ static void handle_uci() {
                                 o.name, SPSAParams::get().*o.field, o.min, o.max));
     // UCI_Chess960 is deliberately not advertised: castling is implemented
     // for standard chess only.
-    // NNUE evaluation. Without a loadable net the engine uses the HCE and says so.
+    // NNUE evaluation. Without a loadable net the engine only counts the men and says so.
     safe_output("option name UseNNUE type check default true\n");
     safe_output(std::string("option name NNUEFile type string default ") + nnue::DEFAULT_NET + "\n");
     // The universal builds pick their network kernels for the CPU. This
@@ -536,8 +521,6 @@ static void handle_setoption(const std::string& cmd) {
         params.show_wdl = (value == "true");
     } else if (name == "Clear Hash") {
         TT.clear();
-    } else if (name == "BookFile") {
-        if (value.empty() || value == "<empty>" || !g_book.open(value.c_str())) g_book.close();
     } else if (name == "UseNNUE") {
         const bool on = (value == "true");
         if (on != g_use_nnue) {
@@ -638,12 +621,11 @@ void uci_loop() {
             nnue::check_simd(report);
             safe_output(report + "\n");
         } else if (cmd == "eval") {
-            // Static eval of the current position (NNUE if enabled, else HCE),
-            // side-to-move-relative cp. Used to validate the NNUE inference
-            // against the Python trainer's eval.
+            // Static eval of the current position, side-to-move-relative cp.
+            // Used to validate the NNUE inference against the Python trainer's eval.
             ensure_net_loaded();
             print_net_report();
-            Value v = evaluate(pos, false);
+            Value v = evaluate(pos);
             std::string out = "eval cp " + std::to_string(int(v));
             safe_output(out + "\n");
         } else if (cmd == "relrows") {

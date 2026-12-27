@@ -20,9 +20,6 @@ namespace luminex {
 
 void init() {
     Zobrist::init();
-    init_evaluation();
-    // SPSA overrides from the working directory, but UCI options set later win
-    SPSAParams::get().load("spsa_params.txt");
     // The transposition table (TranspositionTable::DEFAULT_MB) is allocated on
     // first use, so a GUI's Hash setting replaces it before it is touched.
 }
@@ -200,8 +197,8 @@ int main(int argc, char* argv[]) {
         // OpenBench's bench contract: two lines, printed last because its parser
         // reads from the end. "Nodes searched" is the total of BENCH_FENS at
         // BENCH_DEPTH (or `bench <depth>`), each from cleared tables, on one
-        // thread and without a network. The HCE is integer-only, so every build
-        // counts the same nodes and the count fingerprints the search. "NPS" is
+        // thread and without a network, so that every build counts the same
+        // nodes and the count fingerprints the search alone. "NPS" is
         // the speed of these searches, which scales each worker's time control.
         // Only the searches are timed, not the clearing between them.
 

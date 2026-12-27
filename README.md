@@ -65,7 +65,6 @@ VNNI), where a [build of your own](docs/ENGINE.md#build) may be faster.
 | `Move Overhead` | 30 | 0 to 5000 | Milliseconds kept back on each move for the GUI and the connection |
 | `Contempt` | 0 | -1000 to 1000 | Draw avoidance in internal units, not the printed scale |
 | `SyzygyPath` | empty | | Syzygy tables: directories separated by `;` on Windows, `:` elsewhere |
-| `BookFile` | empty | | A Polyglot book. Without one the engine plays every move itself |
 | `Clear Hash` | button | | Empties the hash table |
 
 The full list, testing options included, is in
@@ -105,10 +104,9 @@ notices are in [NOTICE](NOTICE), so keep that file with any copy you pass on.
 
 - Some foundational code derives from
   [Stockfish](https://github.com/official-stockfish/Stockfish) (copyright the
-  Stockfish developers), and some search and evaluation code from
+  Stockfish developers), and some search code from
   [Stash](https://github.com/mhouppin/stash-bot) by Morgan Houppin, namely the
-  correction history, several search constants and the hand-crafted
-  evaluation's feature set. Both are GPL-3.0.
+  correction history and several search constants. Both are GPL-3.0.
 - Ideas from other engines are credited in
   [docs/ENGINE.md](docs/ENGINE.md#credits).
 - The networks contain information from Leela Chess Zero's training data,

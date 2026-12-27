@@ -7,8 +7,9 @@
 // =====================================================================================================================
 
 // NNUE evaluation, switched by the UCI option UseNNUE (on by default). When it
-// is off or no net is loaded, the engine uses the HCE eval. The net formats,
-// written by Luminex-NNUE's trainer, are described in nnue.cpp's loader.
+// is off or no net is loaded, the engine only counts the men (evaluation.cpp).
+// The net formats, written by Luminex-NNUE's trainer, are described in
+// nnue.cpp's loader.
 #include <string>
 #include <vector>
 
