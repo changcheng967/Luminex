@@ -302,6 +302,9 @@ inline void prefetch_eval_cache(uint64_t key) {
 // and where the HCE evaluates (no network, or UseNNUE off) their entries take
 // different checks. Every check is odd, so a slot never written, which holds 0,
 // matches no position.
+// Lab: the state index of the root, from which a row's moves count
+static int tree_root = 0;
+
 inline Value cached_evaluate(const Position& pos, bool tactical) {
     const uint64_t key = pos.key();
     EvalCacheEntry& e = worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
@@ -309,9 +312,17 @@ inline Value cached_evaluate(const Position& pos, bool tactical) {
     if (e.check != check) {
         e.value = int32_t(evaluate(pos, tactical));
         e.check = check;
-        // Lab: chosen by the key, so that the choice knows nothing of the search
-        if (const int rows = SPSAParams::get().tree_rows; rows && uint32_t(key >> 16) % uint32_t(rows) == 0)
-            uci_safe_output("row " + pos.fen() + "\n");
+        // Lab: chosen by the key, so that the choice knows nothing of the search. The moves behind the FEN are those
+        // that the stack holds, 0000 for a pass. A child that is only looked at for its eval has none of its own there,
+        // so whoever reads them plays them and compares
+        if (const int rows = SPSAParams::get().tree_rows; rows && uint32_t(key >> 16) % uint32_t(rows) == 0) {
+            std::string line = "row " + pos.fen() + " moves";
+            for (int i = 0; i < pos.state_ply() - tree_root; ++i) {
+                const Move m = worker->stack[i].current_move;
+                line += " " + (m == MOVE_NULL || m == MOVE_NONE ? std::string("0000") : to_uci_string(m));
+            }
+            uci_safe_output(line + "\n");
+        }
     }
     return Value(e.value);
 }
@@ -2991,6 +3002,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
 Move search(Position& pos, const SearchBudget& request) {
     budget = request;
     pos.mark_root();
+    tree_root = pos.state_ply();
     root_side.store(int(pos.side_to_move()), std::memory_order_relaxed);
     // The stop flags are the caller's to clear (handle_go, bench) before the
     // search starts: clearing them here would lose a "stop" sent right after "go".
