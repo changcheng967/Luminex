@@ -36,6 +36,7 @@ extern std::atomic<bool> g_stop_requested;
 uint64_t perft_divide(Position& pos, Depth depth);
 
 static Position pos;
+static std::vector<Move> game;   // the moves that led to pos from the position that the GUI named
 int g_search_depth = 0;
 int g_nodes_per_move = 0;  // NodesPerMove: >0 = fixed-node search (SPSA tuning, no clock forfeits)
 
@@ -135,10 +136,11 @@ static Move find_legal_move(const Position& pos, std::string text) {
     return MOVE_NONE;
 }
 
-static void search_worker(Position& pos_copy, const SearchBudget& request) {
+static void search_worker(Position& pos_copy, const std::vector<Move>& last_moves, SearchBudget request) {
     // The search's thread has an NNUE accumulator of its own, which holds the last search's
     // positions. Seed it here (the main thread's Position::set refreshed only the main thread's).
     if (nnue::loaded()) nnue::refresh(pos_copy);
+    request.played = play_to_root(pos_copy, last_moves);
 
     // No book move when the GUI restricted the moves (searchmoves) or asked for a mate
     Move best_move = MOVE_NONE;
@@ -331,6 +333,7 @@ static void handle_ucinewgame() {
     clear_learned();
     clear_clock_lag();
     pos.set(START_FEN);
+    game.clear();
 }
 
 // position startpos|fen <FEN> [moves <move> ...]
@@ -351,6 +354,7 @@ static void handle_position(const std::string& cmd) {
         return;
     }
     pos.set(fen);
+    game.clear();
 
     // The first unplayable move ends the list, and the position reached stays.
     // Resetting to the start position would search a different game.
@@ -360,6 +364,7 @@ static void handle_position(const std::string& cmd) {
             safe_output("info string illegal move " + token + " in position command; it and later moves were ignored\n");
             return;
         }
+        game.push_back(m);
     }
 }
 
@@ -480,10 +485,14 @@ static void handle_go(const std::string& cmd) {
     ponderhit_received.store(false, std::memory_order_relaxed);
     ponder_mode.store(request.ponder, std::memory_order_relaxed);
 
-    // The search's own copy of the position, on the heap for as long as the search runs
+    // The search's own copy of the position, on the heap for as long as the search runs. It is taken before the game's last
+    // moves, which the search plays itself (play_to_root)
+    const std::vector<Move> last_moves(game.end() - std::min<std::ptrdiff_t>(PLAYED_MOVES, std::ssize(game)), game.end());
     const auto copy = std::make_shared<Position>();
+    for (auto it = last_moves.rbegin(); it != last_moves.rend(); ++it) pos.undo_move(*it);
     copy->set_from(pos);
-    search_thread.run([copy, request] { search_worker(*copy, request); });
+    for (const Move m : last_moves) pos.do_move(m);
+    search_thread.run([copy, last_moves, request] { search_worker(*copy, last_moves, request); });
 }
 
 // "setoption name <name> [value <value>]". A spin option's value is clamped

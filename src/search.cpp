@@ -33,9 +33,6 @@ std::atomic<uint64_t> nodes;
 std::atomic<bool> stop;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
-// The root's static eval sits in stack[0], the root's entry, so the improving and worsening tests of plies 0 to 3
-// can reach back to it. False when the root is in check.
-static thread_local bool root_eval_known = false;
 // The deepest ply any node of this thread's current root iteration reached, printed as seldepth
 static thread_local int sel_depth = 0;
 
@@ -226,9 +223,8 @@ struct NodeOdds {
 // Per-thread search state for lazy SMP
 struct SearchWorker {
     // The search stack. stack[0] is the root's entry at ply -1, stack[1] that of the root moves' children at ply 0. The
-    // entries before the root's hold no move ever: the nodes near the root find them where they look for the moves that
-    // led to them, up to six plies back
-    static constexpr int BEFORE_ROOT = 6;
+    // entries before the root's hold the game's last moves, and two more hold none, since a node looks two plies back
+    static constexpr int BEFORE_ROOT = PLAYED_MOVES + 2;
     Stack stack_room[BEFORE_ROOT + MAX_PLY + 6];
     Stack* const stack = stack_room + BEFORE_ROOT;
     // 16 bits suffice (history_step). The main history is indexed by the side
@@ -443,8 +439,8 @@ inline void note_move(SearchWorker* w, Stack* ss, bool in_check, Move m, Piece p
     ss->voices.speaks = false;
 }
 
-// What is known of the moves after the one made `back` plies before the node of ss, zeros where there was none. The
-// entries before the root's hold no move (SearchWorker::stack_room)
+// What is known of the moves after the one made `back` plies before the node of ss, which may be one of the game's
+// (begin_worker_search), and zeros where there was none
 inline ReplyRows& replies_to(const Stack* ss, int back) { return *(ss - back)->replies; }
 
 // Whether an entry is one of no_replies, which nothing teaches
@@ -671,11 +667,12 @@ inline Value eval_cached(const Position& pos) {
     return known_endgame(pos, known) ? known : Value(cached_evaluate(pos, false) + get_total_correction(pos));
 }
 
-// The root's static eval, written into the root's entry
-static void set_root_eval(const Position& pos, Stack* root) {
-    root_eval_known = !pos.is_check();
-    if (root_eval_known && !known_endgame(pos, root->static_eval))
-        root->static_eval = static_eval_of(pos, cached_evaluate(pos, false), get_total_correction(pos));
+// The static eval that the entry of the root or of a position before it holds: in check the one from two plies back, as a
+// node's entry does, where there is one
+static Value entry_eval(const Position& pos, const Value* two_back) {
+    if (pos.is_check() && two_back) return *two_back;
+    Value known;
+    return known_endgame(pos, known) ? known : static_eval_of(pos, cached_evaluate(pos, false), get_total_correction(pos));
 }
 
 // When the search began (go, or go ponder): thinking time on the move counts
@@ -1306,10 +1303,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const bool bound_cuts = !pv_node && bounds_hold
                          && (tt_bound_probed & (tt_value >= beta ? BOUND_LOWER : BOUND_UPPER));
 
-    // A root that is not in check has a static eval, in its entry at ply -1. What looks one or two entries back for an
-    // eval then begins a ply nearer the root
-    const int root_reach = root_eval_known ? 1 : 0;
-
     // The entry is asked for the depth that the node would really be searched at,
     // after the ply of the hindsight rule and the one that it loses for want of a
     // hash move (both below). Else a node that lost a ply never cut on the entry
@@ -1317,7 +1310,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // matter to an entry of the node's depth or up to two plies less
     Depth asked = depth;
     if (bound_cuts && tt_depth <= depth && tt_depth >= depth - 2) {
-        if (ss->ply >= 1 - root_reach && !in_check && tt_entry.eval() != VALUE_INFINITE) {
+        if (!in_check && tt_entry.eval() != VALUE_INFINITE) {
             Value own_eval;   // as the node will have it
             if (!known_endgame(pos, own_eval)) own_eval = static_eval_of(pos, tt_entry.eval(), get_total_correction(pos));
             asked += hindsight(ss - 1, depth, own_eval);
@@ -1389,17 +1382,17 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // on it. It passes on the one from two plies back, so the tests of the
     // nodes after it compare against an eval, not 0. Stockfish carries the
     // eval through a check the same way.
-    ss->static_eval = in_check && ss->ply >= 2 - root_reach ? (ss - 2)->static_eval : eval;
+    ss->static_eval = in_check ? (ss - 2)->static_eval : eval;
 
     // A node in check is never improving (no eval of its own)
-    ss->improving = (ss->ply >= 2 - root_reach && !in_check && eval > (ss - 2)->static_eval);
+    ss->improving = !in_check && eval > (ss - 2)->static_eval;
 
     // The opponent's last move, when it was quiet, learns from the change it made to the static eval, seen from its own
     // side and before any search: every table that spoke for it, and the main history. Neither side in check, and once
     // a visit. The rule is Stockfish's (Guenther Demetz, 2020)
     const Move prev_move = (ss - 1)->current_move;
     const Piece prev_pc = (ss - 1)->moved_piece;   // none after a pass
-    const bool parent_eval_known = ss->ply >= 1 - root_reach && (ss - 1)->forced_ply_count == 0;   // its own, not a carried one
+    const bool parent_eval_known = (ss - 1)->forced_ply_count == 0;   // its own, not a carried one
     if (!in_check && parent_eval_known && !left_out && !ss->revisit) {
         const int change = -(eval + (ss - 1)->static_eval);
         if ((ss - 1)->voices.speaks) teach_by_eval((ss - 1)->voices, change);
@@ -1414,7 +1407,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     ss->forced_ply_count = in_check ? (ss - 2)->forced_ply_count + 1 : 0;
 
     // Hindsight depth: the rule reads only the parent, which may be the root
-    if (!pv_node && ss->ply >= 1 - root_reach && !in_check) {
+    if (!pv_node && !in_check) {
         depth += hindsight(ss - 1, depth, eval);
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
@@ -2395,8 +2388,33 @@ static void begin_worker_search(SearchWorker* w, const Position& pos) {
         entry.current_move = MOVE_NONE;
         entry.moved_piece = NO_PIECE;
         entry.replies = &no_replies;
+        entry.forced_ply_count = 0;
     }
-    set_root_eval(pos, &w->stack[0]);
+    // The game's last moves stand before the root as the moves of any line do before a node, so the nodes near the root
+    // know what led to them and whether they improve
+    Stack* ss = w->stack - budget.played.size();
+    for (const PlayedMove& m : budget.played) {
+        ss->static_eval = m.static_eval;
+        ss->forced_ply_count = m.in_check ? (ss - 2)->forced_ply_count + 1 : 0;
+        note_move(w, ss++, m.in_check, m.move, m.piece);
+    }
+    ss->static_eval = entry_eval(pos, budget.played.size() < 2 ? nullptr : &(ss - 2)->static_eval);
+    ss->forced_ply_count = pos.is_check() ? (ss - 2)->forced_ply_count + 1 : 0;
+    // Where none was played the other side is taken to have thought of its position as we do of this one
+    if (budget.played.empty()) (ss - 1)->static_eval = -ss->static_eval;
+}
+
+std::vector<PlayedMove> play_to_root(Position& pos, const std::vector<Move>& moves) {
+    if (!main_search_worker) main_search_worker = new_worker();
+    worker = main_search_worker;
+    std::vector<PlayedMove> played;
+    for (const Move m : moves) {
+        const Value* const two_back = played.size() < 2 ? nullptr : &played[played.size() - 2].static_eval;
+        const Value eval = entry_eval(pos, two_back);
+        played.push_back({m, pos.piece_on(m.from()), pos.is_check(), eval});
+        pos.do_move(m);
+    }
+    return played;
 }
 
 // The last iteration the search may start: "go depth", else MAX_PLY. "go mate

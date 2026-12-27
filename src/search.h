@@ -62,6 +62,16 @@ public:
     Voices voices;   // of the quiet move that the node looks at
 };
 
+// A move of the game that led to the root, with what the entry of the node that makes a move keeps of it (Stack)
+struct PlayedMove {
+    Move move;
+    Piece piece;
+    bool in_check;   // whether it answered a check
+    Value static_eval;
+};
+// So many of the last ones, since a child of the root looks at the moves up to six plies back, the root's among them
+inline constexpr int PLAYED_MOVES = 5;
+
 // What one "go" asks of the search. The clock is the side to move's own (the
 // UCI reader takes wtime/winc or btime/binc for it, and the search never needs the
 // opponent's). Every limit that is set can end the search, the first reached
@@ -81,6 +91,8 @@ struct SearchBudget {
     int mate = 0;
     // "searchmoves": the only root moves searched; empty: every legal move
     std::vector<Move> search_moves;
+    // The game's last moves, the newest at the end (play_to_root)
+    std::vector<PlayedMove> played;
 
     // No fixed limit: the time manager decides when to stop. A "mate" search
     // keeps the clock when the side to move has one, and without one it runs
@@ -102,6 +114,9 @@ struct SearchParams {
     int tb_probe_depth = 1;
     int tb_probe_limit = 7;
 };
+
+// Plays the game's last moves from pos to the root, on the thread that will search, and gives what the search keeps of them
+std::vector<PlayedMove> play_to_root(Position& pos, const std::vector<Move>& moves);
 
 // Root search
 Move search(Position& pos, const SearchBudget& request);
