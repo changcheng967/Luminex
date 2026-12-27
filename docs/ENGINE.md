@@ -84,7 +84,7 @@ A node can end before it searches a move. These rules are tried in this order:
 | Rule | The node ends when |
 |---|---|
 | Mate distance | A mate already found is shorter than any from here |
-| Hash table | It holds a deep enough bound |
+| Hash table | It holds a deep enough bound, or a mate proven at any depth |
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
 | Razoring | Near the leaves the eval is far below alpha, and a quiescence search agrees |
@@ -128,7 +128,8 @@ Late moves are searched to a smaller depth first, and again deeper when they
 beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
 cut, the move's history and how far the eval lies below alpha. The sum can also
-search a move deeper.
+search a move deeper, but not in a decided game, where depth alone finds the
+mate.
 
 A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
@@ -226,7 +227,9 @@ margin do not lift the eval to alpha. The second ply then adds the quiet checks
 that lose nothing by exchange. In check, every evasion is searched. When
 the static eval already reaches beta, the node returns the value halfway between
 the two. The value of the hash table takes the place of the static eval here
-where its bound says more.
+where its bound says more. A bound that is enough for the window ends the node
+first, known wins and mates too, so an iteration builds on what the last one
+proved.
 
 ### Endgame tables
 

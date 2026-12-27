@@ -33,6 +33,9 @@ std::atomic<uint64_t> nodes;
 std::atomic<bool> stop;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
+// Whether the iteration before this thread's current one, from depth 8 on, scored a decided game (DECIDED_GAME). The first
+// scores swing too far to tell
+static thread_local bool decided_game = false;
 // The deepest ply any node of this thread's current root iteration reached, printed as seldepth
 static thread_local int sel_depth = 0;
 
@@ -1104,9 +1107,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // searched in its own stage at qsearch's second ply alone
         const Move m = tt_entry.move();
         if ((in_check || m.is_capture() || m.is_promotion()) && pos.legal(m)) tt_move = m;
-        // Mate-range values need repetition context qsearch cannot verify,
-        // so cutoffs are restricted to bounded non-mate scores
-        if (std::abs(tt_value) < VALUE_KNOWN_WIN) {
+        // Known wins and mates count too: what the search has proven is not
+        // scored by the static eval again at the horizon, so the next
+        // iteration need not prove it anew
+        if (hash_value_stands(pos, tt_entry.value())) {
             if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
             if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
         }
@@ -1320,8 +1324,13 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Who asks decides too. From depth 9 on an answer has to be a ply deeper, since a wrong one costs the most there. A
     // singular test, which only wants to know whether the node has another move, takes one a ply short
     asked += int(depth >= 9) - int(left_out != MOVE_NONE);
+    // A win by mate that is at least so good, and a loss by mate that is at least so bad, are proven whatever the depth of
+    // the entry (known from Glaurung, by Tord Romstad, 2008). That a mate is no faster holds only as deep as the entry. And
+    // no mate counts where it no longer stands: a repetition may have broken it since
+    const bool sure_mate = tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY;
 
-    if (bound_cuts && tt_depth >= asked) {
+    if (bound_cuts && (tt_depth >= asked || sure_mate)
+        && (std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry.value()))) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
         if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out) {
@@ -1444,8 +1453,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     }
 
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm. What it returns at alpha is an upper
-    // bound and confirms nothing
-    if (!pv_node && !in_check && depth <= 4 && refined_eval + sp.razor_base + depth * depth * sp.razor_coeff < alpha)
+    // bound and confirms nothing. Not where alpha is a known win or loss, which is no scale for a margin of the eval:
+    // below a known win every node would be razored, and a mate near the horizon missed
+    if (!pv_node && !in_check && depth <= 4 && std::abs(alpha) < VALUE_KNOWN_WIN
+        && refined_eval + sp.razor_base + depth * depth * sp.razor_coeff < alpha)
         if (const Value value = qsearch(pos, ss, alpha - 1, alpha, 0); value < alpha) return value;
 
     // Null move pruning, at expected cut nodes alone, as in Stockfish (Shahin M.
@@ -1805,8 +1816,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
-                // The plies added share the three of the extensions and end where those do
-                const int most = may_grow ? std::min(3 - ext_count, LMR_DEEPER) : 0;
+                // The plies added share the three of the extensions and end where those do. They buy accuracy where a
+                // result is still open. In a decided game only depth finds the mate, and the plies of one line take it
+                // from all others, so none is added
+                const int most = may_grow && !decided_game ? std::min(3 - ext_count, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
@@ -1834,12 +1847,13 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // A reduced move that beats alpha is searched again unreduced
             // with a zero window. Its depth follows the reduced score: far
             // above the current best earns a ply more, barely above it a
-            // ply less. Only a PV node whose score lands inside (alpha, beta)
-            // then pays for the full window, as a PV child.
+            // ply less, and in a decided game none earns more. Only a PV node
+            // whose score lands inside (alpha, beta) then pays for the full
+            // window, as a PV child.
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
             if (value > alpha) {
                 const int r_depth = full_depth
-                                  + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
+                                  + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER && !decided_game ? 1 : 0)
                                   - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
                 // Not at a depth the reduced search already ran. The flag keeps the
                 // child from its internal iterative reduction
@@ -2272,6 +2286,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     }
     int fail_high_streak = 0;
     iter_depth = depth;
+    decided_game = depth >= 8 && last != -VALUE_INFINITE && std::abs(last) >= DECIDED_GAME;
     sel_depth = 0;
     while (true) {
         r.aspiration_attempts++;
@@ -2594,8 +2609,10 @@ Move search(Position& pos, const SearchBudget& request) {
         if (!stop.load(std::memory_order_relaxed)) {
             bool found;
             TTEntry* const tte = TT.probe(pos.key(), found);
+            // The root's moves are searched at ply 0, so the root itself stands at ply -1, and its mate is stored by the
+            // distance from there
             if (TT.should_store(tte, found, depth))
-                tte->save(pos.key(), iter.best_value, true, BOUND_EXACT, depth, best_move, VALUE_INFINITE);
+                tte->save(pos.key(), value_to_tt(iter.best_value, -1), true, BOUND_EXACT, depth, best_move, VALUE_INFINITE);
         }
 
         // The lines found lead the list, each with its score. With MultiPV,
