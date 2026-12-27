@@ -62,14 +62,8 @@ public:
     Voices voices;   // of the quiet move that the node looks at
 };
 
-// A move of the game that led to the root, with what the entry of the node that makes a move keeps of it (Stack)
-struct PlayedMove {
-    Move move;
-    Piece piece;
-    bool in_check;   // whether it answered a check
-    Value static_eval;
-};
-// So many of the last ones, since a child of the root looks at the moves up to six plies back, the root's among them
+// So many of the game's last moves stand before the root in a line, since a child of the root looks at the moves up to six
+// plies back, the root's among them
 inline constexpr int PLAYED_MOVES = 5;
 
 // What one "go" asks of the search. The clock is the side to move's own (the
@@ -91,8 +85,9 @@ struct SearchBudget {
     int mate = 0;
     // "searchmoves": the only root moves searched; empty: every legal move
     std::vector<Move> search_moves;
-    // The game's last moves, the newest at the end (play_to_root)
-    std::vector<PlayedMove> played;
+    // The game's last moves, PLAYED_MOVES at the most and the newest at the end. The search gets the position before them and
+    // plays them to the root itself
+    std::vector<Move> last_moves;
 
     // No fixed limit: the time manager decides when to stop. A "mate" search
     // keeps the clock when the side to move has one, and without one it runs
@@ -115,10 +110,7 @@ struct SearchParams {
     int tb_probe_limit = 7;
 };
 
-// Plays the game's last moves from pos to the root, on the thread that will search, and gives what the search keeps of them
-std::vector<PlayedMove> play_to_root(Position& pos, const std::vector<Move>& moves);
-
-// Root search
+// Root search. It leaves pos at the root, behind the request's last moves
 Move search(Position& pos, const SearchBudget& request);
 
 // Forgets what the searches so far have learned: the hash table, the histories, the corrections and the kept evals. For a
@@ -157,8 +149,8 @@ extern std::atomic<bool> ponderhit_received;
 // a played move's clock is recorded for the next own move's lag sample.
 void hold_reply(const SearchBudget& request);
 void finish_clock(const SearchBudget& request);
-// After hold_reply, for a search's reply (not a book move's): the line a
-// reply after a ponderhit needs when none was printed since the hit.
+// After hold_reply: the line a reply after a ponderhit needs when none was
+// printed since the hit.
 void report_after_hit(const Position& root);
 
 } // namespace luminex

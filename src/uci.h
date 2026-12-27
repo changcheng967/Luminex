@@ -12,7 +12,8 @@ namespace luminex {
 void uci_loop();
 
 // luminex nnuecheck [NETFILE]: load NETFILE (empty: the default network) and
-// check that every SIMD kernel level evaluates alike. True when they do.
+// check that every SIMD kernel level evaluates alike. True when it loads and
+// they do.
 bool run_nnuecheck(const std::string& net_file);
 
 // Prints msg whole, whichever thread sends it
