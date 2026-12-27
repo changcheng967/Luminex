@@ -247,17 +247,18 @@ searches of positions from SPRT games, and Stockfish 19 scored every move
 proposed along the way. That gives the gain from doubling the thinking time, by
 game phase from 1,500 positions and by how stable the best move is from 6,000.
 
-| Part | Option | How it is set | Gain in Elo |
-|---|---|---|---|
-| Schedule | `TimeSchedule` | A dynamic program over move number and clock, on the lengths of 16,732 games | [+72.22 +- 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1 |
-| Stop rule | `TimeStability` | The measured value of more time at each stability of the best move | [+8.32 +- 5.29](https://bench.luminexchess.com/test/52/) at 10+0.1 |
-| No increment | `TimeZeroInc` | The clock over the value-weighted number of moves left | [+5.60 +- 4.17](https://bench.luminexchess.com/test/56/) at 10+0 |
-| Moves to go | `TimeMovesToGo` | The same, up to the next time control | [+11.01 +- 6.21](https://bench.luminexchess.com/test/57/) at 40 moves in 10 s |
+| Part | How it is set | Gain in Elo |
+|---|---|---|
+| Schedule | A dynamic program over move number and clock, on the lengths of 16,732 games | [+72.22 +- 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1 |
+| Stop rule | The measured value of more time at each stability of the best move | [+8.32 +- 5.29](https://bench.luminexchess.com/test/52/) at 10+0.1 |
+| No increment | The clock over the value-weighted number of moves left | [+5.60 +- 4.17](https://bench.luminexchess.com/test/56/) at 10+0 |
+| Moves to go | The same, up to the next time control | [+11.01 +- 6.21](https://bench.luminexchess.com/test/57/) at 40 moves in 10 s |
 
 The stop rule sets a soft limit. It is 2.4 times the ideal time just after the
 best move changes and falls to 0.5 times once the move has held for six
 iterations. A hard limit of at most twice the ideal time cuts the top of that
-range.
+range. The engine also measures what the clock loses on each move beyond its own
+thinking and pays for it, first out of the increment.
 
 Time spent pondering counts as thinking time on the move, so a ponder hit
 continues the budget instead of starting a new one.
@@ -328,16 +329,9 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 
 | Option | Default | Values | What it does |
 |---|---|---|---|
-| `TimeSchedule` | 2 | 0 to 2 | Schedule with an increment |
-| `TimeStability` | 1 | 0 or 1 | Stop rule |
-| `TimeZeroInc` | 1 | 0 or 1 | Schedule without an increment |
-| `TimeMovesToGo` | 1 | 0 or 1 | Schedule with moves to go |
-| `TimeLag` | 1 | 0 or 1 | Pays for the lag the clock shows, first out of the increment |
 | `SearchDepth` | 0 | 0 to 30 | Above 0, a fixed depth instead of the clock |
 | `NodesPerMove` | 0 | 0 to 100,000,000 | Above 0, a fixed number of nodes a move |
 
-- The time options select the old formula at 0 and the solved one at the
-  default. `TimeSchedule` 1 is an earlier solution that values early moves less.
 - The search constants that SPSA tunes are options too (`SPSAParams` in
   [`src/params.h`](../src/params.h)).
 

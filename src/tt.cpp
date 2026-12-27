@@ -37,14 +37,11 @@ void TranspositionTable::resize(size_t mb) {
     const size_t clusters = mb * 1024 * 1024 / sizeof(TTCluster);
     pow2_ = std::has_single_bit(clusters);
     rot_ = clusters > 1 ? 64 - int(std::bit_width(clusters - 1)) : 0;
-    entries = clusters * 3;
     table.reset(clusters);   // frees the old table first, the new one zeroed
 }
 
 void TranspositionTable::clear() {
-    if (entries == 0) return;
-
-    std::memset(table.data(), 0, table.size() * sizeof(TTCluster));
+    if (!table.empty()) std::memset(table.data(), 0, table.size() * sizeof(TTCluster));
 }
 
 void TranspositionTable::new_search() {
@@ -70,9 +67,9 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
         return &dummy;
     }
 
-    const size_t idx = cluster_of(key);
-    if (const int place = place_of(table[idx], key); place < 3) {
-        TTEntry* entry = &table[idx].entry[place];
+    TTCluster& cluster = table[cluster_of(key)];
+    if (const int place = place_of(cluster, key); place < 3) {
+        TTEntry* entry = &cluster.entry[place];
         if ((entry->gen_bound & 0xFC) != generation8) {
             entry->gen_bound = uint8_t(generation8 | (entry->gen_bound & 0x3));
         }
@@ -91,15 +88,10 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
     // Find the least valuable entry to replace. Old-generation entries are
     // discounted first (they lose authority to anything current). Within the
     // same generation the shallowest depth goes.
-    TTEntry* replace = &table[idx].entry[0];
-    for (int i = 1; i < 3; ++i) {
-        TTEntry* e = &table[idx].entry[i];
-        if (e->depth_ - ((e->gen_bound & 0xFC) == generation8 ? 0 : 127) <
-            replace->depth_ - ((replace->gen_bound & 0xFC) == generation8 ? 0 : 127)) {
-            replace = e;
-        }
-    }
-
+    const auto worth = [&](const TTEntry& e) { return e.depth_ - ((e.gen_bound & 0xFC) == generation8 ? 0 : 127); };
+    TTEntry* replace = &cluster.entry[0];
+    for (int i = 1; i < 3; ++i)
+        if (worth(cluster.entry[i]) < worth(*replace)) replace = &cluster.entry[i];
     found = false;
     return replace;
 }
@@ -116,28 +108,19 @@ const TTEntry* TranspositionTable::peek(uint64_t key) const {
 // too, so it is tested apart, or the empty slots would count as full whenever
 // the generation wraps to 0, one search in 64.
 size_t TranspositionTable::hashfull() const {
-    if (entries == 0) return 0;
-
+    if (table.empty()) return 0;
     const size_t sample = std::min<size_t>(334, table.size());
     int cnt = 0;
-    for (size_t i = 0; i < sample; ++i) {
-        for (int j = 0; j < 3; ++j) {
-            if (table[i].entry[j].depth_ != 0 && (table[i].entry[j].gen_bound & 0xFC) == generation8) {
-                ++cnt;
-            }
-        }
-    }
-
+    for (size_t i = 0; i < sample; ++i)
+        for (const TTEntry& e : table[i].entry) cnt += e.depth_ != 0 && (e.gen_bound & 0xFC) == generation8;
     return cnt * 1000 / (sample * 3);
 }
 
 void TranspositionTable::prefetch(uint64_t key) const {
-#if defined(__GNUC__) || defined(__clang__)
     // do_move prefetches before the table exists too (perft, bench's perft):
     // an empty table has no entry to index.
     if (!table.empty())
         __builtin_prefetch(&table[cluster_of(key)], 0, 3);
-#endif
 }
 
 } // namespace luminex

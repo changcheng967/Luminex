@@ -1,4 +1,5 @@
 #include "luminex.h"
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstring>
@@ -114,10 +115,10 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
     if constexpr (QUIETS && T != MOVES_EVASIONS) {
         if (pos.castling_rights() && !pos.checkers() && ksq == relative_square(us, E1)) {
             const Piece rook = make_piece(us, ROOK);
-            if (pos.castling_allowed(us, us == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE)
+            if (pos.castling_allowed(us == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE)
                 && pos.piece_on(relative_square(us, H1)) == rook)
                 add(ksq, relative_square(us, G1), MF_CASTLING_KING, KING);
-            if (pos.castling_allowed(us, us == WHITE ? WHITE_QUEENSIDE : BLACK_QUEENSIDE)
+            if (pos.castling_allowed(us == WHITE ? WHITE_QUEENSIDE : BLACK_QUEENSIDE)
                 && pos.piece_on(relative_square(us, A1)) == rook)
                 add(ksq, relative_square(us, C1), MF_CASTLING_QUEEN, KING);
         }
@@ -129,27 +130,16 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
 template<MoveSet T>
 ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
     if constexpr (T == MOVES_LEGAL) {
-        ScoredMove* start = moveList;
-        ScoredMove* end;
-
-        if (pos.is_check()) {
-            end = generate_moves<MOVES_EVASIONS>(pos, moveList);
-        } else {
-            end = generate_moves<MOVES_PSEUDO>(pos, moveList);
-        }
-
+        ScoredMove* const end = pos.is_check() ? generate_moves<MOVES_EVASIONS>(pos, moveList)
+                                               : generate_moves<MOVES_PSEUDO>(pos, moveList);
         // Keep the legal ones, in generation order. A move is illegal only when
         // the king makes it, a piece that shields the king does, or it takes en
         // passant: the evasions answer the check already.
         const Bitboard doubtful = pos.king_blockers() | square_bb(pos.king_sq(pos.side_to_move()));
-        ScoredMove* legal_end = start;
-        for (ScoredMove* it = start; it != end; ++it) {
-            const Move m = it->move;
-            if ((doubtful & square_bb(m.from())) || m.is_en_passant())
-                if (!pos.legal(m, true)) continue;   // generate_moves emitted it pseudo-legal
-            *(legal_end++) = *it;
-        }
-        return legal_end;
+        return std::remove_if(moveList, end, [&](const ScoredMove& sm) {
+            const Move m = sm.move;
+            return ((doubtful & square_bb(m.from())) || m.is_en_passant()) && !pos.legal(m, true);
+        });
     } else {
         return generate_moves<T>(pos, moveList);
     }

@@ -57,9 +57,6 @@ Value evaluate(const Position& pos);
 // Whether a net is currently loaded (independent of the enabled flag).
 bool loaded();
 
-// Print the profiling counters (evals, updates, refreshes and their times) to stderr.
-void print_stats();
-
 // gen768t (LNT8) debugging, for the relrows and lanes UCI commands. relation_rows: the position's relation and
 // pawn-pair rows for White's and Black's perspective, sorted, one "relrows <side> <n> <rows...>" line each
 // (ppm: pawn pairs in contact 0, all 1). It needs no network. lane_dump: the lanes the forward pass reads, per

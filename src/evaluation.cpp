@@ -125,20 +125,9 @@ static void evaluate_pawns(const Position& pos, int32_t& mg_out, int32_t& eg_out
             }
 
             // Pawn phalanx: side-by-side pawns on same rank
-            {
-                // The adjacent files on the board only: file_bb(File(-1)) and
-                // file_bb(File(8)) read past BB_FILES, whatever the build put there
-                Bitboard adjacent = 0;
-                if (f > FILE_A) adjacent |= file_bb(File(f - 1));
-                if (f < FILE_H) adjacent |= file_bb(File(f + 1));
-                Bitboard neighbors = our_pawns & adjacent;
-                Bitboard same_rank = neighbors & rank_bb(rank_of(sq));
-                if (same_rank) {
-                    if (r >= RANK_2 && r <= RANK_7) {
-                        mg += sign * PhalanxMG[r];
-                        eg += sign * PhalanxEG[r];
-                    }
-                }
+            if (our_pawns & (shift_e(square_bb(sq)) | shift_w(square_bb(sq)))) {
+                mg += sign * PhalanxMG[r];
+                eg += sign * PhalanxEG[r];
             }
 
             // Pawn lever: can capture an adjacent enemy pawn (gaining space)
@@ -361,8 +350,6 @@ Value evaluate(const Position& pos, bool tactical_only) {
     // Per-piece attack maps for threats and king safety
     Bitboard attacks_by[2][7] = {};
     Bitboard all_attacks[2] = {};
-
-    // Initialize pawn and king attacks
     for (int c = 0; c < 2; ++c) {
         attacks_by[c][PAWN] = pawn_attacks_bb(Color(c), pos.pieces(Color(c), PAWN));
         attacks_by[c][KING] = king_attacks_bb(ksq_arr[c]);
@@ -681,7 +668,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
                 if (king_between && mob <= 4) {
                     CastlingRight ks_cr = c == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE;
                     CastlingRight qs_cr = c == WHITE ? WHITE_QUEENSIDE : BLACK_QUEENSIDE;
-                    bool has_castling = pos.castling_allowed(c, ks_cr) || pos.castling_allowed(c, qs_cr);
+                    bool has_castling = pos.castling_allowed(ks_cr) || pos.castling_allowed(qs_cr);
                     if (has_castling) {
                         mg_score += sign * FE_MG[feat::ROOK_TRAP_C];
                         eg_score += sign * FE_EG[feat::ROOK_TRAP_C];
@@ -832,7 +819,7 @@ Value evaluate(const Position& pos, bool tactical_only) {
 
         CastlingRight ks_cr = c == WHITE ? WHITE_KINGSIDE : BLACK_KINGSIDE;
         CastlingRight qs_cr = c == WHITE ? WHITE_QUEENSIDE : BLACK_QUEENSIDE;
-        if (!pos.castling_allowed(c, ks_cr) && !pos.castling_allowed(c, qs_cr) && !castled) {
+        if (!pos.castling_allowed(ks_cr) && !pos.castling_allowed(qs_cr) && !castled) {
             mg_score += sign * FE_MG[feat::NOCASTLE];
             eg_score += sign * FE_EG[feat::NOCASTLE];
         }

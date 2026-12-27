@@ -5,15 +5,12 @@
 // The opening book
 // =====================================================================================================================
 
-#include <bit>       // std::byteswap, std::endian (C++23)
 #include <cstdio>    // std::fread
-#include <cstddef>   // std::size_t
 #include <random>    // std::mt19937_64
 
 namespace luminex {
 
 Book g_book;
-std::string g_book_path;
 
 // Polyglot Zobrist random keys (public domain, from Polyglot specification)
 static const uint64_t POLYGLOT_RANDOM[781] = {
@@ -215,67 +212,38 @@ static const uint64_t POLYGLOT_RANDOM[781] = {
     0xF8D626AAAF278509ULL
 };
 
-// Polyglot piece mapping: Luminex piece to Polyglot piece index
-// Luminex: WHITE_PAWN=0..WHITE_KING=5, BLACK_PAWN=6..BLACK_KING=11
-// Polyglot: white_pawn=1, white_knight=3, white_bishop=5, white_rook=7, white_queen=9, white_king=11
-//           black_pawn=0, black_knight=2, black_bishop=4, black_rook=6, black_queen=8, black_king=10
-static const int POLYGLOT_PIECE[12] = {
-    1, 3, 5, 7, 9, 11,   // WHITE
-    0, 2, 4, 6, 8, 10    // BLACK
-};
-
 uint64_t compute_polyglot_key(const Position& pos) {
     uint64_t key = 0;
 
-    for (int sq = 0; sq < 64; sq++) {
-        Piece p = pos.piece_on(Square(sq));
-        if (p != NO_PIECE) {
-            int kind = POLYGLOT_PIECE[int(p)];
-            int file = sq & 7;
-            int row = sq >> 3;
-            key ^= POLYGLOT_RANDOM[64 * kind + 8 * row + file];
-        }
-    }
+    // Polyglot's kinds of pieces: 0 the black pawn, 1 the white one, 2 the black knight, and so on to the white king, 11
+    for (int sq = 0; sq < 64; sq++)
+        if (const Piece p = pos.piece_on(Square(sq)); p != NO_PIECE)
+            key ^= POLYGLOT_RANDOM[64 * (2 * piece_kind(p) + (piece_color(p) == WHITE)) + sq];
 
     // Castling
-    if (pos.castling_allowed(WHITE, WHITE_KINGSIDE))  key ^= POLYGLOT_RANDOM[768 + 0];
-    if (pos.castling_allowed(WHITE, WHITE_QUEENSIDE)) key ^= POLYGLOT_RANDOM[768 + 1];
-    if (pos.castling_allowed(BLACK, BLACK_KINGSIDE))  key ^= POLYGLOT_RANDOM[768 + 2];
-    if (pos.castling_allowed(BLACK, BLACK_QUEENSIDE)) key ^= POLYGLOT_RANDOM[768 + 3];
+    if (pos.castling_allowed(WHITE_KINGSIDE))  key ^= POLYGLOT_RANDOM[768 + 0];
+    if (pos.castling_allowed(WHITE_QUEENSIDE)) key ^= POLYGLOT_RANDOM[768 + 1];
+    if (pos.castling_allowed(BLACK_KINGSIDE))  key ^= POLYGLOT_RANDOM[768 + 2];
+    if (pos.castling_allowed(BLACK_QUEENSIDE)) key ^= POLYGLOT_RANDOM[768 + 3];
 
-    // En passant (only if a pawn can actually capture)
-    Square ep = pos.ep_square();
-    if (ep != SQUARE_NONE) {
-        key ^= POLYGLOT_RANDOM[772 + (ep & 7)];
-    }
-
-    // Side to move: Polyglot XORs in Random[780] when white is to move
+    // En passant (only if a pawn can actually capture), and White to move
+    if (pos.ep_square() != SQUARE_NONE) key ^= POLYGLOT_RANDOM[772 + file_of(pos.ep_square())];
     if (pos.side_to_move() == WHITE) key ^= POLYGLOT_RANDOM[780];
-
     return key;
 }
 
+// A record has 16 bytes, its numbers' highest bytes first: the key, the move, its weight and four that nobody reads here.
+// Zeros where the file ends in it
 Book::Entry Book::read_entry(int index) {
+    unsigned char bytes[16];
     fseek(file_, index * 16, SEEK_SET);
-    Entry e{};  // zero-initialised (key=0 signals "not found" on truncated read)
-    // Polyglot book entries are stored big-endian: byte-swap them on
-    // little-endian hosts.
-    uint64_t k = 0; uint16_t mv = 0, wt = 0; uint32_t ln = 0;
-    std::size_t got = 0;
-    got += std::fread(&k,  8, 1, file_);
-    got += std::fread(&mv, 2, 1, file_);
-    got += std::fread(&wt, 2, 1, file_);
-    got += std::fread(&ln, 4, 1, file_);
-    if (got != 4) return e;  // truncated record / EOF
-    if constexpr (std::endian::native == std::endian::little) {
-        e.key    = std::byteswap(k);
-        e.move   = std::byteswap(mv);
-        e.weight = std::byteswap(wt);
-        e.learn  = std::byteswap(ln);
-    } else {
-        e.key = k; e.move = mv; e.weight = wt; e.learn = ln;
-    }
-    return e;
+    if (std::fread(bytes, sizeof bytes, 1, file_) != 1) return {};
+    const auto number = [&](int from, int to) {
+        uint64_t n = 0;
+        for (int i = from; i < to; ++i) n = n << 8 | bytes[i];
+        return n;
+    };
+    return {number(0, 8), uint16_t(number(8, 10)), uint16_t(number(10, 12))};
 }
 
 int Book::find_pos(uint64_t key) {
@@ -328,20 +296,9 @@ std::string Book::probe(const Position& pos) {
 
     if (best_move == 0) return "";
 
-    // Decode Polyglot move to UCI string
-    int to_file   = best_move & 7;
-    int to_row    = (best_move >> 3) & 7;
-    int from_file = (best_move >> 6) & 7;
-    int from_row  = (best_move >> 9) & 7;
-    int promo     = (best_move >> 12) & 7;
-
-    std::string uci;
-    uci += char('a' + from_file);
-    uci += char('1' + from_row);
-    uci += char('a' + to_file);
-    uci += char('1' + to_row);
-    if (promo) uci += "nbrq"[promo - 1];
-    return uci;
+    // Polyglot's move has the squares where ours has them, and above them 0 or the promotion, 1 for a knight to 4 for a queen
+    const int promo = best_move >> 12 & 7;
+    return to_uci_string(Move(uint16_t((best_move & 0xFFF) | (promo ? MF_PROMO_KNIGHT + (promo - 1) * 0x1000 : 0))));
 }
 
 } // namespace luminex

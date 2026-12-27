@@ -80,12 +80,8 @@ public:
     // n zero elements in place of the old ones, which are freed first, or none for n = 0
     void reset(std::size_t n) {
         large_free(p_);
-        p_ = nullptr;
-        n_ = 0;
-        if (n) {
-            p_ = static_cast<T*>(large_alloc(n * sizeof(T)));
-            n_ = n;
-        }
+        p_ = n ? static_cast<T*>(large_alloc(n * sizeof(T))) : nullptr;
+        n_ = n;
     }
     std::size_t size() const { return n_; }
     bool empty() const { return n_ == 0; }
@@ -112,7 +108,6 @@ struct CacheAligned {
     T* allocate(std::size_t n) { return static_cast<T*>(::operator new(n * sizeof(T), std::align_val_t(ALIGN))); }
     void deallocate(T* p, std::size_t) noexcept { ::operator delete(p, std::align_val_t(ALIGN)); }
     template <class U> bool operator==(const CacheAligned<U>&) const noexcept { return true; }
-    template <class U> bool operator!=(const CacheAligned<U>&) const noexcept { return false; }
 };
 
 } // namespace luminex

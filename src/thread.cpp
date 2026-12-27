@@ -59,8 +59,8 @@ void SearchThread::start() {
     pthread_attr_destroy(&attr);
 #endif
     if (!started_) {
-        fallback_ = std::thread([this] { loop(); });
-        started_ = true;
+        std::fputs("luminex: cannot start a thread\n", stderr);
+        std::abort();
     }
 }
 
@@ -71,10 +71,6 @@ SearchThread::~SearchThread() {
         quit_ = true;
     }
     changed_.notify_all();
-    if (fallback_.joinable()) {
-        fallback_.join();
-        return;
-    }
 #ifdef _WIN32
     WaitForSingleObject(handle_, INFINITE);
     CloseHandle(handle_);
