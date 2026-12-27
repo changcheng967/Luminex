@@ -44,9 +44,7 @@ static std::mutex io_mutex;
 
 // NNUE network selection. The net loads lazily at isready/go so that a GUI's
 // NNUEFile setoption (sent between uci and isready) wins over the default.
-static std::string g_net_option;      // NNUEFile value (empty = DEFAULT_NET)
-static bool g_net_attempted = false;  // load already tried for this setting
-static bool g_use_nnue = true;
+static std::string g_net_option;   // NNUEFile value (empty = DEFAULT_NET)
 
 // The file that the network in use came from, without a path for the built-in
 // one. A match runner may send every option again before each game, and a load
@@ -131,7 +129,7 @@ static Move find_legal_move(const Position& pos, std::string text) {
 static void search_worker(Position& pos_copy, const SearchBudget& request) {
     // The search's thread has an NNUE accumulator of its own, which holds the last search's
     // positions. Seed it here (the main thread's Position::set refreshed only the main thread's).
-    if (nnue::loaded()) nnue::refresh(pos_copy);
+    nnue::refresh(pos_copy);
 
     const Move best_move = search(pos_copy, request);
 
@@ -206,29 +204,24 @@ static bool names_net_in_use(const std::string& name) {
     return !path.empty() && net_file_at(path) == g_net_file;
 }
 
-// Load the configured net unless that was already tried for the current
-// setting, but force reloads even when a net is loaded (a new NNUEFile value).
-// NNUEFile empty or at its default name selects the default network. Any
-// other value names a file. A file that will not load leaves the net in use
-// in place, or the default when there is none yet. Search state learned
-// under the previous eval is cleared whenever the eval changes: after a load,
+// Load the configured net where none is loaded, or in place of the one in use
+// (force, for a new NNUEFile value). NNUEFile empty or at its default name
+// selects the default network. Any other value names a file. A file that will
+// not load leaves the net in use in place, or the default when there is none
+// yet. Search state learned under the previous net is cleared: after a load,
 // and where a damaged file took the net in use with it and left none.
 static void ensure_net_loaded(bool force = false) {
-    if (!g_use_nnue) return;
-    if (!force && (g_net_attempted || nnue::loaded())) return;
-    g_net_attempted = true;
+    if (!force && nnue::loaded()) return;
 
     const bool had_net = nnue::loaded();
     const bool wants_default = g_net_option.empty() || g_net_option == nnue::DEFAULT_NET;
     bool ok = !wants_default && load_net_file(g_net_option);
     if (!ok && (wants_default || !nnue::loaded())) ok = load_default_net();
     if (ok || (had_net && !nnue::loaded())) clear_learned();
-    if (ok) {
-        nnue::refresh(pos);  // pos was set before this net existed
-        return;
-    }
+    if (ok) nnue::refresh(pos);   // pos was set before this net existed
     if (!nnue::loaded())
-        safe_output("info string no NNUE network loaded, only counting the men\n");
+        safe_output(std::format("info string ERROR: no network found. Put {} beside the engine, or name a file with NNUEFile\n",
+                                nnue::DEFAULT_NET));
 }
 
 // The net's load report, printed by the commands that use the net (go, eval,
@@ -299,8 +292,6 @@ static void handle_uci() {
                                 o.name, SPSAParams::get().*o.field, o.min, o.max));
     // UCI_Chess960 is deliberately not advertised: castling is implemented
     // for standard chess only.
-    // NNUE evaluation. Without a loadable net the engine only counts the men and says so.
-    safe_output("option name UseNNUE type check default true\n");
     safe_output(std::string("option name NNUEFile type string default ") + nnue::DEFAULT_NET + "\n");
     // The universal builds pick their network kernels for the CPU. This
     // forces a lower level, for testing (one the CPU lacks gives the best below it).
@@ -403,8 +394,10 @@ static void handle_go(const std::string& cmd) {
         }
     }
 
-    // A GUI may send go without isready. The net must be in place either way.
+    // A GUI may send go without isready. The net must be in place either way:
+    // without one the engine does not play, and ends with the error printed.
     ensure_net_loaded();
+    if (!nnue::loaded()) std::exit(EXIT_FAILURE);
     print_net_report();
 
     TT.new_search();
@@ -521,17 +514,6 @@ static void handle_setoption(const std::string& cmd) {
         params.show_wdl = (value == "true");
     } else if (name == "Clear Hash") {
         TT.clear();
-    } else if (name == "UseNNUE") {
-        const bool on = (value == "true");
-        if (on != g_use_nnue) {
-            // The hash table holds the other evaluator's raw evals, which would
-            // steer the search after the switch. Clear what was learned under
-            // it, as a network load does.
-            end_search();
-            clear_learned();
-        }
-        g_use_nnue = on;
-        nnue::set_enabled(g_use_nnue);
     } else if (name == "NNUEFile") {
         // The load writes over the network, so no search may be reading it.
         end_search();
@@ -539,10 +521,7 @@ static void handle_setoption(const std::string& cmd) {
         // it selects the default network, which must replace a file loaded
         // under an earlier value.
         g_net_option = (value == "<empty>") ? std::string() : value;
-        if (!names_net_in_use(g_net_option)) {
-            g_net_attempted = false;
-            ensure_net_loaded(true);
-        }
+        if (!names_net_in_use(g_net_option)) ensure_net_loaded(true);
     } else if (name == "SimdLevel") {
         // The network's dense layers are rearranged for the new kernels, so
         // no search may be reading them.

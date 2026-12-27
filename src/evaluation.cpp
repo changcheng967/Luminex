@@ -1,7 +1,7 @@
 #include "luminex.h"
 
 // =====================================================================================================================
-// The endgames that rules score, and the count that stands in for a network
+// The endgames that rules score, the network for all else, and the count that `bench` takes in its place
 // =====================================================================================================================
 
 bool kpk_white_wins(int wk, int bk, int pawn, int stm_white);   // kpk.cpp
@@ -86,8 +86,8 @@ Value queen_vs_piece_value(const Position& pos, Color strong, PieceType defender
     return Value(base + edge_drive(wk) + kings_close(pos.king_sq(strong), wk));
 }
 
-// What stands in for a network: a side's material, and a little for every man but the king by how near the middle of the
-// board it stands
+// What `bench` searches by, so that its node count tells the search and not the network: a side's material, and a little
+// for every man but the king by how near the middle of the board it stands
 int count_men(const Position& pos, Color c) {
     const Bitboard men = pos.pieces(c) & ~pos.pieces(KING);
     int sum = material(pos, c);
@@ -153,7 +153,7 @@ bool known_endgame(const Position& pos, Value& value) {
 Value evaluate(const Position& pos) {
     Value known;
     if (known_endgame(pos, known)) return known;
-    if (nnue::enabled()) return nnue::evaluate(pos);
+    if (nnue::loaded()) return nnue::evaluate(pos);
     const Color us = pos.side_to_move();
     return count_men(pos, us) - count_men(pos, ~us);
 }

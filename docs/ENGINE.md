@@ -65,10 +65,10 @@ a bare king on one side, and a queen against a single rook, bishop or knight.
 
 ### Without a network
 
-With `UseNNUE` off, or when no network is found, the engine only counts the
-men, each worth a little more near the middle of the board. The rules for the
-endings above still hold. `bench` runs this way, and it is no evaluation to
-play games with.
+The engine does not play without a network. When it finds none, `go` prints an
+error and ends the program. Only `bench` searches without one, by a count of the
+men, each worth a little more near the middle of the board. So its node count
+tells one search from another and stays the same when the network changes.
 
 ## Search
 
@@ -318,7 +318,6 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 
 | Option | Default | Values | What it does |
 |---|---|---|---|
-| `UseNNUE` | true | true, false | Evaluates with the network, or only counts the men |
 | `NNUEFile` | the built-in network | a file | Loads another network |
 | `SimdLevel` | auto | a kernel level | Forces `avx512vnni`, `avx512`, `avxvnni`, `avx2` or `base`, or on ARM `dotprod` or `base` |
 

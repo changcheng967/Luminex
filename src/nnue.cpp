@@ -329,7 +329,6 @@ static inline int bucket_of(const Position& pos) {
     return std::min((popcount(pos.pieces()) - 1) * g_buckets / 32, g_buckets - 1);
 }
 
-static bool g_enabled = true;
 static uint32_t g_net_id = 0;   // incremented by every successful load() and keys the refresh cache
 
 // Per-thread accumulator stack, indexed by Position::state_ply(). v[perspective][neuron].
@@ -416,8 +415,6 @@ static inline v5rel::RowLists* rel_buf() {
 }
 
 bool loaded() { return g_loaded; }
-bool enabled() { return g_loaded && g_enabled; }
-void set_enabled(bool on) { g_enabled = on; }
 
 // ---- Kernel levels ----
 // The kernel set in use (g_k). A build without LUMINEX_DISPATCH has one, for

@@ -9,7 +9,7 @@
 namespace luminex {
 
 // What a position is worth to the side to move: a known endgame by its rule, every other position by the network, or
-// by a count of the men where there is none (UseNNUE off, or no network loaded)
+// where none is loaded, which is only in `bench`, by a count of the men
 Value evaluate(const Position& pos);
 
 // Endgames the material settles. A bare king on one side: mating material against it is a known win

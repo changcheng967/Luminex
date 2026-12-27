@@ -2020,14 +2020,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
                 (*it)->value += ORDER_CHECK * ODDS / 1000;
 
-        // Eval-change ordering, with the network and from depth 9: a quiet
-        // move's change of the raw static eval (the child's, from our side, less
-        // the node's) joins its score, clamped to 300 cp, up to 64 moves a node.
+        // Eval-change ordering from depth 9: a quiet move's change of the raw
+        // static eval (the child's, from our side, less the node's) joins its
+        // score, clamped to 300 cp, up to 64 moves a node.
         // Only children whose eval stands in their hash entry or in the eval
         // cache take part, since a fresh one costs more than the order gains.
         // key_after misses a new en passant square and lost castling rights, and
         // a child in check keeps no eval, so those children give none.
-        if (order_depth >= 9 && nnue::enabled() && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE) {
+        if (order_depth >= 9 && !pos.is_check() && !known_eg && tt_store_eval != VALUE_INFINITE) {
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if (it->move != tt_move && !it->move.is_castling()) {
                     const Key after = pos.key_after(it->move);
@@ -2619,7 +2619,7 @@ void clear_learned() {
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         w->node_odds = NodeOdds();
         std::memset(w->corrections, 0, sizeof(w->corrections));
-        std::memset(w->eval_cache, 0, sizeof(w->eval_cache));   // its evals may be another evaluator's
+        std::memset(w->eval_cache, 0, sizeof(w->eval_cache));   // its evals may be another network's
     }
 }
 
