@@ -291,12 +291,11 @@ if(LUMINEX_DISPATCH)
     message(STATUS "Universal build: network kernels for ${_lux_level_names}, chosen at run time")
 endif()
 
-# Source files: UCI, the opening book, main, the threads, the search, the
-# endgame tables, the position, move generation, the hash table, the
-# evaluations and the network.
+# Source files: UCI, main, the threads, the search, the endgame tables, the
+# position, move generation, the hash table, the endings scored by rules and
+# the network.
 set(SOURCES
     src/uci.cpp
-    src/book.cpp
     src/main.cpp
     src/thread.cpp
     src/search.cpp
@@ -322,7 +321,6 @@ set(HEADERS
     src/params.h
     src/thread.h
     src/uci.h
-    src/book.h
     src/nnue_kernels.h
 )
 

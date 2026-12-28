@@ -24,7 +24,7 @@ ifeq ($(origin CXX),default)
 endif
 
 # Why not -march=native: OpenBench verifies that every worker produces the same
-# bench node count. Floating point in the HCE path and any vectorised reduction
+# bench node count. The search's floating point and any vectorised reduction
 # can change with ISA level, so a heterogeneous farm built with "native" can
 # produce mismatched benches and get blacklisted. A fixed level is reproducible.
 # Override per-test if you know every worker is identical hardware.
