@@ -403,9 +403,12 @@ static void handle_go(const std::string& cmd) {
 
     // A GUI may send go without isready. The net must be in place either way:
     // without one the engine does not play, and ends with the error printed.
+    // So must the hash table, before the search thread starts, since an isready
+    // right after this line looks for it as well.
     ensure_net_loaded();
     if (!nnue::loaded()) std::exit(EXIT_FAILURE);
     print_net_report();
+    TT.ensure_allocated();
 
     // The go tokens. Only the side to move's clock is kept: the search never
     // needs the opponent's.

@@ -1103,9 +1103,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // searched in its own stage at qsearch's second ply alone
         const Move m = tt_entry.move();
         if ((in_check || m.is_capture() || m.is_promotion()) && pos.legal(m)) tt_move = m;
-        // Known wins and mates count too: what the search has proven is not
-        // scored by the static eval again at the horizon, so the next
-        // iteration need not prove it anew
+        // Known wins and mates count too. So what the search has proven is not
+        // scored by the static eval again at the horizon, unless it lies inside
+        // the open window of the PV, and the next iteration need not prove it anew
         if (hash_value_stands(pos, tt_entry.value())) {
             if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
             if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
@@ -1760,7 +1760,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // to stand above a bar that falls with the depth. This is ours. Nothing can take the move where the square it
                 // enters is not attacked and no slider looks through the one it leaves, and no more than the piece can be lost
                 if ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from()))) {
-                    const int spare = odds_of(odds) + node_voices.sum() + (loss_bar + QUIET_LOSS_BAR_PLY * depth) * 65536 / 100;
+                    const int spare = odds_of(odds) + node_voices.sum()
+                                    + int(int64_t(loss_bar + QUIET_LOSS_BAR_PLY * depth) * 65536 / 100);
                     const int may_lose = QUIET_LOSS * std::max(spare / 1024, 0) / 64;
                     if (PIECE_VALUE[pt] > may_lose && !pos.see_ge(m, -may_lose)) return false;
                 }
@@ -2618,7 +2619,8 @@ Move search(Position& pos, const SearchBudget& request) {
         last = iter;
         best_move = iter.best_move;
         depth1_done.store(true, std::memory_order_relaxed);
-        if (!stop.load(std::memory_order_relaxed)) {
+        // An entry speaks for all moves of the position, so none is stored where "go searchmoves" left some out
+        if (!stop.load(std::memory_order_relaxed) && budget.search_moves.empty()) {
             bool found;
             TTEntry* const tte = TT.probe(pos.key(), found);
             // The root's moves are searched at ply 0, so the root itself stands at ply -1, and its mate is stored by the
