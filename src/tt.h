@@ -8,26 +8,8 @@
 
 #include <bit>
 #include <cstdint>
-#if defined(_MSC_VER) && !defined(__SIZEOF_INT128__)
-#include <intrin.h>
-#endif
 
 namespace luminex {
-
-// The high 64 bits of the 128-bit product a * b.
-inline uint64_t mul_hi64(uint64_t a, uint64_t b) {
-#if defined(__SIZEOF_INT128__)
-    return uint64_t((unsigned __int128)a * b >> 64);
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
-    return __umulh(a, b);
-#else
-    // Four 32 x 32 products: the middle column's carry into the high half is
-    // the top of the sum of its three 32-bit parts.
-    const uint64_t al = uint32_t(a), ah = a >> 32, bl = uint32_t(b), bh = b >> 32;
-    const uint64_t ll = al * bl, hl = ah * bl, lh = al * bh;
-    return ah * bh + (hl >> 32) + (lh >> 32) + (((ll >> 32) + uint32_t(hl) + uint32_t(lh)) >> 32);
-#endif
-}
 
 // Transposition table entry
 struct TTEntry {
@@ -62,10 +44,6 @@ static_assert(sizeof(TTCluster) == 64, "TTCluster size must be 64 bytes");
 // Transposition table
 class TranspositionTable {
 public:
-    TranspositionTable() : table(), entries(0) {}
-
-    ~TranspositionTable() { resize(0); }
-
     void resize(size_t mb);
     void clear();
     void new_search();
@@ -105,11 +83,10 @@ private:
     // key32 share bits either way.)
     size_t cluster_of(uint64_t key) const {
         return pow2_ ? size_t(key) & (table.size() - 1)
-                     : size_t(mul_hi64(std::rotl(key, rot_), table.size()));
+                     : size_t((unsigned __int128)std::rotl(key, rot_) * table.size() >> 64);
     }
 
     LargeArray<TTCluster> table;   // 2 MiB pages where the system allows (LargeArray)
-    size_t entries;
     int rot_ = 0;                  // 64 - k
     bool pow2_ = true;             // N is a power of two
     uint8_t generation8 = 0;

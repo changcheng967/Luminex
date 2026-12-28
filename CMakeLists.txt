@@ -291,12 +291,11 @@ if(LUMINEX_DISPATCH)
     message(STATUS "Universal build: network kernels for ${_lux_level_names}, chosen at run time")
 endif()
 
-# Source files: UCI, the opening book, main, the threads, the search, the
-# endgame tables, the position, move generation, the hash table, the
-# evaluations and the network.
+# Source files: UCI, main, the threads, the search, the endgame tables, the
+# position, move generation, the hash table, the endings scored by rules and
+# the network.
 set(SOURCES
     src/uci.cpp
-    src/book.cpp
     src/main.cpp
     src/thread.cpp
     src/search.cpp
@@ -322,7 +321,6 @@ set(HEADERS
     src/params.h
     src/thread.h
     src/uci.h
-    src/book.h
     src/nnue_kernels.h
 )
 
@@ -387,15 +385,6 @@ if(LUMINEX_BUILD_ID)
     endif()
     target_compile_definitions(luminex PRIVATE "LUMINEX_BUILD_ID=\"${LUMINEX_BUILD_ID}\"")
     message(STATUS "Development build ${LUMINEX_BUILD_ID}")
-endif()
-
-# Optimize for the BUILD machine. The NNUE AVX-512/VNNI paths only compile in
-# with the right -march level; measured +12% nps on Xeon 2.6GHz (688K -> 770K).
-option(LUMINEX_NATIVE "Optimize for the build machine (-march=native)" OFF)
-if(LUMINEX_NATIVE AND LUMINEX_DISPATCH)
-    message(FATAL_ERROR "LUMINEX_NATIVE builds for this machine, LUMINEX_DISPATCH for every CPU of its architecture: choose one")
-elseif(LUMINEX_NATIVE)
-    target_compile_options(luminex PRIVATE -march=native)
 endif()
 
 # Link pthreads explicitly: glibc >= 2.34 folds it into libc so CI never

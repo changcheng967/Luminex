@@ -5,6 +5,7 @@
 #   musl start | musl COMMAND ARGS    clang 23 with musl in an Alpine container, and a command run there
 #   fetch-net [DIR]                   the pinned network, downloaded into DIR (net) and its sha256 checked
 #   isa BINARY LEVEL                  the binary's own code needs no more than LEVEL
+#   bench BINARY                      the binary's bench, its node count written to $GITHUB_OUTPUT as bench=N
 #   name BINARY NAME                  the binary reports itself as Luminex NAME (a build's id, or a version)
 #   net [--no-embed] BINARY           the built-in network loads and is the pinned one
 #   simd BINARY [--net FILE] [CPU "LEVELS"]   every kernel level evaluates alike
@@ -27,11 +28,12 @@
 # CMake (from the pin_url line) makes it the engine's default network
 # (DEFAULT_NET) and the name the built-in network reports, and releases attach
 # the file under it (net fails a build that names another network).
-# pin_about, the network's name and a line on how it was made, goes into the
-# development build's notes (dev-release).
+# pin_about, the network's name and one sentence on what it is, goes into the
+# development build's notes (dev-release). How it was trained stands in its
+# pull request.
 pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen1024w_04q_i8.nnue
 pin_sha256=0b05b5ff242d1aaedc572f72b4170555f26fa9a42d56dd9d72b58a03135db5c6
-pin_about="gen1024w_04q: V8 (gen1024w, docs/NNUE.md), the network gen1024w_02q trained on for 1.2 million steps. The file is LNT8 with 73,728 piece-square rows and 121,724 relation rows. It learned from Leela data relabelled by BT4: for 150,000 steps from eleven months of test91 games and test80 games of January to June 2024, for 257,000 at a constant rate with three quarters of the games from Leela's runs of 2021 to 2023, then for 800,000 at a falling rate from the newer games again. 3 percent of the weight lay on positions sampled inside Stockfish's search during its self-play (the set sf-searchtree-bt4 by xushawn, at the share of Stockfish's own recipe) and 4.5 percent in the first part and 3 in the last on positions one random quiet move away from Leela's games and on those behind the best answer (the set t80-randmove by xushawn), all of them valued by BT4. Its readouts alone then learned the engine's rounding for 20,000 steps. Its output is scaled by 0.94 to keep the scale of the network before it"
+pin_about="gen1024w_04q: V8 (gen1024w in docs/NNUE.md), trained on Leela Chess Zero's games, on positions from inside Stockfish's search and on positions one random move away from Leela's games, all with the values of Leela's BT4 network"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
@@ -292,6 +294,14 @@ case $want in
   dotprod) check 'NEON dot-product instructions' 'sdot' present ;;
   *) echo "unknown level: $want" >&2; exit 2 ;;
 esac
+}
+
+# ----- bench
+cmd_bench() {
+set -euo pipefail
+out=$("$1" bench) || { printf '%s\n' "$out"; exit 1; }
+printf '%s\n' "$out" | grep -v '^info ' | tail -n 9
+echo "bench=$(printf '%s\n' "$out" | sed -n 's/^Nodes searched //p' | tail -n 1)" >> "$GITHUB_OUTPUT"
 }
 
 # ----- name
@@ -685,18 +695,12 @@ pattern='^luminex-dev-[0-9]{8}-[0-9a-f]{8}$'
 [[ $BUILD_ID == *-"${sha:0:8}" ]] || { echo "$BUILD_ID does not name commit $sha" >&2; exit 1; }
 
 # The network the binaries carry, as the pin above names it: its file name on
-# engine-archives, its OpenBench id (the first 8 hex digits of its sha256) and
-# its about line. fetch-net saved it under its own name, the name it is
-# attached under, so the notes and the file say which network it is.
+# engine-archives and its OpenBench id (the first 8 hex digits of its sha256).
+# fetch-net saved it under its own name, the name it is attached under, so the
+# notes and the file say which network it is.
 here=$(dirname "$0")
 net_name=${pin_url##*/}
-net_about=$pin_about
 net_id=$(sha256sum "$dir/$net_name" | cut -c1-8 | tr a-f A-F)
-if [ -n "$net_about" ]; then
-  net_line="the network ${net_about%%: *} (OpenBench id \`$net_id\`): ${net_about#*: }."
-else
-  net_line="the network \`$net_name\` (OpenBench id \`$net_id\`)."
-fi
 
 # Every build job's binary, and the network on its own
 assets=(luminex-linux-x86-64 luminex-windows-x86-64.exe luminex-macos-arm64 luminex-linux-arm64 "$net_name")
@@ -710,91 +714,84 @@ bash "$here/ci.sh" name "$dir/luminex-linux-x86-64" "$BUILD_ID"
 size=$(( ($(stat -c %s "$dir/luminex-linux-x86-64") + 500000) / 1000000 ))   # MB, the network nearly all of it
 
 # The notes cover everything since the latest stable release, since each push
-# to main replaces the previous development build. Commits are split into
-# those that change the engine binary (its sources, or the network it carries)
-# and those that do not (training, tools, CI, docs), each linked to its pull
-# request.
+# to main replaces the previous development build. Each commit goes into one
+# of four lists: it moves the network pin, its bench differs from its parent's
+# (another search), it changes other code of the engine, or none of these. A
+# subject ends in "(#N)", which GitHub links to the pull request.
 stable=$(gh release view --repo "$repo" --json tagName --jq .tagName)
 mapfile -t dev_tags < <(gh release list --repo "$repo" --limit 100 --json tagName --jq '.[].tagName' \
                         | grep -E "$pattern" | grep -vx "$tag" || true)
 base=$(git rev-parse "refs/tags/$stable^{commit}")
-# The data tools' file, and for older commits its parts before they shared it.
-tool_only='^src/(tools\.cpp|eval_trace\.cpp|featurize\.cpp|frame_merge\.cpp|lc0pack\.cpp|lc0_move_table\.h|verify_frames\.c)$'
-engine_lines=()
-other_lines=()
+pin_of() { git show "$1:.github/scripts/ci.sh" | grep '^pin_sha256='; }
+bench_of() { git show -s --format=%B "$1" | grep -E '^Bench: [0-9]+' | tail -n 1; }
+# The lines of src/ that a commit removes (-) or adds (+), without their comments
+code_of() { git show --format= -U0 "$1" -- src | grep "^$2[^$2]" | cut -c2- | sed 's#//.*##; s/[[:space:]]*$//' | grep .; }
+networks=() search=() other_code=() rest=() latest=()
 while read -r h; do
-  subject=$(git show -s --format=%s "$h")
-  pr=$(gh api "repos/$repo/commits/$h/pulls" --jq '[.[] | select(.merged_at != null)][0].number // empty' 2> /dev/null || true)
-  # A squash merge's subject already ends in " (#N)", which GitHub links by
-  # itself: the pull request's link replaces it, so the number shows once
-  [ -z "$pr" ] || subject="${subject%" (#$pr)"} ([#$pr]($url/pull/$pr))"
-  line="* [\`${h:0:8}\`]($url/commit/$h) $subject"
-  engine=$(git show --name-only --format= "$h" | grep -E '^src/' | grep -vE "$tool_only" || true)
-  # A move of the network pin counts (pin_sha256 here, sha256 in fetch-net.sh
-  # before the pin moved into this file), not the files' other edits
-  [ -n "$engine" ] || engine=$(git show --format= "$h" -- .github/scripts/ci.sh .github/scripts/fetch-net.sh \
-                               | grep -E '^[-+](pin_)?sha256=' || true)
-  if [ -n "$engine" ]; then engine_lines+=("$line"); else other_lines+=("$line"); fi
+  line=$(git show -s --format=%s "$h")
+  if [ "$(pin_of "$h")" != "$(pin_of "$h^")" ]; then networks+=("$line")
+  elif [ "$(bench_of "$h")" != "$(bench_of "$h^")" ]; then search+=("$line")
+  elif [ "$(code_of "$h" -)" != "$(code_of "$h" +)" ]; then other_code+=("$line")
+  else rest+=("$line"); continue; fi
+  [ ${#latest[@]} -ge 10 ] || latest+=("| $(TZ=UTC git show -s --format=%cd --date=format-local:'%d %b' "$h") | $line |")
 done < <(git rev-list --no-merges "$base..$sha")
-count=$(( ${#engine_lines[@]} + ${#other_lines[@]} ))
+count=$(( ${#networks[@]} + ${#search[@]} + ${#other_code[@]} + ${#rest[@]} ))
 [ "$count" = 1 ] && commits="1 commit" || commits="$count commits"
 when=$(TZ=UTC git show -s --format=%cd --date=format-local:'%d %B %Y' "$sha")
-when=${when#0}
-# The stable release's network: its pin in ci.sh, or in fetch-net.sh before the pin moved here
-stable_net=$( { git show "$stable:.github/scripts/ci.sh" 2> /dev/null | sed -n 's/^pin_sha256=\([0-9a-f]\{8\}\).*/\1/p'
-                git show "$stable:.github/scripts/fetch-net.sh" 2> /dev/null | sed -n 's/^sha256=\([0-9a-f]\{8\}\).*/\1/p'; } \
-             | head -n 1 | tr a-f A-F || true)
-if [ -z "$stable_net" ]; then
-  net_since=""
-elif [ "$stable_net" = "$net_id" ]; then
-  net_since=" It is also the network in $stable."
-else
-  net_since=" It replaces \`$stable_net\`, the network in $stable."
-fi
-{
-  echo "**Luminex \`$BUILD_ID\`**: the engine as it stands on \`main\` on $when, $commits after [$stable]($url/releases/tag/$stable). CI built every binary below from commit [\`${sha:0:8}\`]($url/commit/$sha) and checked that each one runs, evaluates with its built-in network and names itself after this build."
-  echo
-  echo "A development build has no version number yet: it is what the next release is being made from. Every push to \`main\` publishes a new one and removes the old, so there is only ever one. For a numbered release, take [$stable]($url/releases/tag/$stable)."
-  echo
-  echo "## Network"
-  echo
-  echo "Every binary carries $net_line$net_since The same file is attached on its own as \`$net_name\`, for builds without a network inside: load it with the \`NNUEFile\` option."
-  echo
-  echo "The network is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), the engine under GPL-3.0. It was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)), which is made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0), and on [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) and [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove) by xushawn, positions from inside Stockfish's search and positions one random move away from Leela's games, valued by Leela's BT4 network, under the same license. The copyright notices are in [NOTICE]($url/blob/$sha/NOTICE)."
-  echo
-  echo "## Changes since $stable"
-  echo
-  echo "### In the engine (${#engine_lines[@]})"
-  echo
-  echo "These change how Luminex searches, evaluates or reports, or the network it plays with."
-  echo
-  if [ ${#engine_lines[@]} -gt 0 ]; then printf '%s\n' "${engine_lines[@]}"; else echo "None yet."; fi
-  echo
-  echo "### Training, tools and CI (${#other_lines[@]})"
-  echo
-  echo "These leave the engine's play unchanged."
-  echo
-  if [ ${#other_lines[@]} -gt 0 ]; then printf '%s\n' "${other_lines[@]}"; else echo "None yet."; fi
-  echo
-  echo "[Every change since $stable, file by file]($url/compare/$stable...$sha)"
-  echo
-  echo "## Which binary"
-  echo
-  echo "| Platform | Binary | CPU | Needs |"
-  echo "|---|---|---|---|"
-  echo "| Linux | \`luminex-linux-x86-64\` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | Ubuntu 22.04 or newer (glibc 2.35) |"
-  echo "| Windows | \`luminex-windows-x86-64.exe\` | any x86-64 with SSE4.2 and POPCNT (x86-64-v2) | nothing to install |"
-  echo "| macOS | \`luminex-macos-arm64\` | Apple silicon | macOS 13.3 or newer |"
-  echo "| Linux on ARM, Android | \`luminex-linux-arm64\` | any 64-bit ARM (Armv8-A) | nothing to install |"
-  echo
-  echo "One binary per platform: the x86-64 ones carry the network kernels for every instruction-set level (AVX-512 with VNNI, AVX-512, AVX-VNNI, AVX2 and a baseline), the Linux ARM one those for CPUs with and without the dot product, and each runs the best the CPU supports. The \`info string\` that reports the network names it. Each binary is about $size MB, the network included."
-  echo
-  echo "The binaries are profile-guided: compiled with a profile of their own search, taken at every kernel level. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI: the first Xeon Scalable generation, and the Core i7 and i9 X-series 7000 and 9000 models), a build of your own may be faster: [Build]($url#build) in the README has the commands."
-  echo
-  echo "## Reporting a result or a bug"
-  echo
-  echo "The engine names itself \`Luminex $BUILD_ID\` (UCI \`id name\`). Quote that name with any game, rating or bug report, so it can be traced to this exact commit. Search and evaluation changes are measured on [OpenBench](https://bench.luminexchess.com/) before they merge, and [luminexchess.com](https://luminexchess.com/) has the project's games and ratings."
-} > notes.md
+stable_net=$(pin_of "$stable" | cut -d= -f2 | cut -c1-8 | tr a-f A-F)
+[ "$stable_net" = "$net_id" ] && net_since="It is also the network in $stable." \
+                              || net_since="It replaces \`$stable_net\`, the network in $stable."
+# One list of the notes under its heading, or nothing where it is empty
+changes() { [ $# -eq 1 ] || { printf '### %s\n\n' "$1"; printf -- '- %s\n' "${@:2}"; }; }
+get=$url/releases/download/$tag
+# A line here is a paragraph: GitHub breaks the text of a release at every new line
+cat > notes.md <<EOF
+The engine as it stands on \`main\` on ${when#0}, $commits after $stable, built and checked by CI from commit [\`${sha:0:8}\`]($url/commit/$sha). The next change to \`main\` replaces it. For a version that stays, take [$stable]($url/releases/tag/$stable). The README has the newest [ratings]($url#strength) of both.
+
+## Downloads
+
+| Platform | Binary | CPU | Needs |
+|---|---|---|---|
+| Linux | [luminex-linux-x86-64]($get/luminex-linux-x86-64) | x86-64-v2 (SSE4.2, POPCNT) | glibc 2.35 or newer (Ubuntu 22.04) |
+| Windows | [luminex-windows-x86-64.exe]($get/luminex-windows-x86-64.exe) | x86-64-v2 (SSE4.2, POPCNT) | nothing to install |
+| macOS | [luminex-macos-arm64]($get/luminex-macos-arm64) | Apple silicon | macOS 13.3 or newer |
+| Linux on ARM, Android | [luminex-linux-arm64]($get/luminex-linux-arm64) | any 64-bit ARM (Armv8-A) | nothing to install |
+
+Each binary is the whole engine with its network inside, about $size MB, and uses the fastest kernels the CPU supports. On Skylake-SP and Skylake-X CPUs (AVX-512 without VNNI) a [build of your own]($url/blob/$sha/docs/ENGINE.md#build) may be faster.
+
+## Latest changes
+
+| Date | Change |
+|---|---|
+$(printf '%s\n' "${latest[@]:-| | None in the engine yet |}")
+
+<details>
+<summary>Every change since $stable ($count)</summary>
+
+$(changes "Networks" "${networks[@]}")
+
+$(changes "Search" "${search[@]}")
+
+$(changes "Speed, fixes and interface" "${other_code[@]}")
+
+$(changes "Docs, tests and builds" "${rest[@]}")
+
+</details>
+
+[Compare the code with $stable]($url/compare/$stable...$sha)
+
+## Network
+
+The network is ${pin_about%%: *} (OpenBench id \`$net_id\`): ${pin_about#*: }. $net_since It is also attached alone, as [$net_name]($get/$net_name), for builds without one inside (UCI option \`NNUEFile\`).
+
+## Reporting a game or a bug
+
+Please quote the engine's name, \`Luminex $BUILD_ID\`. It ends in the commit that this build was made from.
+
+## License
+
+The engine is licensed under GPL-3.0 and the network under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The network was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)) and on the sets [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) and [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove) by xushawn, all made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0). The copyright notices are in [NOTICE]($url/blob/$sha/NOTICE).
+EOF
 
 mapfile -t stale_releases < <(printf '%s\n' "${dev_tags[@]}" | grep -E "$pattern" || true)
 mapfile -t stale_tags < <(gh api "repos/$repo/git/matching-refs/tags/luminex-dev-" --jq '.[].ref' \
@@ -1221,6 +1218,6 @@ PY
 cmd=${1:-}
 shift || true
 case "$cmd" in
-    clang|musl|fetch-net|pgo-train|isa|name|net|simd|android|sde|dev-release|deps|bench-line) "cmd_${cmd//-/_}" "$@" ;;
-    *) sed -n '2,18p' "$0" >&2; exit 2 ;;
+    clang|musl|fetch-net|pgo-train|isa|bench|name|net|simd|android|sde|dev-release|deps|bench-line) "cmd_${cmd//-/_}" "$@" ;;
+    *) sed -n '2,19p' "$0" >&2; exit 2 ;;
 esac

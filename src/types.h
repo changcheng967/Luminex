@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <iostream>
 #include <cstdlib>
-#include <utility>  // std::to_underlying, std::unreachable (C++23)
+#include <utility>  // std::to_underlying (C++23)
 #include <format>   // std::format, std::formatter (C++20/23)
 #include <string>   // std::string (to_uci_string + std::formatter<Move>)
 
@@ -23,7 +23,6 @@ namespace luminex {
 using Key = uint64_t;
 using Value = int32_t;  // int16_t can overflow
 using Depth = int;
-using Direction = int;
 
 // Constants
 constexpr int MAX_PLY = 246;
@@ -151,14 +150,8 @@ public:
     constexpr uint16_t flags() const { return data_ & 0xF000; }
     constexpr uint16_t raw() const { return data_; }
 
-    constexpr bool is_capture() const {
-        uint16_t f = flags();
-        return (f & 0xC000) == 0x4000 || (f & 0xC000) == 0xC000;  // 0x4xxx or 0xCxxx-Fxxx
-    }
-
-    constexpr bool is_promotion() const {
-        return (flags() & 0xC000) >= 0x8000;  // 0x8xxx to 0xFxxx
-    }
+    constexpr bool is_capture() const { return (data_ & 0x4000) != 0; }     // 0x4xxx, 0x5xxx and 0xCxxx to 0xFxxx
+    constexpr bool is_promotion() const { return (data_ & 0x8000) != 0; }   // 0x8xxx to 0xFxxx
 
     constexpr bool is_castling() const {
         uint16_t f = flags();
@@ -167,18 +160,8 @@ public:
 
     constexpr bool is_en_passant() const { return flags() == MF_EN_PASSANT; }
 
-    constexpr PieceType promotion_type() const {
-        uint16_t f = flags();
-        if ((f & 0xC000) < 0x8000) return PT_NONE;  // Not a promotion
-        uint16_t low_bits = f & 0x3000;  // Bits 12-13
-        switch (low_bits) {
-            case 0x0000: return KNIGHT;
-            case 0x1000: return BISHOP;
-            case 0x2000: return ROOK;
-            case 0x3000: return QUEEN;
-        }
-        std::unreachable();  // low_bits is masked to 2 bits, so the four cases above are exhaustive
-    }
+    // Bits 12 and 13 of a promotion count from the knight to the queen
+    constexpr PieceType promotion_type() const { return is_promotion() ? PieceType(KNIGHT + (data_ >> 12 & 3)) : PT_NONE; }
 
     friend constexpr bool operator==(const Move&, const Move&) = default;
     constexpr explicit operator bool() const { return data_ != 0; }
@@ -261,9 +244,6 @@ inline std::string to_uci_string(Move m) {
 inline std::ostream& operator<<(std::ostream& os, Move m) {
     return os << to_uci_string(m);
 }
-
-using Score = Value;
-using Sign = int;
 
 } // namespace luminex
 

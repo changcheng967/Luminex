@@ -19,10 +19,7 @@
 namespace luminex {
 
 void init() {
-    init_zobrist();
-    init_evaluation();
-    // SPSA overrides from the working directory, but UCI options set later win
-    SPSAParams::get().load("spsa_params.txt");
+    Zobrist::init();
     // The transposition table (TranspositionTable::DEFAULT_MB) is allocated on
     // first use, so a GUI's Hash setting replaces it before it is touched.
 }
@@ -35,14 +32,10 @@ uint64_t perft(Position& pos, Depth depth) {
 
     uint64_t count = 0;
     for (ScoredMove* it = moves; it != end; ++it) {
-        if (!pos.do_move(it->move)) {
-            // A failed do_move changes nothing, so there is nothing to undo
-            continue;
-        }
+        if (!pos.do_move(it->move)) continue;   // it changed nothing
         count += perft(pos, depth - 1);
         pos.undo_move(it->move);
     }
-
     return count;
 }
 
@@ -53,13 +46,9 @@ uint64_t perft_divide(Position& pos, Depth depth) {
 
     uint64_t total = 0;
     for (ScoredMove* it = moves; it != end; ++it) {
-        if (!pos.do_move(it->move)) {
-            // A failed do_move changes nothing, so there is nothing to undo
-            continue;
-        }
-        uint64_t count = (depth == 1) ? 1 : perft(pos, depth - 1);
+        if (!pos.do_move(it->move)) continue;
+        const uint64_t count = perft(pos, depth - 1);
         pos.undo_move(it->move);
-
         std::cout << it->move << ": " << count << std::endl;
         total += count;
     }
@@ -187,7 +176,7 @@ int main(int argc, char* argv[]) {
         // checks the start position lacks before depth 5.
         struct PerftCase { const char* fen; int depth; uint64_t nodes; };
         static constexpr PerftCase PERFT_CASES[] = {
-            {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", 4, 197281},
+            {START_FEN, 4, 197281},
             {"r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1", 4, 4085603},
             {"8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1", 5, 674624},
             {"r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", 4, 422333},
@@ -197,68 +186,54 @@ int main(int argc, char* argv[]) {
         bool perft_ok = true;
         for (const PerftCase& c : PERFT_CASES) {
             pos.set(c.fen);
-            const uint64_t n = perft(pos, Depth(c.depth));
+            const uint64_t n = perft(pos, c.depth);
             std::cout << "Perft " << c.depth << ": " << n << " (expected " << c.nodes << ") " << c.fen << std::endl;
             perft_ok = perft_ok && n == c.nodes;
         }
-
-        auto end = high_resolution_clock::now();
-        auto ms = duration_cast<milliseconds>(end - start).count();
-        std::cout << "Time: " << ms << "ms" << std::endl;
-
-        if (perft_ok) {
-            std::cout << "ALL PERFT TESTS PASSED" << std::endl;
-        } else {
-            std::cout << "PERFT TESTS FAILED!" << std::endl;
-            return 1;
-        }
+        const auto ms = duration_cast<milliseconds>(high_resolution_clock::now() - start).count();
+        std::cout << "Time: " << ms << "ms\n" << (perft_ok ? "ALL PERFT TESTS PASSED" : "PERFT TESTS FAILED!") << std::endl;
+        if (!perft_ok) return 1;
 
         // OpenBench's bench contract: two lines, printed last because its parser
         // reads from the end. "Nodes searched" is the total of BENCH_FENS at
         // BENCH_DEPTH (or `bench <depth>`), each from cleared tables, on one
-        // thread and without a network. The HCE is integer-only, so every build
-        // counts the same nodes and the count fingerprints the search. "NPS" is
+        // thread and without a network, so that every build counts the same
+        // nodes and the count fingerprints the search alone. "NPS" is
         // the speed of these searches, which scales each worker's time control.
         // Only the searches are timed, not the clearing between them.
-        {
-            // `bench <depth>`: 1-30, the SearchDepth option's range. On the search
-            // thread below any of them runs on the stack every `go` has
-            const int bench_depth = argc > 2 ? std::clamp(std::atoi(argv[2]), 1, 30) : BENCH_DEPTH;
-            high_resolution_clock::duration bench_time{};
-            uint64_t bench_nodes = 0;
-            // On a search thread, as every `go` runs: its 32 MiB stack (SearchThread,
-            // thread.h), where Windows gives the main thread 1 MiB, which a bench
-            // position overflows
-            SearchThread bench_thread;
-            bench_thread.run([&] {
-                // Searches one position from cleared tables and returns the time it took
-                auto timed_search = [](const char* fen, int depth) {
-                    TT.clear();
-                    TT.new_search();
-                    clear_correction_history();
-                    clear_search_history();
-                    Position bp;
-                    bp.set(fen);
-                    SearchBudget bl;
-                    bl.max_depth = depth;
-                    stop = false;   // search() leaves the stop flags to its caller
-                    const auto t0 = high_resolution_clock::now();
-                    search(bp, bl);
-                    return high_resolution_clock::now() - t0;
-                };
-                // The first search of a run allocates the tables, so one that does not count comes first
-                timed_search(BENCH_FENS[0], 1);
-                for (const char* fen : BENCH_FENS) {
-                    bench_time += timed_search(fen, bench_depth);
-                    bench_nodes += nodes.load();
-                }
-            });
-            bench_thread.wait();
-            std::cout << "Nodes searched " << bench_nodes << std::endl;
-            const auto us = uint64_t(duration_cast<microseconds>(bench_time).count());
-            if (us > 0)
-                std::cout << "NPS " << bench_nodes * 1000000 / us << std::endl;
-        }
+
+        // `bench <depth>`: 1-30, the SearchDepth option's range
+        const int bench_depth = argc > 2 ? std::clamp(std::atoi(argv[2]), 1, 30) : BENCH_DEPTH;
+        high_resolution_clock::duration bench_time{};
+        uint64_t bench_nodes = 0;
+        // On a search thread, as every `go` runs: its 32 MiB stack (SearchThread,
+        // thread.h), where Windows gives the main thread 1 MiB, which a bench
+        // position overflows
+        SearchThread bench_thread;
+        bench_thread.run([&] {
+            // Searches one position from cleared tables and returns the time it took
+            auto timed_search = [](const char* fen, int depth) {
+                clear_learned();
+                Position bp;
+                bp.set(fen);
+                SearchBudget bl;
+                bl.max_depth = depth;
+                stop = false;   // search() leaves the stop flags to its caller
+                const auto t0 = high_resolution_clock::now();
+                search(bp, bl);
+                return high_resolution_clock::now() - t0;
+            };
+            // The first search of a run allocates the tables, so one that does not count comes first
+            timed_search(BENCH_FENS[0], 1);
+            for (const char* fen : BENCH_FENS) {
+                bench_time += timed_search(fen, bench_depth);
+                bench_nodes += nodes.load();
+            }
+        });
+        bench_thread.wait();
+        std::cout << "Nodes searched " << bench_nodes << std::endl;
+        if (const auto us = uint64_t(duration_cast<microseconds>(bench_time).count()))
+            std::cout << "NPS " << bench_nodes * 1000000 / us << std::endl;
         return 0;
     }
 

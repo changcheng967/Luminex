@@ -95,33 +95,6 @@ struct SearchParams {
     int multi_pv = 1;
     bool show_wdl = false;      // UCI "UCI_ShowWDL": append wdl W D L to info
     int move_overhead_ms = 30;  // UCI "Move Overhead": latency safety margin (ms)
-    // UCI "TimeSchedule", sudden death with an increment: 0 = a reserve that
-    // scales with the increment and the clock above it spread over 30 moves.
-    // 1 and 2 = schedules solved by dynamic programming over SPRT game lengths
-    // (1: every move worth the same, and 2, the default: early moves worth more).
-    // 1 and 2 also move at once with a single legal reply and never start an
-    // iteration that cannot finish before the hard limit.
-    int time_schedule = 2;
-    // UCI "TimeStability": 0 = fixed soft-limit factors for best-move
-    // stability, and 1, the default = factors measured on recorded searches (more
-    // time right after the best move changes, much less once it has held or
-    // the game is decided)
-    int time_stability = 1;
-    // UCI "TimeZeroInc", sudden death without an increment: 0 = the reserve
-    // formula of TimeSchedule 0, and 1, the default = the clock above a reserve
-    // (1 s, or 30 move overheads) spread over the value-weighted horizon
-    // (value_horizon() in search.cpp)
-    int time_zero_inc = 1;
-    // UCI "TimeMovesToGo", controls with moves to go: 0 = time_left /
-    // movestogo, and 1, the default = the clock above a small reserve spread over
-    // the value-weighted horizon to the last move before the next control
-    int time_moves_to_go = 1;
-    // UCI "TimeLag": 1 = the schedule also pays for what the clock loses on
-    // each move beyond the engine's own thinking (the connection's lag,
-    // measured from the clock: lag_estimate() in search.cpp), first out of the
-    // increment, the default, and 0 = it does not. Without measurable lag the
-    // two give the same budgets.
-    int time_lag = 1;
     // UCI "SyzygyProbeDepth": the endgame tables are probed at this depth and
     // above when a node has as many men as the largest table, and with fewer men,
     // at every depth. UCI "SyzygyProbeLimit": nodes with more men are never
@@ -133,11 +106,9 @@ struct SearchParams {
 // Root search
 Move search(Position& pos, const SearchBudget& request);
 
-// Correction history: clear on new game
-void clear_correction_history();
-
-// Search history: clear on new game
-void clear_search_history();
+// Forgets what the searches so far have learned: the hash table, the histories, the corrections and the kept evals. For a
+// new game, and where the evaluation changes
+void clear_learned();
 
 // The clock's lag measurement: clear on new game
 void clear_clock_lag();
@@ -158,15 +129,10 @@ int probe_wdl(Position& pos, bool& ok);
 int probe_dtz(Position& pos, bool& ok);
 }
 
-// UCI info output, and lower_bound marks the score as a lower bound
-void uci_info(const Position& pos, int depth, Value score, uint64_t nodes, int time,
-              int multipv = 1, Move seed_move = MOVE_NONE, bool lower_bound = false);
-
 // Search globals
 extern SearchParams params;
 extern std::atomic<uint64_t> nodes;
 extern std::atomic<bool> stop;
-extern int root_depth;
 extern int num_threads;
 extern std::atomic<bool> ponder_mode;
 extern std::atomic<bool> ponderhit_received;
@@ -176,8 +142,8 @@ extern std::atomic<bool> ponderhit_received;
 // a played move's clock is recorded for the next own move's lag sample.
 void hold_reply(const SearchBudget& request);
 void finish_clock(const SearchBudget& request);
-// After hold_reply, for a search's reply (not a book move's): the line a
-// reply after a ponderhit needs when none was printed since the hit.
+// After hold_reply: the line a reply after a ponderhit needs when none was
+// printed since the hit.
 void report_after_hit(const Position& root);
 
 } // namespace luminex

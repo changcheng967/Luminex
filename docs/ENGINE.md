@@ -65,9 +65,10 @@ a bare king on one side, and a queen against a single rook, bishop or knight.
 
 ### Without a network
 
-With `UseNNUE` off, or when no network is found, the hand-crafted evaluation
-plays. It scores material, piece squares, mobility, pawn structure, passed
-pawns, king safety and known endgames.
+The engine does not play without a network. When it finds none, `go` prints an
+error and ends the program. Only `bench` searches without one, by a count of the
+men, each worth a little more near the middle of the board. So its node count
+tells one search from another and stays the same when the network changes.
 
 ## Search
 
@@ -247,17 +248,18 @@ searches of positions from SPRT games, and Stockfish 19 scored every move
 proposed along the way. That gives the gain from doubling the thinking time, by
 game phase from 1,500 positions and by how stable the best move is from 6,000.
 
-| Part | Option | How it is set | Gain in Elo |
-|---|---|---|---|
-| Schedule | `TimeSchedule` | A dynamic program over move number and clock, on the lengths of 16,732 games | [+72.22 +- 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1 |
-| Stop rule | `TimeStability` | The measured value of more time at each stability of the best move | [+8.32 +- 5.29](https://bench.luminexchess.com/test/52/) at 10+0.1 |
-| No increment | `TimeZeroInc` | The clock over the value-weighted number of moves left | [+5.60 +- 4.17](https://bench.luminexchess.com/test/56/) at 10+0 |
-| Moves to go | `TimeMovesToGo` | The same, up to the next time control | [+11.01 +- 6.21](https://bench.luminexchess.com/test/57/) at 40 moves in 10 s |
+| Part | How it is set | Gain in Elo |
+|---|---|---|
+| Schedule | A dynamic program over move number and clock, on the lengths of 16,732 games | [+72.22 +- 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1 |
+| Stop rule | The measured value of more time at each stability of the best move | [+8.32 +- 5.29](https://bench.luminexchess.com/test/52/) at 10+0.1 |
+| No increment | The clock over the value-weighted number of moves left | [+5.60 +- 4.17](https://bench.luminexchess.com/test/56/) at 10+0 |
+| Moves to go | The same, up to the next time control | [+11.01 +- 6.21](https://bench.luminexchess.com/test/57/) at 40 moves in 10 s |
 
 The stop rule sets a soft limit. It is 2.4 times the ideal time just after the
 best move changes and falls to 0.5 times once the move has held for six
 iterations. A hard limit of at most twice the ideal time cuts the top of that
-range.
+range. The engine also measures what the clock loses on each move beyond its own
+thinking and pays for it, first out of the increment.
 
 Time spent pondering counts as thinking time on the move, so a ponder hit
 continues the budget instead of starting a new one.
@@ -302,7 +304,6 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 | `UCI_ShowWDL` | false | true, false | Adds win, draw and loss per mille to the info lines |
 | `Move Overhead` | 30 | 0 to 5000 | Milliseconds kept back on each move |
 | `Contempt` | 0 | -1000 to 1000 | Avoids draws, in internal units |
-| `BookFile` | empty | a file | Polyglot opening book |
 | `SyzygyPath` | empty | folders | Syzygy endgame tables |
 | `SyzygyProbeDepth` | 1 | 1 to 100 | Least depth at which the largest tables are asked |
 | `SyzygyProbeLimit` | 7 | 0 to 7 | Most men on the board when the tables are asked |
@@ -317,7 +318,6 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 
 | Option | Default | Values | What it does |
 |---|---|---|---|
-| `UseNNUE` | true | true, false | Evaluates with the network, or without it by hand-crafted rules |
 | `NNUEFile` | the built-in network | a file | Loads another network |
 | `SimdLevel` | auto | a kernel level | Forces `avx512vnni`, `avx512`, `avxvnni`, `avx2` or `base`, or on ARM `dotprod` or `base` |
 
@@ -328,16 +328,9 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 
 | Option | Default | Values | What it does |
 |---|---|---|---|
-| `TimeSchedule` | 2 | 0 to 2 | Schedule with an increment |
-| `TimeStability` | 1 | 0 or 1 | Stop rule |
-| `TimeZeroInc` | 1 | 0 or 1 | Schedule without an increment |
-| `TimeMovesToGo` | 1 | 0 or 1 | Schedule with moves to go |
-| `TimeLag` | 1 | 0 or 1 | Pays for the lag the clock shows, first out of the increment |
 | `SearchDepth` | 0 | 0 to 30 | Above 0, a fixed depth instead of the clock |
 | `NodesPerMove` | 0 | 0 to 100,000,000 | Above 0, a fixed number of nodes a move |
 
-- The time options select the old formula at 0 and the solved one at the
-  default. `TimeSchedule` 1 is an earlier solution that values early moves less.
 - The search constants that SPSA tunes are options too (`SPSAParams` in
   [`src/params.h`](../src/params.h)).
 
@@ -485,12 +478,11 @@ src/
   tt.h/.cpp           the hash table
   largepages.h        large pages for the hash table, network and histories
   tbprobe.cpp         the Syzygy reader
-  book.h/.cpp         the Polyglot book
 
   nnue.h/.cpp         the network: loading, lanes, relations, kernel levels
   nnue_kernels.h      its SIMD kernels, written once for every level
-  evaluate.h          the hand-crafted evaluation's features and values
-  evaluation.cpp      the hand-crafted evaluation and the endings by rules
+  evaluate.h          what the search asks of the evaluation
+  evaluation.cpp      the endings by rules, and the count without a network
   kpk.cpp             king and pawn against king, solved at the first question
 
 docs/ENGINE.md        this page
@@ -527,7 +519,6 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 
 - The correction history, its tables and what they look at
 - Stopping by the stability of the best move
-- The features of the hand-crafted evaluation
 
 ### From elsewhere
 

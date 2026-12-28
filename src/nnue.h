@@ -6,9 +6,9 @@
 // NNUE
 // =====================================================================================================================
 
-// NNUE evaluation, switched by the UCI option UseNNUE (on by default). When it
-// is off or no net is loaded, the engine uses the HCE eval. The net formats,
-// written by Luminex-NNUE's trainer, are described in nnue.cpp's loader.
+// The network that evaluates. The engine does not play without one, and only
+// `bench` searches so (evaluation.cpp). The net formats, written by
+// Luminex-NNUE's trainer, are described in nnue.cpp's loader.
 #include <string>
 #include <vector>
 
@@ -43,22 +43,13 @@ bool has_embedded();
 // python-chess warn on any line but readyok after setoption or isready.
 std::string take_report();
 
-// True iff a net is loaded AND the user enabled UseNNUE. evaluate() checks this.
-bool enabled();
-
-// Set the UseNNUE flag.
-void set_enabled(bool on);
+// Whether a net is loaded
+bool loaded();
 
 // The NNUE eval for the position, in engine eval units (centipawns).
 // Reads the incremental accumulator (must be current, see refresh/update).
-// Only valid when enabled() is true.
+// Only valid when loaded() is true.
 Value evaluate(const Position& pos);
-
-// Whether a net is currently loaded (independent of the enabled flag).
-bool loaded();
-
-// Print the profiling counters (evals, updates, refreshes and their times) to stderr.
-void print_stats();
 
 // gen768t (LNT8) debugging, for the relrows and lanes UCI commands. relation_rows: the position's relation and
 // pawn-pair rows for White's and Black's perspective, sorted, one "relrows <side> <n> <rows...>" line each

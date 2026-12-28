@@ -19,26 +19,6 @@ using Bitboard = uint64_t;
 constexpr Bitboard BB_EMPTY = 0ULL;
 constexpr Bitboard BB_ALL = ~BB_EMPTY;
 
-// Individual squares
-constexpr Bitboard BB_SQUARES[64] = {
-    0x0000000000000001ULL, 0x0000000000000002ULL, 0x0000000000000004ULL, 0x0000000000000008ULL,
-    0x0000000000000010ULL, 0x0000000000000020ULL, 0x0000000000000040ULL, 0x0000000000000080ULL,
-    0x0000000000000100ULL, 0x0000000000000200ULL, 0x0000000000000400ULL, 0x0000000000000800ULL,
-    0x0000000000001000ULL, 0x0000000000002000ULL, 0x0000000000004000ULL, 0x0000000000008000ULL,
-    0x0000000000010000ULL, 0x0000000000020000ULL, 0x0000000000040000ULL, 0x0000000000080000ULL,
-    0x0000000000100000ULL, 0x0000000000200000ULL, 0x0000000000400000ULL, 0x0000000000800000ULL,
-    0x0000000001000000ULL, 0x0000000002000000ULL, 0x0000000004000000ULL, 0x0000000008000000ULL,
-    0x0000000010000000ULL, 0x0000000020000000ULL, 0x0000000040000000ULL, 0x0000000080000000ULL,
-    0x0000000100000000ULL, 0x0000000200000000ULL, 0x0000000400000000ULL, 0x0000000800000000ULL,
-    0x0000001000000000ULL, 0x0000002000000000ULL, 0x0000004000000000ULL, 0x0000008000000000ULL,
-    0x0000010000000000ULL, 0x0000020000000000ULL, 0x0000040000000000ULL, 0x0000080000000000ULL,
-    0x0000100000000000ULL, 0x0000200000000000ULL, 0x0000400000000000ULL, 0x0000800000000000ULL,
-    0x0001000000000000ULL, 0x0002000000000000ULL, 0x0004000000000000ULL, 0x0008000000000000ULL,
-    0x0010000000000000ULL, 0x0020000000000000ULL, 0x0040000000000000ULL, 0x0080000000000000ULL,
-    0x0100000000000000ULL, 0x0200000000000000ULL, 0x0400000000000000ULL, 0x0800000000000000ULL,
-    0x1000000000000000ULL, 0x2000000000000000ULL, 0x4000000000000000ULL, 0x8000000000000000ULL
-};
-
 // Ranks
 constexpr Bitboard BB_RANK_1 = 0x00000000000000FFULL;
 constexpr Bitboard BB_RANK_2 = 0x000000000000FF00ULL;
@@ -48,11 +28,6 @@ constexpr Bitboard BB_RANK_5 = 0x000000FF00000000ULL;
 constexpr Bitboard BB_RANK_6 = 0x0000FF0000000000ULL;
 constexpr Bitboard BB_RANK_7 = 0x00FF000000000000ULL;
 constexpr Bitboard BB_RANK_8 = 0xFF00000000000000ULL;
-
-constexpr Bitboard BB_RANKS[8] = {
-    BB_RANK_1, BB_RANK_2, BB_RANK_3, BB_RANK_4,
-    BB_RANK_5, BB_RANK_6, BB_RANK_7, BB_RANK_8
-};
 
 // Files
 constexpr Bitboard BB_FILE_A = 0x0101010101010101ULL;
@@ -64,24 +39,12 @@ constexpr Bitboard BB_FILE_F = 0x2020202020202020ULL;
 constexpr Bitboard BB_FILE_G = 0x4040404040404040ULL;
 constexpr Bitboard BB_FILE_H = 0x8080808080808080ULL;
 
-constexpr Bitboard BB_FILES[8] = {
-    BB_FILE_A, BB_FILE_B, BB_FILE_C, BB_FILE_D,
-    BB_FILE_E, BB_FILE_F, BB_FILE_G, BB_FILE_H
-};
-
-constexpr Bitboard BB_CENTER = BB_SQUARES[D4] | BB_SQUARES[E4] | BB_SQUARES[D5] | BB_SQUARES[E5];
-
-// Bitboard utility functions
-constexpr Bitboard square_bb(Square s) {
-    return (s >= 0 && s < 64) ? BB_SQUARES[s] : BB_EMPTY;
-}
+// Bitboard utility functions. A square's bit is none for SQUARE_NONE
+constexpr Bitboard square_bb(Square s) { return Bitboard(is_ok(s)) << (s & 63); }
 // Bit scans and counts from <bit>: constexpr on every compiler, and one
 // instruction each with BMI1 and POPCNT (tzcnt and popcnt in x86-64-v3).
 constexpr Square lsb(Bitboard b) { return static_cast<Square>(std::countr_zero(b)); }
 constexpr int popcount(Bitboard b) { return std::popcount(b); }
-constexpr Bitboard square_bb(File f, Rank r) { return BB_SQUARES[make_square(f, r)]; }
-constexpr Bitboard rank_bb(Rank r) { return BB_RANKS[r]; }
-constexpr Bitboard file_bb(File f) { return BB_FILES[f]; }
 
 inline Square pop_lsb(Bitboard& b) {
     [[assume(b != 0)]];  // every caller invokes pop_lsb only on a non-empty bitboard
@@ -102,45 +65,30 @@ constexpr Bitboard pawn_attacks_bb(Color c, Bitboard b) {
 }
 
 // Pawn, knight and king attacks from one square: tables built at compile time
-// from the shift formulas below, so each lookup is one load. Entry 64 is
+// from shifts of its bit, so each lookup is one load. Entry 64 is
 // SQUARE_NONE's, empty as square_bb makes it.
 namespace attack_tables {
-constexpr Bitboard pawn_from(Color c, Square s) { return pawn_attacks_bb(c, square_bb(s)); }
-constexpr Bitboard knight_from(Square s) {
-    const Bitboard b = square_bb(s);
+template <class Attacks>
+constexpr std::array<Bitboard, 65> by_square(Attacks attacks) {
+    std::array<Bitboard, 65> t{};
+    for (int s = 0; s <= 64; ++s) t[s] = attacks(square_bb(Square(s)));
+    return t;
+}
+inline constexpr std::array<Bitboard, 65> PAWN[2] = {by_square([](Bitboard b) { return pawn_attacks_bb(WHITE, b); }),
+                                                     by_square([](Bitboard b) { return pawn_attacks_bb(BLACK, b); })};
+inline constexpr std::array<Bitboard, 65> KNIGHT = by_square([](Bitboard b) {
     return (((b << 17) | (b >> 15)) & ~BB_FILE_A)
          | (((b << 10) | (b >> 6))  & ~(BB_FILE_A | BB_FILE_B))
          | (((b << 6)  | (b >> 10)) & ~(BB_FILE_G | BB_FILE_H))
          | (((b << 15) | (b >> 17)) & ~BB_FILE_H);
-}
-constexpr Bitboard king_from(Square s) {
-    const Bitboard b = square_bb(s);
-    return ((b << 8) | (b >> 8))
-         | ((b << 7) & ~BB_FILE_H) | ((b << 9) & ~BB_FILE_A)
-         | ((b >> 7) & ~BB_FILE_A) | ((b >> 9) & ~BB_FILE_H)
-         | ((b << 1) & ~BB_FILE_A) | ((b >> 1) & ~BB_FILE_H);
-}
-inline constexpr std::array<std::array<Bitboard, 65>, 2> PAWN = [] {
-    std::array<std::array<Bitboard, 65>, 2> t{};
-    for (int s = 0; s <= 64; ++s) {
-        t[0][s] = pawn_from(WHITE, Square(s));
-        t[1][s] = pawn_from(BLACK, Square(s));
-    }
-    return t;
-}();
-inline constexpr std::array<Bitboard, 65> KNIGHT = [] {
-    std::array<Bitboard, 65> t{};
-    for (int s = 0; s <= 64; ++s) t[s] = knight_from(Square(s));
-    return t;
-}();
-inline constexpr std::array<Bitboard, 65> KING = [] {
-    std::array<Bitboard, 65> t{};
-    for (int s = 0; s <= 64; ++s) t[s] = king_from(Square(s));
-    return t;
-}();
+});
+inline constexpr std::array<Bitboard, 65> KING = by_square([](Bitboard b) {
+    const Bitboard row = b | shift_e(b) | shift_w(b);
+    return (row | shift_n(row) | shift_s(row)) & ~b;
+});
 }  // namespace attack_tables
 
-constexpr Bitboard pawn_attacks_bb(Color c, Square s) { return attack_tables::PAWN[c == WHITE ? 0 : 1][s]; }
+constexpr Bitboard pawn_attacks_bb(Color c, Square s) { return attack_tables::PAWN[c][s]; }
 constexpr Bitboard knight_attacks_bb(Square s) { return attack_tables::KNIGHT[s]; }
 constexpr Bitboard king_attacks_bb(Square s) { return attack_tables::KING[s]; }
 
@@ -168,9 +116,7 @@ constexpr Bitboard between_bb(Square s1, Square s2) {
 
 // Distance between squares
 inline int distance(Square s1, Square s2) {
-    int f = std::abs(int(file_of(s1)) - int(file_of(s2)));
-    int r = std::abs(int(rank_of(s1)) - int(rank_of(s2)));
-    return (f > r) ? f : r;
+    return std::max(std::abs(file_of(s1) - file_of(s2)), std::abs(rank_of(s1) - rank_of(s2)));
 }
 
 constexpr bool more_than_one(Bitboard b) {
@@ -231,6 +177,17 @@ constexpr Bitboard bishop_attacks_bb(Square s, Bitboard occupied) {
 
 constexpr Bitboard queen_attacks_bb(Square s, Bitboard occupied) {
     return rook_attacks_bb(s, occupied) | bishop_attacks_bb(s, occupied);
+}
+
+// What a knight, bishop, rook, queen or king attacks
+constexpr Bitboard attacks_bb(PieceType pt, Square s, Bitboard occupied) {
+    switch (pt) {
+        case KNIGHT: return knight_attacks_bb(s);
+        case BISHOP: return bishop_attacks_bb(s, occupied);
+        case ROOK: return rook_attacks_bb(s, occupied);
+        case QUEEN: return queen_attacks_bb(s, occupied);
+        default: return king_attacks_bb(s);
+    }
 }
 
 // The same on an empty board
