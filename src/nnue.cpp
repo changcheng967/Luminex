@@ -310,7 +310,7 @@ struct DenseTail {
     std::vector<int8_t> l2_w_file, l3_w_file;   // L2 and L3 as the file stores them (output-major)
     WeightBytes l2_w_i8, l3_w_i8;       // the same, arranged for the kernels in use (arrange_tails)
     WeightBytes out_w_i8;
-    std::vector<uint8_t> l2_slot;   // L2Layout::Groups: each input chunk's slot (group_chunks)
+    std::vector<uint16_t> l2_slot;   // L2Layout::Groups: where each input chunk's slot begins (group_chunks)
     std::vector<float> l2_b, l3_b;
     // A dot of int8 weights (w x s) with uint8 activations (a x 127) becomes
     // the float sum when multiplied by 1 / (s x 127): one factor per output.
@@ -704,7 +704,7 @@ static void arrange_tails() {
                 std::vector<uint8_t> order;
                 v.l2_group = group_chunks(t.l2_w_file, L2, total_in, order);
                 t.l2_slot.assign(nslot, 0);
-                for (int s = 0; s < nslot; ++s) t.l2_slot[order[s]] = uint8_t(s);
+                for (int s = 0; s < nslot; ++s) t.l2_slot[order[s]] = uint16_t(32 * s);
                 t.l2_w_i8.assign(t.l2_w_file.size(), 0);
                 // Within a chunk the bytes go in vpacksswb's order, the middle two quarters swapped: the kernel
                 // stores its activations as packed (the lanes group_chunks bounds stay whole)

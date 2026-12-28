@@ -111,16 +111,15 @@ moves are reduced by. Promotions are never skipped.
 - No further quiet move is searched after a number of legal moves that grows
   with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
   smaller below, which is ours.
-- A quiet move is skipped when its tables give it too small a chance to beat
-  alpha for the depth.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
-  reach alpha.
+  reach alpha. The chance that its tables give a quiet move to beat alpha counts
+  as more or less depth there.
 - A move is skipped when it loses too much material by exchange. A quiet move
   may lose more where the node is expected to fail low, since nobody looks again
   at what is skipped there, and less where it is expected to cut. This is ours.
 
 The quiet moves come in the order of that chance. So the first one that is
-skipped for its chance or for the static eval ends them.
+skipped for the static eval ends them.
 
 ### Reductions
 

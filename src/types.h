@@ -28,15 +28,13 @@ using Depth = int;
 constexpr int MAX_PLY = 246;
 constexpr int MAX_MOVES = 512;
 
-// The move sets the generator produces: legal moves, captures and
-// promotions, quiet moves, evasions of a check, and every pseudo-legal move
-// outside check
+// The move sets the generator produces: legal moves, captures and queen
+// promotions, and quiet moves. The last two are pseudo-legal, in check those
+// alone that answer it
 enum MoveSet : int {
     MOVES_LEGAL,
     MOVES_CAPTURES,
-    MOVES_QUIETS,
-    MOVES_EVASIONS,
-    MOVES_PSEUDO
+    MOVES_QUIETS
 };
 
 // Piece types
@@ -47,8 +45,7 @@ enum PieceType : uint8_t {
     ROOK,
     QUEEN,
     KING,
-    PT_NONE = 255,  // not 6, which would conflict with piece values
-    ALL_PIECES = 7
+    PT_NONE
 };
 
 // Colors
@@ -99,10 +96,10 @@ enum Piece : uint8_t {
 };
 
 constexpr Piece make_piece(Color c, PieceType pt) { return static_cast<Piece>(std::to_underlying(c) * 6 + std::to_underlying(pt)); }
-// One comparison gives both, where a division and its remainder took the multiplier. p is a piece, not NO_PIECE
+// One comparison gives both, where a division and its remainder took the multiplier. NO_PIECE has the type PT_NONE, and
+// for its colour color_of_piece asks first
+constexpr PieceType piece_type_of(Piece p) { return static_cast<PieceType>(p >= BLACK_PAWN ? p - 6 : p); }
 constexpr Color piece_color(Piece p) { return p >= BLACK_PAWN ? BLACK : WHITE; }
-constexpr PieceType piece_kind(Piece p) { return static_cast<PieceType>(p >= BLACK_PAWN ? p - 6 : p); }
-constexpr PieceType piece_type_of(Piece p) { return p == NO_PIECE ? PT_NONE : piece_kind(p); }
 constexpr Color color_of_piece(Piece p) { return p == NO_PIECE ? NO_COLOR : piece_color(p); }
 
 // Move flags (16-bit move encoding: from(6) to(6) flags(4))
@@ -182,12 +179,9 @@ constexpr Value VALUE_MATE = 29000;
 constexpr Value VALUE_MATE_IN_MAX_PLY = VALUE_MATE - 256;
 constexpr Value VALUE_KNOWN_WIN = 15000;
 
-// Piece values for evaluation
-constexpr Value PAWN_VALUE   = 100;
-constexpr Value KNIGHT_VALUE = 330;
-constexpr Value BISHOP_VALUE = 330;
-constexpr Value ROOK_VALUE   = 500;
-constexpr Value QUEEN_VALUE  = 1000;
+// What a piece is worth in an exchange, by its type. The king is never lost
+constexpr Value PIECE_VALUE[PT_NONE + 1] = {100, 330, 330, 500, 1000, 0, 0};
+constexpr Value PAWN_VALUE = PIECE_VALUE[PAWN];
 
 // Utility functions
 constexpr Color operator~(Color c) { return static_cast<Color>(c ^ 1); }
