@@ -37,7 +37,7 @@ struct Windows {
     int board, rel;   // how many steps the windows of the piece-square lanes and of the relation lanes reach below 0
 };
 // The activation of a lane c between 0 and LANE_ONE is c * c / 2^LANE_SHIFT to the nearest whole number, up to LANE_TOP
-inline constexpr int LANE_SHIFT = LANE_ONE > 45 ? 5 : LANE_ONE > 32 ? 4 : 3;
+inline constexpr int LANE_SHIFT = LANE_ONE > 90 ? 7 : LANE_ONE > 63 ? 6 : LANE_ONE > 45 ? 5 : LANE_ONE > 32 ? 4 : 3;
 inline constexpr int LANE_TOP = (LANE_ONE * LANE_ONE + (1 << (LANE_SHIFT - 1))) >> LANE_SHIFT;
 
 // How a kernel set wants L2's int8 weights (2*L1 inputs x L2 outputs)
@@ -538,9 +538,9 @@ inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm256_sub_epi8(a, b); }
 inline LaneV lanev_set1(int x) { return _mm256_set1_epi8(int8_t(x)); }
 inline LaneV lanev_over(LaneV a, LaneV b) { return _mm256_subs_epu8(a, b); }
 inline LaneV lanev_min(LaneV a, LaneV b) { return _mm256_min_epu8(a, b); }
-// Here the squares are looked up, 16 of them in a table, since Zen 2 has one pipe for multiplies and the dense layer fills
-// it. A byte whose top bit is set looks up 0, so each c speaks in its own table, but from 32 on also in the second one,
-// and the third holds the difference
+// Up to 47 steps the squares are looked up here, 16 of them in a table, since Zen 2 has one pipe for multiplies and the
+// dense layer fills it. A byte whose top bit is set looks up 0, so each c speaks in its own table, but from 32 on also in
+// the second one, and the third holds the difference
 struct Squares { alignas(16) uint8_t of[3][16]; };
 constexpr Squares lane_squares() {
     Squares t{};
@@ -553,12 +553,17 @@ constexpr Squares lane_squares() {
     return t;
 }
 constexpr Squares SQUARES = lane_squares();
-static_assert(LANE_ONE < 48);
 inline LaneV lanev_squares(LaneV c) {
-    const auto table = [](int k) { return _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)SQUARES.of[k])); };
-    return _mm256_add_epi8(_mm256_add_epi8(_mm256_shuffle_epi8(table(0), _mm256_add_epi8(c, _mm256_set1_epi8(0x70))),
-                                           _mm256_shuffle_epi8(table(1), _mm256_sub_epi8(c, _mm256_set1_epi8(16)))),
-                           _mm256_shuffle_epi8(table(2), _mm256_sub_epi8(c, _mm256_set1_epi8(32))));
+    if constexpr (LANE_ONE < 48) {
+        const auto table = [](int k) { return _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)SQUARES.of[k])); };
+        return _mm256_add_epi8(_mm256_add_epi8(_mm256_shuffle_epi8(table(0), _mm256_add_epi8(c, _mm256_set1_epi8(0x70))),
+                                               _mm256_shuffle_epi8(table(1), _mm256_sub_epi8(c, _mm256_set1_epi8(16)))),
+                               _mm256_shuffle_epi8(table(2), _mm256_sub_epi8(c, _mm256_set1_epi8(32))));
+    }
+    const LaneV byte = _mm256_set1_epi16(0xFF), half = _mm256_set1_epi16(1 << (LANE_SHIFT - 1));
+    const LaneV even = _mm256_and_si256(c, byte), odd = _mm256_srli_epi16(c, 8);
+    return _mm256_or_si256(_mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(even, even), half), LANE_SHIFT),
+                           _mm256_andnot_si256(byte, _mm256_slli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(odd, odd), half), 8 - LANE_SHIFT)));
 }
 #elif defined(LK_SSE2_LANES)
 #define LANEV 16
