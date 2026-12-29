@@ -797,9 +797,10 @@ static void set_time_budget(const Position& pos) {
     const int64_t gain = std::max<int64_t>(0, time_inc - lag);
     const int64_t loss = std::max<int64_t>(0, lag - time_inc);
     // With an increment the clock keeps a floor for a lag that nobody could
-    // foresee: half a second, or ten move overheads if more, and at most ten
-    // increments. Below it `above` is negative, so that the clock climbs back.
-    const int64_t floor = std::min(10 * time_inc, std::max<int64_t>(500, 10 * overhead));
+    // foresee: the most of half a second, an increment and ten lags, the
+    // option's or the measured one, but at most ten increments. Below it
+    // `above` is negative, so that the clock climbs back.
+    const int64_t floor = std::min(10 * time_inc, std::max<int64_t>({500, time_inc, 10 * std::max(overhead, lag)}));
     const int64_t above = time_left - overhead - floor;
 
     int64_t target, hard, least = time_inc + 50;   // the time to aim at, and the most and the least of the hard limit
