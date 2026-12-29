@@ -249,6 +249,8 @@ struct SearchWorker {
     NodeOdds node_odds;
     // What each root move, by its squares, was worth when it was last searched. Emptied before every search
     int16_t root_value[64][64];
+    // The depth of the last iteration in which each root move led, 0 for one that never did
+    int16_t root_led[64][64];
     // In correction_keys' order, 32 KiB each. Per worker: shared, every thread
     // would write six of their lines a node.
     CorrectionTable corrections[6];
@@ -2247,11 +2249,14 @@ void finish_clock(const SearchBudget& request) {
 
 // The root moves of one iteration, in the order that the main thread and every helper search them: the previous
 // iteration's best move, captures by MVV-LVA, promotions, and quiet moves by history. Returns the list's end
-static ScoredMove* ordered_root_moves(const Position& pos, ScoredMove* moves, Move best_before) {
+static ScoredMove* ordered_root_moves(const Position& pos, ScoredMove* moves, Move best_before, int depth) {
     ScoredMove* const end = generate_root_moves(pos, moves);
+    const SPSAParams& sp = SPSAParams::get();
     for (ScoredMove* it = moves; it != end; ++it) {
         const Move m = it->move;
+        const int led = worker->root_led[int(m.from())][int(m.to())];
         it->value = m == best_before ? 2000000
+                  : sp.rival_first && led && depth - led <= sp.rival_age ? 1500000 + led
                   : m.is_capture() ? 1000000 + mvv_lva(pos, m)
                   : m.is_promotion() ? 900000 + m.promotion_type() * 10000
                                      : main_history(worker, pos.piece_on(m.from()), m);
@@ -2306,6 +2311,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
         // Each move's gap is measured from the best of these moves by their last searches
         const auto last_value = [](Move m) -> int16_t& { return worker->root_value[int(m.from())][int(m.to())]; };
+        const auto led_at = [](Move m) -> int16_t& { return worker->root_led[int(m.from())][int(m.to())]; };
         int last_best = -VALUE_INFINITE;
         for (const ScoredMove* it = moves; it != end; ++it) last_best = std::max(last_best, int(last_value(it->move)));
 
@@ -2328,25 +2334,29 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             // its rank takes off at any PV node (the move loop's sum), and again in full where it beats alpha.
             // Stockfish reduces at its root too. The gap is ours: a move that ended within 20 of the best one last time
             // beats it in 0.8 of 100 cases, one that ended 40 and more behind in 0.1, so it goes up to a ply shallower
-            Value value = VALUE_ZERO;
+            Value value = VALUE_ZERO, bar = best_alpha;
             if (moves_searched > 0) {
                 const int rank = moves_searched + 1;
                 const int gap = last_best - last_value(it->move);
                 const SPSAParams& sp = SPSAParams::get();
+                const int led = led_at(it->move);
+                const bool rival = led && depth - led <= sp.rival_age;
+                if (rival && best_alpha > alpha) bar = std::max(alpha, Value(best_alpha - sp.rival_margin));
                 const int reduction = (log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)] + RANK_OFFSET - RANK_PV_NODE
                                        + RANK_ON_PV + LMR_OFFSET - LMR_ON_PV - LMR_RANK * rank
-                                       + std::clamp((gap - 30) * 10, -300, LMR_PLY) * sp.root_gap / 100) * sp.root_pct / 100;
+                                       + std::clamp((gap - 30) * 10, -300, LMR_PLY) * sp.root_gap / 100) * sp.root_pct / 100
+                                    - (rival ? sp.rival_less : 0);
                 const int first_depth = std::min(full_depth, std::max(1, full_depth - reduction / LMR_PLY) + 1);
                 worker->stack[0].reduction = full_depth - first_depth;   // the reply's hindsight rule reads it
-                value = search_child(best_alpha, best_alpha + 1, first_depth, true);
+                value = search_child(bar, bar + 1, first_depth, true);
                 worker->stack[0].reduction = 0;
-                if (first_depth < full_depth && value > best_alpha) {
+                if (first_depth < full_depth && value > bar) {
                     worker->stack[1].re_search = true;
-                    value = search_child(best_alpha, best_alpha + 1, full_depth, true);
+                    value = search_child(bar, bar + 1, full_depth, true);
                     worker->stack[1].re_search = false;
                 }
             }
-            if (moves_searched == 0 || (value > best_alpha && value < beta)) value = search_child(best_alpha, beta, full_depth, false);
+            if (moves_searched == 0 || (value > bar && value < beta)) value = search_child(best_alpha, beta, full_depth, false);
 
             pos.undo_move(it->move);
             if (stop.load(std::memory_order_relaxed)) break;   // a stopped search's value is not used
@@ -2385,13 +2395,16 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         } else if (r.best_value >= beta) {
             // Fail high: raise beta only, and the move that failed high leads the re-search
             fail_high_streak++;
+            led_at(r.best_move) = int16_t(depth);
             r.proven_move = r.best_move;
             r.proven_value = r.best_value;
             ScoredMove* const best = std::find_if(moves, end, [&](const ScoredMove& sm) { return sm.move == r.best_move; });
             std::rotate(moves, best, best + 1);
             beta = std::min(VALUE_INFINITE, r.best_value + delta);
-        } else
+        } else {
+            if (r.best_move) led_at(r.best_move) = int16_t(depth);
             break;   // the score stands inside the window
+        }
         delta += delta / 2;
         if (r.aspiration_attempts == 5) {
             alpha = -VALUE_INFINITE;
@@ -2428,6 +2441,7 @@ static void begin_worker_search(SearchWorker* w, const Position& pos) {
     local_nodes = last_reported_nodes = 0;
     std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
     std::memset(w->root_value, 0x80, sizeof(w->root_value));   // below any value
+    std::memset(w->root_led, 0, sizeof(w->root_led));
     for (int i = 0; i < int(std::size(w->stack_room)); ++i) {
         Stack& entry = w->stack_room[i];
         entry.ply = i - SearchWorker::BEFORE_ROOT - 1;
@@ -2472,7 +2486,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
     for (int d = 1; d <= depth_limit() && !stop.load(std::memory_order_relaxed);
          d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1))) {
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* const end = ordered_root_moves(pos_copy, moves, last.best_move);
+        ScoredMove* const end = ordered_root_moves(pos_copy, moves, last.best_move, d);
         last = root_iteration(pos_copy, moves, end, d, last.best_value);
     }
     report_nodes();
@@ -2604,7 +2618,7 @@ Move search(Position& pos, const SearchBudget& request) {
         const uint64_t nodes_before = nodes.load(std::memory_order_relaxed);
         main_depth.store(depth, std::memory_order_relaxed);   // the helpers keep up with it (helper_thread_func)
         ScoredMove moves[MAX_MOVES];
-        ScoredMove* const end = ordered_root_moves(pos, moves, best_move);
+        ScoredMove* const end = ordered_root_moves(pos, moves, best_move, depth);
         const RootIteration iter = root_iteration(pos, moves, end, depth, last.best_value);
         if (stop.load(std::memory_order_relaxed)) {
             // Unfinished, but a move that it has proven better is played all the
