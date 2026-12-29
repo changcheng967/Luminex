@@ -279,20 +279,24 @@ a [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs
 of every run.
 
 The current network learned from Leela Chess Zero data: test91's games (standard
-and Chess960) and test80 games from the BT4 training corpus, and for a part of its
-last run Leela's games of 2021 to 2023. In that run, 1.2 million steps long, 3
-percent of the weight lay on positions from inside Stockfish's search, sampled
-during its self-play
+and Chess960), test80 games from the BT4 training corpus and Leela's games of 2021
+to 2023. Its last run was five million steps long, 4.2 million of them at a
+constant rate and 800,000 at a falling one. 3 percent of the weight lay on
+positions from inside a search. They were sampled in Stockfish's search during its
+self-play
 ([sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
-by xushawn, at the share of Stockfish's own recipe), and 3 to 4.5 percent on
-positions one random quiet move away from Leela's games and on those behind the
-best answer to it
+by xushawn, at the share of Stockfish's own recipe), and in the last part a ninth
+of them in Luminex's own. In that part 4.5 percent of the weight lay on positions
+one random quiet move away from a game and on those behind the best answer to it.
+They come from Leela's games
 ([t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove), also by
-xushawn). A search meets such positions all the time and good games never show
-them. Every position carries the value of Leela's BT4 network.
+xushawn) and from Luminex's test games. A search meets such positions all the time
+and good games never show them. Every position carries the value of Leela's BT4
+network. Those out of Luminex's games and searches are public as
+[luminex-training-data](https://huggingface.co/datasets/changcheng967/luminex-training-data).
 
 A network's name gives its architecture and run. In
-`luminex_gen1024w_04q_i8.nnue`, `gen1024w` is the architecture, `04` the run, `q`
+`luminex_gen1024w_05q_i8.nnue`, `gen1024w` is the architecture, `05` the run, `q`
 quantization-aware training and `i8` the int8 format. The built-in network is
 pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 `pin_sha256`), and CMake reads its name there.
@@ -404,7 +408,7 @@ cmake --build build --config Release -j
 
 This builds for your own CPU with the network inside. Without the first line and
 `-DLUMINEX_EMBED_PINNED=ON` the binary has no network and loads
-`luminex_gen1024w_04q_i8.nnue` from the working directory or its own.
+`luminex_gen1024w_05q_i8.nnue` from the working directory or its own.
 
 Clang 23 builds main, every release from v6.7.0 and every OpenBench worker, and
 CI checks it. With lld and without PIE, which `CMakeLists.txt` sets on Linux, it

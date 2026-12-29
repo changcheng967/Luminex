@@ -21,7 +21,7 @@
 # ----- the network pin
 # The network the release binaries carry. fetch-net downloads it and checks
 # its sha256, so every build embeds exactly the shipped file. The pin is
-# gen1024w_04q (luminex_gen1024w_04q_i8.nnue on the engine-archives
+# gen1024w_05q (luminex_gen1024w_05q_i8.nnue on the engine-archives
 # pre-release). Shipping a new network means attaching it to a release and
 # moving pin_url, pin_sha256 and pin_about here. The url's file name is the
 # network's real name and its only source: fetch-net saves the file under it,
@@ -31,9 +31,9 @@
 # pin_about, the network's name and one sentence on what it is, goes into the
 # development build's notes (dev-release). How it was trained stands in its
 # pull request.
-pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen1024w_04q_i8.nnue
-pin_sha256=0b05b5ff242d1aaedc572f72b4170555f26fa9a42d56dd9d72b58a03135db5c6
-pin_about="gen1024w_04q: V8 (gen1024w in docs/NNUE.md), trained on Leela Chess Zero's games, on positions from inside Stockfish's search and on positions one random move away from Leela's games, all with the values of Leela's BT4 network"
+pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen1024w_05q_i8.nnue
+pin_sha256=1f6a05a464265c967d8a522885c7633e4d60310f8077c14f819caca64d7a7e42
+pin_about="gen1024w_05q: V8 (gen1024w in docs/NNUE.md), trained on Leela Chess Zero's games, on positions from inside Stockfish's search and Luminex's own and on positions one random move away from a game, all with the values of Leela's BT4 network"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
@@ -790,7 +790,7 @@ Please quote the engine's name, \`Luminex $BUILD_ID\`. It ends in the commit tha
 
 ## License
 
-The engine is licensed under GPL-3.0 and the network under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The network was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)) and on the sets [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) and [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove) by xushawn, all made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0). The copyright notices are in [NOTICE]($url/blob/$sha/NOTICE).
+The engine is licensed under GPL-3.0 and the network under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The network was trained on data from the [Leela Chess Zero](https://lczero.org/) project ([training data](https://storage.lczero.org/files/training_data/)) and on the sets [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) and [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove) by xushawn and [luminex-training-data](https://huggingface.co/datasets/changcheng967/luminex-training-data), all made available under the [Open Database License](https://opendatacommons.org/licenses/odbl/1-0/) (ODbL 1.0). The copyright notices are in [NOTICE]($url/blob/$sha/NOTICE).
 EOF
 
 mapfile -t stale_releases < <(printf '%s\n' "${dev_tags[@]}" | grep -E "$pattern" || true)
@@ -929,8 +929,10 @@ done
 # > [sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
 # > and [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove) by
 # > xushawn, positions from inside Stockfish's search and positions one random
-# > move away from Leela's games, valued by Leela's BT4 network, under the same
-# > license. The copyright notices are in
+# > move away from Leela's games, and on
+# > [luminex-training-data](https://huggingface.co/datasets/changcheng967/luminex-training-data),
+# > positions out of Luminex's own games and searches, all valued by Leela's BT4
+# > network and under the same license. The copyright notices are in
 # > [NOTICE](https://github.com/changcheng967/Luminex/blob/TAG/NOTICE).
 
 # ----- bench-line

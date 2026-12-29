@@ -120,7 +120,9 @@ notices are in [NOTICE](NOTICE), so keep that file with any copy you pass on.
   positions from inside Stockfish's search, whose share of 3 percent is that of
   Stockfish's own training recipe, and
   [t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove), positions
-  one random move away from Leela's games.
+  one random move away from Leela's games. Positions out of Luminex's own games and
+  searches join them, valued by the same network and public under the same license
+  as [luminex-training-data](https://huggingface.co/datasets/changcheng967/luminex-training-data).
 - The endgame tables are Ronald de Man's
   [Syzygy](https://github.com/syzygy1/tb) tables. We learned their format from
   the reader in [python-chess](https://github.com/niklasf/python-chess) by
