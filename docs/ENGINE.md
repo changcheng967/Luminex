@@ -369,8 +369,8 @@ The first two run from the command line and the others inside the engine.
 A score of +1.00 means that the side to move wins half of its games. Stockfish
 prints its scores by the same convention, from a model of its own.
 
-Our model is an ordered logit fitted to 300,553 scored moves of our own games at
-40+0.4 (OpenBench test 1160, network gen1024w_04q). For an internal score $x$ the
+Our model is an ordered logit fitted to 151,857 scored moves of our own games at
+40+0.4 (OpenBench test 1272, network gen1024w_05q). For an internal score $x$ the
 side to move wins and loses with these chances:
 
 ```math
@@ -383,13 +383,13 @@ Here $a$ and $b$ depend on the men on the board through $u = \ln(\text{men} / 32
 
 ```math
 \begin{aligned}
-a &= 242.59 - 19.05\,u + 118.46\,u^2 - 48.02\,u^3 \\
-b &= 82.64 + 119.77\,u + 181.73\,u^2 + 49.28\,u^3
+a &= 221.68 - 153.52\,u - 134.25\,u^2 - 115.48\,u^3 \\
+b &= 74.88 + 109.18\,u + 145.30\,u^2 + 40.30\,u^3
 \end{aligned}
 ```
 
-The score prints as $100 x / a$. That is about $x / 2.4$ with every man on the
-board and $x / 5.0$ with ten.
+The score prints as $100 x / a$. That is about $x / 2.2$ with every man on the
+board and $x / 4.0$ with ten.
 
 - Known wins and sure results from the endgame tables print in internal units.
 - A table result that the 50-move rule may still turn counts as half a pawn
