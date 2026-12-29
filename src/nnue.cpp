@@ -236,24 +236,18 @@ static inline int halfka_idx(bool white_pov, int king_sq, int sq, Piece p) {
 }
 
 static int g_L1 = 0, g_L2 = 0, g_L3 = 0;
-// FT weights as int16 on the feature grid, half the memory traffic of float.
-static constexpr float FT_WSCALE = NNUE_FT_SCALE;
-// In 2 MiB pages where the system allows (LargeArray): the updates read its
-// rows at random.
-static LargeArray<int16_t> ft_w;
-static std::vector<int32_t> ft_b_i32;   // integer-domain FT bias (b*FT_WSCALE)
+// The feature rows, a byte a weight. In 2 MiB pages where the system allows (LargeArray): the updates read them at
+// random.
+static LargeArray<Lane> ft_w;
+static std::vector<int32_t> ft_b_i32;   // the lanes' bias
 
-static std::vector<float> l2_w, l3_w, out_w;   // float dense weights (LNN1 nets)
-static bool g_int8 = false;
 static bool g_loaded = false;
 // The last load's report, until take_report() hands it to the UCI layer
 static std::string g_report;
-// gen768t (LNT8 nets, docs/NNUE.md, V5-GEN768T): attack-relation and pawn-pair rows, int8 in steps of
-// 2^g_rel_rs on the feature grid, summed into int16 relation lanes of their own and added into the first
-// g_rel_T lanes of the feature layer at evaluation (RelLanes). g_rel_T = 0 for every other format.
-static int g_rel_T = 0, g_rel_rs = 0, g_rel_ppm = 0;
-static LargeArray<int8_t> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
-static int g_rel_block = 0;          // the form its rows are in now (Kernels::rel_block, 0 as the file has them)
+// gen768t (LNT8 nets, docs/NNUE.md, V5-GEN768T): attack-relation and pawn-pair rows, summed into relation lanes of
+// their own and added into the first g_rel_T lanes of the feature layer at evaluation (RelLanes).
+static int g_rel_T = 0, g_rel_ppm = 0;
+static LargeArray<Lane> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
 // gen768w and gen1024w (LNT8 nets of LAYOUT 2, called gen768w below): more families of rows stand in the same table
 // after v5rel's.
 // The passed pawns' (passed_rows), found at an evaluation and added to its lanes there: the first row, 0 for a net
@@ -333,21 +327,17 @@ static uint32_t g_net_id = 0;   // incremented by every successful load() and ke
 
 // Per-thread accumulator stack, indexed by Position::state_ply(). v[perspective][neuron].
 // Cache-line aligned for clean loads during the SCReLU/quant8 pass.
-// int16 accumulator: exact integer sums as long as every lane's sum stays inside
-// int16, up to 16.0 window units in magnitude on the x2048 grid (FT_WSCALE).
-// The updates wrap, so a partial sum that leaves int16 within one update cannot
-// change the result. The grid, not the SCReLU clip, is what keeps the lanes exact.
-// Padded so consecutive plies' entries sit 6,144 bytes apart, and the first one
-// starts 1,024 past a 4 KB multiple (nnue_acc_stack). A child is built from its
-// parent and from feature rows, which start at multiples of 2,048. Its stores then
-// never share their low 12 bits with a load just ahead, 2,048 bytes away from the
-// parent's and 1,024 from any row's: store-to-load forwarding treats such a match
+// Padded so consecutive plies' entries sit 3,072 bytes apart, and the first one
+// starts 512 past a 4 KB multiple (nnue_acc_stack). A child is built from its
+// parent and from feature rows, which start at multiples of 1,024. Its stores then
+// never share their low 12 bits with a load just ahead, 1,024 bytes away from the
+// parent's and 512 from any row's: store-to-load forwarding treats such a match
 // as a possible dependence on AMD Zen 2 (Software Optimization Guide 56305
 // section 2.12). The padding is zeroed, so copying a whole Accumulator never
-// reads indeterminate bytes, but nothing should copy one (its 2 KB of padding
+// reads indeterminate bytes, but nothing should copy one (its 1 KB of padding
 // would move too). Every use is a reference, and the null move copies the lanes only.
-struct alignas(64) Accumulator { int16_t v[2][NNUE_L1_MAX]; char pad_[6144 - 2 * NNUE_L1_MAX * 2] = {}; };
-static_assert(sizeof(Accumulator) % 4096 == 2048, "accumulator stride: see above");
+struct alignas(64) Accumulator { Lane v[2][NNUE_L1_MAX]; char pad_[3072 - 2 * NNUE_L1_MAX] = {}; };
+static_assert(sizeof(Accumulator) % 4096 == 3072, "accumulator stride: see above");
 
 // Heap-allocated per thread, not a thread_local array, which would reserve its
 // whole size of static TLS for every thread and overflow the stack at creation.
@@ -358,7 +348,7 @@ static inline Accumulator* nnue_acc_stack() {
         Accumulator* first;
         Stack() : bytes(NNUE_MAX_PLY * sizeof(Accumulator) + 4096 + 1024) {
             const auto at = reinterpret_cast<uintptr_t>(bytes.data());
-            first = reinterpret_cast<Accumulator*>((at + 4095) / 4096 * 4096 + 1024);
+            first = reinterpret_cast<Accumulator*>((at + 4095) / 4096 * 4096 + 512);
         }
     };
     thread_local Stack stack;
@@ -398,16 +388,16 @@ static inline T* per_ply() {
 static inline PlyDelta* nnue_deltas() { return per_ply<PlyDelta>(); }
 static inline KingBoard* nnue_king_boards() { return per_ply<KingBoard>(); }
 
-// gen768t: per ply, both sides' relation lanes (T int16 each) and the board after the ply's move (a move's rows
+// gen768t: per ply, both sides' relation lanes (T each) and the board after the ply's move (a move's rows
 // are found from the board before it). Allocated on a thread's first use, for the loaded net's T.
 constexpr int REL_WALK = 16;   // plies whose rows one catch-up finds ahead of the piece-square work
-static inline int16_t* rel_lane_stack() {
-    thread_local std::vector<int16_t> store;
+static inline Lane* rel_lane_stack() {
+    thread_local std::vector<Lane> store;
     const size_t need = size_t(NNUE_MAX_PLY) * 2 * size_t(g_rel_T);
     if (store.size() < need) store.assign(need, 0);
     return store.data();
 }
-static inline int16_t* rel_side(int16_t* stack, int ply, int p) { return stack + (size_t(ply) * 2 + size_t(p)) * size_t(g_rel_T); }
+static inline Lane* rel_side(Lane* stack, int ply, int p) { return stack + (size_t(ply) * 2 + size_t(p)) * size_t(g_rel_T); }
 static inline v5rel::Bd* rel_boards() { return per_ply<v5rel::Bd>(); }
 static inline v5rel::RowLists* rel_buf() {
     thread_local std::vector<v5rel::RowLists> store(REL_WALK);
@@ -674,7 +664,7 @@ static void arrange_tails() {
     const int total_in = 2 * L1;
     for (DenseTail& t : g_tails) {
         TailView v;
-        if (g_int8) {
+        {
             t.l2_slot.clear();
             const bool by_input = k.l2_layout == L2Layout::ByInput4 && L2 == 16;
             const bool batched = k.l3_batched && L2 == 16 && L3 % 4 == 0;
@@ -706,15 +696,10 @@ static void arrange_tails() {
                 t.l2_slot.assign(nslot, 0);
                 for (int s = 0; s < nslot; ++s) t.l2_slot[order[s]] = uint16_t(32 * s);
                 t.l2_w_i8.assign(t.l2_w_file.size(), 0);
-                // Within a chunk the bytes go in vpacksswb's order, the middle two quarters swapped: the kernel
-                // stores its activations as packed (the lanes group_chunks bounds stay whole)
                 size_t at = 0;
                 auto put = [&](int o, int c) {
-                    const int8_t* row = &t.l2_w_file[static_cast<size_t>(o) * total_in + 32 * c];
-                    for (const int quarter : {0, 2, 1, 3}) {
-                        std::memcpy(&t.l2_w_i8[at], row + 8 * quarter, 8);
-                        at += 8;
-                    }
+                    std::memcpy(&t.l2_w_i8[at], &t.l2_w_file[static_cast<size_t>(o) * total_in + 32 * c], 32);
+                    at += 32;
                 };
                 for (int q = 0; q < L2; q += 4)
                     for (int s = 0; s < nslot; ++s)
@@ -736,10 +721,6 @@ static void arrange_tails() {
             v.l2_by_input = by_input;
             v.l3_batched = batched;
             v.l2_slot = t.l2_slot.empty() ? nullptr : t.l2_slot.data();
-        } else {
-            v.l2_wf = l2_w.data();
-            v.l3_wf = l3_w.data();
-            v.out_wf = out_w.data();
         }
         v.l2_b = t.l2_b.data();
         v.l3_b = t.l3_b.data();
@@ -749,40 +730,8 @@ static void arrange_tails() {
     }
 }
 
-// Put the relation table's rows in the form the kernels in use read (Kernels::rel_block), in place: first back to
-// the file's order where another level's kernels had arranged them.
-static void arrange_relations() {
-    const int want = g_rel_T ? g_k->rel_block : 0;
-    if (want == g_rel_block) return;
-    const size_t T = size_t(g_rel_T), rows = T ? g_rel_w.size() / T : 0;
-    std::vector<uint8_t> old(T);
-    for (size_t r = 0; r < rows; ++r) {
-        uint8_t* const row = reinterpret_cast<uint8_t*>(g_rel_w.data()) + r * T;
-        if (const size_t B = size_t(g_rel_block)) {
-            std::memcpy(old.data(), row, T);
-            for (size_t l = 0; l < T; l += B)
-                for (size_t j = 0; j < B / 2; ++j) {
-                    row[l + j] = uint8_t(old[l + 2 * j] ^ 0x80);
-                    row[l + B / 2 + j] = uint8_t(old[l + 2 * j + 1] ^ 0x80);
-                }
-        }
-        if (const size_t B = size_t(want)) {
-            std::memcpy(old.data(), row, T);
-            for (size_t l = 0; l < T; l += B)
-                for (size_t j = 0; j < B / 2; ++j) {
-                    row[l + 2 * j] = uint8_t(old[l + j] ^ 0x80);   // plus 128, as an unsigned byte
-                    row[l + 2 * j + 1] = uint8_t(old[l + B / 2 + j] ^ 0x80);
-                }
-        }
-    }
-    g_rel_block = want;
-}
-
 // The whole network in the layout of the kernels in use
-static void arrange_weights() {
-    arrange_tails();
-    arrange_relations();
-}
+static void arrange_weights() { arrange_tails(); }
 
 static bool read_tensor(std::istream& f, std::vector<float>& v, int expected) {
     int32_t n = 0;
@@ -816,8 +765,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // keys, PAWN, the pawns' shapes, a row for each key and 1,296 coarse
     // ones, and BALN, the balance, a row for each key and one for the rest.
     const bool lnt8 = (mg == "LNT8");
-    if (mg != "LNN1" && mg != "LNI8" && mg != "LNB8" && mg != "LNR8" && !lnt8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
-    const bool rows = (mg == "LNR8" || lnt8);
+    if (!lnt8) { std::fprintf(stderr, "nnue: bad magic\n"); return false; }
+    const bool rows = true;
     int32_t hdr[4];
     f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
     if (!f) { std::fprintf(stderr, "nnue: truncated header\n"); return false; }
@@ -842,7 +791,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
                          rh[5], rh[1], v5rel::n_rows());
             return false;
         }
-        if (rh[3] < 0 || rh[3] > 6 || rh[4] < 0 || rh[4] > 1) {
+        if (rh[3] != 4 || rh[4] < 0 || rh[4] > 1) {
             std::fprintf(stderr, "nnue: LNT8 relation step 2^%d or pawn-pair mode %d out of range\n", rh[3], rh[4]);
             return false;
         }
@@ -865,7 +814,6 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // From here on the globals are overwritten. A failure part-way must not
     // leave a half-loaded net marked usable.
     g_loaded = false;
-    g_int8 = (mg != "LNN1");
     g_tails.assign(NB, DenseTail{});
     g_buckets = NB;
     g_L1 = L1; g_L2 = L2; g_L3 = L3;
@@ -874,9 +822,18 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_shapes = g_balance = g_own_rows = false;
     int pass_base = 0;
     bool shapes = false, balance = false;
-    long long clamped = 0;
+    // Weights of a file that are no whole number of the lanes' steps, which only a network trained without them has.
+    // LUMINEX_COARSE=1 rounds them, for timing alone: such a network's lanes run out of a byte's range as well
+    long long odd = 0;
+    const bool coarse = std::getenv("LUMINEX_COARSE") != nullptr;
+    const auto to_lane = [&](int w, int step) {
+        const int q = (w + step / 2) / step - ((w + step / 2) % step < 0);
+        odd += q * step != w || q < -127 || q > 127;
+        return Lane(std::clamp(q, -127, 127));
+    };
     if (lnt8) {
-        // The feature layer as the engine holds it: int16 rows, feature-major, on the grid, and the bias in int32.
+        // The file has int16 rows, feature-major, on the grid, the bias in int32, and int8 relation rows in steps of 1/128
+        constexpr int STEP = int(NNUE_FT_SCALE) / LANE_ONE;
         auto read_count = [&](int32_t expected, const char* what) -> bool {
             int32_t n = 0;
             f.read(reinterpret_cast<char*>(&n), 4);
@@ -884,18 +841,27 @@ static bool load_stream(std::istream& f, const std::string& name) {
             return true; };
         if (!read_count(NI * L1, "piece-square table")) return false;
         ft_w.reset(static_cast<size_t>(NI) * L1);
-        f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(sizeof(int16_t) * size_t(NI) * size_t(L1)));
+        std::vector<int16_t> wide(static_cast<size_t>(L1));
+        for (int i = 0; i < NI; ++i) {
+            f.read(reinterpret_cast<char*>(wide.data()), std::streamsize(sizeof(int16_t) * size_t(L1)));
+            for (int l = 0; l < L1; ++l) ft_w[size_t(i) * size_t(L1) + size_t(l)] = to_lane(wide[size_t(l)], STEP);
+        }
         if (!read_count(L1, "bias")) return false;
         ft_b_i32.resize(L1);
         f.read(reinterpret_cast<char*>(ft_b_i32.data()), std::streamsize(sizeof(int32_t) * size_t(L1)));
+        for (int32_t& b : ft_b_i32) b = to_lane(b, STEP);
         if (!read_count(rh[1] * rh[0], "relation table")) return false;
         const size_t T = size_t(rh[0]);
-        std::vector<int8_t> rows(size_t(rh[1]) * T);
+        std::vector<Lane> rows(size_t(rh[1]) * T);
         f.read(reinterpret_cast<char*>(rows.data()), std::streamsize(rows.size()));
         if (!f) { std::fprintf(stderr, "nnue: truncated LNT8 tables\n"); return false; }
+        for (Lane& w : rows) w = to_lane(w, 128 / LANE_ONE);
+        if (odd && !coarse) {
+            std::fprintf(stderr, "nnue: %lld weights are finer than this engine's lanes, which are bytes\n", odd);
+            return false;
+        }
         const int places = v5rel::n_places(), attacks = v5rel::n_rows();   // the rows of other families follow the attacks' places in the file's order
         g_rel_w.reset(size_t(places + rh[1] - attacks) * T);
-        g_rel_block = 0;
         for (int at = 0; at < places; ++at)
             if (const int r = v5rel::file_row(at); r >= 0) std::memcpy(g_rel_w.data() + size_t(at) * T, rows.data() + size_t(r) * T, T);
         std::memcpy(g_rel_w.data() + size_t(places) * T, rows.data() + size_t(attacks) * T, size_t(rh[1] - attacks) * T);
@@ -934,22 +900,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
             }
             if (!f || at != rh[1]) { std::fprintf(stderr, "nnue: LNT8 layout 2 whose row families do not fill its table\n"); return false; }
         }
-    } else {
-        std::vector<float> weights, bias;
-        if (!read_tensor(f, weights, L1 * NUM_INPUTS)) return false;
-        ft_w.reset(static_cast<size_t>(NUM_INPUTS) * L1);
-        // int16 at x2048 holds |w| < 16.0. Clamp instead of letting the cast wrap.
-        for (int i = 0; i < NUM_INPUTS; ++i)
-            for (int l = 0; l < L1; ++l) {
-                long long q = std::llround(weights[l * NUM_INPUTS + i] * FT_WSCALE);
-                if (q > 32767 || q < -32767) { q = q > 0 ? 32767 : -32767; ++clamped; }
-                ft_w[i * L1 + l] = (int16_t)q;
-            }
-        if (!read_tensor(f, bias, L1)) return false;
-        ft_b_i32.resize(L1);
-        for (int l = 0; l < L1; ++l) ft_b_i32[l] = std::lround(bias[l] * FT_WSCALE);
     }
-    if (g_int8) {
+    {
         // LNI8 / LNB8: per tail, int8 weights + float bias + float scale per layer.
         // LNR8: the L2 and L3 scales are float tensors, one per row.
         auto read_i8 = [&](auto& v, int expected) -> bool {
@@ -980,20 +932,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
             t.out_b = out_b[0];
             t.icso = icso[0];
         }
-    } else {
-        DenseTail& t = g_tails[0];
-        if (!read_tensor(f, l2_w, L2 * 2 * L1)) return false;
-        if (!read_tensor(f, t.l2_b, L2)) return false;
-        if (!read_tensor(f, l3_w, L3 * L2)) return false;
-        if (!read_tensor(f, t.l3_b, L3)) return false;
-        std::vector<float> out_b;
-        if (!read_tensor(f, out_w, L3) || !read_tensor(f, out_b, 1)) return false;
-        t.out_b = out_b[0];
     }
     choose_kernels();
     if (lnt8) {
         g_rel_T = rh[0];
-        g_rel_rs = rh[3];
         g_rel_ppm = rh[4];
         g_pass_base = pass_base;
         g_shapes = shapes;
@@ -1010,22 +952,13 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // for take_report(), not printed here.
     // An LNT8 net's architecture is gen, its lanes and a letter: t with one block, u with phase blocks, w with the
     // rows of LAYOUT 2 (docs/NNUE.md).
-    if (lnt8)
-        g_report = std::format("info string NNUE evaluation using {} (gen{}{}: int8 L1={} L2={} L3={}{}, {} output buckets, "
-                               "a scale per row, relation lanes T={}, {} rows, step 2^{}, pawn pairs {}{}), SIMD level {}\n",
-                               name, L1, rh[5] == 2 ? 'w' : g_blocks > 1 ? 'u' : 't', L1, L2, L3,
-                               g_blocks > 1 ? std::format(", {} phase blocks", g_blocks) : std::string(), NB,
-                               g_rel_T, rh[1], g_rel_rs, g_rel_ppm ? "all" : "in contact",
-                               g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
-    else if (NB > 1)
-        g_report = std::format("info string NNUE evaluation using {} (int8 L1={} L2={} L3={}, {} output buckets{}), SIMD level {}\n",
-                               name, L1, L2, L3, NB, rows ? ", a scale per row" : "", g_k->name);
-    else
-        g_report = std::format("info string NNUE evaluation using {} ({} L1={} L2={} L3={}), SIMD level {}\n",
-                               name, g_int8 ? "int8" : "float", L1, L2, L3, g_k->name);
-    if (clamped > 0)
-        g_report += std::format("info string NNUE warning: {} feature weights exceed the int16 range and were clamped\n",
-                                clamped);
+    g_report = std::format("info string NNUE evaluation using {} (gen{}{}: int8 L1={} L2={} L3={}{}, {} output buckets, "
+                           "a scale per row, relation lanes T={}, {} rows, lanes in bytes, pawn pairs {}{}), SIMD level {}\n",
+                           name, L1, rh[5] == 2 ? 'w' : g_blocks > 1 ? 'u' : 't', L1, L2, L3,
+                           g_blocks > 1 ? std::format(", {} phase blocks", g_blocks) : std::string(), NB,
+                           g_rel_T, rh[1], g_rel_ppm ? "all" : "in contact",
+                           g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
+    if (odd > 0) g_report += std::format("info string NNUE warning: {} weights were rounded to the lanes' steps\n", odd);
     return true;
 }
 
@@ -1060,7 +993,7 @@ bool load_embedded() {
 #endif
 }
 
-static inline const int16_t* feature_row(bool white_pov, int ksq, int sq, Piece piece, int block) {
+static inline const Lane* feature_row(bool white_pov, int ksq, int sq, Piece piece, int block) {
     return &ft_w[(static_cast<size_t>(block) * NUM_INPUTS + static_cast<size_t>(halfka_idx(white_pov, ksq, sq, piece)))
                  * g_L1];
 }
@@ -1072,7 +1005,7 @@ static inline const int16_t* feature_row(bool white_pov, int ksq, int sq, Piece 
 // drifts. Entries built under a different net (net_id) start over from the
 // bias.
 struct alignas(64) RefreshEntry {
-    int16_t acc[NNUE_L1_MAX];
+    Lane acc[NNUE_L1_MAX];
     Bitboard pieces[2][6];   // [color][piece type] of the board acc describes
     uint32_t net_id = 0;
 };
@@ -1091,12 +1024,12 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
     bool white_pov = (p == 0);
     RefreshEntry& e = refresh_cache()[(block * 2 + p) * NUM_SQ + ksq];
     if (e.net_id != g_net_id) {
-        for (int l = 0; l < g_L1; ++l) e.acc[l] = int16_t(std::clamp(ft_b_i32[l], -32768, 32767));
+        for (int l = 0; l < g_L1; ++l) e.acc[l] = Lane(ft_b_i32[l]);
         std::memset(e.pieces, 0, sizeof(e.pieces));
         e.net_id = g_net_id;
     }
-    const int16_t* gone_rows[NUM_SQ];
-    const int16_t* added_rows[NUM_SQ];
+    const Lane* gone_rows[NUM_SQ];
+    const Lane* added_rows[NUM_SQ];
     int ngone = 0, nadded = 0;
     for (int c = 0; c < 2; ++c)
         for (int pt = PAWN; pt <= KING; ++pt) {
@@ -1132,7 +1065,7 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
                         int p_begin, int p_end) {
     if (d.null_move) {
         for (int p = p_begin; p < p_end; ++p)
-            std::memcpy(child.v[p], parent.v[p], sizeof(int16_t) * size_t(g_L1));
+            std::memcpy(child.v[p], parent.v[p], sizeof(Lane) * size_t(g_L1));
         return;
     }
     const Move m = d.move;
@@ -1197,10 +1130,10 @@ static inline void rel_snapshot(const Position& pos, v5rel::Bd& b) {
     b.pawns = pos.pawn_key();
 }
 
-static inline void rel_apply(const int16_t* parent, int16_t* child, const uint32_t* add, int na, const uint32_t* sub, int ns) {
+static inline void rel_apply(const Lane* parent, Lane* child, const uint32_t* add, int na, const uint32_t* sub, int ns) {
     NNUE_K(rel_rows)(parent, child, g_rel_w.data(), add, na, sub, ns, g_rel_T);
 }
-static inline void rel_apply(const int16_t* parent, int16_t* child, const v5rel::RowLists& L, int p) {
+static inline void rel_apply(const Lane* parent, Lane* child, const v5rel::RowLists& L, int p) {
     rel_apply(parent, child, L.add.row[p], L.add.n[p], L.sub.row[p], L.sub.n[p]);
 }
 
@@ -1362,8 +1295,8 @@ static void own_rows_at(int i, const v5rel::Bd* boards, PlyDelta* ds, OwnRows* r
 static inline uint32_t own_row(uint64_t word, int k) { return uint32_t(v5rel::n_places()) + uint32_t(word >> 16 * k & 0xFFFF); }
 
 // One side's relation lanes from the board alone, `own` its record.
-static void rel_rebuild(const v5rel::Bd& b, int p, int16_t* lanes, const OwnRows& own) {
-    alignas(64) static const int16_t zero[NNUE_L1_MAX] = {};
+static void rel_rebuild(const v5rel::Bd& b, int p, Lane* lanes, const OwnRows& own) {
+    alignas(64) static const Lane zero[NNUE_L1_MAX] = {};
     uint32_t active[v5rel::MAX_ACTIVE + v5rel::MORE_ROWS];
     int n = v5rel::enumerate(b, p, g_rel_ppm, active);
     for (int k = g_shapes ? 0 : SHAPE_WINDOWS; k < SHAPE_WINDOWS + int(g_balance); ++k) active[n++] = own_row(own.row[p][k >> 2], k & 3);
@@ -1412,10 +1345,9 @@ static int passed_rows(const Position& pos, Bitboard both, uint32_t (&rows)[2][M
 
 // Both sides' relation lanes as an evaluation reads them: the lanes kept move by move, or, where the net has the passed
 // pawns' rows and the position has such pawns, those rows added to them in buf (nothing of it is kept, so a move costs
-// these rows nothing). Sixteen of them on top of the 255 rows a lane can hold (Kernels::rel_rows) would pass int16 on
-// paper. No position has both: so many relations need promoted queens, and a pawn that still stands is a queen less.
-static void relation_lanes(const Position& pos, const int16_t* (&lanes)[2], int16_t (&buf)[2][NNUE_L1_MAX]) {
-    int16_t* const R = rel_lane_stack();
+// these rows nothing).
+static void relation_lanes(const Position& pos, const Lane* (&lanes)[2], Lane (&buf)[2][NNUE_L1_MAX]) {
+    Lane* const R = rel_lane_stack();
     for (int p = 0; p < 2; ++p) lanes[p] = rel_side(R, pos.state_ply(), p);
     if (!g_pass_base) return;
     const Bitboard passed = own_stack()[pos.state_ply()].passed;
@@ -1485,7 +1417,7 @@ static void rel_plan(int ply, PlyDelta* ds, RelPlan& rp) {
 
 // After the piece-square work: bring this ply's relation lanes up to date.
 static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan& rp) {
-    int16_t* const R = rel_lane_stack();
+    Lane* const R = rel_lane_stack();
     OwnRows* const S = own_stack();
     v5rel::Bd* const boards = rel_boards();
     for (int p = 0; p < 2; ++p) {
@@ -1505,7 +1437,7 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
         }
         for (int i = j + 1; i <= ply; ++i) {
             if (g_own_rows) own_rows_at(i, boards, ds, S);
-            if (ds[i].null_move) std::memcpy(rel_side(R, i, p), rel_side(R, i - 1, p), sizeof(int16_t) * size_t(g_rel_T));
+            if (ds[i].null_move) std::memcpy(rel_side(R, i, p), rel_side(R, i - 1, p), sizeof(Lane) * size_t(g_rel_T));
             else {
                 v5rel::RowLists local;
                 const v5rel::RowLists* L;
@@ -1522,19 +1454,17 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
     }
 }
 
-// The spec's formula for a lane l < g_rel_T as the forward pass reads it, in plain integers
-static int lane_with_rel(int psq, int rel) {
-    return std::clamp(psq + std::clamp(rel, -NNUE_REL_L, NNUE_REL_L) * (1 << g_rel_rs), -32768, 32767);
-}
+// A lane l < g_rel_T as the forward pass reads it
+static Lane lane_with_rel(int psq, int rel) { return Lane(psq + rel); }
 
 // LUMINEX_REL_CHECK=3: the kernel's combination against the spec's formula, both
 // through the same tail: the outputs must be the same float. Out of line, to keep it out of evaluate()'s code.
-[[gnu::noinline]] static void rel_check_output(const Position& pos, const int16_t* acc_stm, const int16_t* acc_nstm,
+[[gnu::noinline]] static void rel_check_output(const Position& pos, const Lane* acc_stm, const Lane* acc_nstm,
                                                const RelLanes& rel, const TailView& tail, float ov) {
-    alignas(64) int16_t cs[NNUE_L1_MAX], cn[NNUE_L1_MAX];
+    alignas(64) Lane cs[NNUE_L1_MAX], cn[NNUE_L1_MAX];
     for (int l = 0; l < g_L1; ++l) {
-        cs[l] = l < g_rel_T ? int16_t(lane_with_rel(acc_stm[l], rel.stm[l])) : acc_stm[l];
-        cn[l] = l < g_rel_T ? int16_t(lane_with_rel(acc_nstm[l], rel.nstm[l])) : acc_nstm[l];
+        cs[l] = l < g_rel_T ? lane_with_rel(acc_stm[l], rel.stm[l]) : acc_stm[l];
+        cn[l] = l < g_rel_T ? lane_with_rel(acc_nstm[l], rel.nstm[l]) : acc_nstm[l];
     }
     const float ref = NNUE_K(forward_int8)(cs, cn, tail, g_L1, g_L2, g_L3);
     if (ref != ov) {
@@ -1543,20 +1473,18 @@ static int lane_with_rel(int psq, int rel) {
     }
 }
 
-// Every piece-square lane kept move by move against its sum from the board. It must be the exact sum whenever that fits
-// int16: the updates wrap, so a partial sum that left int16 on the way cannot have changed it. A lane whose sum does not
-// fit wraps until the sum is back in range, and is not compared.
+// Every piece-square lane kept move by move against its sum from the board, both modulo 256
 static void check_psq_lanes(const Position& pos) {
     const Accumulator& a = nnue_acc_stack()[pos.state_ply()];
     for (int p = 0; p < 2; ++p) {
         std::vector<int32_t> sum = ft_b_i32;
         for (Bitboard b = pos.pieces(); b;) {
             const Square sq = pop_lsb(b);
-            const int16_t* const row = feature_row(p == 0, pos.king_sq(Color(p)), sq, pos.piece_on(sq), phase_block(popcount(pos.pieces())));
+            const Lane* const row = feature_row(p == 0, pos.king_sq(Color(p)), sq, pos.piece_on(sq), phase_block(popcount(pos.pieces())));
             for (int l = 0; l < g_L1; ++l) sum[l] += row[l];
         }
         for (int l = 0; l < g_L1; ++l)
-            if (sum[l] >= -32768 && sum[l] <= 32767 && sum[l] != a.v[p][l]) {
+            if (Lane(sum[l]) != a.v[p][l]) {
                 std::fprintf(stderr, "NNUE ACC MISMATCH ply=%d p=%d l=%d ref=%d inc=%d fen=%s\n", pos.state_ply(), p, l, int(sum[l]),
                              int(a.v[p][l]), pos.fen().c_str());
                 std::abort();
@@ -1569,7 +1497,7 @@ static void rel_check(const Position& pos) {
     v5rel::Bd b;
     rel_snapshot(pos, b);
     const int ply = pos.state_ply();
-    int16_t* const R = rel_lane_stack();
+    Lane* const R = rel_lane_stack();
     OwnRows own;   // worked out here, not looked up
     find_pawn_rows(b, own);
     if (g_balance) {
@@ -1582,10 +1510,10 @@ static void rel_check(const Position& pos) {
         std::abort();
     }
     for (int p = 0; p < 2; ++p) {
-        alignas(64) int16_t want[NNUE_L1_MAX];
+        alignas(64) Lane want[NNUE_L1_MAX];
         rel_rebuild(b, p, want, own);
-        const int16_t* have = rel_side(R, ply, p);
-        if (std::memcmp(want, have, sizeof(int16_t) * size_t(g_rel_T)) != 0) {
+        const Lane* have = rel_side(R, ply, p);
+        if (std::memcmp(want, have, sizeof(Lane) * size_t(g_rel_T)) != 0) {
             int l = 0;
             while (want[l] == have[l]) ++l;
             std::fprintf(stderr, "NNUE RELATION LANES MISMATCH ply=%d side=%d lane=%d rebuilt=%d kept=%d fen=%s\n",
@@ -1622,7 +1550,7 @@ static inline bool one_step(PlyDelta* ds, int ply) {
     ply_rows(ply, rel_boards(), ds, BOTH, rows);
     Accumulator* const acc = nnue_acc_stack();
     apply_delta(ds[ply], acc[ply - 1], acc[ply], 0, 2);
-    int16_t* const R = rel_lane_stack();
+    Lane* const R = rel_lane_stack();
     for (int p = 0; p < 2; ++p) rel_apply(rel_side(R, ply - 1, p), rel_side(R, ply, p), rows, p);
     ds[ply].current[0] = ds[ply].current[1] = ds[ply].relc[0] = ds[ply].relc[1] = true;
     return true;
@@ -1683,7 +1611,7 @@ void refresh(Position& pos) {
     if (g_rel_T) {
         v5rel::Bd& b = rel_boards()[pos.state_ply()];
         rel_snapshot(pos, b);
-        int16_t* const R = rel_lane_stack();
+        Lane* const R = rel_lane_stack();
         OwnRows& own = own_stack()[pos.state_ply()];
         if (g_own_rows) own_rows(b, own);
         rel_rebuild(b, 0, rel_side(R, pos.state_ply(), 0), own);
@@ -1763,16 +1691,14 @@ Value evaluate(const Position& pos) {
     const TailView& tail = g_tails[bucket_of(pos)].view;
     float ov;
     if (g_rel_T) {
-        alignas(64) int16_t with_passed[2][NNUE_L1_MAX];   // relation_lanes()'s, written only where a position needs it
-        const int16_t* lanes[2];
+        alignas(64) Lane with_passed[2][NNUE_L1_MAX];   // relation_lanes()'s, written only where a position needs it
+        const Lane* lanes[2];
         relation_lanes(pos, lanes, with_passed);
-        const RelLanes rel = {lanes[us], lanes[them], g_rel_T, g_rel_rs};
+        const RelLanes rel = {lanes[us], lanes[them], g_rel_T};
         ov = NNUE_K(forward_int8_rel)(a.v[us], a.v[them], rel, tail, g_L1, g_L2, g_L3);
         if (g_rel_check >= 3) rel_check_output(pos, a.v[us], a.v[them], rel, tail, ov);
-    } else if (g_int8)
+    } else
         ov = NNUE_K(forward_int8)(a.v[us], a.v[them], tail, g_L1, g_L2, g_L3);
-    else
-        ov = NNUE_K(forward_float)(a.v[us], a.v[them], tail, g_L1, g_L2, g_L3);
     return static_cast<Value>(round_half_away(ov * OUT_SCALE));
 }
 
@@ -1799,8 +1725,8 @@ std::string lane_dump(const Position& pos) {
     if (!g_loaded) return "lanes: no network loaded\n";
     make_current(pos);
     const Accumulator& a = nnue_acc_stack()[pos.state_ply()];
-    alignas(64) int16_t buf[2][NNUE_L1_MAX];
-    const int16_t* rel[2] = {nullptr, nullptr};
+    alignas(64) Lane buf[2][NNUE_L1_MAX];
+    const Lane* rel[2] = {nullptr, nullptr};
     if (g_rel_T) relation_lanes(pos, rel, buf);
     std::string out;
     for (int p = 0; p < 2; ++p) {
@@ -1963,10 +1889,6 @@ RoundingCheck check_bias_rounding(const Kernels& soft, const Kernels& hard) {
 
 bool check_simd(std::string& report) {
     if (!g_loaded) { report = "nnuecheck FAILED: no network loaded"; return false; }
-    if (!g_int8) {
-        report = "nnuecheck FAILED: a float (LNN1) network; its levels sum in different orders, only int8 networks evaluate alike";
-        return false;
-    }
     choose_kernels();
     [[maybe_unused]] const Kernels* const in_use = g_k;
     const bool* ok = levels_supported();
