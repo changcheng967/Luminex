@@ -258,8 +258,7 @@ struct SpinOption {
 };
 
 static const SpinOption SPIN_OPTIONS[] = {
-    {"Hash",          int(TranspositionTable::DEFAULT_MB), 1, 1048576,
-     [](int v) { end_search(); TT.resize(size_t(v)); }},   // the old table is freed, so no search may be reading it
+    {"Hash",          int(TranspositionTable::DEFAULT_MB), 1, 1048576, [](int v) { TT.resize(size_t(v)); }},
     {"Threads",       1, 1, 64,                               [](int v) { num_threads = v; }},
     {"MultiPV",       SearchParams{}.multi_pv, 1, 256,        [](int v) { params.multi_pv = v; }},
     {"Contempt",      SearchParams{}.contempt, -1000, 1000,   [](int v) { params.contempt = v; }},
@@ -515,6 +514,10 @@ static void handle_go(const std::string& cmd) {
 // option left as it was. A name the engine does not declare is reported and
 // ignored.
 static void handle_setoption(const std::string& cmd) {
+    // UCI sets options only while the engine waits. One that comes during a search ends it first, since the search reads
+    // what most of them change: a new Hash frees the table, a new number of Threads changes the list of helpers
+    end_search();
+
     std::istringstream ss(cmd);
     std::string token;
     ss >> token;
@@ -559,23 +562,17 @@ static void handle_setoption(const std::string& cmd) {
     } else if (name == "Clear Hash") {
         TT.clear();
     } else if (name == "NNUEFile") {
-        // The load writes over the network, so no search may be reading it.
-        end_search();
         // Every value that names another network loads now, the empty one too:
         // it selects the default network, which must replace a file loaded
         // under an earlier value.
         g_net_option = (value == "<empty>") ? std::string() : value;
         if (!names_net_in_use(g_net_option)) ensure_net_loaded(true);
     } else if (name == "SimdLevel") {
-        // The network's dense layers are rearranged for the new kernels, so
-        // no search may be reading them.
-        end_search();
         std::string level = value;
         std::transform(level.begin(), level.end(), level.begin(),
                        [](unsigned char ch) { return char(std::tolower(ch)); });
         safe_output("info string " + nnue::set_simd_level(level) + "\n");
     } else if (name == "SyzygyPath") {
-        end_search();
         const int files = tb::init(value);
         safe_output(std::format("info string {} endgame table files, up to {} men\n", files, tb::max_men()));
     } else {
