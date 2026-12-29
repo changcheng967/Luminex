@@ -85,7 +85,7 @@ A node can end before it searches a move. These rules are tried in this order:
 | Rule | The node ends when |
 |---|---|
 | Mate distance | A mate already found is shorter than any from here |
-| Hash table | It holds a deep enough bound |
+| Hash table | It holds a deep enough bound, or a mate proven at any depth |
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
 | Razoring | Near the leaves the eval is far below alpha, and a quiescence search agrees |
@@ -104,19 +104,21 @@ the shallower it is. This is ours.
 
 ### Skipping a move
 
-Once one move is searched and does not lose, others may be skipped. A move is
-judged at the depth its rank leaves it, which is the node's depth less what late
-moves are reduced by. Promotions are never skipped.
+Once one move is searched and does not lose, others may be skipped. Promotions
+never are.
 
 - No further quiet move is searched after a number of legal moves that grows
   with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
   smaller below, which is ours.
 - A quiet move or a capture is skipped when the static eval and a margin cannot
-  reach alpha. The chance that its tables give a quiet move to beat alpha counts
-  as more or less depth there.
-- A move is skipped when it loses too much material by exchange. A quiet move
-  may lose more where the node is expected to fail low, since nobody looks again
-  at what is skipped there, and less where it is expected to cut. This is ours.
+  reach alpha. The margin grows with the depth that the move's rank leaves it,
+  which is the node's depth less what late moves are reduced by. The chance that
+  its tables give a quiet move to beat alpha counts as more or less depth there.
+- A move is skipped when it loses too much material by exchange. What a quiet
+  move may lose follows from its chance to beat alpha, since each pawn that it
+  loses makes that chance smaller by the same factor. It may lose more the
+  deeper the node, and most where the node is expected to fail low, since nobody
+  looks again at what is skipped there. This is ours.
 
 The quiet moves come in the order of that chance. So the first one that is
 skipped for the static eval ends them.
@@ -127,7 +129,8 @@ Late moves are searched to a smaller depth first, and again deeper when they
 beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
 cut, the move's history and how far the eval lies below alpha. The sum can also
-search a move deeper.
+search a move deeper, but not in a decided game, where depth alone finds the
+mate.
 
 A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
@@ -136,9 +139,11 @@ kind of move costs about the same number of misses for the nodes it saves.
 A node without a hash move is searched a ply shallower. A node whose move was
 reduced a lot gets a ply back when the opponent stands no worse than before, and
 one where the last two evals add up to much loses a ply. The hash table is asked
-for the depth that is left after these. Once a move has raised alpha on the
+for the depth that is left after these, from depth 9 on for a ply more, and by
+the singular test below for a ply less. Once a move has raised alpha on the
 principal variation, the other moves there are searched shallower. The root
-reduces its late moves by their rank.
+reduces its late moves by their rank and by how far they fell short of the best
+one last time. The gap is ours.
 
 ### Extensions
 
@@ -225,7 +230,9 @@ margin do not lift the eval to alpha. The second ply then adds the quiet checks
 that lose nothing by exchange. In check, every evasion is searched. When
 the static eval already reaches beta, the node returns the value halfway between
 the two. The value of the hash table takes the place of the static eval here
-where its bound says more.
+where its bound says more. A bound that is enough for the window ends the node
+first, known wins and mates too, so an iteration builds on what the last one
+proved.
 
 ### Endgame tables
 
@@ -345,7 +352,7 @@ pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 | Command | What it does |
 |---|---|
 | `luminex bench [DEPTH]` | Searches 44 fixed positions, then prints the nodes and the speed. OpenBench runs it too |
-| `luminex nnuecheck [NETFILE]` | Evaluates a fixed set of games at every kernel level the CPU supports, and fails on any difference |
+| `luminex nnuecheck [NETFILE]` | Evaluates a fixed set of games at every kernel level the CPU supports, and fails on any difference or when the file does not load |
 | `go perft DEPTH` | Counts the positions behind each move, 1 to 8 plies deep |
 | `eval` | Prints the static evaluation in internal units, for the side to move |
 | `tbprobe` | Prints the WDL and DTZ values from the endgame tables |

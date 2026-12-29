@@ -239,7 +239,8 @@ int main(int argc, char* argv[]) {
 
     // nnuecheck [NETFILE]: every SIMD kernel level must evaluate alike (CI
     // runs it on each release binary, and under Intel SDE for the levels the
-    // runner's CPU lacks). The exit status says whether they did.
+    // runner's CPU lacks). The exit status says whether NETFILE loaded and
+    // they did.
     if (argc > 1 && std::string(argv[1]) == "nnuecheck")
         return run_nnuecheck(argc > 2 ? argv[2] : "") ? 0 : 1;
 

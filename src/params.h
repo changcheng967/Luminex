@@ -29,7 +29,7 @@ inline constexpr int LATE_COUNT = 4;              // moves
 inline constexpr int LATE_COUNT_NEAR = 125;       // the part of that number that counts at depths 1 and 2, percent
 inline constexpr int LATE_COUNT_DEEP = 75;        // and from depth 3 on, percent
 
-// Pruning a quiet move by futility and by exchange, both at a depth that its log odds move
+// Pruning a quiet move by futility, at a depth that its log odds move, and by what its chance can bear in an exchange
 inline constexpr int QUIET_ODDS = 166;            // weight of them in the depth it is judged at, percent
 inline constexpr int QUIET_ODDS_OFFSET = 3500;    // added to that, points of the tables
 inline constexpr int QUIET_ODDS_PLY = 3399;       // the points that move that depth by a ply
@@ -40,9 +40,11 @@ inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 
 inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
 inline constexpr int QUIET_FUT_ABOVE = 67;        // more of it where the eval beats alpha, centipawns
 inline constexpr int QUIET_FUT_SHORT = 30;        // how far below alpha the two must stay together, centipawns
-inline constexpr int QUIET_EXCHANGE_PV = 160;     // what it may lose by exchange, tenths of a centipawn a squared ply
-inline constexpr int QUIET_EXCHANGE_ALL = 240;    // that at an expected all node
-inline constexpr int QUIET_EXCHANGE_CUT = 96;     // and at an expected cut node
+inline constexpr int QUIET_LOSS = 110;            // what it may lose for each unit its chance stands over a bar, centipawns
+inline constexpr int QUIET_LOSS_BAR_ALL = 400;    // how far that bar lies below 0 at depth 0, hundredths of a unit
+inline constexpr int QUIET_LOSS_BAR_CUT = 175;    // that at an expected cut node
+inline constexpr int QUIET_LOSS_BAR_PV = 215;     // and at a PV node
+inline constexpr int QUIET_LOSS_BAR_PLY = 44;     // more of it for each ply of depth, hundredths of a unit
 
 // Pruning a capture by futility, and a capture or a quiet check by exchange
 inline constexpr int CAPTURE_FUT_DEPTH = 8;       // futility acts below this depth, plies
@@ -82,6 +84,9 @@ inline constexpr int LMR_DEEPER = 2;              // the most a move is searched
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
 inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a hash move
+// Once the last iteration's score lies this far from 0 or farther the game is decided, and the sum adds no plies any more.
+// With twelve men or more the better side wins 99 of 100 such games by our own win model (search.cpp)
+inline constexpr int DECIDED_GAME = 1000;         // centipawns
 
 // The search again after a reduced move beat alpha
 inline constexpr int RESEARCH_DEEPER = 45;        // a ply deeper from this far above the best, centipawns

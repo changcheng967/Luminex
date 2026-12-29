@@ -20,8 +20,9 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     value_ = int32_t(v);
     eval_ = int32_t(ev);
     // Stored as d + 127 for d in [0, 128]: qsearch entries keep depth 0, so a
-    // main-search node (depth >= 1) never takes a cutoff from a qsearch bound.
-    // depth_ == 0 is the empty slot left by clear(), and 128 caps the uint8 range.
+    // main-search node (depth >= 1) takes no cutoff from a qsearch bound but a
+    // proven mate. depth_ == 0 is the empty slot left by clear(), and 128 caps
+    // the uint8 range.
     depth_ = uint8_t(std::clamp<Depth>(d, 0, 128) + 127);
     bound_ = uint8_t(b);
     pv_flag = pv ? 1 : 0;

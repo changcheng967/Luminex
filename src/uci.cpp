@@ -35,6 +35,7 @@ extern std::atomic<bool> g_stop_requested;
 uint64_t perft_divide(Position& pos, Depth depth);
 
 static Position pos;
+static std::vector<Move> game;   // the moves that led to pos from the position that the GUI named
 int g_search_depth = 0;
 int g_nodes_per_move = 0;  // NodesPerMove: >0 = fixed-node search (SPSA tuning, no clock forfeits)
 
@@ -233,7 +234,8 @@ static void print_net_report() {
 
 // luminex nnuecheck [NETFILE]: the nnuecheck command from the command line,
 // with NETFILE or the default network (the built-in one, or the file of its
-// name) loaded as NNUEFile would load it. True when every level agrees.
+// name) loaded as NNUEFile would load it. True when every level agrees, unless
+// NETFILE did not load and the default network was looked at in its place.
 bool run_nnuecheck(const std::string& net_file) {
     g_net_option = net_file;
     ensure_net_loaded(true);
@@ -241,7 +243,9 @@ bool run_nnuecheck(const std::string& net_file) {
     std::string report;
     const bool ok = nnue::check_simd(report);
     safe_output(report + "\n");
-    return ok;
+    if (names_net_in_use(net_file)) return ok;
+    safe_output("nnuecheck FAILED: " + net_file + " did not load\n");
+    return false;
 }
 
 // The engine's spin options. "uci" prints this table and "setoption" clamps a
@@ -307,6 +311,7 @@ static void handle_ucinewgame() {
     clear_learned();
     clear_clock_lag();
     pos.set(START_FEN);
+    game.clear();
 }
 
 // position startpos|fen <FEN> [moves <move> ...]
@@ -327,6 +332,7 @@ static void handle_position(const std::string& cmd) {
         return;
     }
     pos.set(fen);
+    game.clear();
 
     // The first unplayable move ends the list, and the position reached stays.
     // Resetting to the start position would search a different game.
@@ -336,6 +342,7 @@ static void handle_position(const std::string& cmd) {
             safe_output("info string illegal move " + token + " in position command; it and later moves were ignored\n");
             return;
         }
+        game.push_back(m);
     }
 }
 
@@ -396,9 +403,12 @@ static void handle_go(const std::string& cmd) {
 
     // A GUI may send go without isready. The net must be in place either way:
     // without one the engine does not play, and ends with the error printed.
+    // So must the hash table, before the search thread starts, since an isready
+    // right after this line looks for it as well.
     ensure_net_loaded();
     if (!nnue::loaded()) std::exit(EXIT_FAILURE);
     print_net_report();
+    TT.ensure_allocated();
 
     // The go tokens. Only the side to move's clock is kept: the search never
     // needs the opponent's.
@@ -458,9 +468,14 @@ static void handle_go(const std::string& cmd) {
     ponderhit_received.store(false, std::memory_order_relaxed);
     ponder_mode.store(request.ponder, std::memory_order_relaxed);
 
-    // The search's own copy of the position, on the heap for as long as the search runs
+    // The search's own copy of the position, on the heap for as long as the search runs. It is taken before the game's last
+    // moves, which the search plays itself
+    request.last_moves.assign(game.end() - std::min<std::ptrdiff_t>(PLAYED_MOVES, std::ssize(game)), game.end());
     const auto copy = std::make_shared<Position>();
+    for (auto it = request.last_moves.rbegin(); it != request.last_moves.rend(); ++it) pos.undo_move(*it);
     copy->set_from(pos);
+    for (const Move m : request.last_moves) pos.do_move(m);
+    nnue::refresh(pos);   // for eval and lanes: the earlier positions' lanes may be those of a network since replaced
     search_thread.run([copy, request] { search_worker(*copy, request); });
 }
 
