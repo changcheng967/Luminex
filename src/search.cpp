@@ -2458,9 +2458,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
     if (nnue::loaded()) nnue::refresh(pos_copy);
     begin_worker_search(helper_workers[thread_id], pos_copy);
 
-    // It stores no root hash entry: the root is never searched, so only the main
-    // thread's PV print reads that entry, and a helper's deeper one would
-    // start the printed PV with a move the main thread does not play.
+    // The root's own hash entry is stored by the main thread alone, whose move is played (search)
     RootIteration last;
     for (int d = 1; d <= depth_limit() && !stop.load(std::memory_order_relaxed);
          d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1))) {

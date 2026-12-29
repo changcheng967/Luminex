@@ -258,7 +258,8 @@ struct SpinOption {
 };
 
 static const SpinOption SPIN_OPTIONS[] = {
-    {"Hash",          int(TranspositionTable::DEFAULT_MB), 1, 1048576, [](int v) { TT.resize(size_t(v)); }},
+    {"Hash",          int(TranspositionTable::DEFAULT_MB), 1, 1048576,
+     [](int v) { end_search(); TT.resize(size_t(v)); }},   // the old table is freed, so no search may be reading it
     {"Threads",       1, 1, 64,                               [](int v) { num_threads = v; }},
     {"MultiPV",       SearchParams{}.multi_pv, 1, 256,        [](int v) { params.multi_pv = v; }},
     {"Contempt",      SearchParams{}.contempt, -1000, 1000,   [](int v) { params.contempt = v; }},
@@ -314,6 +315,40 @@ static void handle_ucinewgame() {
     game.clear();
 }
 
+// Why no game can go on from a FEN, or "" where one can. The code relies on a whole board with one king a side, no pawn on a
+// last rank, at most 32 men and no king that can be taken. Position::set leaves out what else is wrong
+static std::string fen_fault(const std::string& fen) {
+    std::istringstream ss(fen);
+    std::string board, side;
+    ss >> board >> side;
+    int rank = 7, file = 0, men = 0;
+    for (const char c : board) {
+        if (c == '/' && file == 8 && rank > 0) {
+            --rank;
+            file = 0;
+        } else if (c >= '1' && c <= '8') {
+            file += c - '0';
+        } else if (std::string_view("PNBRQKpnbrqk").contains(c)) {
+            if ((c == 'P' || c == 'p') && (rank == 0 || rank == 7)) return "a pawn on a last rank";
+            ++file;
+            ++men;
+        } else
+            return "the board";
+        if (file > 8) return "the board";
+    }
+    if (rank != 0 || file != 8) return "the board";
+    const auto wk = std::count(board.begin(), board.end(), 'K'), bk = std::count(board.begin(), board.end(), 'k');
+    if (wk != 1 || bk != 1) return std::format("kings {}/{}", wk, bk);
+    if (men > 32) return "more than 32 men";
+    if (side != "w" && side != "b") return "the side to move";
+
+    static const std::unique_ptr<Position> trial = std::make_unique<Position>();
+    trial->set(fen);
+    const Color mover = trial->side_to_move();
+    if (trial->attackers_to(trial->king_sq(Color(mover ^ 1))) & trial->pieces(mover)) return "a king that can be taken";
+    return {};
+}
+
 // position startpos|fen <FEN> [moves <move> ...]
 static void handle_position(const std::string& cmd) {
     std::istringstream ss(cmd);
@@ -323,12 +358,8 @@ static void handle_position(const std::string& cmd) {
         if (token != "fen") fen += token + ' ';
     if (fen.empty() || fen == "startpos ") fen = START_FEN;
 
-    // A FEN without both kings is illegal and would crash king-centric code
-    // (set_check_info, NNUE features), so reject instead of dying.
-    const std::string board = fen.substr(0, fen.find(' '));
-    const auto wk = std::count(board.begin(), board.end(), 'K'), bk = std::count(board.begin(), board.end(), 'k');
-    if (wk != 1 || bk != 1) {
-        safe_output(std::format("info string invalid FEN (kings {}/{}) - position unchanged\n", wk, bk));
+    if (const std::string fault = fen_fault(fen); !fault.empty()) {
+        safe_output("info string invalid FEN (" + fault + "), position unchanged\n");
         return;
     }
     pos.set(fen);
