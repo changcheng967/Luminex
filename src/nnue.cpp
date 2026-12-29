@@ -391,10 +391,11 @@ static inline PlyDelta* nnue_deltas() { return per_ply<PlyDelta>(); }
 static inline KingBoard* nnue_king_boards() { return per_ply<KingBoard>(); }
 
 // gen768t: per ply, both sides' relation lanes (T each) and the board after the ply's move (a move's rows
-// are found from the board before it). Allocated on a thread's first use, for the loaded net's T.
+// are found from the board before it). Allocated on a thread's first use, for the loaded net's T, and on cache lines, or
+// every second of the kernels' vectors would straddle two.
 constexpr int REL_WALK = 16;   // plies whose rows one catch-up finds ahead of the piece-square work
 static inline Lane* rel_lane_stack() {
-    thread_local std::vector<Lane> store;
+    thread_local std::vector<Lane, CacheAligned<Lane>> store;
     const size_t need = size_t(NNUE_MAX_PLY) * 2 * size_t(g_rel_T);
     if (store.size() < need) store.assign(need, 0);
     return store.data();

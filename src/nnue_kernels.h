@@ -538,11 +538,27 @@ inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm256_sub_epi8(a, b); }
 inline LaneV lanev_set1(int x) { return _mm256_set1_epi8(int8_t(x)); }
 inline LaneV lanev_over(LaneV a, LaneV b) { return _mm256_subs_epu8(a, b); }
 inline LaneV lanev_min(LaneV a, LaneV b) { return _mm256_min_epu8(a, b); }
+// Here the squares are looked up, 16 of them in a table, since Zen 2 has one pipe for multiplies and the dense layer fills
+// it. A byte whose top bit is set looks up 0, so each c speaks in its own table, but from 32 on also in the second one,
+// and the third holds the difference
+struct Squares { alignas(16) uint8_t of[3][16]; };
+constexpr Squares lane_squares() {
+    Squares t{};
+    const auto square = [](int c) { return (c * c + (1 << (LANE_SHIFT - 1))) >> LANE_SHIFT; };
+    for (int i = 0; i < 16; ++i) {
+        t.of[0][i] = uint8_t(square(i));
+        t.of[1][i] = uint8_t(square(16 + i));
+        t.of[2][i] = uint8_t(square(32 + i) - square(16 + i));
+    }
+    return t;
+}
+constexpr Squares SQUARES = lane_squares();
+static_assert(LANE_ONE < 48);
 inline LaneV lanev_squares(LaneV c) {
-    const LaneV byte = _mm256_set1_epi16(0xFF), half = _mm256_set1_epi16(1 << (LANE_SHIFT - 1));
-    const LaneV even = _mm256_and_si256(c, byte), odd = _mm256_srli_epi16(c, 8);
-    return _mm256_or_si256(_mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(even, even), half), LANE_SHIFT),
-                           _mm256_andnot_si256(byte, _mm256_slli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(odd, odd), half), 8 - LANE_SHIFT)));
+    const auto table = [](int k) { return _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)SQUARES.of[k])); };
+    return _mm256_add_epi8(_mm256_add_epi8(_mm256_shuffle_epi8(table(0), _mm256_add_epi8(c, _mm256_set1_epi8(0x70))),
+                                           _mm256_shuffle_epi8(table(1), _mm256_sub_epi8(c, _mm256_set1_epi8(16)))),
+                           _mm256_shuffle_epi8(table(2), _mm256_sub_epi8(c, _mm256_set1_epi8(32))));
 }
 #elif defined(LK_SSE2_LANES)
 #define LANEV 16
