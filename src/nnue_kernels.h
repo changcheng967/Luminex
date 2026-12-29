@@ -32,7 +32,7 @@ inline constexpr int NNUE_DENSE_MAX = 64;
 // (Windows). The updates wrap, and the network was trained with lanes that wrap in just this way (the option `bytes`
 // of Luminex-NNUE's trainer): whatever a sum does, both read the same.
 using Lane = uint8_t;
-inline constexpr int LANE_ONE = 40;
+inline constexpr int LANE_ONE = 90;
 struct Windows {
     int board, rel;   // how many steps the windows of the piece-square lanes and of the relation lanes reach below 0
 };
@@ -510,8 +510,7 @@ inline void tail8(uint8_t* out, const int32x4_t* s, const float* b, const float*
 // does not depend on the order in which its rows came, nor on how it was reached, by moves or by a refresh.
 
 // A vector of LANEV lanes and the steps the kernels below need, on every level with vectors. lanev_over is a - b, or 0
-// where b is more. lanev_squares has c * c / 2^LANE_SHIFT to the nearest whole number for lanes c up to LANE_ONE, the
-// even and the odd ones in 16 bits each
+// where b is more. lanev_squares has c * c / 2^LANE_SHIFT to the nearest whole number for lanes c up to LANE_ONE
 #if defined(LK_AVX512)
 #define LANEV 64
 using LaneV = __m512i;
@@ -538,32 +537,13 @@ inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm256_sub_epi8(a, b); }
 inline LaneV lanev_set1(int x) { return _mm256_set1_epi8(int8_t(x)); }
 inline LaneV lanev_over(LaneV a, LaneV b) { return _mm256_subs_epu8(a, b); }
 inline LaneV lanev_min(LaneV a, LaneV b) { return _mm256_min_epu8(a, b); }
-// Up to 47 steps the squares are looked up here, 16 of them in a table, since Zen 2 has one pipe for multiplies and the
-// dense layer fills it. A byte whose top bit is set looks up 0, so each c speaks in its own table, but from 32 on also in
-// the second one, and the third holds the difference
-struct Squares { alignas(16) uint8_t of[3][16]; };
-constexpr Squares lane_squares() {
-    Squares t{};
-    const auto square = [](int c) { return (c * c + (1 << (LANE_SHIFT - 1))) >> LANE_SHIFT; };
-    for (int i = 0; i < 16; ++i) {
-        t.of[0][i] = uint8_t(square(i));
-        t.of[1][i] = uint8_t(square(16 + i));
-        t.of[2][i] = uint8_t(square(32 + i) - square(16 + i));
-    }
-    return t;
-}
-constexpr Squares SQUARES = lane_squares();
+// The multiply rounds and shifts by 15 itself, so c * 256 takes c * 2^(7 - LANE_SHIFT). Zen 2 has one pipe for shifts
 inline LaneV lanev_squares(LaneV c) {
-    if constexpr (LANE_ONE < 48) {
-        const auto table = [](int k) { return _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)SQUARES.of[k])); };
-        return _mm256_add_epi8(_mm256_add_epi8(_mm256_shuffle_epi8(table(0), _mm256_add_epi8(c, _mm256_set1_epi8(0x70))),
-                                               _mm256_shuffle_epi8(table(1), _mm256_sub_epi8(c, _mm256_set1_epi8(16)))),
-                               _mm256_shuffle_epi8(table(2), _mm256_sub_epi8(c, _mm256_set1_epi8(32))));
-    }
-    const LaneV byte = _mm256_set1_epi16(0xFF), half = _mm256_set1_epi16(1 << (LANE_SHIFT - 1));
-    const LaneV even = _mm256_and_si256(c, byte), odd = _mm256_srli_epi16(c, 8);
-    return _mm256_or_si256(_mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(even, even), half), LANE_SHIFT),
-                           _mm256_andnot_si256(byte, _mm256_slli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(odd, odd), half), 8 - LANE_SHIFT)));
+    const LaneV none = _mm256_setzero_si256();
+    LaneV c2 = c;
+    for (int k = LANE_SHIFT; k < 7; ++k) c2 = _mm256_add_epi8(c2, c2);
+    return _mm256_packus_epi16(_mm256_mulhrs_epi16(_mm256_unpacklo_epi8(none, c), _mm256_unpacklo_epi8(c2, none)),
+                               _mm256_mulhrs_epi16(_mm256_unpackhi_epi8(none, c), _mm256_unpackhi_epi8(c2, none)));
 }
 #elif defined(LK_SSE2_LANES)
 #define LANEV 16
