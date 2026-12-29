@@ -21,10 +21,13 @@ Commons Attribution-ShareAlike 4.0 International License (CC BY-SA
 trained on data from the Leela Chess Zero project
 (https://storage.lczero.org/files/training_data/), which is made
 available under the Open Database License (ODbL 1.0,
-https://opendatacommons.org/licenses/odbl/1-0/), and on two sets by
-xushawn with values by Leela's BT4 network, which are made available
-under the same license: sf-searchtree-bt4
-(https://huggingface.co/datasets/xushawn/sf-searchtree-bt4), positions
-from inside Stockfish's search, and t80-randmove
-(https://huggingface.co/datasets/xushawn/t80-randmove), positions one
-random move away from Leela's games.
+https://opendatacommons.org/licenses/odbl/1-0/), and on three sets with
+values by Leela's BT4 network, which are made available under the same
+license: sf-searchtree-bt4
+(https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) by xushawn,
+positions from inside Stockfish's search, t80-randmove
+(https://huggingface.co/datasets/xushawn/t80-randmove) by xushawn,
+positions one random move away from Leela's games, and
+luminex-training-data
+(https://huggingface.co/datasets/changcheng967/luminex-training-data),
+positions out of Luminex's own games and searches.

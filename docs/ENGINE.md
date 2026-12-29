@@ -279,20 +279,24 @@ a [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs
 of every run.
 
 The current network learned from Leela Chess Zero data: test91's games (standard
-and Chess960) and test80 games from the BT4 training corpus, and for a part of its
-last run Leela's games of 2021 to 2023. In that run, 1.2 million steps long, 3
-percent of the weight lay on positions from inside Stockfish's search, sampled
-during its self-play
+and Chess960), test80 games from the BT4 training corpus and Leela's games of 2021
+to 2023. Its last run was five million steps long, 4.2 million of them at a
+constant rate and 800,000 at a falling one. 3 percent of the weight lay on
+positions from inside a search. They were sampled in Stockfish's search during its
+self-play
 ([sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
-by xushawn, at the share of Stockfish's own recipe), and 3 to 4.5 percent on
-positions one random quiet move away from Leela's games and on those behind the
-best answer to it
+by xushawn, at the share of Stockfish's own recipe), and in the last part a ninth
+of them in Luminex's own. In that part 4.5 percent of the weight lay on positions
+one random quiet move away from a game and on those behind the best answer to it.
+They come from Leela's games
 ([t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove), also by
-xushawn). A search meets such positions all the time and good games never show
-them. Every position carries the value of Leela's BT4 network.
+xushawn) and from Luminex's test games. A search meets such positions all the time
+and good games never show them. Every position carries the value of Leela's BT4
+network. Those out of Luminex's games and searches are public as
+[luminex-training-data](https://huggingface.co/datasets/changcheng967/luminex-training-data).
 
 A network's name gives its architecture and run. In
-`luminex_gen1024w_04q_i8.nnue`, `gen1024w` is the architecture, `04` the run, `q`
+`luminex_gen1024w_05q_i8.nnue`, `gen1024w` is the architecture, `05` the run, `q`
 quantization-aware training and `i8` the int8 format. The built-in network is
 pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 `pin_sha256`), and CMake reads its name there.
@@ -365,8 +369,8 @@ The first two run from the command line and the others inside the engine.
 A score of +1.00 means that the side to move wins half of its games. Stockfish
 prints its scores by the same convention, from a model of its own.
 
-Our model is an ordered logit fitted to 300,553 scored moves of our own games at
-40+0.4 (OpenBench test 1160, network gen1024w_04q). For an internal score $x$ the
+Our model is an ordered logit fitted to 151,857 scored moves of our own games at
+40+0.4 (OpenBench test 1272, network gen1024w_05q). For an internal score $x$ the
 side to move wins and loses with these chances:
 
 ```math
@@ -379,13 +383,13 @@ Here $a$ and $b$ depend on the men on the board through $u = \ln(\text{men} / 32
 
 ```math
 \begin{aligned}
-a &= 242.59 - 19.05\,u + 118.46\,u^2 - 48.02\,u^3 \\
-b &= 82.64 + 119.77\,u + 181.73\,u^2 + 49.28\,u^3
+a &= 221.68 - 153.52\,u - 134.25\,u^2 - 115.48\,u^3 \\
+b &= 74.88 + 109.18\,u + 145.30\,u^2 + 40.30\,u^3
 \end{aligned}
 ```
 
-The score prints as $100 x / a$. That is about $x / 2.4$ with every man on the
-board and $x / 5.0$ with ten.
+The score prints as $100 x / a$. That is about $x / 2.2$ with every man on the
+board and $x / 4.0$ with ten.
 
 - Known wins and sure results from the endgame tables print in internal units.
 - A table result that the 50-move rule may still turn counts as half a pawn
@@ -404,7 +408,7 @@ cmake --build build --config Release -j
 
 This builds for your own CPU with the network inside. Without the first line and
 `-DLUMINEX_EMBED_PINNED=ON` the binary has no network and loads
-`luminex_gen1024w_04q_i8.nnue` from the working directory or its own.
+`luminex_gen1024w_05q_i8.nnue` from the working directory or its own.
 
 Clang 23 builds main, every release from v6.7.0 and every OpenBench worker, and
 CI checks it. With lld and without PIE, which `CMakeLists.txt` sets on Linux, it

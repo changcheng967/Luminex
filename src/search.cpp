@@ -2113,8 +2113,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
 } // namespace
 
-// The printed score and the win, draw and loss estimate come from an ordered logit fitted to 300,553 scored moves of
-// our own 40+0.4 games (OpenBench test 1160, network gen1024w_04q). With u = ln(men / 32), the side to move wins at
+// The printed score and the win, draw and loss estimate come from an ordered logit fitted to 151,857 scored moves of
+// our own 40+0.4 games (OpenBench test 1272, network gen1024w_05q). With u = ln(men / 32), the side to move wins at
 // score x with chance 1/(1+exp((a-x)/b)) and loses with 1/(1+exp((a+x)/b)), where a and b are cubics in u. a is
 // the score at which the side to move wins half its games, so a score is printed as 100 x / a, and +1.00 means a
 // 50% chance to win at any material. Refit when the network changes.
@@ -2124,8 +2124,8 @@ struct WinModel {
 
 static WinModel win_model(const Position& pos) {
     const double u = std::log(std::clamp(popcount(pos.pieces()), 2, 32) / 32.0);
-    return {242.5944 + u * (-19.0450 + u * (118.4603 + u * -48.0229)),
-            82.6434 + u * (119.7747 + u * (181.7252 + u * 49.2764))};
+    return {221.6752 + u * (-153.5247 + u * (-134.2528 + u * -115.4841)),
+            74.8815 + u * (109.1754 + u * (145.2990 + u * 40.3040))};
 }
 
 // Prints the info line of a root move, with the nodes and the time of now and the PV. lower_bound marks its score as one
