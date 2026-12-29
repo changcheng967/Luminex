@@ -2494,7 +2494,9 @@ Move search(Position& pos, const SearchBudget& request) {
     ScoredMove initial_moves[MAX_MOVES];
     ScoredMove* initial_end = generate<MOVES_LEGAL>(pos, initial_moves);
     if (initial_moves == initial_end) {
-        safe_output(std::format("info depth 1 score {} 0 nodes 0 nps 0\n", pos.is_check() ? "mate" : "cp"));
+        const bool mated = pos.is_check();
+        const char* const wdl = !params.show_wdl ? "" : mated ? " wdl 0 0 1000" : " wdl 0 1000 0";
+        safe_output(std::format("info depth 1 score {} 0{} nodes 0 nps 0\n", mated ? "mate" : "cp", wdl));
         return MOVE_NONE;
     }
     // The moves the search may play: "go searchmoves" can allow fewer (the
