@@ -145,7 +145,7 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     std::string line = std::format("bestmove {}", best_move);   // 0000 for none
     if (best_move && pos_copy.do_move(best_move)) {
         bool found;
-        const Move reply = TT.probe(pos_copy.key(), found)->move();
+        const Move reply = TT.probe(pos_copy.key(), found).move();
         if (found && pos_copy.legal(reply)) line += std::format(" ponder {}", reply);
     }
     safe_output(line + "\n");
