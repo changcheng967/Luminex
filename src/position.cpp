@@ -108,32 +108,35 @@ void Position::set(const std::string& fen) {
     st_ = &state_stack[0];
     *st_ = StateInfo{};
 
-    // Castling rights
+    // Castling rights, each only with its king and its rook at home
+    static constexpr struct { char letter; CastlingRight right; Color side; Square king, rook; } RIGHTS[] = {
+        {'K', WHITE_KINGSIDE, WHITE, E1, H1}, {'Q', WHITE_QUEENSIDE, WHITE, E1, A1},
+        {'k', BLACK_KINGSIDE, BLACK, E8, H8}, {'q', BLACK_QUEENSIDE, BLACK, E8, A8}};
     ss >> token;
-    for (char ch : token) {
-        switch (ch) {
-            case 'K': st_->castling_rights |= WHITE_KINGSIDE; break;
-            case 'Q': st_->castling_rights |= WHITE_QUEENSIDE; break;
-            case 'k': st_->castling_rights |= BLACK_KINGSIDE; break;
-            case 'q': st_->castling_rights |= BLACK_QUEENSIDE; break;
-        }
-    }
+    for (const auto& r : RIGHTS)
+        if (token.contains(r.letter) && king_square[r.side] == r.king && board[r.rook] == make_piece(r.side, ROOK))
+            st_->castling_rights |= r.right;
 
     // En passant square. Canonical rule (same one do_move applies): keep it
     // only when a pawn of the side to move can actually capture there. An
     // uncapturable square would be XORed out of the key on the next move
     // without ever having been XORed in.
     ss >> token;
-    st_->ep_square = (token == "-") ? SQUARE_NONE : Square((token[1] - '1') * 8 + (token[0] - 'a'));
-    if (st_->ep_square != SQUARE_NONE
-        && !(pawn_attacks_bb(Color(side_to_move_ ^ 1), square_bb(st_->ep_square)) & pieces(side_to_move_, PAWN))) {
-        st_->ep_square = SQUARE_NONE;
+    const Color them = Color(side_to_move_ ^ 1);
+    if (token.size() == 2 && token[0] >= 'a' && token[0] <= 'h' && token[1] == (them == WHITE ? '3' : '6')) {
+        const Square ep = Square((token[1] - '1') * 8 + (token[0] - 'a'));
+        const Square passer = Square(them == WHITE ? ep + 8 : ep - 8);   // the pawn that has just passed it
+        if (board[ep] == NO_PIECE && board[passer] == make_piece(them, PAWN)
+            && (pawn_attacks_bb(them, square_bb(ep)) & pieces(side_to_move_, PAWN)))
+            st_->ep_square = ep;
     }
 
-    // The clock of the 50-move rule and the move number, which sets game_ply_. Either is 0 where the FEN lacks it
+    // The clock of the 50-move rule, which ends the game at 100, and the move number, which sets game_ply_. Either is 0
+    // where the FEN lacks it
     int fullmove = 0;
     ss >> st_->halfmove_clock;
-    game_ply_ = ss >> fullmove ? (fullmove - 1) * 2 + (side_to_move_ == BLACK) : 0;
+    st_->halfmove_clock = std::clamp(st_->halfmove_clock, 0, 100);
+    game_ply_ = ss >> fullmove ? (std::clamp(fullmove, 1, 9999) - 1) * 2 + (side_to_move_ == BLACK) : 0;
 
     set_check_info(st_);
 

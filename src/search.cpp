@@ -2157,6 +2157,7 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
     if (params.multi_pv > 1) line += std::format(" multipv {}", multipv);
 
     const char* const bound = lower_bound ? " lowerbound" : "";
+    const WinModel wm = win_model(pos);
     if (std::abs(score) >= VALUE_MATE_IN_MAX_PLY) {
         // In moves. Root moves are searched at ply 0, so a mate found at ply p is p + 1 plies from the root position
         const int mate_in = score > 0 ? (VALUE_MATE - score + 2) / 2 : -(VALUE_MATE + score + 1) / 2;
@@ -2164,14 +2165,13 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
     } else {
         // The side to move's score on the fitted scale. Known wins and sure table results are printed as they are, far
         // above any fitted score
-        const WinModel wm = win_model(pos);
         line += std::format(" score cp {}{}", std::abs(score) < VALUE_KNOWN_WIN ? int(std::lround(100.0 * score / wm.a)) : score,
                             bound);
-        if (params.show_wdl) {
-            const int win = int(std::lround(1000 / (1 + std::exp((wm.a - score) / wm.b))));
-            const int loss = std::min(int(std::lround(1000 / (1 + std::exp((wm.a + score) / wm.b)))), 1000 - win);
-            line += std::format(" wdl {} {} {}", win, 1000 - win - loss, loss);
-        }
+    }
+    if (params.show_wdl) {
+        const int win = int(std::lround(1000 / (1 + std::exp((wm.a - score) / wm.b))));
+        const int loss = std::min(int(std::lround(1000 / (1 + std::exp((wm.a + score) / wm.b)))), 1000 - win);
+        line += std::format(" wdl {} {} {}", win, 1000 - win - loss, loss);
     }
 
     // hashfull is the hash table's use in permille (a sample of its clusters), time the milliseconds since the search began
@@ -2458,9 +2458,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
     if (nnue::loaded()) nnue::refresh(pos_copy);
     begin_worker_search(helper_workers[thread_id], pos_copy);
 
-    // It stores no root hash entry: the root is never searched, so only the main
-    // thread's PV print reads that entry, and a helper's deeper one would
-    // start the printed PV with a move the main thread does not play.
+    // The root's own hash entry is stored by the main thread alone, whose move is played (search)
     RootIteration last;
     for (int d = 1; d <= depth_limit() && !stop.load(std::memory_order_relaxed);
          d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1))) {
