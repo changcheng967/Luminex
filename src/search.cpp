@@ -1464,7 +1464,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
     const int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
-    if (cut_node && !in_check && depth >= 2 && own_pieces >= 1 && !left_out && ss->ply >= worker->nmp_disabled_ply
+    if (cut_node && !in_check && depth >= 2 && own_pieces >= 1 && !left_out && ss->ply >= worker->nmp_disabled_ply && ss->ply >= sp.null_from
         && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)) {
         // The child reads this ply as its (ss-1): a pass has no replies to learn
         // or to read and no place among the moves, and no LMR reduction was
@@ -1491,7 +1491,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // At high depth the cut is verified, against zugzwang: the same position by its moves, passes banned for the
             // first 3/4 of the depth that is left. Two plies at the least, since a captures search would stand pat on
             // the eval that allowed the pass
-            if (depth < 14) return null_value;
+            if (depth < sp.null_verify) return null_value;
             const int left = std::max(depth - R, 2);
             const int saved = std::exchange(worker->nmp_disabled_ply, ss->ply + 3 * left / 4);
             ss->revisit = true;
@@ -1568,7 +1568,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
     bool node_deeper = false;   // whether the test gave every move of the node a ply
-    if (tt_move != MOVE_NONE && !pv_node && tt_depth >= depth - 4 && depth >= sp.sing_min &&
+    if (tt_move != MOVE_NONE && (!pv_node || depth >= sp.sing_pv) && tt_depth >= depth - 4 && depth >= sp.sing_min &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -1588,8 +1588,12 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // where they fail by more than three centipawns a ply
             const int short_by = sBeta - singular_value;
             if (short_by > depth * sp.dext_margin / 16) singular_extension = short_by > sp.sing_triple * depth ? 2 : 1;
-            depth++;
-            node_deeper = true;
+            if (pv_node) singular_extension = 1;   // on the PV the hash move alone, by one ply
+            else {
+                depth++;
+                node_deeper = true;
+            }
+        } else if (pv_node) {   // no cut and no ply less there
         } else if (singular_value >= beta) {
             // Multi-cut: other moves beat beta too
             return singular_value;
@@ -1615,7 +1619,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const int lmr_node_part = sp.lmr_offset + sp.lmr_deep * std::max(0, depth - 8)
                             - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? sp.lmr_on_pv : 0)
                             + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
-                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
+                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0) - sp.near_less * std::max(0, 4 - ss->ply);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
