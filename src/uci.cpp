@@ -244,7 +244,7 @@ bool run_nnuecheck(const std::string& net_file) {
     const bool ok = nnue::check_simd(report);
     safe_output(report + "\n");
     if (names_net_in_use(net_file)) return ok;
-    safe_output("nnuecheck FAILED: " + net_file + " did not load\n");
+    safe_output("nnuecheck FAILED: " + (net_file.empty() ? std::string(DEFAULT_NET) : net_file) + " did not load\n");
     return false;
 }
 
