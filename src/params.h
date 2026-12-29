@@ -242,6 +242,7 @@ struct SPSAParams {
     int late_pct = 100, fut_pct = 100, quiet_odds = 166, loss_bar = 0, cap_exchange = 79, cap_fut = 183;
     int rfp_max = 11, prob_less = 5, sing_min = 7, sing_less = 3, sing_triple = 3, iir_min = 4;
     int hind_reduced = 3, hind_sum = 195, check_see = 123, recapture = 1, pv_ply = 1, raised_max = 12, corr_pct = 100, trust_from = 9;
+    int root_pct = 100, root_gap = 100, root_streak = 3;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -303,6 +304,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"RaisedMax",       &SPSAParams::raised_max,          0,    99},
     {"CorrPct",         &SPSAParams::corr_pct,            0,   200},
     {"TrustFrom",       &SPSAParams::trust_from,          1,    99},
+    {"RootPct",         &SPSAParams::root_pct,            0,   300},
+    {"RootGap",         &SPSAParams::root_gap,            0,   300},
+    {"RootStreak",      &SPSAParams::root_streak,         0,     3},
 };
 
 // A default outside its own range makes the match runners refuse the engine

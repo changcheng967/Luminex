@@ -2295,7 +2295,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         // the position is clearly winning, only the exact height of the
         // bound is in question, and proving it at full depth is waste.
         // Never below depth 1 (the depth-1 iteration itself searches the root's children at depth 0)
-        const int full_depth = std::max(depth - 1 - std::clamp(fail_high_streak - 1, 0, 3), std::min(depth - 1, 1));
+        const int full_depth = std::max(depth - 1 - std::clamp(fail_high_streak - 1, 0, SPSAParams::get().root_streak), std::min(depth - 1, 1));
 
         // The nodes at ply 0 read the cutoffs of ply 1, which every other node clears two plies down
         worker->stack[2].cutoff_count = 0;
@@ -2328,9 +2328,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             if (moves_searched > 0) {
                 const int rank = moves_searched + 1;
                 const int gap = last_best - last_value(it->move);
-                const int reduction = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)] + RANK_OFFSET - RANK_PV_NODE
-                                    + RANK_ON_PV + LMR_OFFSET - LMR_ON_PV - LMR_RANK * rank
-                                    + std::clamp((gap - 30) * 10, -300, LMR_PLY);
+                const SPSAParams& sp = SPSAParams::get();
+                const int reduction = (log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)] + RANK_OFFSET - RANK_PV_NODE
+                                       + RANK_ON_PV + LMR_OFFSET - LMR_ON_PV - LMR_RANK * rank
+                                       + std::clamp((gap - 30) * 10, -300, LMR_PLY) * sp.root_gap / 100) * sp.root_pct / 100;
                 const int first_depth = std::min(full_depth, std::max(1, full_depth - reduction / LMR_PLY) + 1);
                 worker->stack[0].reduction = full_depth - first_depth;   // the reply's hindsight rule reads it
                 value = search_child(best_alpha, best_alpha + 1, first_depth, true);
