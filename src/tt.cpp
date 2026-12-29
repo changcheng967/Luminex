@@ -81,8 +81,12 @@ void TranspositionTable::save(uint64_t key, Value value, bool pv, Bound bound, D
         // shallower.
         const auto worth = [&](const TTEntry& e) { return (e.state & 127) << (e.search() == search_ ? 7 : 0); };
         place = 0;
+        int least = worth(cluster.entry[0]);
         for (int i = 1; i < 6; ++i)
-            if (worth(cluster.entry[i]) < worth(cluster.entry[place])) place = i;
+            if (const int next = worth(cluster.entry[i]); next < least) {
+                least = next;
+                place = i;
+            }
     }
 
     cluster.key16[place] = uint16_t(key >> 48);
