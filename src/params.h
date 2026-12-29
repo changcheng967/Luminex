@@ -271,6 +271,24 @@ struct SPSAParams {
     // The root's window: wider by so many percent of how far its score has moved from iteration to iteration lately
     // (asp_follow), and the attempt at which it opens in full (asp_open)
     int asp_follow = 0, asp_open = 5;
+    // How the engine learns while it searches. The log odds of the quiet moves: the tables' rates (percent of today's), the
+    // weight of a lesson by its depth, of a move that beat alpha and of the static eval, and the rate of the node's tables
+    int lesson_rate = 100, lesson_ply = 5, lesson_success = 120, lesson_eval = 90, lesson_node = 25;
+    // The order of the quiet moves: what the change of the eval and a check add
+    int order_eval = 70, order_check = 1010;
+    // The histories: the steps by depth, what a failed move keeps of the last one's penalty, the reply tables, a cutoff by the
+    // hash entry, the change of the eval, and the lessons for a move that held (percent of today's)
+    int bonus_ply = 133, penalty_ply = 968, penalty_fade = 90, reply_step = 123, hash_cut_bonus = 324, eval_change = 512, held_pct = 100;
+    // The correction of the eval: the most of a table and of a lesson, how fast an entry grows unsure, what it gives back, and
+    // the noise of the lessons (percent of today's)
+    int corr_most = 64, corr_lesson = 200, corr_drift = 5, corr_leak = 150, corr_noise = 100;
+    // The reduction's terms: the three histories, the cutoffs of the child's ply and the hash entry on the PV (percent of
+    // today's), and the others in their own units
+    int lmr_hist = 100, lmr_cutoffs = 100, lmr_hash_pv = 100, lmr_rank = 32, lmr_gap = 984, lmr_cut_no_hash = 877;
+    int lmr_hash_capture = 1057, lmr_hash_move = 1909, lmr_correction = 195, lmr_cap_hist = 68, raised_plies = 2;
+    // Pruning in the move loop, what a node where every move failed keeps of its own value, and the bar of the small ProbCut
+    int quiet_loss = 110, loss_ply = 44, odds_offset = 3500, fut_above = 67, cap_fut_ply = 186, cap_see_hist = 9;
+    int fail_draw = 2, small_pc = 337;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -368,6 +386,44 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"SecondShallower", &SPSAParams::second_shallower,    0,   100},
     {"BonusMax",        &SPSAParams::bonus_max,         200,  6000},
     {"PenaltyMax",      &SPSAParams::penalty_max,       200,  8000},
+    {"LessonRate",      &SPSAParams::lesson_rate,        20,   200},
+    {"LessonPly",       &SPSAParams::lesson_ply,          0,    12},
+    {"LessonSuccess",   &SPSAParams::lesson_success,     50,   200},
+    {"LessonEval",      &SPSAParams::lesson_eval,         0,   200},
+    {"LessonNode",      &SPSAParams::lesson_node,         2,    60},
+    {"OrderEval",       &SPSAParams::order_eval,          0,   200},
+    {"OrderCheck",      &SPSAParams::order_check,         0,  3000},
+    {"BonusPly",        &SPSAParams::bonus_ply,          20,   400},
+    {"PenaltyPly",      &SPSAParams::penalty_ply,       100,  2500},
+    {"PenaltyFade",     &SPSAParams::penalty_fade,       50,   100},
+    {"ReplyStep",       &SPSAParams::reply_step,         20,   300},
+    {"HashCutBonus",    &SPSAParams::hash_cut_bonus,      0,   900},
+    {"EvalChange",      &SPSAParams::eval_change,         0,  1500},
+    {"HeldPct",         &SPSAParams::held_pct,            0,   250},
+    {"CorrMost",        &SPSAParams::corr_most,          10,   126},
+    {"CorrLesson",      &SPSAParams::corr_lesson,        40,   600},
+    {"CorrDrift",       &SPSAParams::corr_drift,          0,    40},
+    {"CorrLeak",        &SPSAParams::corr_leak,           0,   400},
+    {"CorrNoise",       &SPSAParams::corr_noise,         20,   300},
+    {"LmrHist",         &SPSAParams::lmr_hist,            0,   250},
+    {"LmrCutoffs",      &SPSAParams::lmr_cutoffs,         0,   300},
+    {"LmrHashPv",       &SPSAParams::lmr_hash_pv,         0,   300},
+    {"LmrRank",         &SPSAParams::lmr_rank,            0,   100},
+    {"LmrGap",          &SPSAParams::lmr_gap,             0,  2500},
+    {"LmrCutNoHash",    &SPSAParams::lmr_cut_no_hash,     0,  3000},
+    {"LmrHashCapture",  &SPSAParams::lmr_hash_capture,    0,  3000},
+    {"LmrHashMove",     &SPSAParams::lmr_hash_move,       0,  5000},
+    {"LmrCorrection",   &SPSAParams::lmr_correction,      0,   600},
+    {"LmrCapHist",      &SPSAParams::lmr_cap_hist,        0,   250},
+    {"RaisedPlies",     &SPSAParams::raised_plies,        0,     3},
+    {"QuietLoss",       &SPSAParams::quiet_loss,         20,   300},
+    {"LossPly",         &SPSAParams::loss_ply,            0,   120},
+    {"OddsOffset",      &SPSAParams::odds_offset,    -10000, 20000},
+    {"FutAbove",        &SPSAParams::fut_above,           0,   250},
+    {"CapFutPly",       &SPSAParams::cap_fut_ply,        40,   500},
+    {"CapSeeHist",      &SPSAParams::cap_see_hist,        0,    40},
+    {"FailDraw",        &SPSAParams::fail_draw,           0,    12},
+    {"SmallPc",         &SPSAParams::small_pc,           60,  1500},
 };
 
 // A default outside its own range makes the match runners refuse the engine

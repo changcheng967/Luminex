@@ -377,8 +377,10 @@ static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 1
 // gave next to nothing.
 inline void teach_correction(const Position& pos, int error, int noise) {
     constexpr int NEW = variance_of(spread_of(CORRECTION_NEW * 16));
-    constexpr int MOST = CORRECTION_TABLE_MAX * 256;
-    error = std::clamp(error, -CORRECTION_LESSON_MAX, CORRECTION_LESSON_MAX);
+    const SPSAParams& sp = SPSAParams::get();
+    const int MOST = sp.corr_most * 256;
+    error = std::clamp(error, -sp.corr_lesson, sp.corr_lesson);
+    noise = noise * sp.corr_noise / 100;
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
@@ -396,9 +398,9 @@ inline void teach_correction(const Position& pos, int error, int noise) {
     const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all six shares
     for (int i = 0; i < 6; ++i) {
         const int64_t share = (variances[i] * per_variance) >> 16;   // of the miss, in 65536ths
-        const int step = int((share * (error * 256 - values[i] * CORRECTION_LEAK / 100) + 32768) >> 16);
+        const int step = int((share * (error * 256 - values[i] * sp.corr_leak / 100) + 32768) >> 16);
         const int value = std::clamp(values[i] + step, -MOST, MOST);
-        const uint8_t spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + CORRECTION_DRIFT);
+        const uint8_t spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + sp.corr_drift);
         *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | correction_tag(keys[i]);
     }
 }
@@ -590,6 +592,7 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
 // 0, so it stays within ODDS_LIMIT
 inline void teach_voices(const Voices& v, int error, int weight) {
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
+    weight = weight * SPSAParams::get().lesson_rate / 100;
 #if defined(__AVX2__)
     // Eight entries at once, where no two of them are the same. The weights by the lessons fit a byte each, the rates by
     // them 24 bits, and a product below 2^24 has the same quotient in floating point once its fraction is cut off
@@ -640,7 +643,7 @@ constexpr int LEAST_ERROR = LESSON_LEAST * 4096 / 1000;
 inline void teach_by_eval(const Voices& v, int change) {
     const int error = chance(std::clamp(change + LESSON_EVAL_OFFSET, -1000, 1000) * 65536 / LESSON_EVAL_UNIT)
                     - chance(odds_of(v.sum()));
-    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * LESSON_EVAL / 100);
+    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * SPSAParams::get().lesson_eval / 100);
 }
 
 // What the node says of one move beside the moves' tables: an entry of each of its small tables
@@ -652,10 +655,11 @@ struct NodeVoices {
 // The lesson of a search: whether the move of v beat alpha, searched where so many plies were left
 inline void teach_by_search(const Voices& v, const NodeVoices& node, bool beat_alpha, int depth) {
     const int error = (beat_alpha ? 4096 : 0) - chance(odds_of(v.sum()) + node.sum());
-    for (int32_t* entry : node.entry) *entry += error * 16 * LESSON_NODE / 1000;
+    const SPSAParams& sp = SPSAParams::get();
+    for (int32_t* entry : node.entry) *entry += error * 16 * sp.lesson_node / 1000;
     if (std::abs(error) < LEAST_ERROR) return;
-    const int weight = 64 * (100 + LESSON_PLY * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
-    teach_voices(v, error, beat_alpha ? weight * LESSON_SUCCESS / 100 : weight);
+    const int weight = 64 * (100 + sp.lesson_ply * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
+    teach_voices(v, error, beat_alpha ? weight * sp.lesson_success / 100 : weight);
 }
 
 // The static eval of a node not in check, by the raw eval that the tables keep: every read adds the current correction, and
@@ -1351,8 +1355,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
         if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out) {
-            const int bonus = std::min(HASH_CUT_BONUS * depth, HISTORY_MAX);
-            const int reply_bonus = bonus / HASH_CUT_REPLY * REPLY_STEP / 100;
+            const int bonus = std::min(sp.hash_cut_bonus * depth, HISTORY_MAX);
+            const int reply_bonus = bonus / HASH_CUT_REPLY * sp.reply_step / 100;
             teach_quiet(worker, ss, in_check, pos.piece_on(tt_move.from()), tt_move, bonus, reply_bonus,
                         reply_bonus);
         }
@@ -1425,7 +1429,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion())
             history_step(main_history(worker, prev_pc, prev_move),
                          (EVAL_CHANGE_CP * std::clamp(change, EVAL_CHANGE_MIN, EVAL_CHANGE_MAX) + EVAL_CHANGE_OFFSET)
-                         * EVAL_CHANGE_WEIGHT / 1024);
+                         * sp.eval_change / 1024);
     }
 
     // How many times in a row this side is in check now. A run of checks extends as a whole (below), which single check
@@ -1561,7 +1565,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // A small ProbCut from the hash entry alone: a lower bound far above beta ends the
     // node though the entry is up to four plies short. In check too, where Stockfish
     // had it first (Michael Chaly, 2021, and at every node Shawn Xu, 2024)
-    const Value far_above = Value(beta + 337);
+    const Value far_above = Value(beta + sp.small_pc);
     if (!pv_node && bounds_hold && !left_out && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - 4
         && tt_value >= far_above && std::abs(int(beta)) < VALUE_KNOWN_WIN && std::abs(int(tt_value)) < VALUE_KNOWN_WIN)
         return far_above;
@@ -1631,14 +1635,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + RANK_ON_PV * pv_share / 1024;
     const int rank_slope = improving ? 512 : 512 + RANK_NOT_IMPROVING;   // of the logarithms' product, 512ths
     // By how many nodes at the children's ply have cut, three and more alike
-    const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
-                                 LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
+    const int cutoffs_part[4] = {0, 0, (LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0)) * sp.lmr_cutoffs / 100,
+                                 (LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)) * sp.lmr_cutoffs / 100};
     const int lmr_node_part = sp.lmr_offset + sp.lmr_deep * std::max(0, depth - 8)
                             + ((cut_node ? sp.cut_deep : 0) + (all_node ? sp.all_deep : 0) - (on_pv ? sp.pv_deep : 0))
                                   * std::max(0, depth - 10)
-                            - LMR_CORRECTION * std::abs(correction) / 100 - sp.lmr_on_pv * pv_share / 1024
-                            + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
-                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0) - sp.near_less * std::max(0, 4 - ss->ply);
+                            - sp.lmr_correction * std::abs(correction) / 100 - sp.lmr_on_pv * pv_share / 1024
+                            + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? sp.lmr_cut_no_hash : 0) : 0)
+                            + (tt_move.is_capture() ? sp.lmr_hash_capture : 0) - sp.near_less * std::max(0, 4 - ss->ply);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
@@ -1758,22 +1762,22 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // A capture without check goes when the eval, a margin, the piece it takes and its history do not beat
                 // alpha together
                 if (!gives_chk && left < CAPTURE_FUT_DEPTH && eval_tells
-                    && eval + sp.cap_fut + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
+                    && eval + sp.cap_fut + sp.cap_fut_ply * left + CAPTURE_FUT_VICTIM[captured_pt]
                        + CAPTURE_FUT_HIST * cap_hist / 1024 <= alpha)
                     return false;
                 // A capture or a quiet check goes when it loses more by exchange than its depth and history allow. Not
                 // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
                 if (!may_stalemate
-                    && !pos.see_ge(m, Value(-(sp.cap_exchange * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024))))
+                    && !pos.see_ge(m, Value(-(sp.cap_exchange * depth + sp.cap_see_hist * cap_hist / 1024))))
                     return false;
             } else {
                 // The log odds of any other quiet move move the depth it is judged at, most at depths 8 and 9
-                left += plies_of_odds(odds * sp.quiet_odds / 100 + QUIET_ODDS_OFFSET, depth);
+                left += plies_of_odds(odds * sp.quiet_odds / 100 + sp.odds_offset, depth);
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
-                    const int sum = eval + (QUIET_FUT_BASE + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? QUIET_FUT_ABOVE : 0);
+                    const int sum = eval + (QUIET_FUT_BASE + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
                         list_ends = true;
@@ -1786,8 +1790,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // enters is not attacked and no slider looks through the one it leaves, and no more than the piece can be lost
                 if ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from()))) {
                     const int spare = odds_of(odds) + node_voices.sum()
-                                    + int(int64_t(loss_bar + sp.loss_bar + QUIET_LOSS_BAR_PLY * depth) * 65536 / 100);
-                    const int may_lose = QUIET_LOSS * std::max(spare / 1024, 0) / 64;
+                                    + int(int64_t(loss_bar + sp.loss_bar + sp.loss_ply * depth) * 65536 / 100);
+                    const int may_lose = sp.quiet_loss * std::max(spare / 1024, 0) / 64;
                     if (PIECE_VALUE[pt] > may_lose && !pos.see_ge(m, -may_lose)) return false;
                 }
             }
@@ -1817,22 +1821,23 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         const bool reduced = depth >= 2 && moves_played > 0;
         Depth new_depth = full_depth;
         if (reduced || (depth >= 2 && !pv_node)) {
-            int r = rank_reduction + lmr_node_part - LMR_RANK * moves_met;
+            int r = rank_reduction + lmr_node_part - sp.lmr_rank * moves_met;
             // On the PV less again where the hash value beats alpha and where its search was as deep as this one
             if (on_pv)
-                r -= (tt_bound_probed != 0 && tt_value > alpha ? LMR_HASH_ABOVE : 0)
-                   + (tt_depth >= depth ? LMR_HASH_DEEP + (cut_node ? LMR_HASH_DEEP_CUT : 0) : 0);
+                r -= ((tt_bound_probed != 0 && tt_value > alpha ? LMR_HASH_ABOVE : 0)
+                   + (tt_depth >= depth ? LMR_HASH_DEEP + (cut_node ? LMR_HASH_DEEP_CUT : 0) : 0)) * sp.lmr_hash_pv / 100;
             // More where nodes at the child's ply keep cutting, and less for the hash move where they do not
             const int child_cutoffs = (ss + 1)->cutoff_count;
             r += cutoffs_part[std::min(child_cutoffs, 3)];
-            if (m == tt_move && child_cutoffs <= 1) r -= LMR_HASH_MOVE;
+            if (m == tt_move && child_cutoffs <= 1) r -= sp.lmr_hash_move;
             if (is_quiet) {
-                r -= (LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply) / 1024;
+                r -= int(int64_t(LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply)
+                         * sp.lmr_hist / 100 / 1024);
                 // How far the eval falls short of alpha
                 if (std::abs(alpha) < VALUE_TB_WIN_IN_MAX_PLY)
-                    r += LMR_ALPHA_GAP * std::clamp(alpha - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
+                    r += sp.lmr_gap * std::clamp(alpha - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
             } else if (m.is_capture()) {
-                r -= LMR_VICTIM[captured_pt] + LMR_CAPTURE_HIST * cap_hist / 1024;
+                r -= LMR_VICTIM[captured_pt] + sp.lmr_cap_hist * cap_hist / 1024;
             }
             if (all_node) r += r * sp.lmr_all / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
@@ -1913,7 +1918,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
                 if (depth >= RAISED_MIN_DEPTH && depth < sp.raised_max && std::abs(value) < VALUE_TB_WIN_IN_MAX_PLY)
-                    depth -= RAISED_PLIES;
+                    depth = std::max(1, depth - sp.raised_plies);
             }
             return false;
         }
@@ -1931,19 +1936,19 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and
         // the higher depth by Shreeyans Dodda (2026)
         const int learn_depth = depth + (!in_check && eval <= value ? 1 : 0);
-        int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, sp.bonus_max) + (m == tt_move ? BONUS_HASH_MOVE : 0);
+        int bonus = std::clamp(sp.bonus_ply * learn_depth - BONUS_OFFSET, 0, sp.bonus_max) + (m == tt_move ? BONUS_HASH_MOVE : 0);
         bonus += bonus * moves_played / BONUS_FAILED;
-        const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, sp.penalty_max);
+        const int penalty = std::clamp(sp.penalty_ply * learn_depth - PENALTY_OFFSET, 0, sp.penalty_max);
         if (is_quiet) {
             teach_quiet(worker, ss, in_check, mover, m, bonus * BONUS_MAIN / 100,
-                        (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
-                        bonus * BONUS_TWO_PLY / 100 * REPLY_STEP / 100);
+                        (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * sp.reply_step / 100,
+                        bonus * BONUS_TWO_PLY / 100 * sp.reply_step / 100);
             int malus = -(penalty * PENALTY_MAIN / 100);
             for (int i = 0; i < quiet_count; ++i) {
                 const Move failed = quiets_failed[i];
-                malus = malus * PENALTY_FADE / 100;
+                malus = malus * sp.penalty_fade / 100;
                 teach_quiet(worker, ss, in_check, pos.piece_on(failed.from()), failed, malus,
-                            malus * PENALTY_ONE_PLY / 1000 * REPLY_STEP / 100, malus * PENALTY_TWO_PLY / 1000 * REPLY_STEP / 100);
+                            malus * PENALTY_ONE_PLY / 1000 * sp.reply_step / 100, malus * PENALTY_TWO_PLY / 1000 * sp.reply_step / 100);
             }
         } else if (take_entry)
             history_step(*take_entry, bonus * BONUS_CAPTURE / 100);
@@ -2049,7 +2054,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                     it->value += LESSER_WORTH[(it->place >> 6) * 2 + 1];
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
-                (*it)->value += ORDER_CHECK * ODDS / 1000;
+                (*it)->value += sp.order_check * ODDS / 1000;
 
         // Eval-change ordering from depth 9: a quiet move's change of the raw
         // static eval (the child's, from our side, less the node's) joins its
@@ -2075,7 +2080,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 if (child == VALUE_INFINITE) child = peek_eval_cache(after);
                 if (child != VALUE_INFINITE) {
                     ++eval_ordered;
-                    it->value += ORDER_EVAL_CP * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
+                    it->value += sp.order_eval * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
                 }
             }
         }
@@ -2118,7 +2123,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // in a singular test, whose extension hangs on that distance
     const bool failed_low = best_value <= original_alpha;
     if (failed_low && !left_out && std::abs(best_value) < VALUE_KNOWN_WIN && std::abs(original_alpha) < VALUE_KNOWN_WIN)
-        best_value = (best_value * (depth + 2) + original_alpha) / (depth + 3);
+        best_value = (best_value * (depth + sp.fail_draw) + original_alpha) / (depth + sp.fail_draw + 1);
     // It has no best move, since the one that failed least is noise. It stores none, so the entry keeps the move an
     // earlier search found (TTEntry::save)
     if (sp.flag_keep && sp.flag_spread && failed_low) ss->pv_left = std::max(ss->pv_left, (ss - 1)->pv_left);
@@ -2141,7 +2146,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             if ((ss - 1)->move_count >= HELD_LATE_RANK) weight += HELD_LATE;
             if (!in_check && best_value <= eval - HELD_EVAL_GAP) weight += HELD_BELOW_EVAL;
             if (parent_eval_known && best_value <= -(ss - 1)->static_eval - HELD_PARENT_GAP) weight += HELD_BELOW_PARENT;
-            const int gain = std::clamp(HELD_BONUS_PLY * depth - HELD_BONUS_OFFSET, 0, HELD_BONUS_MAX) * std::max(0, weight);
+            const int gain = int(int64_t(std::clamp(HELD_BONUS_PLY * depth - HELD_BONUS_OFFSET, 0, HELD_BONUS_MAX))
+                                 * std::max(0, weight) * sp.held_pct / 100);
             if (gain > 0)
                 teach_quiet(worker, ss - 1, (ss - 1)->forced_ply_count > 0, prev_pc, prev_move,
                             gain * HELD_MAIN / 10000, gain * HELD_ONE_PLY / 10000, gain * HELD_TWO_PLY / 10000);
