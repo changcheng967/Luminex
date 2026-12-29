@@ -251,6 +251,8 @@ struct SearchWorker {
     int16_t root_value[64][64];
     // The depth of the last iteration in which each root move led, 0 for one that never did
     int16_t root_led[64][64];
+    // How far the root's score has moved from iteration to iteration lately, -1 before it has. Forgotten before every search
+    int score_step;
     // In correction_keys' order, 32 KiB each. Per worker: shared, every thread
     // would write six of their lines a node.
     CorrectionTable corrections[6];
@@ -2303,7 +2305,7 @@ struct RootIteration {
 static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove* end, int depth, Value last) {
     RootIteration r;
     Value alpha = -VALUE_INFINITE, beta = VALUE_INFINITE;
-    int delta = SPSAParams::get().aspiration_delta;
+    int delta = SPSAParams::get().aspiration_delta + SPSAParams::get().asp_follow * std::max(0, worker->score_step) / 100;
     if (depth >= 4 && std::abs(last) < VALUE_KNOWN_WIN) {
         alpha = last - delta;
         beta = last + delta;
@@ -2422,11 +2424,15 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             if (r.best_move) led_at(r.best_move) = int16_t(depth);
             break;   // the score stands inside the window
         }
-        delta += delta / 2;
-        if (r.aspiration_attempts == 5) {
+        delta += std::max(1, delta / 2);
+        if (r.aspiration_attempts == SPSAParams::get().asp_open) {
             alpha = -VALUE_INFINITE;
             beta = VALUE_INFINITE;
         }
+    }
+    if (!stop.load(std::memory_order_relaxed) && std::abs(last) < VALUE_KNOWN_WIN) {
+        const int step = std::min(200, std::abs(int(r.best_value) - int(last)));
+        worker->score_step = worker->score_step < 0 ? step : (2 * worker->score_step + step) / 3;
     }
     return r;
 }
@@ -2459,6 +2465,7 @@ static void begin_worker_search(SearchWorker* w, const Position& pos) {
     std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
     std::memset(w->root_value, 0x80, sizeof(w->root_value));   // below any value
     std::memset(w->root_led, 0, sizeof(w->root_led));
+    w->score_step = -1;
     for (int i = 0; i < int(std::size(w->stack_room)); ++i) {
         Stack& entry = w->stack_room[i];
         entry.ply = i - SearchWorker::BEFORE_ROOT - 1;

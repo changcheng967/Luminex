@@ -268,6 +268,9 @@ struct SPSAParams {
     int sing_deep = 0, neg_less = 0;
     // The borders of a second search's depth, and the most that a cutoff teaches the moves
     int second_deeper = 45, second_shallower = 7, bonus_max = 1379, penalty_max = 2244;
+    // The root's window: wider by so many percent of how far its score has moved from iteration to iteration lately
+    // (asp_follow), and the attempt at which it opens in full (asp_open)
+    int asp_follow = 0, asp_open = 5;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -288,7 +291,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
     {"RazorCoeff",      &SPSAParams::razor_coeff,        30,   120},
     {"RfpCoeff",        &SPSAParams::rev_fut_coeff,      30,   160},
-    {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
+    {"AspirationDelta", &SPSAParams::aspiration_delta,    3,   100},
+    {"AspFollow",       &SPSAParams::asp_follow,          0,   400},
+    {"AspOpen",         &SPSAParams::asp_open,            2,    99},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
     {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
