@@ -14,7 +14,7 @@ namespace luminex {
 // A copy of what the table holds of a position
 struct TTEntry {
     uint16_t move16;
-    int16_t value16, eval16;   // none lies beyond VALUE_INFINITE, 30,000
+    int16_t value16, eval16;   // in a game none lies beyond VALUE_INFINITE, 30,000
     uint16_t state;            // from the lowest bit: depth + 1 (7 bits, 0 in an empty place), bound (2), PV node (1), and
                                // the number of the last search that wrote this entry or found it (6)
 
@@ -28,7 +28,9 @@ struct TTEntry {
 };
 
 // A cache line holds six entries, each part of them side by side, so that one comparison asks all six at once. Of a key it
-// has the first 16 bits, and the next 5 fill the rest of the line
+// has the first 16 bits, and the next 5 fill the rest of the line. The move is mixed with 16 more, so in an entry that
+// belongs to another position it comes out as noise (see hash_value_stands). Entries this small are known from Stockfish
+// (Ron Britvich, 2014), a key mixed into the data from lockless hashing (Robert Hyatt and Tim Mann, 2002)
 struct TTCluster {
     uint16_t key16[6], state[6], move16[6];
     int16_t value16[6], eval16[6];
@@ -47,7 +49,7 @@ public:
     void ensure_allocated() { if (table.size() == 1) resize(DEFAULT_MB); }
     static constexpr size_t DEFAULT_MB = 256;
 
-    // A copy of the position's entry, which has lost a ply of depth for every search since the last one that wrote or found it
+    // A copy of the position's entry. It loses a ply of depth for every search since the last one that wrote or found it
     TTEntry probe(uint64_t key, bool& found);
     // The static eval in the position's entry, VALUE_INFINITE for none. It leaves the entry's age alone
     Value peek_eval(uint64_t key) const;
@@ -65,8 +67,8 @@ private:
     // rotation puts the key's low k bits on top with its high bits below them, so
     // the product spreads keys evenly over all N clusters, and where N is 2^k it
     // is those k bits. An entry checks the key's high 21 bits: they only put a key
-    // on one side of a boundary between two clusters, which keeps a false match
-    // with one entry at 1 in 2^21 or rarer.
+    // on one side of a boundary between two clusters, so a false match with one
+    // entry comes about once in 2^21.
     size_t cluster_of(uint64_t key) const { return size_t((unsigned __int128)std::rotl(key, rot_) * table.size() >> 64); }
 
     int age_of(const TTEntry& entry) const { return (search_ - entry.search()) & 63; }

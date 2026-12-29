@@ -72,11 +72,13 @@ inline Value value_from_tt(Value v, int ply) {
 // can break it. The 50-move counter, so the mate must come before it ends (Stockfish's test, by Joost VandeVondele, 2019).
 // And a third occurrence of a position, so none since the last pawn move or capture may have stood twice: every position of
 // the mating line has a shorter mate than the one before it, so none comes twice in the line, and one that stood once
-// before comes twice at the most
-inline bool hash_value_stands(const Position& pos, Value stored) {
-    const int size = std::abs(int(stored));
+// before comes twice at the most. Nor may it come from another position, whose entry hardly ever has a move that is legal
+// here (TTCluster)
+inline bool hash_value_stands(const Position& pos, const TTEntry& entry) {
+    const int size = std::abs(int(entry.value()));
     return size < VALUE_TB_WIN_IN_MAX_PLY
-        || (size >= VALUE_MATE_IN_MAX_PLY && VALUE_MATE - size + pos.halfmove_clock() <= 100 && !pos.repeated_since_zeroing());
+        || (size >= VALUE_MATE_IN_MAX_PLY && VALUE_MATE - size + pos.halfmove_clock() <= 100 && !pos.repeated_since_zeroing()
+            && (entry.move() == MOVE_NONE || pos.legal(entry.move())));
 }
 
 // The search's endgame tables: nodes with up to tb_cardinality men probe the
@@ -199,8 +201,8 @@ constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by 
 constexpr int OWN_ROWS = 8192;            // and the placements of a side's king and pieces, by those of theirs
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
-// The key's low bits choose the slot and its high half tells the position, as in
-// the TT, so an entry is 8 bytes and the cache half a megabyte.
+// The key's low bits choose the slot and its high half tells the position, so an
+// entry is 8 bytes and the cache half a megabyte.
 struct EvalCacheEntry {
     uint32_t check;
     int32_t value;
@@ -1101,7 +1103,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Known wins and mates count too. So what the search has proven is not
         // scored by the static eval again at the horizon, unless it lies inside
         // the open window of the PV, and the next iteration need not prove it anew
-        if (hash_value_stands(pos, tt_entry.value())) {
+        if (hash_value_stands(pos, tt_entry)) {
             if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
             if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
         }
@@ -1313,7 +1315,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const bool sure_mate = tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY;
 
     if (bound_cuts && (tt_depth >= asked + more || sure_mate)
-        && (std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry.value()))) {
+        && (std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry))) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
         if (tt_value >= beta && tt_move && !tt_move.is_capture() && !tt_move.is_promotion() && !left_out) {
@@ -1340,7 +1342,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                                                                                   : Value(VALUE_DRAW + wdl);
                 const Bound bound = wdl > 1 ? BOUND_LOWER : wdl < -1 ? BOUND_UPPER : BOUND_EXACT;
                 if (bound == BOUND_EXACT || (bound == BOUND_LOWER ? value >= beta : value <= alpha)) {
-                    TT.save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound, depth + 6, MOVE_NONE, VALUE_INFINITE);
+                    TT.save(pos.key(), value_to_tt(value, ss->ply), ttPv, bound, depth + 6, MOVE_NONE, VALUE_INFINITE,
+                            MAX_PLY);
                     return value;
                 }
             }
@@ -1367,7 +1370,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Stockfish (Marco Costalba, 2010)
     Value refined_eval = eval;
     if (!in_check && (tt_bound_probed & (tt_value > eval ? BOUND_LOWER : BOUND_UPPER))
-        && hash_value_stands(pos, tt_entry.value()))
+        && hash_value_stands(pos, tt_entry))
         refined_eval = tt_value;
     // A node in check has no static eval: eval stays 0 and nothing here prunes
     // on it. It passes on the one from two plies back, so the tests of the
@@ -2602,9 +2605,8 @@ Move search(Position& pos, const SearchBudget& request) {
         last = iter;
         best_move = iter.best_move;
         depth1_done.store(true, std::memory_order_relaxed);
-        // An entry speaks for all moves of the position, so none is stored where "go searchmoves" left some out
-        // The root's moves are searched at ply 0, so the root itself stands at ply -1, and its mate is stored by the distance
-        // from there
+        // An entry speaks for all moves of the position, so none is stored where "go searchmoves" left some out. The root's
+        // moves are searched at ply 0, so the root itself stands at ply -1, and its mate is stored by the distance from there
         if (!stop.load(std::memory_order_relaxed) && budget.search_moves.empty())
             TT.save(pos.key(), value_to_tt(iter.best_value, -1), true, BOUND_EXACT, depth, best_move, VALUE_INFINITE);
 

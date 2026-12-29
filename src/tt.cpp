@@ -22,7 +22,10 @@ void TranspositionTable::resize(size_t mb) {
 
 void TranspositionTable::clear() { std::memset(table.data(), 0, table.size() * sizeof(TTCluster)); }
 
-// The place of the entry whose key begins with the same 16 bits, 6 for none. save() lets no two such entries into a cluster.
+// What the move in an entry is mixed with
+static uint16_t noise(uint64_t key) { return uint16_t(key >> 27); }
+
+// The place of the entry whose key begins with the same 16 bits, 6 for none. One thread lets no two such into a cluster.
 // All six are asked at once, since no processor can guess which one it is, and a wrong guess costs more than the questions
 static int place_of(const TTCluster& cluster, uint64_t key) {
 #if defined(__SSE4_1__)
@@ -69,7 +72,8 @@ TTEntry TranspositionTable::probe(uint64_t key, bool& found) {
     found = holds(cluster, place, key);
     if (!found) return {};
 
-    TTEntry entry = {cluster.move16[place], cluster.value16[place], cluster.eval16[place], cluster.state[place]};
+    TTEntry entry = {uint16_t(cluster.move16[place] ^ noise(key)), cluster.value16[place], cluster.eval16[place],
+                     cluster.state[place]};
     // Cross-search aging takes a ply off for every search since, so an old
     // entry drops out of both the cutoff check and the replacement ranking
     if (const int age = age_of(entry))
@@ -98,7 +102,7 @@ void TranspositionTable::save(uint64_t key, Value value, bool pv, Bound bound, D
     // A store without a move (a fail-low node, a qsearch node with no capture
     // worth recording) keeps the move already saved for this position: that
     // move is still the best ordering hint the position has.
-    if (move != MOVE_NONE || !same_position) cluster.move16[place] = uint16_t(move.raw());
+    if (move != MOVE_NONE || !same_position) cluster.move16[place] = uint16_t(move.raw() ^ noise(key));
     cluster.key16[place] = uint16_t(key >> 48);
     cluster.key5 = (cluster.key5 & ~(31u << 5 * place)) | (unsigned(key >> 43) & 31) << 5 * place;
     cluster.value16[place] = int16_t(value);
