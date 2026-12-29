@@ -53,8 +53,8 @@ Value evaluate(const Position& pos);
 
 // gen768t (LNT8) debugging, for the relrows and lanes UCI commands. relation_rows: the position's relation and
 // pawn-pair rows for White's and Black's perspective, sorted, one "relrows <side> <n> <rows...>" line each
-// (ppm: pawn pairs in contact 0, all 1). It needs no network. lane_dump: the lanes the forward pass reads, per
-// perspective ("lanes <side> <L1 values>", the relation term included below T, then "rel <side> <T values>"),
+// (ppm: pawn pairs in contact 0, all 1). It needs no network. lane_dump: the sums that the forward pass adds up, in a
+// lane's steps, per perspective ("lanes <side> <L1 values>" of the piece-square rows, then "rel <side> <T values>"),
 // brought current first.
 std::string relation_rows(const Position& pos, int ppm);
 std::string lane_dump(const Position& pos);

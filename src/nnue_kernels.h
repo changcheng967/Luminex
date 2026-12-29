@@ -27,16 +27,18 @@ inline constexpr int NNUE_L1_MAX = 1024;
 // The widest L2 and L3 a net may have (load() checks it). The dense layers'
 // buffers are sized from it.
 inline constexpr int NNUE_DENSE_MAX = 64;
-// The largest activation byte a dense layer reads (SCReLU's window top, x127). The int16 sums of the AVX2
-// kernels are exact up to it, and arrange_tails groups L2's input chunks by it (L2Layout::Groups).
-inline constexpr int NNUE_ACT_MAX = 127;
-// The grid of the feature weights in a file
-inline constexpr float NNUE_FT_SCALE = 2048.0f;
-// Rows and accumulator lanes are bytes, 64 steps to the top of SCReLU's window, so a lane holds sums from -2 to just
-// under 2 window units. The updates wrap, and the network was trained with lanes that wrap in just this way (the
-// option `bytes` of Luminex-NNUE's trainer): whatever a sum does, both read the same.
-using Lane = int8_t;
-inline constexpr int LANE_ONE = 64;
+// Rows and accumulator lanes are bytes, LANE_ONE steps to the top of SCReLU's window, so a lane has a window of 256
+// steps for its sum, and the network says where it lies. A lane is kept as the steps from the window's lower end
+// (Windows). The updates wrap, and the network was trained with lanes that wrap in just this way (the option `bytes`
+// of Luminex-NNUE's trainer): whatever a sum does, both read the same.
+using Lane = uint8_t;
+inline constexpr int LANE_ONE = 40;
+struct Windows {
+    int board, rel;   // how many steps the windows of the piece-square lanes and of the relation lanes reach below 0
+};
+// The activation of a lane c between 0 and LANE_ONE is c * c / 2^LANE_SHIFT to the nearest whole number, up to LANE_TOP
+inline constexpr int LANE_SHIFT = LANE_ONE > 45 ? 5 : LANE_ONE > 32 ? 4 : 3;
+inline constexpr int LANE_TOP = (LANE_ONE * LANE_ONE + (1 << (LANE_SHIFT - 1))) >> LANE_SHIFT;
 
 // How a kernel set wants L2's int8 weights (2*L1 inputs x L2 outputs)
 // arranged. The file stores them output-major.
@@ -63,6 +65,7 @@ struct TailView {
     float out_b = 0.0f;
     bool l2_by_input = false;
     bool l3_batched = false;
+    Windows windows = {};
     // Groups: where each 32-input chunk's slot begins in the activation bytes the kernel reads, and how many neighbouring
     // slots are a group, whose products may meet in one int16 sum (1, 2, 4 or 8, group_chunks)
     const uint16_t* l2_slot = nullptr;
@@ -82,7 +85,7 @@ struct DeltaRows {
 };
 
 // gen768t's relation lanes for the forward pass (docs/NNUE.md, V5-GEN768T section 3): lane l < T of each
-// side is read as the wrapping sum of its piece-square lane and rel[l].
+// side is read as the sum of its piece-square lane and rel[l], each in its own window, and this sum does not wrap.
 struct RelLanes {
     const Lane* stm;    // the side to move's relation lanes, T of them
     const Lane* nstm;   // the other side's
@@ -239,10 +242,11 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 namespace luminex::nnue::LK_NAMESPACE {
 namespace {
 
-// The largest quantized activation. vpmaddubsw is exact only while two
-// products fit int16: 2 * ACT_MAX * 128 <= 32767.
-constexpr int ACT_MAX = NNUE_ACT_MAX;
+// The largest activation byte a dense layer reads, what L3 and the output have for an activation of 1 (L2 has LANE_TOP).
+// vpmaddubsw is exact only while two products fit int16: 2 * ACT_MAX * 128 <= 32767.
+constexpr int ACT_MAX = 127;
 static_assert(2 * ACT_MAX * 128 <= 32767, "AVX2's vpmaddubsw would saturate and differ from VNNI");
+static_assert(LANE_TOP <= ACT_MAX);
 // The grouped L2 kernel's low-byte sums: at most one term a slot (AVX2) or two (SSE4.1, a slot's halves), each in
 // [0, 255], must stay below 2^15.
 static_assert(2 * NNUE_L1_MAX / 16 * 255 <= 32767, "the grouped L2 kernel's low-byte sums would not fit int16");
@@ -259,74 +263,7 @@ inline void by_group(int group, const F& f) {
 
 inline float clip01(float x) { float c = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); return c * c; }
 
-// SCReLU's activation byte from an accumulator lane, x127: for the lane c in [0, 64] it is c^2 * 127 / 4096, found as
-// (32 c) * (32 c - c / 4) / 2^15, a rounding high-half multiply. That is the nearest byte, but for c = 47 one more
-// (screlu_near checks all of them). Lanes below 0 read 0, those above 64 read 127. The kernels below give these bytes
-// for every lane.
-constexpr int screlu_byte(int x) {
-    const int c = x < 0 ? 0 : x > LANE_ONE ? LANE_ONE : x;
-    return (32 * c * (32 * c - (c >> 2)) + (1 << 14)) >> 15;
-}
-constexpr bool screlu_near() {
-    for (int c = 0; c <= LANE_ONE; ++c)
-        if (screlu_byte(c) != ((c * c * 127 + 2048) >> 12) + (c == 47)) return false;
-    return screlu_byte(LANE_ONE) == ACT_MAX;
-}
-static_assert(screlu_near(), "SCReLU's byte must be round(c^2 * 127 / 4096), or one more for c = 47");
-
-#if defined(LK_AVX2)
-// screlu_byte on 32 lanes: the even ones and the odd ones are squared in 16 bits each
-inline __m256i screlu_bytes(__m256i x) {
-    const auto square = [](__m256i c) {
-        const __m256i a = _mm256_slli_epi16(c, 5);
-        return _mm256_mulhrs_epi16(a, _mm256_sub_epi16(a, _mm256_srli_epi16(c, 2)));
-    };
-    const __m256i c = _mm256_min_epu8(_mm256_max_epi8(x, _mm256_setzero_si256()), _mm256_set1_epi8(LANE_ONE));
-    return _mm256_or_si256(square(_mm256_and_si256(c, _mm256_set1_epi16(0xFF))),
-                           _mm256_slli_epi16(square(_mm256_srli_epi16(c, 8)), 8));
-}
-#endif
-#if defined(LK_AVX512)
-// screlu_byte on 64 lanes
-inline __m512i screlu_bytes(__m512i x) {
-    const auto square = [](__m512i c) {
-        const __m512i a = _mm512_slli_epi16(c, 5);
-        return _mm512_mulhrs_epi16(a, _mm512_sub_epi16(a, _mm512_srli_epi16(c, 2)));
-    };
-    const __m512i c = _mm512_min_epu8(_mm512_max_epi8(x, _mm512_setzero_si512()), _mm512_set1_epi8(LANE_ONE));
-    return _mm512_or_si512(square(_mm512_and_si512(c, _mm512_set1_epi16(0xFF))),
-                           _mm512_slli_epi16(square(_mm512_srli_epi16(c, 8)), 8));
-}
-#endif
-#if defined(LK_SSE2_LANES)
-// screlu_byte on 16 lanes. Without SSSE3's pmulhrsw the rounded quotient comes from the product's two halves
-inline __m128i screlu_bytes(__m128i x) {
-    const auto square = [](__m128i c) {
-        const __m128i a = _mm_slli_epi16(c, 5), d = _mm_sub_epi16(a, _mm_srli_epi16(c, 2));
-#if defined(__SSSE3__)
-        return _mm_mulhrs_epi16(a, d);
-#else
-        const __m128i lo = _mm_mullo_epi16(a, d), hi = _mm_mulhi_epi16(a, d);
-        const __m128i half = _mm_and_si128(_mm_srli_epi16(lo, 14), _mm_set1_epi16(1));
-        return _mm_add_epi16(_mm_or_si128(_mm_slli_epi16(hi, 1), _mm_srli_epi16(lo, 15)), half);
-#endif
-    };
-    const __m128i above = _mm_cmpgt_epi8(x, _mm_setzero_si128());   // SSE2 has no signed maximum of bytes
-    const __m128i c = _mm_min_epu8(_mm_and_si128(x, above), _mm_set1_epi8(LANE_ONE));
-    return _mm_or_si128(square(_mm_and_si128(c, _mm_set1_epi16(0xFF))), _mm_slli_epi16(square(_mm_srli_epi16(c, 8)), 8));
-}
-#endif
-#if defined(LK_NEON)
-// screlu_byte on 16 lanes
-inline uint8x16_t screlu_bytes(int8x16_t x) {
-    const auto square = [](int16x8_t c) {
-        const int16x8_t a = vshlq_n_s16(c, 5);
-        return vreinterpretq_u8_s16(vqrdmulhq_s16(a, vsubq_s16(a, vshrq_n_s16(c, 2))));
-    };
-    const int8x16_t c = vminq_s8(vmaxq_s8(x, vdupq_n_s8(0)), vdupq_n_s8(LANE_ONE));
-    return vuzp1q_u8(square(vmovl_s8(vget_low_s8(c))), square(vmovl_high_s8(c)));
-}
-#endif
+static_assert(LANE_TOP <= 128 && 2 * LANE_TOP * 127 <= 32767, "vpmaddubsw would saturate at the lanes' activations");
 
 // A quantized activation: x in [0, 127] rounded to the nearest integer, ties
 // to even (the default rounding mode), as cvtps rounds on the SIMD levels.
@@ -572,7 +509,9 @@ inline void tail8(uint8_t* out, const int32x4_t* s, const float* b, const float*
 // The lanes are kept modulo 256: rows are added and subtracted with wrapping byte arithmetic at every level, so a lane
 // does not depend on the order in which its rows came, nor on how it was reached, by moves or by a refresh.
 
-// A vector of LANEV lanes and the steps the kernels below need, on every level with vectors
+// A vector of LANEV lanes and the steps the kernels below need, on every level with vectors. lanev_over is a - b, or 0
+// where b is more. lanev_squares has c * c / 2^LANE_SHIFT to the nearest whole number for lanes c up to LANE_ONE, the
+// even and the odd ones in 16 bits each
 #if defined(LK_AVX512)
 #define LANEV 64
 using LaneV = __m512i;
@@ -580,6 +519,15 @@ inline LaneV lanev_load(const Lane* p) { return _mm512_loadu_si512(p); }
 inline void lanev_store(Lane* p, LaneV v) { _mm512_storeu_si512(p, v); }
 inline LaneV lanev_add(LaneV a, LaneV b) { return _mm512_add_epi8(a, b); }
 inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm512_sub_epi8(a, b); }
+inline LaneV lanev_set1(int x) { return _mm512_set1_epi8(int8_t(x)); }
+inline LaneV lanev_over(LaneV a, LaneV b) { return _mm512_subs_epu8(a, b); }
+inline LaneV lanev_min(LaneV a, LaneV b) { return _mm512_min_epu8(a, b); }
+inline LaneV lanev_squares(LaneV c) {
+    const LaneV byte = _mm512_set1_epi16(0xFF), half = _mm512_set1_epi16(1 << (LANE_SHIFT - 1));
+    const LaneV even = _mm512_and_si512(c, byte), odd = _mm512_srli_epi16(c, 8);
+    return _mm512_or_si512(_mm512_srli_epi16(_mm512_add_epi16(_mm512_mullo_epi16(even, even), half), LANE_SHIFT),
+                           _mm512_andnot_si512(byte, _mm512_slli_epi16(_mm512_add_epi16(_mm512_mullo_epi16(odd, odd), half), 8 - LANE_SHIFT)));
+}
 #elif defined(LK_AVX2)
 #define LANEV 32
 using LaneV = __m256i;
@@ -587,6 +535,15 @@ inline LaneV lanev_load(const Lane* p) { return _mm256_loadu_si256((const __m256
 inline void lanev_store(Lane* p, LaneV v) { _mm256_storeu_si256((__m256i*)p, v); }
 inline LaneV lanev_add(LaneV a, LaneV b) { return _mm256_add_epi8(a, b); }
 inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm256_sub_epi8(a, b); }
+inline LaneV lanev_set1(int x) { return _mm256_set1_epi8(int8_t(x)); }
+inline LaneV lanev_over(LaneV a, LaneV b) { return _mm256_subs_epu8(a, b); }
+inline LaneV lanev_min(LaneV a, LaneV b) { return _mm256_min_epu8(a, b); }
+inline LaneV lanev_squares(LaneV c) {
+    const LaneV byte = _mm256_set1_epi16(0xFF), half = _mm256_set1_epi16(1 << (LANE_SHIFT - 1));
+    const LaneV even = _mm256_and_si256(c, byte), odd = _mm256_srli_epi16(c, 8);
+    return _mm256_or_si256(_mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(even, even), half), LANE_SHIFT),
+                           _mm256_andnot_si256(byte, _mm256_slli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(odd, odd), half), 8 - LANE_SHIFT)));
+}
 #elif defined(LK_SSE2_LANES)
 #define LANEV 16
 using LaneV = __m128i;
@@ -594,13 +551,28 @@ inline LaneV lanev_load(const Lane* p) { return _mm_loadu_si128((const __m128i*)
 inline void lanev_store(Lane* p, LaneV v) { _mm_storeu_si128((__m128i*)p, v); }
 inline LaneV lanev_add(LaneV a, LaneV b) { return _mm_add_epi8(a, b); }
 inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm_sub_epi8(a, b); }
+inline LaneV lanev_set1(int x) { return _mm_set1_epi8(int8_t(x)); }
+inline LaneV lanev_over(LaneV a, LaneV b) { return _mm_subs_epu8(a, b); }
+inline LaneV lanev_min(LaneV a, LaneV b) { return _mm_min_epu8(a, b); }
+inline LaneV lanev_squares(LaneV c) {
+    const LaneV byte = _mm_set1_epi16(0xFF), half = _mm_set1_epi16(1 << (LANE_SHIFT - 1));
+    const LaneV even = _mm_and_si128(c, byte), odd = _mm_srli_epi16(c, 8);
+    return _mm_or_si128(_mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(even, even), half), LANE_SHIFT),
+                        _mm_andnot_si128(byte, _mm_slli_epi16(_mm_add_epi16(_mm_mullo_epi16(odd, odd), half), 8 - LANE_SHIFT)));
+}
 #elif defined(LK_NEON)
 #define LANEV 16
-using LaneV = int8x16_t;
-inline LaneV lanev_load(const Lane* p) { return vld1q_s8(p); }
-inline void lanev_store(Lane* p, LaneV v) { vst1q_s8(p, v); }
-inline LaneV lanev_add(LaneV a, LaneV b) { return vaddq_s8(a, b); }
-inline LaneV lanev_sub(LaneV a, LaneV b) { return vsubq_s8(a, b); }
+using LaneV = uint8x16_t;
+inline LaneV lanev_load(const Lane* p) { return vld1q_u8(p); }
+inline void lanev_store(Lane* p, LaneV v) { vst1q_u8(p, v); }
+inline LaneV lanev_add(LaneV a, LaneV b) { return vaddq_u8(a, b); }
+inline LaneV lanev_sub(LaneV a, LaneV b) { return vsubq_u8(a, b); }
+inline LaneV lanev_set1(int x) { return vdupq_n_u8(uint8_t(x)); }
+inline LaneV lanev_over(LaneV a, LaneV b) { return vqsubq_u8(a, b); }
+inline LaneV lanev_min(LaneV a, LaneV b) { return vminq_u8(a, b); }
+inline LaneV lanev_squares(LaneV c) {
+    return vrshrn_high_n_u16(vrshrn_n_u16(vmull_u8(vget_low_u8(c), vget_low_u8(c)), LANE_SHIFT), vmull_high_u8(c, c), LANE_SHIFT);
+}
 #else
 #define LANEV 0
 #endif
@@ -714,33 +686,35 @@ void rel_rows(const Lane* parent, Lane* child, const Lane* table, const uint32_t
 #endif
 }
 
-// SCReLU and quantization in one pass, both sides' activation bytes, the side to move's first. REL (an LNT8 net):
-// lanes 0..T-1 are read with their relation term. T and L1 are multiples of 64 (load() checks both), so every vector
-// lies on one side of T.
+// SCReLU and quantization in one pass, both sides' activation bytes, the side to move's first. REL:
+// lanes 0..T-1 are read with their relation term, the sum of two lanes that each count from the lower end of a window.
+// It passes 255 long before it reaches the window of SCReLU (load() checks that), so what it has above 255 is all that
+// counts. T and L1 are multiples of 64 (load() checks both), so every vector lies on one side of T.
 template <bool REL>
 inline void activate(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unused]] const RelLanes* rel,
-                     [[maybe_unused]] const TailView& t, int L1, uint8_t* out) {
+                     const TailView& t, int L1, uint8_t* out) {
+    const int one = t.windows.board, two = one + t.windows.rel - 255;
     for (int side = 0; side < 2; ++side) {
         const Lane* acc = side == 0 ? acc_stm : acc_nstm;
         [[maybe_unused]] const Lane* r = !REL ? nullptr : side == 0 ? rel->stm : rel->nstm;
         const int T = REL ? rel->T : 0;
 #if LANEV
+        const LaneV top = lanev_set1(LANE_ONE), most = lanev_set1(255), below = lanev_set1(one), beside = lanev_set1(two);
         for (int l = 0; l < L1; l += LANEV) {
-            LaneV x = lanev_load(acc + l);
-            if (l < T) x = lanev_add(x, lanev_load(r + l));
+            const LaneV x = lanev_load(acc + l);
+            const LaneV c = l < T ? lanev_over(lanev_over(x, lanev_sub(most, lanev_load(r + l))), beside) : lanev_over(x, below);
 #if defined(LK_L2_GROUPS)
             uint8_t* const at = out + t.l2_slot[(side * L1 + l) / 32] + l % 32;   // the chunk's slot
 #else
             uint8_t* const at = out + side * L1 + l;
 #endif
-#if defined(LK_NEON)
-            vst1q_u8(at, screlu_bytes(x));
-#else
-            lanev_store(reinterpret_cast<Lane*>(at), screlu_bytes(x));
-#endif
+            lanev_store(at, lanev_squares(lanev_min(c, top)));
         }
 #else
-        for (int l = 0; l < L1; ++l) out[side * L1 + l] = uint8_t(screlu_byte(l < T ? Lane(acc[l] + r[l]) : acc[l]));
+        for (int l = 0; l < L1; ++l) {
+            const int c = std::clamp(l < T ? acc[l] + r[l] - 255 - two : acc[l] - one, 0, LANE_ONE);
+            out[side * L1 + l] = uint8_t((c * c + (1 << (LANE_SHIFT - 1))) >> LANE_SHIFT);
+        }
 #endif
     }
 }
