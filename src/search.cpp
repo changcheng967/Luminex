@@ -796,11 +796,11 @@ static void set_time_budget(const Position& pos) {
     const int64_t lag  = int64_t(lag_ms + 0.5);
     const int64_t gain = std::max<int64_t>(0, time_inc - lag);
     const int64_t loss = std::max<int64_t>(0, lag - time_inc);
-    // The clock above a floor of ten increments. Below the floor it counts
-    // as 0 while more than a second is left, so a game that starts there
-    // plays on its increments. With less it is negative, so that the clock
-    // climbs back.
-    const int64_t above = std::max(time_left - overhead - 10 * time_inc, std::min<int64_t>(0, time_left - overhead - 1000));
+    // With an increment the clock keeps a floor for a lag that nobody could
+    // foresee: half a second, or ten move overheads if more, and at most ten
+    // increments. Below it `above` is negative, so that the clock climbs back.
+    const int64_t floor = std::min(10 * time_inc, std::max<int64_t>(500, 10 * overhead));
+    const int64_t above = time_left - overhead - floor;
 
     int64_t target, hard, least = time_inc + 50;   // the time to aim at, and the most and the least of the hard limit
     if (budget.moves_to_go > 0) {
@@ -827,12 +827,12 @@ static void set_time_budget(const Position& pos) {
         hard   = excess / 2;
         least  = 50;
     } else {
-        // Solved schedule (dynamic programming over move number and clock,
-        // with a floor of ten increments). The clock above the floor is
-        // spread over a horizon (in moves, x100 here) that shrinks with the
-        // move number, plus 90% of what a move gains.
+        // Solved schedule (dynamic programming over move number and clock).
+        // The clock above the floor is spread over a horizon (in moves, x100
+        // here) that shrinks with the move number, plus 90% of what a move
+        // gains. No move takes more than half of the floor.
         target = above * 100 / std::max(1000, 4200 - 120 * move_no) + gain * 9 / 10;
-        hard   = above / 2 + gain * 9 / 10;
+        hard   = std::min(above / 2 + gain * 9 / 10, time_left - overhead - floor / 2);
     }
     // The stop rule spends about 0.86 of the ideal time on average, hence the 116/100. A move thinks for 10 ms at
     // least while the clock can pay for it: with what a move gains and a fortieth of what stands above the floor, or less a
