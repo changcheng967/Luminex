@@ -39,6 +39,7 @@ struct Windows {
 // The activation of a lane c between 0 and LANE_ONE is c * c / 2^LANE_SHIFT to the nearest whole number, up to LANE_TOP
 inline constexpr int LANE_SHIFT = LANE_ONE > 90 ? 7 : LANE_ONE > 63 ? 6 : LANE_ONE > 45 ? 5 : LANE_ONE > 32 ? 4 : 3;
 inline constexpr int LANE_TOP = (LANE_ONE * LANE_ONE + (1 << (LANE_SHIFT - 1))) >> LANE_SHIFT;
+inline constexpr float LANE_LEVELS = float(LANE_ONE * LANE_ONE) / float(1 << LANE_SHIFT);   // its steps to 1.0, not rounded
 
 // How a kernel set wants L2's int8 weights (2*L1 inputs x L2 outputs)
 // arranged. The file stores them output-major.

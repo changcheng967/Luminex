@@ -863,14 +863,14 @@ static bool load_stream(std::istream& f, const std::string& name) {
         // L2 and L3 are kept as stored, and arrange_tails lays them out for the kernels.
         // The factor 1 / (s x top) of each output, top an input byte's value for an activation of 1, computed once here
         // (the same floats, bit for bit, as computing it at every evaluation).
-        const auto factor = [](float scale, int top) { return 1.0f / (scale * float(top)); };
-        auto read_scales = [&](std::vector<float>& ics, int n, int top) -> bool {
+        const auto factor = [](float scale, float top) { return 1.0f / (scale * top); };
+        auto read_scales = [&](std::vector<float>& ics, int n, float top) -> bool {
             if (!read_tensor(f, ics, n)) return false;
             for (float& x : ics) x = factor(x, top);
             return true; };
         for (DenseTail& t : g_tails) {
             std::vector<float> out_b;
-            if (!read_i8(t.l2_w_file, L2 * 2 * L1) || !read_tensor(f, t.l2_b, L2) || !read_scales(t.ics2, L2, LANE_TOP)
+            if (!read_i8(t.l2_w_file, L2 * 2 * L1) || !read_tensor(f, t.l2_b, L2) || !read_scales(t.ics2, L2, LANE_LEVELS)
                 || !read_i8(t.l3_w_file, L3 * L2) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
                 || !read_i8(t.out_w_i8, L3) || !read_tensor(f, out_b, 1) || !f.read(reinterpret_cast<char*>(&t.icso), 4)) {
                 std::fprintf(stderr, "nnue: truncated dense tail\n");
