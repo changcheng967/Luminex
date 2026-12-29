@@ -237,6 +237,11 @@ struct SPSAParams {
     // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
     // positive: a higher bar)
     int queens_rfp = -9, queens_pc = 83;
+    // The scale lab: today's constants as options, to ask at which node count each rule pays
+    int lmr_offset = 47, lmr_deep = 0, rank_pct = 100, lmr_cut = 2712, lmr_all = 268, lmr_first = 5114, lmr_on_pv = 1968, lmr_deeper = 2;
+    int late_pct = 100, fut_pct = 100, quiet_odds = 166, loss_bar = 0, cap_exchange = 79, cap_fut = 183;
+    int rfp_max = 11, prob_less = 5, sing_min = 7, sing_less = 3, sing_triple = 3, iir_min = 4;
+    int hind_reduced = 3, hind_sum = 195, check_see = 123, recapture = 1, pv_ply = 1, raised_max = 12, corr_pct = 100, trust_from = 9;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -270,6 +275,34 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
+    {"LmrOffset",       &SPSAParams::lmr_offset,      -2048,  2048},
+    {"LmrDeep",         &SPSAParams::lmr_deep,         -200,   200},
+    {"RankPct",         &SPSAParams::rank_pct,           50,   150},
+    {"LmrCut",          &SPSAParams::lmr_cut,             0,  6000},
+    {"LmrAll",          &SPSAParams::lmr_all,             0,   800},
+    {"LmrFirst",        &SPSAParams::lmr_first,        1000, 20000},
+    {"LmrOnPv",         &SPSAParams::lmr_on_pv,           0,  5000},
+    {"LmrDeeper",       &SPSAParams::lmr_deeper,          0,     4},
+    {"LatePct",         &SPSAParams::late_pct,           30,   400},
+    {"FutPct",          &SPSAParams::fut_pct,            30,   400},
+    {"QuietOdds",       &SPSAParams::quiet_odds,          0,   500},
+    {"LossBar",         &SPSAParams::loss_bar,         -400,   400},
+    {"CapExchange",     &SPSAParams::cap_exchange,       10,   400},
+    {"CapFut",          &SPSAParams::cap_fut,             0,  1000},
+    {"RfpMax",          &SPSAParams::rfp_max,             0,    30},
+    {"ProbLess",        &SPSAParams::prob_less,           3,     8},
+    {"SingMin",         &SPSAParams::sing_min,            4,    99},
+    {"SingLess",        &SPSAParams::sing_less,           0,     9},
+    {"SingTriple",      &SPSAParams::sing_triple,         0,    99},
+    {"IirMin",          &SPSAParams::iir_min,             1,    99},
+    {"HindReduced",     &SPSAParams::hind_reduced,        1,    99},
+    {"HindSum",         &SPSAParams::hind_sum,            0, 30000},
+    {"CheckSee",        &SPSAParams::check_see,        -400, 30000},
+    {"Recapture",       &SPSAParams::recapture,           0,     1},
+    {"PvPly",           &SPSAParams::pv_ply,              0,     2},
+    {"RaisedMax",       &SPSAParams::raised_max,          0,    99},
+    {"CorrPct",         &SPSAParams::corr_pct,            0,   200},
+    {"TrustFrom",       &SPSAParams::trust_from,          1,    99},
 };
 
 // A default outside its own range makes the match runners refuse the engine

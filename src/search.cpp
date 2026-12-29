@@ -339,7 +339,7 @@ inline int get_total_correction(const Position& pos) {
         const uint32_t entry = correction_entry(tables[i], stm, keys[i]);
         sum += uint8_t(entry) == correction_tag(keys[i]) ? int32_t(entry) >> 16 : 0;
     }
-    return std::clamp(sum / 256, -200, 200);
+    return std::clamp(sum * SPSAParams::get().corr_pct / 25600, -200, 200);
 }
 
 // An entry keeps its variance in a byte, 32 steps to a doubling, from 4 square
@@ -1226,8 +1226,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
 // deeper than its depth.
 inline int hindsight(const Stack* parent, Depth depth, Value eval) {
     // Summed up without a jump, which the processor would guess wrong too often
-    const bool deeper = (parent->reduction >= 3) & (eval <= -parent->static_eval);
-    const bool shallower = (parent->reduction >= 0) & (depth >= 2) & (eval + parent->static_eval > 195);
+    const SPSAParams& sp = SPSAParams::get();
+    const bool deeper = (parent->reduction >= sp.hind_reduced) & (eval <= -parent->static_eval);
+    const bool shallower = (parent->reduction >= 0) & (depth >= 2) & (eval + parent->static_eval > sp.hind_sum);
     return int(deeper) - int(shallower & !deeper);
 }
 
@@ -1310,7 +1311,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // since a wrong one costs the most there, and a singular test, which only
     // wants to know whether the node has another move, takes one a ply short.
     // The node's two plies matter to an entry at that border or up to two below
-    const int more = int(depth >= 9) - int(left_out != MOVE_NONE);
+    const int more = int(depth >= SPSAParams::get().trust_from) - int(left_out != MOVE_NONE);
     Depth asked = depth;
     if (bound_cuts && tt_depth <= depth + more && tt_depth >= depth + more - 2) {
         if (!in_check && tt_entry.eval() != VALUE_INFINITE) {
@@ -1425,10 +1426,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // singular test: the node has a hash move, the one left out. Without a jump,
     // as in hindsight()
     const bool guesses = tt_move == MOVE_NONE;
-    depth -= !pv_node & guesses & !left_out & (depth >= 4) & !ss->re_search;
-
     // Tunable search constants (SPSAParams, params.h). The move lambdas below use them too
     const SPSAParams& sp = SPSAParams::get();
+    depth -= !pv_node & guesses & !left_out & (depth >= sp.iir_min) & !ss->re_search;
+
     const bool queens_on = pos.pieces(WHITE, QUEEN) && pos.pieces(BLACK, QUEEN);
 
     // Reverse futility pruning. With both queens on the margin is queens_rfp
@@ -1440,7 +1441,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // the eval that allowed the pass
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
                                        + sp.queens_rfp * queens_on - 30 * (popcount(pos.pieces()) <= 12));
-    if (!pv_node && !in_check && depth <= 11 && refined_eval - rev_margin >= beta && !left_out && !ss->revisit) {
+    if (!pv_node && !in_check && depth <= sp.rfp_max && refined_eval - rev_margin >= beta && !left_out && !ss->revisit) {
         // The static eval stays in the hash table where the node had no entry,
         // for its next visit and for the order of the quiet moves above it.
         // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
@@ -1506,7 +1507,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // higher.
     if (!pv_node && depth >= 4 && !in_check && ss->ply >= 1 && !left_out) {
         const Value rbeta = beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0);
-        const int rdepth = depth - 5;
+        const int rdepth = depth - sp.prob_less;
 
         MoveStorage<MAX_MOVES> probcut_storage;
         ScoredMove* const probcut_moves = probcut_storage.data();
@@ -1567,7 +1568,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
     bool node_deeper = false;   // whether the test gave every move of the node a ply
-    if (tt_move != MOVE_NONE && !pv_node && tt_depth >= depth - 4 && depth >= 7 &&
+    if (tt_move != MOVE_NONE && !pv_node && tt_depth >= depth - 4 && depth >= sp.sing_min &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -1579,14 +1580,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label. It takes a
         // sixth of all nodes, so it goes to less than half of the depth
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 3) / 2, cut_node);
+        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, std::max(1, (depth - sp.sing_less) / 2), cut_node);
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta) {
             // All moves of the node go a ply deeper, as in Stockfish, and the TT
             // move by one more where the rivals fail well below the bound, by two
             // where they fail by more than three centipawns a ply
             const int short_by = sBeta - singular_value;
-            if (short_by > depth * sp.dext_margin / 16) singular_extension = short_by > 3 * depth ? 2 : 1;
+            if (short_by > depth * sp.dext_margin / 16) singular_extension = short_by > sp.sing_triple * depth ? 2 : 1;
             depth++;
             node_deeper = true;
         } else if (singular_value >= beta) {
@@ -1611,8 +1612,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // By how many nodes at the children's ply have cut, three and more alike
     const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
-    const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? LMR_ON_PV : 0)
-                            + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
+    const int lmr_node_part = sp.lmr_offset + sp.lmr_deep * std::max(0, depth - 8)
+                            - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? sp.lmr_on_pv : 0)
+                            + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
@@ -1656,7 +1658,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     }();
     static_assert(MOST_MOVES[0][63] > MAX_MOVES);   // so a deeper node has no limit either
     auto quiet_moves_done = [&]() -> bool {
-        return !in_check && may_prune() && moves_met >= MOST_MOVES[improving][std::min(depth, 63)];
+        return !in_check && may_prune() && moves_met * 100 >= MOST_MOVES[improving][std::min(depth, 63)] * sp.late_pct;
     };
 
     // Set by the first quiet move that futility drops. The order reads the same log odds as the depth it was judged at, so
@@ -1719,7 +1721,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         int16_t* const take_entry = m.is_capture() ? &worker->capture_history[mover][m.to()][captured_pt] : nullptr;
         const int cap_hist = take_entry ? *take_entry : 0;
         const int log_product = log_table[std::min(depth, 255)] * log_table[moves_met];
-        const int rank_reduction = log_product * rank_slope / 512 + rank_node_part;
+        const int rank_reduction = log_product * rank_slope / 512 * sp.rank_pct / 100 + rank_node_part;
 
         // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
@@ -1733,22 +1735,22 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // A capture without check goes when the eval, a margin, the piece it takes and its history do not beat
                 // alpha together
                 if (!gives_chk && left < CAPTURE_FUT_DEPTH && eval_tells
-                    && eval + CAPTURE_FUT_BASE + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
+                    && eval + sp.cap_fut + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
                        + CAPTURE_FUT_HIST * cap_hist / 1024 <= alpha)
                     return false;
                 // A capture or a quiet check goes when it loses more by exchange than its depth and history allow. Not
                 // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
                 if (!may_stalemate
-                    && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024))))
+                    && !pos.see_ge(m, Value(-(sp.cap_exchange * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024))))
                     return false;
             } else {
                 // The log odds of any other quiet move move the depth it is judged at, most at depths 8 and 9
-                left += plies_of_odds(odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET, depth);
+                left += plies_of_odds(odds * sp.quiet_odds / 100 + QUIET_ODDS_OFFSET, depth);
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
-                    const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0);
+                    const int sum = eval + (QUIET_FUT_BASE + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? QUIET_FUT_ABOVE : 0);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
                         list_ends = true;
@@ -1761,7 +1763,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // enters is not attacked and no slider looks through the one it leaves, and no more than the piece can be lost
                 if ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from()))) {
                     const int spare = odds_of(odds) + node_voices.sum()
-                                    + int(int64_t(loss_bar + QUIET_LOSS_BAR_PLY * depth) * 65536 / 100);
+                                    + int(int64_t(loss_bar + sp.loss_bar + QUIET_LOSS_BAR_PLY * depth) * 65536 / 100);
                     const int may_lose = QUIET_LOSS * std::max(spare / 1024, 0) / 64;
                     if (PIECE_VALUE[pt] > may_lose && !pos.see_ge(m, -may_lose)) return false;
                 }
@@ -1774,8 +1776,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // moves of such a line would be reduced. From twice the iteration's depth on a move gets none of them
         const bool may_grow = ss->ply < 2 * iter_depth;
         int ext_count = m == tt_move ? singular_extension : 0;
-        if (gives_chk && pos.see_ge(m, Value(123))) ++ext_count;
-        if (pv_node && m.is_capture() && prev_move.is_capture() && m.to() == prev_move.to() && pos.see_ge(m, VALUE_ZERO))
+        if (gives_chk && pos.see_ge(m, Value(sp.check_see))) ++ext_count;
+        if (sp.recapture && pv_node && m.is_capture() && prev_move.is_capture() && m.to() == prev_move.to() && pos.see_ge(m, VALUE_ZERO))
             ++ext_count;
         if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) ++ext_count;
         if (!may_grow) ext_count = std::min(ext_count, 0);
@@ -1809,19 +1811,19 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             } else if (m.is_capture()) {
                 r -= LMR_VICTIM[captured_pt] + LMR_CAPTURE_HIST * cap_hist / 1024;
             }
-            if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
+            if (all_node) r += r * sp.lmr_all / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
                 // The plies added share the three of the extensions and end where those do. They buy accuracy where a
                 // result is still open. In a decided game only depth finds the mate, and the plies of one line take it
                 // from all others, so none is added
-                const int most = may_grow && !decided_game ? std::min(3 - ext_count, LMR_DEEPER) : 0;
-                new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
+                const int most = may_grow && !decided_game ? std::min(3 - ext_count, sp.lmr_deeper) : 0;
+                new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? sp.pv_ply : 0);
             } else {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
                 if (tt_move == MOVE_NONE && !left_out) r += LMR_FIRST_NO_HASH;
-                new_depth -= (r > LMR_FIRST ? 1 : 0) + (r > LMR_FIRST + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
+                new_depth -= (r > sp.lmr_first ? 1 : 0) + (r > sp.lmr_first + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
             }
         }
 
@@ -1887,7 +1889,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 alpha = value;
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
-                if (depth >= RAISED_MIN_DEPTH && depth < RAISED_MAX_DEPTH && std::abs(value) < VALUE_TB_WIN_IN_MAX_PLY)
+                if (depth >= RAISED_MIN_DEPTH && depth < sp.raised_max && std::abs(value) < VALUE_TB_WIN_IN_MAX_PLY)
                     depth -= RAISED_PLIES;
             }
             return false;
