@@ -11,7 +11,7 @@
 
 namespace luminex {
 
-// What the table knows of a position, in 8 bytes
+// A copy of what the table holds of a position
 struct TTEntry {
     uint16_t move16;
     int16_t value16, eval16;   // none lies beyond VALUE_INFINITE, 30,000
@@ -27,12 +27,12 @@ struct TTEntry {
     unsigned search() const { return state >> 10; }
 };
 
-// A cache line holds six entries. The first 16 bits of their keys stand side by side, so that one comparison asks all six,
-// and the next 5 bits of each key fill the rest
+// A cache line holds six entries, each part of them side by side, so that one comparison asks all six at once. Of a key it
+// has the first 16 bits, and the next 5 fill the rest of the line
 struct TTCluster {
-    uint16_t key16[6];
+    uint16_t key16[6], state[6], move16[6];
+    int16_t value16[6], eval16[6];
     uint32_t key5;
-    TTEntry entry[6];
 };
 
 static_assert(sizeof(TTCluster) == 64, "TTCluster size must be 64 bytes");
