@@ -249,6 +249,13 @@ struct SPSAParams {
     // The rivals: a root move that led one of the last rival_age iterations stands right behind the best one (rival_first), is
     // reduced by so much less (rival_less) and asked whether it comes within so many centipawns (rival_margin)
     int rival_first = 0, rival_age = 99, rival_less = 0, rival_margin = 0;
+    // The internal reduction: whether expected all nodes take it (iir_all) and PV nodes (iir_pv), whether only a position
+    // that the hash table has never seen does (iir_unseen), and whether it comes after the null move (iir_late). The hindsight
+    // ply is taken off where the parent was reduced by so many plies (hind_prior)
+    int iir_all = 1, iir_pv = 0, iir_unseen = 0, iir_late = 0, hind_prior = 0;
+    // The PV flag of an entry: stays with the position when it is stored again (flag_keep), goes on to a node where every move
+    // failed low from its parent (flag_spread). And the alpha gap of the reduction is measured from the hash value (gap_hash)
+    int flag_keep = 0, flag_spread = 0, gap_hash = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -321,6 +328,14 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"RivalAge",        &SPSAParams::rival_age,           0,    99},
     {"RivalLess",       &SPSAParams::rival_less,          0,  8192},
     {"RivalMargin",     &SPSAParams::rival_margin,        0,   200},
+    {"IirAll",          &SPSAParams::iir_all,             0,     1},
+    {"IirPv",           &SPSAParams::iir_pv,              0,     1},
+    {"IirUnseen",       &SPSAParams::iir_unseen,          0,     1},
+    {"IirLate",         &SPSAParams::iir_late,            0,     1},
+    {"HindPrior",       &SPSAParams::hind_prior,          0,     6},
+    {"FlagKeep",        &SPSAParams::flag_keep,           0,     1},
+    {"FlagSpread",      &SPSAParams::flag_spread,         0,     1},
+    {"GapHash",         &SPSAParams::gap_hash,            0,     1},
 };
 
 // A default outside its own range makes the match runners refuse the engine
