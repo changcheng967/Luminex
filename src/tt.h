@@ -19,7 +19,7 @@ struct TTEntry {
     int32_t eval_;
     uint8_t depth_;
     uint8_t bound_;
-    uint8_t pv_flag;    // 1 if this was a PV node, 0 if not
+    uint8_t pv_flag;    // how much is left of the position's time on the PV (the lab's FlagMost and FlagFade), 0 if nothing
     uint8_t search_id_; // the last search that wrote this entry or found it
 
     Move move() const { return Move(move16); }
@@ -29,7 +29,7 @@ struct TTEntry {
     Value value() const { return Value(value_); }
     Value eval() const { return Value(eval_); }
 
-    void save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev);
+    void save(uint64_t k, Value v, int pv, Bound b, Depth d, Move m, Value ev);
 };
 
 // Transposition table cluster (cache line size = 64 bytes)

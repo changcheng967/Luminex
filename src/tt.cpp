@@ -9,7 +9,7 @@
 
 namespace luminex {
 
-void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value ev) {
+void TTEntry::save(uint64_t k, Value v, int pv, Bound b, Depth d, Move m, Value ev) {
     // A store without a move (a fail-low node, a qsearch node with no capture
     // worth recording) keeps the move already saved for this position: that
     // move is still the best ordering hint the position has.
@@ -25,7 +25,7 @@ void TTEntry::save(uint64_t k, Value v, bool pv, Bound b, Depth d, Move m, Value
     // the uint8 range.
     depth_ = uint8_t(std::clamp<Depth>(d, 0, 128) + 127);
     bound_ = uint8_t(b);
-    pv_flag = pv ? 1 : 0;
+    pv_flag = uint8_t(pv);
     search_id_ = TT.search_id();
 }
 

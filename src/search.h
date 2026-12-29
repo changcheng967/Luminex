@@ -53,7 +53,7 @@ public:
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
-    bool on_pv = false;   // a PV node, or one whose hash entry has the PV flag (the lab's FlagKeep)
+    int pv_left = 0;   // what is left of the position's time on the PV (the lab's FlagKeep, FlagMost and FlagFade)
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
     // iterative reduction
     bool re_search = false;

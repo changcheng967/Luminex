@@ -256,6 +256,9 @@ struct SPSAParams {
     // The PV flag of an entry: stays with the position when it is stored again (flag_keep), goes on to a node where every move
     // failed low from its parent (flag_spread). And the alpha gap of the reduction is measured from the hash value (gap_hash)
     int flag_keep = 0, flag_spread = 0, gap_hash = 0;
+    // The flag that fades: a PV node stores flag_most, every other node of that position flag_fade less than it found, and the
+    // relief in the reductions goes by what is left. 1 and 0 are the flag that stays
+    int flag_most = 1, flag_fade = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -336,6 +339,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"FlagKeep",        &SPSAParams::flag_keep,           0,     1},
     {"FlagSpread",      &SPSAParams::flag_spread,         0,     1},
     {"GapHash",         &SPSAParams::gap_hash,            0,     1},
+    {"FlagMost",        &SPSAParams::flag_most,           1,    64},
+    {"FlagFade",        &SPSAParams::flag_fade,           0,    64},
 };
 
 // A default outside its own range makes the match runners refuse the engine

@@ -1098,7 +1098,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     tt_found = tt_found && tt_entry.key32 == uint32_t(pos.key() >> 32);
     Value tt_value = tt_found ? value_from_tt(tt_entry.value(), ss->ply) : VALUE_ZERO;
     Move tt_move = MOVE_NONE;
-    const bool kept_flag = SPSAParams::get().flag_keep && tt_found && tt_entry.is_pv();
+    const int kept_flag = SPSAParams::get().flag_keep && tt_found ? tt_entry.pv_flag : 0;
 
     if (tt_found) {
         // A colliding entry's move may not fit here. Out of check only a
@@ -1301,8 +1301,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
-    if (!left_out) ss->on_pv = pv_node || ttPv;   // a singular test keeps the flag of its node
-    const auto stored_flag = [&]() -> bool { return sp.flag_keep ? ss->on_pv : pv_node; };
+    if (!left_out) ss->pv_left = pv_node ? sp.flag_most : ttPv ? tt_entry.pv_flag : 0;   // a singular test keeps the flag of its node
+    const auto stored_flag = [&]() -> int {
+        return !sp.flag_keep ? int(pv_node) : pv_node ? sp.flag_most : std::max(0, ss->pv_left - sp.flag_fade);
+    };
 
     // Whether the node loses a ply for want of a hash move at depth d. Not in the zero-window re-search after a reduced
     // fail-high: that child lacks a hash move only because its reduced search failed low and stored none. Nor in a singular
@@ -1619,16 +1621,17 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // What the rules of the move loop read of the node, once for all its moves. An eval at beta or above counts as
     // improving too, and a node whose hash entry came from a PV node still counts as on the PV
     const bool improving = ss->improving || (!in_check && eval >= beta);
-    const bool on_pv = sp.flag_keep ? ss->on_pv : pv_node || ttPv;
+    const bool on_pv = sp.flag_keep ? ss->pv_left > 0 : pv_node || ttPv;
+    const int pv_share = !on_pv ? 0 : sp.flag_keep ? std::min(1024, 1024 * ss->pv_left / sp.flag_most) : 1024;   // 1024ths
     const bool all_node = !pv_node && !cut_node;
     const int gap_eval = in_check ? ss->static_eval : sp.gap_hash ? refined_eval : eval;   // in check the one carried from two plies back
-    const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + (on_pv ? RANK_ON_PV : 0);
+    const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + RANK_ON_PV * pv_share / 1024;
     const int rank_slope = improving ? 512 : 512 + RANK_NOT_IMPROVING;   // of the logarithms' product, 512ths
     // By how many nodes at the children's ply have cut, three and more alike
     const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
     const int lmr_node_part = sp.lmr_offset + sp.lmr_deep * std::max(0, depth - 8)
-                            - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? sp.lmr_on_pv : 0)
+                            - LMR_CORRECTION * std::abs(correction) / 100 - sp.lmr_on_pv * pv_share / 1024
                             + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0) - sp.near_less * std::max(0, 4 - ss->ply);
     const QuietRows rows(worker, ss, stm);
@@ -2113,7 +2116,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         best_value = (best_value * (depth + 2) + original_alpha) / (depth + 3);
     // It has no best move, since the one that failed least is noise. It stores none, so the entry keeps the move an
     // earlier search found (TTEntry::save)
-    if (sp.flag_keep && sp.flag_spread && failed_low) ss->on_pv = ss->on_pv || (ss - 1)->on_pv;
+    if (sp.flag_keep && sp.flag_spread && failed_low) ss->pv_left = std::max(ss->pv_left, (ss - 1)->pv_left);
     if (TT.should_store(tte, found, depth + sp.tt_store_slack))
         tte->save(node_key, value_to_tt(best_value, ss->ply), stored_flag(), failed_low ? BOUND_UPPER : BOUND_EXACT, depth,
                   failed_low ? MOVE_NONE : best_move_found, tt_store_eval);
@@ -2334,7 +2337,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             // node's entry holds its move, for the replies' histories
             note_move(worker, &worker->stack[0], pos.is_check(), it->move, pos.piece_on(it->move.from()));
             worker->stack[0].move_count = moves_searched + 1;
-            worker->stack[0].on_pv = true;
+            worker->stack[0].pv_left = SPSAParams::get().flag_most;
             if (!pos.do_move(it->move)) continue;
             const uint64_t nodes_before = nodes.load(std::memory_order_relaxed);
             const auto search_child = [&](Value low, Value high, int child_depth, bool cut_node) -> Value {
