@@ -259,6 +259,15 @@ struct SPSAParams {
     // The flag that fades: a PV node stores flag_most, every other node of that position flag_fade less than it found, and the
     // relief in the reductions goes by what is left. 1 and 0 are the flag that stays
     int flag_most = 1, flag_fade = 0;
+    // What only nodes with much depth left are asked, which short searches hardly have. In 1024ths of a ply for each ply of
+    // depth beyond the tenth: less reduction on the PV (pv_deep), more at cut nodes and at all nodes (cut_deep, all_deep).
+    // From depth 12 on a second ply off for want of a hash move (iir_deep). The deepest nodes that hindsight, the multi-cut
+    // and ProbCut act at (hind_upto, multi_upto, prob_upto). From depth 14 on the singular test's search by so many half
+    // plies deeper (sing_deep) and its negative extensions by so many plies milder (neg_less)
+    int pv_deep = 0, cut_deep = 0, all_deep = 0, iir_deep = 0, hind_upto = 99, multi_upto = 99, prob_upto = 99;
+    int sing_deep = 0, neg_less = 0;
+    // The borders of a second search's depth, and the most that a cutoff teaches the moves
+    int second_deeper = 45, second_shallower = 7, bonus_max = 1379, penalty_max = 2244;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -341,6 +350,19 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"GapHash",         &SPSAParams::gap_hash,            0,     1},
     {"FlagMost",        &SPSAParams::flag_most,           1,    64},
     {"FlagFade",        &SPSAParams::flag_fade,           0,    64},
+    {"PvDeep",          &SPSAParams::pv_deep,          -300,   300},
+    {"CutDeep",         &SPSAParams::cut_deep,         -300,   300},
+    {"AllDeep",         &SPSAParams::all_deep,         -300,   300},
+    {"IirDeep",         &SPSAParams::iir_deep,            0,     1},
+    {"HindUpto",        &SPSAParams::hind_upto,           1,    99},
+    {"MultiUpto",       &SPSAParams::multi_upto,          1,    99},
+    {"ProbUpto",        &SPSAParams::prob_upto,           1,    99},
+    {"SingDeep",        &SPSAParams::sing_deep,          -4,     4},
+    {"NegLess",         &SPSAParams::neg_less,           -2,     2},
+    {"SecondDeeper",    &SPSAParams::second_deeper,       0,   400},
+    {"SecondShallower", &SPSAParams::second_shallower,    0,   100},
+    {"BonusMax",        &SPSAParams::bonus_max,         200,  6000},
+    {"PenaltyMax",      &SPSAParams::penalty_max,       200,  8000},
 };
 
 // A default outside its own range makes the match runners refuse the engine

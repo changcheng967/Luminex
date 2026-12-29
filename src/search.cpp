@@ -1306,12 +1306,12 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         return !sp.flag_keep ? int(pv_node) : pv_node ? sp.flag_most : std::max(0, ss->pv_left - sp.flag_fade);
     };
 
-    // Whether the node loses a ply for want of a hash move at depth d. Not in the zero-window re-search after a reduced
+    // The plies that the node loses for want of a hash move at depth d. Not in the zero-window re-search after a reduced
     // fail-high: that child lacks a hash move only because its reduced search failed low and stored none. Nor in a singular
     // test: the node has a hash move, the one left out
-    const auto borrows = [&](Depth d) -> bool {
+    const auto borrows = [&](Depth d) -> int {
         return tt_move == MOVE_NONE && !left_out && !ss->re_search && d >= sp.iir_min && (!pv_node || sp.iir_pv)
-            && (pv_node || cut_node || sp.iir_all) && (!found || !sp.iir_unseen);
+            && (pv_node || cut_node || sp.iir_all) && (!found || !sp.iir_unseen) ? 1 + (sp.iir_deep && d >= 12 ? 1 : 0) : 0;
     };
 
     // No hash cutoff near the 50-move draw: a bound proven with more clock left
@@ -1335,9 +1335,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!in_check && tt_entry.eval() != VALUE_INFINITE) {
             Value own_eval;   // as the node will have it
             if (!known_endgame(pos, own_eval)) own_eval = static_eval_of(pos, tt_entry.eval(), get_total_correction(pos));
-            asked += hindsight(ss - 1, depth, own_eval);
+            if (depth <= sp.hind_upto) asked += hindsight(ss - 1, depth, own_eval);
         }
-        if (borrows(asked)) asked--;
+        asked -= borrows(asked);
     }
     // A win by mate that is at least so good, and a loss by mate that is at least so bad, are proven whatever the depth of
     // the entry (known from Glaurung, by Tord Romstad, 2008). That a mate is no faster holds only as deep as the entry. And
@@ -1432,7 +1432,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // Hindsight depth: the rule reads only the parent, which may be the root
     if (!pv_node && !in_check) {
-        depth += hindsight(ss - 1, depth, eval);
+        if (depth <= sp.hind_upto) depth += hindsight(ss - 1, depth, eval);
         // Read once: the null-move and singular verification searches run at
         // this same stack entry and would apply the parent's reduction again
         (ss - 1)->reduction = 0;
@@ -1518,7 +1518,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
     // higher.
-    if (!pv_node && depth >= 4 && !in_check && ss->ply >= 1 && !left_out) {
+    if (!pv_node && depth >= 4 && depth <= sp.prob_upto && !in_check && ss->ply >= 1 && !left_out) {
         const Value rbeta = beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0);
         const int rdepth = depth - sp.prob_less;
 
@@ -1593,7 +1593,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label. It takes a
         // sixth of all nodes, so it goes to less than half of the depth
-        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, std::max(1, (depth - sp.sing_less) / 2), cut_node);
+        const int half = (depth - sp.sing_less + (depth >= 14 ? sp.sing_deep : 0)) / 2;
+        Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, std::max(1, half), cut_node);
         ss->excluded_move = MOVE_NONE;
         if (singular_value < sBeta) {
             // All moves of the node go a ply deeper, as in Stockfish, and the TT
@@ -1607,14 +1608,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 node_deeper = true;
             }
         } else if (pv_node) {   // no cut and no ply less there
-        } else if (singular_value >= beta) {
+        } else if (singular_value >= beta && depth <= sp.multi_upto) {
             // Multi-cut: other moves beat beta too
             return singular_value;
         } else if (tt_value >= beta) {
             // Not singular but expected to beat beta: a negative extension
-            singular_extension = -2;
+            singular_extension = -2 + (depth >= 14 ? sp.neg_less : 0);
         } else if (cut_node) {
-            singular_extension = -3;
+            singular_extension = -3 + (depth >= 14 ? sp.neg_less : 0);
         }
     }
 
@@ -1631,6 +1632,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
     const int lmr_node_part = sp.lmr_offset + sp.lmr_deep * std::max(0, depth - 8)
+                            + ((cut_node ? sp.cut_deep : 0) + (all_node ? sp.all_deep : 0) - (on_pv ? sp.pv_deep : 0))
+                                  * std::max(0, depth - 10)
                             - LMR_CORRECTION * std::abs(correction) / 100 - sp.lmr_on_pv * pv_share / 1024
                             + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0) - sp.near_less * std::max(0, 4 - ss->ply);
@@ -1870,8 +1873,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
             if (value > alpha) {
                 const int r_depth = full_depth
-                                  + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER && !decided_game ? 1 : 0)
-                                  - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
+                                  + (new_depth < full_depth && value > best_value + SPSAParams::get().second_deeper && !decided_game ? 1 : 0)
+                                  - (value < best_value + SPSAParams::get().second_shallower ? 1 : 0);
                 // Not at a depth the reduced search already ran. The flag keeps the
                 // child from its internal iterative reduction
                 if (r_depth > new_depth) {
@@ -1926,9 +1929,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and
         // the higher depth by Shreeyans Dodda (2026)
         const int learn_depth = depth + (!in_check && eval <= value ? 1 : 0);
-        int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
+        int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, sp.bonus_max) + (m == tt_move ? BONUS_HASH_MOVE : 0);
         bonus += bonus * moves_played / BONUS_FAILED;
-        const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
+        const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, sp.penalty_max);
         if (is_quiet) {
             teach_quiet(worker, ss, in_check, mover, m, bonus * BONUS_MAIN / 100,
                         (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
