@@ -344,7 +344,10 @@ static std::string fen_fault(const std::string& fen) {
     static const std::unique_ptr<Position> trial = std::make_unique<Position>();
     trial->set(fen);
     const Color mover = trial->side_to_move();
-    if (trial->attackers_to(trial->king_sq(Color(mover ^ 1))) & trial->pieces(mover)) return "a king that can be taken";
+    if (trial->attackers_to(trial->king_sq(Color(mover ^ 1))) & trial->pieces(mover)) {
+        nnue::refresh(pos);   // a thread keeps its lanes by the ply alone, so the trial's may have taken the place of pos's
+        return "a king that can be taken";
+    }
     return {};
 }
 
