@@ -258,10 +258,10 @@ exit 1
 # dotprod is the Apple silicon one. The markers come from the network kernels,
 # each level's own instructions:
 #   avx512vnni  vpdpbusd on zmm registers (the dense layers)
-#   avx512      vpaddw or vpsubw on zmm (the accumulator's wrapping adds)
+#   avx512      vpaddw or vpsubw on zmm (the squares of the accumulator's lanes)
 #   avxvnni     vpdpbusd in its VEX form, which objdump prints as {vex}
 #   avx2        vpmaddubsw on ymm (the dense layers)
-#   base        paddw or psubw without the VEX v prefix (the SSE2 accumulator)
+#   base        paddw or psubw without the VEX v prefix (the same squares)
 # In the universal build every zmm vpaddw/vpsubw comes from the two AVX-512
 # kernel files and every legacy paddw/psubw from nnue_k_base.
 #   dotprod     sdot (NEON), and ARM's base level adds its products by sadalp

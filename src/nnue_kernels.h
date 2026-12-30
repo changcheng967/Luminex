@@ -37,7 +37,7 @@ struct Windows {
     int board, rel;   // how many steps the windows of the piece-square lanes and of the relation lanes reach below 0
 };
 // The activation of a lane c between 0 and LANE_ONE is c * c / 2^LANE_SHIFT to the nearest whole number, up to LANE_TOP
-inline constexpr int LANE_SHIFT = LANE_ONE > 90 ? 7 : LANE_ONE > 63 ? 6 : LANE_ONE > 45 ? 5 : LANE_ONE > 32 ? 4 : 3;
+inline constexpr int LANE_SHIFT = 6;
 inline constexpr int LANE_TOP = (LANE_ONE * LANE_ONE + (1 << (LANE_SHIFT - 1))) >> LANE_SHIFT;
 inline constexpr float LANE_LEVELS = float(LANE_ONE * LANE_ONE) / float(1 << LANE_SHIFT);   // its steps to 1.0, not rounded
 
@@ -59,7 +59,8 @@ struct TailView {
     const int8_t* out_w = nullptr;
     const float* l2_b = nullptr;
     const float* l3_b = nullptr;
-    // 1 / (s x 127) for each output of L2 and L3 (one scale per row), and for the output
+    // What makes each output's dot the float sum: 1 over the scale of its row and the steps to 1.0 of the bytes it
+    // reads, LANE_LEVELS for L2 and 127 for L3 and the output
     const float* ics2 = nullptr;
     const float* ics3 = nullptr;
     float icso = 1.0f;
@@ -93,7 +94,7 @@ struct RelLanes {
     int T;              // a multiple of 64, at most L1
 };
 
-// A kernel set. n is the lane count (L1, a multiple of 32).
+// A kernel set. n is the lane count (L1, a multiple of 64).
 struct Kernels {
     const char* name;      // the level: avx512vnni, avx512, avxvnni, avx2, base, dotprod
     L2Layout l2_layout;
@@ -104,8 +105,9 @@ struct Kernels {
     // lanes = entry (the two may be the same)
     void (*refresh_cached)(Lane* entry, const Lane* const* sub, int nsub,
                            const Lane* const* add, int nadd, Lane* lanes, int n);
-    // The forward pass from the side to move's and the other side's lanes: the
-    // output before the x300 and rounding.
+    // The forward pass from the side to move's and the other side's lanes, the
+    // relation term already in them (rel_check_output): the output before the
+    // x300 and rounding.
     float (*forward_int8)(const Lane* stm, const Lane* nstm, const TailView& t,
                           int L1, int L2, int L3);
     // b + d * s rounded once, as one FMA: how the int8 tail adds a layer's
@@ -116,9 +118,8 @@ struct Kernels {
     // table's rows add[0..na) - its rows sub[0..ns), T weights a row, in wrapping arithmetic
     void (*rel_rows)(const Lane* parent, Lane* child, const Lane* table, const uint32_t* add, int na,
                      const uint32_t* sub, int ns, int T);
-    // forward_int8 for an LNT8 net: lanes 0..T-1 read with the relation term
-    // (RelLanes). A separate entry keeps the relation term out of the other
-    // formats' forward pass.
+    // The forward pass of an evaluation, which reads lanes 0..T-1 with the
+    // relation term (RelLanes)
     float (*forward_int8_rel)(const Lane* stm, const Lane* nstm, const RelLanes& rel, const TailView& t,
                               int L1, int L2, int L3);
 };
@@ -264,8 +265,6 @@ inline void by_group(int group, const F& f) {
 
 inline float clip01(float x) { float c = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); return c * c; }
 
-static_assert(LANE_TOP <= 128 && 2 * LANE_TOP * 127 <= 32767, "vpmaddubsw would saturate at the lanes' activations");
-
 // A quantized activation: x in [0, 127] rounded to the nearest integer, ties
 // to even (the default rounding mode), as cvtps rounds on the SIMD levels.
 inline uint8_t round_u8(float x) {
@@ -312,18 +311,6 @@ inline float bias_add(float b, int32_t d, float s) { return b + float(d) * s; }
 #endif
 
 #if defined(LK_AVX2)
-inline float hsum256(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 s  = _mm_add_ps(lo, hi);
-    s = _mm_hadd_ps(s, s);
-    s = _mm_hadd_ps(s, s);
-    return _mm_cvtss_f32(s);
-}
-inline __m256 screlu8(__m256 x, __m256 z, __m256 one) {
-    __m256 c = _mm256_min_ps(_mm256_max_ps(x, z), one);
-    return _mm256_mul_ps(c, c);
-}
 // Quantize 8 floats ([0,1]) to 8 uint8 ([0,127]), stored contiguously at dst.
 inline void quant8(const float* h, uint8_t* dst, __m256 scale127) {
     __m256i i32 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(h), scale127));
@@ -538,11 +525,10 @@ inline LaneV lanev_sub(LaneV a, LaneV b) { return _mm256_sub_epi8(a, b); }
 inline LaneV lanev_set1(int x) { return _mm256_set1_epi8(int8_t(x)); }
 inline LaneV lanev_over(LaneV a, LaneV b) { return _mm256_subs_epu8(a, b); }
 inline LaneV lanev_min(LaneV a, LaneV b) { return _mm256_min_epu8(a, b); }
-// The multiply rounds and shifts by 15 itself, so c * 256 takes c * 2^(7 - LANE_SHIFT). Zen 2 has one pipe for shifts
+// The multiply rounds and shifts by 15 itself, so c * 256 times c * 2 is c * c / 2^6. Zen 2 has one pipe for shifts
 inline LaneV lanev_squares(LaneV c) {
-    const LaneV none = _mm256_setzero_si256();
-    LaneV c2 = c;
-    for (int k = LANE_SHIFT; k < 7; ++k) c2 = _mm256_add_epi8(c2, c2);
+    static_assert(LANE_SHIFT == 6 && 2 * LANE_ONE <= 255);
+    const LaneV none = _mm256_setzero_si256(), c2 = _mm256_add_epi8(c, c);
     return _mm256_packus_epi16(_mm256_mulhrs_epi16(_mm256_unpacklo_epi8(none, c), _mm256_unpacklo_epi8(c2, none)),
                                _mm256_mulhrs_epi16(_mm256_unpackhi_epi8(none, c), _mm256_unpackhi_epi8(c2, none)));
 }
@@ -671,12 +657,17 @@ inline void rel_tile(const Lane* parent, Lane* child, const Lane* table, const u
 }
 #endif
 
-// gen768t (LNT8 nets): child = parent + the add rows - the sub rows on the T relation lanes
+// child = parent + the add rows - the sub rows on the T relation lanes
 void rel_rows(const Lane* parent, Lane* child, const Lane* table, const uint32_t* add, int na,
               const uint32_t* sub, int ns, int T) {
 #if LANEV
     int l = 0;
-    for (; l + 256 <= T; l += 256) rel_tile<256 / LANEV>(parent, child, table, add, na, sub, ns, T, l);
+#if defined(LK_SSE2_LANES)
+    constexpr int R = 8;   // sixteen registers cannot hold 256 lanes and a row beside them
+#else
+    constexpr int R = 256 / LANEV;
+#endif
+    for (; l + R * LANEV <= T; l += R * LANEV) rel_tile<R>(parent, child, table, add, na, sub, ns, T, l);
     for (; l < T; l += 64) rel_tile<64 / LANEV>(parent, child, table, add, na, sub, ns, T, l);
 #else
     for (int l = 0; l < T; ++l) {
@@ -728,7 +719,7 @@ float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unuse
     activate<REL>(acc_stm, acc_nstm, rel, t, L1, h_i8);
 #if defined(LK_AVX2)
     const __m256 sc127 = _mm256_set1_ps(127.0f);  // shared for quant8 (L3/out)
-    // Each output's dot is scaled by its own factor 1 / (s x 127), computed once at load (TailView).
+    // Each output's dot is scaled by its own factor, computed once at load (TailView)
     float h2[NNUE_DENSE_MAX];
 #if defined(LK_AVX512VNNI)
     if (t.l2_by_input) {
@@ -769,7 +760,7 @@ float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unuse
     // terms, below 2^15 for n <= 128 (the static_assert at ACT_MAX), and hi stays within 128 n. The lane's
     // total is then 256 hi + (lo - 256 hi), widened once at the end. Four outputs a pass keep the eight sums
     // in registers. load()
-    // admits only L1 a multiple of 32, so the activations came from the 32-lane loop above, which writes each
+    // admits only L1 a multiple of 64, so the activations came from the 32-lane loop above, which writes each
     // chunk to its slot.
     {
         const __m256i ones = _mm256_set1_epi16(1), k256 = _mm256_set1_epi16(256);
