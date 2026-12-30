@@ -267,9 +267,13 @@ game phase from 1,500 positions and by how stable the best move is from 6,000.
 
 The stop rule sets a soft limit. It is 2.4 times the ideal time just after the
 best move changes and falls to 0.5 times once the move has held for six
-iterations. A hard limit of at most twice the ideal time cuts the top of that
-range. The engine also measures what the clock loses on each move beyond its own
-thinking and pays for it, first out of the increment.
+iterations. Then it looks at what the printed score has lost since the engine's
+own last move, because more time gains three to seven times as much after a fall
+as it does where the score stands still. A score that stands still takes 0.75 of
+that limit, a fall of 0.25 takes 2.35 times, a larger one up to 4.5 times and a
+rise as little as 0.3. A hard limit of six times the ideal time cuts the top of
+the range. The engine also measures what the clock loses on each move beyond its
+own thinking and pays for it, first out of the increment.
 
 Time spent pondering counts as thinking time on the move, so a ponder hit
 continues the budget instead of starting a new one.
