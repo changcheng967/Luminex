@@ -687,9 +687,9 @@ static std::chrono::steady_clock::time_point clock_start;
 static bool past_soft_limit = false;
 // A ponderhit was taken in this search: its move is the one played.
 static bool hit_taken = false;
-// The line the last finished iteration printed (its move is the one played),
-// and whether any line was printed since the ponderhit: report_after_hit
-static struct { int depth = 0; Value value = VALUE_ZERO; Move move = MOVE_NONE; bool lower = false; } last_line;
+// The last line printed of the move that will be played, before and after the numbers that grow with the search, with the
+// nodes it told, and whether any line was printed since the ponderhit: report_end
+static struct { std::string before, after; uint64_t nodes = 0; } last_line;
 static bool line_since_hit = false;
 
 static int ms_between(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
@@ -2150,10 +2150,19 @@ static WinModel win_model(const Position& pos) {
             74.8815 + u * (109.1754 + u * (145.2990 + u * 40.3040))};
 }
 
-// Prints the info line of a root move, with the nodes and the time of now and the PV. lower_bound marks its score as one
-static void uci_info(const Position& pos, int depth, Value score, Move move, int multipv = 1, bool lower_bound = false) {
+// Prints an info line whose numbers are those of now. hashfull is the hash table's use in permille (a sample of its
+// clusters), time the milliseconds since the search began
+static void print_info(const std::string& before, uint64_t node_count, const std::string& after) {
+    const int time_ms = ms_since(search_start);
+    std::string line = std::format("{} nodes {} nps {} hashfull {}", before, node_count,
+                                   time_ms > 0 ? node_count * 1000 / time_ms : 0, TT.hashfull());
+    if (tb::max_men()) line += std::format(" tbhits {}", tb_hits.load(std::memory_order_relaxed));
+    safe_output(std::format("{} time {}{}\n", line, time_ms, after));
     line_since_hit = true;
-    if (multipv == 1) last_line = {depth, score, move, lower_bound};
+}
+
+// Prints the info line of a root move with its PV. lower_bound marks its score as one
+static void uci_info(const Position& pos, int depth, Value score, Move move, int multipv = 1, bool lower_bound = false) {
     if (tb_root_shown && std::abs(score) < VALUE_MATE_IN_MAX_PLY) score = tb_root_value;
 
     // seldepth is the deepest ply this thread's iteration reached. In MultiPV mode every line names its index, the best
@@ -2179,17 +2188,11 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
         line += std::format(" wdl {} {} {}", win, 1000 - win - loss, loss);
     }
 
-    // hashfull is the hash table's use in permille (a sample of its clusters), time the milliseconds since the search began
-    const uint64_t node_count = nodes.load(std::memory_order_relaxed);
-    const int time_ms = ms_since(search_start);
-    line += std::format(" nodes {} nps {} hashfull {}", node_count, time_ms > 0 ? node_count * 1000 / time_ms : 0, TT.hashfull());
-    if (tb::max_men()) line += std::format(" tbhits {}", tb_hits.load(std::memory_order_relaxed));
-    line += std::format(" time {} pv {}", time_ms, move);
-
     // The rest of the PV comes from the hash table. The printed line stops at the first position where the game is over
     // by the 50-move rule, repetition or insufficient material: moves past it are what fastchess reports as "PV
     // continues after fifty-move rule". The walk itself runs on, because its probes refresh the entries' ages and
     // stopping it early would change later searches
+    std::string pv = std::format(" pv {}", move);
     static thread_local const std::unique_ptr<Position> walk = std::make_unique<Position>();
     walk->set_from(pos);
     Key seen[33] = {pos.key()};
@@ -2200,11 +2203,13 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
         const Move next = TT.probe(walk->key(), found)->move();
         if (!found || !walk->legal(next) || std::find(seen, seen + n, walk->key()) != seen + n) break;
         seen[n] = walk->key();
-        if (!over) line += std::format(" {}", next);
+        if (!over) pv += std::format(" {}", next);
         if (!walk->do_move(next)) break;
         over = over || walk->is_draw();
     }
-    safe_output(line + "\n");
+    const uint64_t node_count = nodes.load(std::memory_order_relaxed);
+    print_info(line, node_count, pv);
+    if (multipv == 1) last_line = {line, pv, node_count};
 }
 
 // A ponder or infinite search ends on the GUI's word only (UCI: "do not exit
@@ -2219,15 +2224,14 @@ void hold_reply(const SearchBudget& request) {
     }
 }
 
-// The reply after a ponderhit. A GUI files the lines printed while pondering
-// under the ponder search (python-chess, and so lichess-bot, drops them), so a
-// reply with no line since the hit (the search stopped at the hit, or had
-// ended and waited for it) would show none: it repeats the line of the last
-// finished iteration, whose move it plays, with the nodes and time of now.
-// Without a ponderhit nothing is printed.
-void report_after_hit(const Position& root) {
-    if (hit_taken && !line_since_hit && last_line.move)
-        uci_info(root, last_line.depth, last_line.value, last_line.move, 1, last_line.lower);
+// The line before the reply. A search that stops inside an iteration has spent nodes and time that no line has told, so it
+// repeats the last line of the move that it plays with the numbers of now. A GUI and a match runner that keep the last line
+// then know what the move took. And after a ponderhit without a line since: a GUI files the lines printed while pondering
+// under the ponder search (python-chess, and so lichess-bot, drops them), so such a reply would show none
+void report_end() {
+    const uint64_t node_count = nodes.load(std::memory_order_relaxed);
+    if (!last_line.before.empty() && (node_count != last_line.nodes || (hit_taken && !line_since_hit)))
+        print_info(last_line.before, node_count, last_line.after);
 }
 
 // After the reply is released: a played move's clock becomes the record the

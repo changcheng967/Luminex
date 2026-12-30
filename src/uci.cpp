@@ -137,7 +137,7 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     // A ponder or infinite search replies only on ponderhit or stop, however
     // early its move was ready (a forced mate, the depth limit)
     hold_reply(request);
-    report_after_hit(pos_copy);
+    report_end();
     finish_clock(request);
 
     // The reply expected of the opponent, from the hash table. The entry may be a

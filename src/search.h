@@ -149,8 +149,8 @@ extern std::atomic<bool> ponderhit_received;
 // a played move's clock is recorded for the next own move's lag sample.
 void hold_reply(const SearchBudget& request);
 void finish_clock(const SearchBudget& request);
-// After hold_reply: the line a reply after a ponderhit needs when none was
-// printed since the hit.
-void report_after_hit(const Position& root);
+// After hold_reply: a last line where the search has done more than its lines
+// tell, or has printed none since a ponderhit.
+void report_end();
 
 } // namespace luminex
