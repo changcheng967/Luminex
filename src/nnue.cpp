@@ -929,7 +929,8 @@ static inline const Lane* feature_row(bool white_pov, int ksq, int sq, Piece pie
 
 // Refresh cache: per perspective, own-king square and phase block, the lanes
 // of the board that king square last saw in that block. A king move then applies only the pieces that
-// differ from that board instead of rebuilding from every piece. The cached
+// differ from that board instead of rebuilding from every piece. The idea is Finn
+// Eggers's, for the engine Koivisto, and such caches are known as Finny tables. The cached
 // lanes wrap like the accumulator's, so an entry reused for a whole game never
 // drifts. Entries built under a different net (net_id) start over from the
 // bias.
