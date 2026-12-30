@@ -1565,10 +1565,11 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     int16_t* takes_failed[64];
     int quiet_count = 0, take_count = 0;
 
-    // Singular extension: check if TT move is significantly better than alternatives
+    // Singular extension: check if TT move is significantly better than alternatives. A PV node asks too, but only with much
+    // depth left. The test costs little of such a node's search, near the leaves it costs more than it brings
     int singular_extension = 0;
     bool node_deeper = false;   // whether the test gave every move of the node a ply
-    if (tt_move != MOVE_NONE && !pv_node && tt_depth >= depth - 4 && depth >= 7 &&
+    if (tt_move != MOVE_NONE && depth >= (pv_node ? SINGULAR_PV_DEPTH : 7) && tt_depth >= depth - 4 &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -1582,7 +1583,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // sixth of all nodes, so it goes to less than half of the depth
         Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 3) / 2, cut_node);
         ss->excluded_move = MOVE_NONE;
-        if (singular_value < sBeta) {
+        if (pv_node) {
+            // On the PV the hash move alone gains a ply. No answer of the test ends the node or takes a ply off
+            singular_extension = singular_value < sBeta ? 1 : 0;
+        } else if (singular_value < sBeta) {
             // All moves of the node go a ply deeper, as in Stockfish, and the TT
             // move by one more where the rivals fail well below the bound, by two
             // where they fail by more than three centipawns a ply
@@ -2158,6 +2162,7 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
     if (params.multi_pv > 1) line += std::format(" multipv {}", multipv);
 
     const char* const bound = lower_bound ? " lowerbound" : "";
+    const WinModel wm = win_model(pos);
     if (std::abs(score) >= VALUE_MATE_IN_MAX_PLY) {
         // In moves. Root moves are searched at ply 0, so a mate found at ply p is p + 1 plies from the root position
         const int mate_in = score > 0 ? (VALUE_MATE - score + 2) / 2 : -(VALUE_MATE + score + 1) / 2;
@@ -2165,14 +2170,13 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
     } else {
         // The side to move's score on the fitted scale. Known wins and sure table results are printed as they are, far
         // above any fitted score
-        const WinModel wm = win_model(pos);
         line += std::format(" score cp {}{}", std::abs(score) < VALUE_KNOWN_WIN ? int(std::lround(100.0 * score / wm.a)) : score,
                             bound);
-        if (params.show_wdl) {
-            const int win = int(std::lround(1000 / (1 + std::exp((wm.a - score) / wm.b))));
-            const int loss = std::min(int(std::lround(1000 / (1 + std::exp((wm.a + score) / wm.b)))), 1000 - win);
-            line += std::format(" wdl {} {} {}", win, 1000 - win - loss, loss);
-        }
+    }
+    if (params.show_wdl) {
+        const int win = int(std::lround(1000 / (1 + std::exp((wm.a - score) / wm.b))));
+        const int loss = std::min(int(std::lround(1000 / (1 + std::exp((wm.a + score) / wm.b)))), 1000 - win);
+        line += std::format(" wdl {} {} {}", win, 1000 - win - loss, loss);
     }
 
     // hashfull is the hash table's use in permille (a sample of its clusters), time the milliseconds since the search began
@@ -2459,9 +2463,7 @@ static void helper_thread_func(Position& pos_copy, int thread_id) {
     if (nnue::loaded()) nnue::refresh(pos_copy);
     begin_worker_search(helper_workers[thread_id], pos_copy);
 
-    // It stores no root hash entry: the root is never searched, so only the main
-    // thread's PV print reads that entry, and a helper's deeper one would
-    // start the printed PV with a move the main thread does not play.
+    // The root's own hash entry is stored by the main thread alone, whose move is played (search)
     RootIteration last;
     for (int d = 1; d <= depth_limit() && !stop.load(std::memory_order_relaxed);
          d = std::max(d + 1, main_depth.load(std::memory_order_relaxed) + (thread_id & 1))) {
@@ -2497,7 +2499,9 @@ Move search(Position& pos, const SearchBudget& request) {
     ScoredMove initial_moves[MAX_MOVES];
     ScoredMove* initial_end = generate<MOVES_LEGAL>(pos, initial_moves);
     if (initial_moves == initial_end) {
-        safe_output(std::format("info depth 1 score {} 0 nodes 0 nps 0\n", pos.is_check() ? "mate" : "cp"));
+        const bool mated = pos.is_check();
+        const char* const wdl = !params.show_wdl ? "" : mated ? " wdl 0 0 1000" : " wdl 0 1000 0";
+        safe_output(std::format("info depth 1 score {} 0{} nodes 0 nps 0\n", mated ? "mate" : "cp", wdl));
         return MOVE_NONE;
     }
     // The moves the search may play: "go searchmoves" can allow fewer (the
@@ -2584,7 +2588,7 @@ Move search(Position& pos, const SearchBudget& request) {
             // window was widened again and again (the top moves are close)
             if (last_nodes > 0 && last.nodes_on_best * 100 / last_nodes > 80) soft_limit = soft_limit * 3 / 4;
             if (score_dropped) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
-            if (last.aspiration_attempts >= 3) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
+            if (last.aspiration_attempts >= 4) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
             past_soft_limit = single_reply || ms_between(search_start, now) > soft_limit;
             if (!pondering && past_soft_limit) break;
         }

@@ -92,6 +92,9 @@ inline constexpr int DECIDED_GAME = 1000;         // centipawns
 inline constexpr int RESEARCH_DEEPER = 45;        // a ply deeper from this far above the best, centipawns
 inline constexpr int RESEARCH_SHALLOWER = 7;      // a ply shallower up to this far above it, centipawns
 
+// The singular test at a PV node
+inline constexpr int SINGULAR_PV_DEPTH = 12;      // from this depth on, plies
+
 // A PV node after a move raised alpha
 inline constexpr int RAISED_PLIES = 2;            // what its other moves lose, plies
 inline constexpr int RAISED_MIN_DEPTH = 4;        // from this depth on, plies
@@ -208,7 +211,7 @@ struct SPSAParams {
     // Reverse futility (static null move): prune if eval - rev_fut_coeff * depth >= beta
     int rev_fut_coeff    = 69;
     // Aspiration window initial half-size
-    int aspiration_delta = 49;
+    int aspiration_delta = 20;
     // Singular extension margin: sBeta = min(tt_value, beta) - depth * _singular_margin / 320
     int _singular_margin = 255;
     // Reverse futility: extra margin where the eval has not risen since our last move
