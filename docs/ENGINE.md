@@ -551,8 +551,10 @@ Most of these came to us by way of Stockfish or Stash.
 - Relations between pieces are threat inputs, which other engines had first:
   Stockfish's Full_Threats (crediting Monty, Yukari and PlentyChess),
   PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and
-  Triumviratus.
-- Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio.
+  Triumviratus. Their weights in bytes, added up in 16 bits, began in Monty too
+  and came to PlentyChess next.
+- Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio
+  (Jonathan Hallstrom).
 
 ### From elsewhere
 
