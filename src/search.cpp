@@ -1312,12 +1312,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         }
         if (tt_move == MOVE_NONE && !left_out && asked >= 4 && !ss->re_search) asked--;
     }
-    // A win by mate that is at least so good, and a loss by mate that is at least so bad, are proven whatever the depth of
-    // the entry (known from Glaurung, by Tord Romstad, 2008). That a mate is no faster holds only as deep as the entry. And
-    // no mate counts where it no longer stands: a repetition may have broken it since
-    const bool sure_mate = tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY;
-
-    if (bound_cuts && (tt_depth >= asked + more || sure_mate)
+    // No mate counts where it no longer stands: a repetition may have broken it since
+    if (bound_cuts && tt_depth >= asked + more
         && (std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry))) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
@@ -1386,11 +1382,12 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // The opponent's last move, when it was quiet, learns from the change it made to the static eval, seen from its own
     // side and before any search: every table that spoke for it, and the main history. Neither side in check, and once
-    // a visit. The rule is Stockfish's (Guenther Demetz, 2020)
+    // a visit. The rule is Stockfish's (Guenther Demetz, 2020). Not in a decided game, which is ours: there the evals say
+    // who wins and no longer which move comes nearer to the mate, so their lessons only disturb the order that finds it
     const Move prev_move = (ss - 1)->current_move;
     const Piece prev_pc = (ss - 1)->moved_piece;   // none after a pass
     const bool parent_eval_known = (ss - 1)->forced_ply_count == 0;   // its own, not a carried one
-    if (!in_check && parent_eval_known && !left_out && !ss->revisit) {
+    if (!in_check && parent_eval_known && !left_out && !ss->revisit && !decided_game) {
         const int change = -(eval + (ss - 1)->static_eval);
         if ((ss - 1)->voices.speaks) teach_by_eval((ss - 1)->voices, change);
         if (prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion())
@@ -1610,7 +1607,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
     const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? LMR_ON_PV : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
-                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
+                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0) + (decided_game ? LMR_DECIDED : 0);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
