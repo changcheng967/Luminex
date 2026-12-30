@@ -156,6 +156,9 @@ in a hash entry of its own, so the next test of the position starts from it:
 - When others only come close and the node was expected to cut, the hash move is
   searched shallower.
 
+On the principal variation the test is made only with much depth left, and all it
+does there is to give a singular hash move one ply more.
+
 A check that wins material by exchange, a long run of checks and a recapture on
 the principal variation go one ply deeper.
 

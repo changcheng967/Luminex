@@ -1567,10 +1567,11 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     int16_t* takes_failed[64];
     int quiet_count = 0, take_count = 0;
 
-    // Singular extension: check if TT move is significantly better than alternatives
+    // Singular extension: check if TT move is significantly better than alternatives. A PV node asks too, but only with much
+    // depth left. The test costs little of such a node's search, near the leaves it costs more than it brings
     int singular_extension = 0;
     bool node_deeper = false;   // whether the test gave every move of the node a ply
-    if (tt_move != MOVE_NONE && !pv_node && tt_depth >= depth - 4 && depth >= 7 &&
+    if (tt_move != MOVE_NONE && depth >= (pv_node ? SINGULAR_PV_DEPTH : 7) && tt_depth >= depth - 4 &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -1584,7 +1585,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // sixth of all nodes, so it goes to less than half of the depth
         Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, (depth - 3) / 2, cut_node);
         ss->excluded_move = MOVE_NONE;
-        if (singular_value < sBeta) {
+        if (pv_node) {
+            // On the PV the hash move alone gains a ply. No answer of the test ends the node or takes a ply off
+            singular_extension = singular_value < sBeta ? 1 : 0;
+        } else if (singular_value < sBeta) {
             // All moves of the node go a ply deeper, as in Stockfish, and the TT
             // move by one more where the rivals fail well below the bound, by two
             // where they fail by more than three centipawns a ply
@@ -2588,7 +2592,7 @@ Move search(Position& pos, const SearchBudget& request) {
             // moves are close)
             if (last_nodes > 0 && last.nodes_on_best * 100 / last_nodes > 80) soft_limit = soft_limit * 3 / 4;
             if (score_dropped) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
-            if (last.aspiration_attempts >= 3) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
+            if (last.aspiration_attempts >= 4) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
             past_soft_limit = single_reply || ms_between(search_start, now) > soft_limit;
             if (!pondering && past_soft_limit) break;
         }
