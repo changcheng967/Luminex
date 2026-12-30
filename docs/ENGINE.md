@@ -156,6 +156,9 @@ in a hash entry of its own, so the next test of the position starts from it:
 - When others only come close and the node was expected to cut, the hash move is
   searched shallower.
 
+On the principal variation the test is made only with much depth left, and all it
+does there is to give a singular hash move one ply more.
+
 A check that wins material by exchange, a long run of checks and a recapture on
 the principal variation go one ply deeper.
 
@@ -258,6 +261,7 @@ game phase from 1,500 positions and by how stable the best move is from 6,000.
 |---|---|---|
 | Schedule | A dynamic program over move number and clock, on the lengths of 16,732 games | [+72.22 +- 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1 |
 | Stop rule | The measured value of more time at each stability of the best move | [+8.32 +- 5.29](https://bench.luminexchess.com/test/52/) at 10+0.1 |
+| Reserve with an increment | Half a second, one increment or ten lags, whichever is the most | [+4.20 +- 2.99](https://bench.luminexchess.com/test/1315/) at 10+0.1 |
 | No increment | The clock over the value-weighted number of moves left | [+5.60 +- 4.17](https://bench.luminexchess.com/test/56/) at 10+0 |
 | Moves to go | The same, up to the next time control | [+11.01 +- 6.21](https://bench.luminexchess.com/test/57/) at 40 moves in 10 s |
 
@@ -530,18 +534,37 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 - The correction history, its tables and what they look at
 - Stopping by the stability of the best move
 
-### From elsewhere
+### From other chess engines
 
-- NNUE is Yu Nasu's, made for computer shogi.
-- The correction history learns by a Kalman filter (1960), simplified. That each
-  lesson takes a part of an entry back is known from Stockfish's histories.
+Most of these came to us by way of Stockfish or Stash.
+
+- The correction history began in Caissa (Michal Witanowski, 2023). The keys by
+  the minor and by the major pieces are from Sirius, those by the pieces of one
+  side from Starzix.
+- The cached sums of each king square are known as Finny tables and began in
+  Koivisto (Finn Eggers). So did stopping by node effort, and its threat history
+  is a part of how threats order the quiet moves.
+- The table of quiet moves by the pawn structure began in Seer.
+- From Ethereal (Andrew Grant) are three rules: the first quiet move that is
+  skipped ends the quiet moves, ProbCut tries a capture in the captures search
+  first, and a capture's history moves the limit of what it may lose.
+- That a cutoff teaches a depth more where the static eval did not foresee it is
+  from Stormphrax, Viridithas and Alexandria.
 - Piece-square tables by the number of men were published by the Triumviratus
   engine. Stockfish's K32H3 and nettest #531's K32Q2P4 are related work.
 - Relations between pieces are threat inputs, which other engines had first:
   Stockfish's Full_Threats (crediting Monty, Yukari and PlentyChess),
   PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and
-  Triumviratus.
-- Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio.
+  Triumviratus. Their weights in bytes, added up in 16 bits, began in Monty too
+  and came to PlentyChess next.
+- Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio
+  (Jonathan Hallstrom).
+
+### From elsewhere
+
+- NNUE is Yu Nasu's, made for computer shogi.
+- The correction history learns by a Kalman filter (1960), simplified. That each
+  lesson takes a part of an entry back is known from Stockfish's histories.
 - One row for a whole local pattern is Michael Buro's idea, from his Othello
   program Logistello.
 - Above beta the singular test follows the fail-high singular moves of
@@ -563,8 +586,6 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   Takashi Chikayama, 2002) also sets a move's depth from what earlier searches
   showed, by how likely the move is to be played. Here the misses are weighed
   against the nodes.
-- The first quiet move that is skipped ends the quiet moves, as in Ethereal
-  (Andrew Grant).
 
 ### Made for Luminex
 

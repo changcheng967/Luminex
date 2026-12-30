@@ -137,7 +137,7 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     // A ponder or infinite search replies only on ponderhit or stop, however
     // early its move was ready (a forced mate, the depth limit)
     hold_reply(request);
-    report_after_hit(pos_copy);
+    report_end();
     finish_clock(request);
 
     // The reply expected of the opponent, from the hash table. The entry may be a
@@ -145,7 +145,7 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     std::string line = std::format("bestmove {}", best_move);   // 0000 for none
     if (best_move && pos_copy.do_move(best_move)) {
         bool found;
-        const Move reply = TT.probe(pos_copy.key(), found)->move();
+        const Move reply = TT.probe(pos_copy.key(), found).move();
         if (found && pos_copy.legal(reply)) line += std::format(" ponder {}", reply);
     }
     safe_output(line + "\n");
