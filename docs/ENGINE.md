@@ -272,9 +272,10 @@ iterations. Then it looks at what the printed score has lost since the engine's
 own last move, because more time gains three to seven times as much after a fall
 as it does where the score stands still. A score that stands still takes 0.75 of
 that limit, a fall of 0.25 takes 2.35 times, a larger one up to 4.5 times and a
-rise as little as 0.3. A hard limit of six times the ideal time cuts the top of
-the range. The engine also measures what the clock loses on each move beyond its
-own thinking and pays for it, first out of the increment.
+rise as little as 0.3. A hard limit cuts the top of the range: six times the
+ideal time, or half of the clock above the reserve where that is less. The engine
+also measures what the clock loses on each move beyond its own thinking and pays
+for it, first out of the increment.
 
 Time spent pondering counts as thinking time on the move, so a ponder hit
 continues the budget instead of starting a new one.

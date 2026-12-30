@@ -841,9 +841,9 @@ static void set_time_budget(const Position& pos) {
         target = above * 100 / std::max(1000, 4200 - 120 * move_no) + gain * 9 / 10;
         hard   = std::min(above / 2 + gain * 9 / 10, time_left - overhead - floor / 2);
     }
-    // The stop rule spends about 0.86 of the ideal time on average, hence the 116/100. A move thinks for 10 ms at
-    // least while the clock can pay for it: with what a move gains and a fortieth of what stands above the floor, or less a
-    // tenth of what is missing
+    // The stop rule spent about 0.86 of the ideal time on average when the schedule was solved, hence the 116/100. A move
+    // thinks for 10 ms at least while the clock can pay for it: with what a move gains and a fortieth of what stands above
+    // the floor, or less a tenth of what is missing
     int64_t ideal = std::min(target * 116 / 100, hard);
     const int64_t maximum = std::min(hard, std::max(ideal * 6, least));
     ideal = std::max(std::clamp<int64_t>(gain * 9 / 10 + above / (above > 0 ? 40 : 10), 1, 10), ideal);
@@ -2567,8 +2567,13 @@ Move search(Position& pos, const SearchBudget& request) {
     RootIteration last;
     uint64_t last_nodes = 0;
     int last_ms = 0, stability = 0;
-    // And the printed score that the own last move's search ended with, where there was one on this game's clock
-    const double full_point = win_model(pos).a;   // the score that is printed as 1.00
+    // Its score as it is printed, held to 3.00 either way: more time gains nothing beyond it, and a mate or a table win must
+    // not seem to lose its worth with every man that is taken
+    const auto printed = [full_point = win_model(pos).a](Value v) {
+        if (tb_root_shown && std::abs(v) < VALUE_MATE_IN_MAX_PLY) v = tb_root_value;
+        return std::clamp(v / full_point, -3.0, 3.0);
+    };
+    // And the one that the own last move's search ended with, where there was one on this game's clock
     const std::optional<double> score_before =
         prev_clock.timed && prev_clock.ply + 2 == pos.game_ply() ? prev_clock.score : std::nullopt;
 
@@ -2596,8 +2601,9 @@ Move search(Position& pos, const SearchBudget& request) {
             // since the own last move, and more where the window was widened again
             // and again (the top moves are close)
             if (last_nodes > 0 && last.nodes_on_best * 100 / last_nodes > 80) soft_limit = soft_limit * 3 / 4;
-            if (score_before) soft_limit = soft_limit * time_after_fall(*score_before - last.best_value / full_point) / 100;
-            if (last.aspiration_attempts >= 4) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
+            if (score_before) soft_limit = soft_limit * time_after_fall(*score_before - printed(last.best_value)) / 100;
+            if (last.aspiration_attempts >= 4) soft_limit = soft_limit * 3 / 2;
+            soft_limit = std::min<int64_t>(soft_limit, max_time);   // so that pondering never makes it more than a move is worth
             past_soft_limit = single_reply || ms_between(search_start, now) > soft_limit;
             if (!pondering && past_soft_limit) break;
         }
@@ -2619,6 +2625,7 @@ Move search(Position& pos, const SearchBudget& request) {
             // that starts with this move follows it, its score a lower bound.
             if (iter.proven_move && iter.proven_move != best_move) {
                 best_move = iter.proven_move;
+                last.best_value = iter.proven_value;   // what the own next move compares its score with
                 report_nodes();
                 uci_info(pos, depth, iter.proven_value, best_move, 1, true);
             }
@@ -2665,7 +2672,7 @@ Move search(Position& pos, const SearchBudget& request) {
     if (!best_move) best_move = tb_root_count > 0 ? tb_root_moves[0] : initial_moves[0].move;
 
     // The score for the next own move. A forced reply is played after a glance, so the score before it stays
-    pending_clock.score = last.best_move && !single_reply ? std::optional(last.best_value / full_point) : score_before;
+    pending_clock.score = last.best_move && !single_reply ? std::optional(printed(last.best_value)) : score_before;
 
     stop.store(true, std::memory_order_relaxed);   // for the helpers
     for (const auto& thread : helper_threads) thread->wait();
