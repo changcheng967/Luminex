@@ -183,7 +183,9 @@ inline void history_step(int16_t& entry, int step) {
 
 // The correction history (from Stash): six tables learn the eval errors tied to one
 // part of the position each, and their sum corrects the eval (teach_correction
-// says how they learn). The errors are side-to-move relative, so each table keeps
+// says how they learn). It began in Caissa (Michal Witanowski, 2023), the keys by
+// the minor and by the major pieces in Sirius and those by the pieces of one side
+// in Starzix. The errors are side-to-move relative, so each table keeps
 // one half per side to move, or opposite errors would cancel in one entry.
 // An entry is one word, read and written whole: its value in 1/256 centipawns in
 // the upper half, then a byte that says how unsure the value is (variance_of, 0 for
@@ -520,8 +522,8 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
 // that learns inside a search from its own chance is known from Go: Rosin (2011), Graf and Platzner (2015), Cazenave
 // (2020). PlentyChess, Viridithas and Stormphrax draw a history's step toward the sum of all. The lesson of the static
 // eval (Guenther Demetz, 2020), the replies two to four plies back (loco-loco, 2016, and Michael Chaly, 2023) and the
-// pawn structure (Michael Chaly, 2023) are Stockfish's. The table by our own king and pieces is ours: a move that worked
-// while they stood so will often work again while they stand so
+// pawn structure (Michael Chaly, 2023, after Seer) are Stockfish's. The table by our own king and pieces is ours: a move
+// that worked while they stood so will often work again while they stand so
 
 // The chance that goes with log odds in 65536ths of a unit, in 4096ths
 static const std::array<int16_t, 1024> chance_table = [] {
@@ -1524,9 +1526,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             ss->reduction = 0;
             if (!pos.do_move(m)) continue;
 
-            // The capture must hold in qsearch first: one whose exchange does not
-            // reach ProbCut's beta there is not worth the reduced search, which at
-            // depths 4 and 5 has no depth and would only repeat it
+            // The capture must hold in qsearch first, as in Ethereal (Andrew Grant):
+            // one whose exchange does not reach ProbCut's beta there is not worth the
+            // reduced search, which at depths 4 and 5 has no depth and would only
+            // repeat it
             Value value = -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0);
             if (value >= rbeta && rdepth > 0)
                 value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
@@ -1729,7 +1732,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
         // history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange at every depth after
-        // Joona Kiiski (2010) and Stefano80 (2016)
+        // Joona Kiiski (2010) and Stefano80 (2016), a capture's history in it by Dubslow (2024), after Ethereal
         if (may_prune() && !m.is_promotion()) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
             // A node in check has no eval, and a known win's is no scale for a margin
@@ -1909,7 +1912,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // where a quiet move cuts, since a capture that cuts says nothing of which quiet move was right. The reply tables
         // learn about seven times slower than the main one. The shape and the rates are Stockfish's, in these tables'
         // units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and
-        // the higher depth by Shreeyans Dodda (2026)
+        // the higher depth by Shreeyans Dodda (2026), after Stormphrax, Viridithas and Alexandria
         const int learn_depth = depth + (!in_check && eval <= value ? 1 : 0);
         int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
         bonus += bonus * moves_played / BONUS_FAILED;
@@ -1998,8 +2001,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
         // A quiet move's score is its log odds, its worth where it leaves a square that a lesser piece attacks, the
         // same taken off where it enters one, and a fixed amount for a direct check that loses little by exchange.
-        // Those are known from Stockfish: Michael Chaly (leaving, 2022), rn5f107s2 (entering, 2023) and mstembera
-        // (checks, 2022). The squares a lesser piece attacks, by the type of the piece that moves:
+        // Those are known from Stockfish: Michael Chaly (leaving, 2022, in part an idea of Koivisto's), rn5f107s2
+        // (entering, 2023) and mstembera (checks, 2022). The squares a lesser piece attacks, by the type of the piece
+        // that moves:
         const Color them = Color(stm ^ 1);
         const Bitboard occ = pos.pieces();
         Bitboard knights = 0, bishops = 0, rooks = 0, queens = 0;
@@ -2588,8 +2592,9 @@ Move search(Position& pos, const SearchBudget& request) {
             int64_t soft_limit = int64_t(ideal_time) * STABILITY_PCT[std::min(stability, 6)] / 100;
             if (std::abs(last.best_value) > 4 * PAWN_VALUE) soft_limit /= 2;
             // Less where the best move took more than 80% of the nodes (an easy
-            // position), more where the score dropped sharply, and more where the
-            // window was widened again and again (the top moves are close)
+            // position, first asked in Koivisto), more where the score dropped
+            // sharply, and more where the window was widened again and again (the top
+            // moves are close)
             if (last_nodes > 0 && last.nodes_on_best * 100 / last_nodes > 80) soft_limit = soft_limit * 3 / 4;
             if (score_dropped) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
             if (last.aspiration_attempts >= 4) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
