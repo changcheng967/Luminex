@@ -1587,7 +1587,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Singular extension: check if TT move is significantly better than alternatives
     int singular_extension = 0;
     bool node_deeper = false;   // whether the test gave every move of the node a ply
-    if (tt_move != MOVE_NONE && (!pv_node || depth >= sp.sing_pv) && tt_depth >= depth - 4 && depth >= sp.sing_min &&
+    const bool near_root = sp.sing_pv_top && depth >= iter_depth - sp.sing_pv_top && ss->ply <= sp.sing_pv_ply;
+    if (tt_move != MOVE_NONE && (!pv_node || depth >= sp.sing_pv || near_root) && tt_depth >= depth - 4 && depth >= sp.sing_min &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -1595,7 +1596,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Where the hash value is above beta the bound comes from beta, so the
         // test asks whether another move nearly reaches what the node needs (the
         // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
-        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin / 320);
+        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin * (pv_node ? sp.sing_pv_margin : 100) / 32000);
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label. It takes a
         // sixth of all nodes, so it goes to less than half of the depth
@@ -1608,7 +1609,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // where they fail by more than three centipawns a ply
             const int short_by = sBeta - singular_value;
             if (short_by > depth * sp.dext_margin / 16) singular_extension = short_by > sp.sing_triple * depth ? 2 : 1;
-            if (pv_node) singular_extension = 1;   // on the PV the hash move alone, by one ply
+            if (pv_node) singular_extension = std::min(sp.sing_pv_ext, 1 + singular_extension);   // on the PV the hash move alone
             else {
                 depth++;
                 node_deeper = true;

@@ -246,6 +246,10 @@ struct SPSAParams {
     // Null moves from this ply on alone, the depth from which their cut is verified, how much less a move is reduced for
     // each ply that its node lies nearer to the root than the fourth, and the depth from which PV nodes are tested too
     int null_from = 0, null_verify = 14, near_less = 0, sing_pv = 99;
+    // Or PV nodes near the root alone: whose depth is at most so many plies below the iteration's (sing_pv_top, 0 for none) and
+    // which lie at most so many plies from the root (sing_pv_ply). The most plies their hash move gains, and their margin in
+    // percent of the others'
+    int sing_pv_top = 0, sing_pv_ply = 99, sing_pv_ext = 1, sing_pv_margin = 100;
     // The rivals: a root move that led one of the last rival_age iterations stands right behind the best one (rival_first), is
     // reduced by so much less (rival_less) and asked whether it comes within so many centipawns (rival_margin)
     int rival_first = 0, rival_age = 99, rival_less = 0, rival_margin = 0;
@@ -359,6 +363,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NullVerify",      &SPSAParams::null_verify,         4,    99},
     {"NearLess",        &SPSAParams::near_less,       -1024,  1024},
     {"SingPv",          &SPSAParams::sing_pv,             5,    99},
+    {"SingPvTop",       &SPSAParams::sing_pv_top,         0,    99},
+    {"SingPvPly",       &SPSAParams::sing_pv_ply,         0,    99},
+    {"SingPvExt",       &SPSAParams::sing_pv_ext,         0,     3},
+    {"SingPvMargin",    &SPSAParams::sing_pv_margin,   -200,   500},
     {"RivalFirst",      &SPSAParams::rival_first,         0,     1},
     {"RivalAge",        &SPSAParams::rival_age,           0,    99},
     {"RivalLess",       &SPSAParams::rival_less,          0,  8192},
