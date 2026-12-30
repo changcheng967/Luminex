@@ -261,7 +261,7 @@ game phase from 1,500 positions and by how stable the best move is from 6,000.
 |---|---|---|
 | Schedule | A dynamic program over move number and clock, on the lengths of 16,732 games | [+72.22 +- 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1 |
 | Stop rule | The measured value of more time at each stability of the best move | [+8.32 +- 5.29](https://bench.luminexchess.com/test/52/) at 10+0.1 |
-| After a fall of the score | The measured value of more time by what the printed score has lost since the engine's own last move | [+9.46 +- 4.99](https://bench.luminexchess.com/test/1373/) at 10+0.1 |
+| After a fall of the score | The measured value of more time by what the printed score has lost since the engine's own last move | [+9.95 +- 5.15](https://bench.luminexchess.com/test/1378/) at 10+0.1 |
 | Reserve with an increment | Half a second, one increment or ten lags, whichever is the most | [+4.20 +- 2.99](https://bench.luminexchess.com/test/1315/) at 10+0.1 |
 | No increment | The clock over the value-weighted number of moves left | [+5.60 +- 4.17](https://bench.luminexchess.com/test/56/) at 10+0 |
 | Moves to go | The same, up to the next time control | [+11.01 +- 6.21](https://bench.luminexchess.com/test/57/) at 40 moves in 10 s |
