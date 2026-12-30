@@ -1348,7 +1348,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // A win by mate that is at least so good, and a loss by mate that is at least so bad, are proven whatever the depth of
     // the entry (known from Glaurung, by Tord Romstad, 2008). That a mate is no faster holds only as deep as the entry. And
     // no mate counts where it no longer stands: a repetition may have broken it since
-    const bool sure_mate = tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY;
+    const bool sure_mate = sp.sure_mate && (tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY);
 
     if (bound_cuts && (tt_depth >= asked + more || sure_mate)
         && (std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry.value()))) {
@@ -1781,7 +1781,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                     const int sum = eval + (QUIET_FUT_BASE + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
-                        list_ends = true;
+                        list_ends = sp.list_ends;
                         return false;
                     }
                 }
