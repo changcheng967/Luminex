@@ -17,6 +17,7 @@
 #include "luminex.h"
 #include "nnue_kernels.h"
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -169,7 +170,7 @@ struct Bd {
 
 constexpr int MAX_ROWS = 96;     // room for the rows of one move and perspective, about twice what a move can change
 constexpr int MAX_ACTIVE = 256;  // rows a position can have (the spec's bound is 248)
-constexpr int MORE_ROWS = 8;     // room behind either for a network's rows of other families
+constexpr int MORE_ROWS = 48;    // room behind either for a network's rows of other families
 
 // The rows a move takes away and adds, by perspective. A row is the place it has in memory (n_places).
 struct RowLists {
@@ -182,7 +183,7 @@ int n_places();          // the places the rows have in memory, where the finder
 int file_row(int place); // the file's row that stands at a place, or -1. A few rows stand at two places
 
 // The rows the move m adds and removes for each perspective p with need[p], from the board before it.
-// ppm: 0 = pawn pairs in contact, 1 = every pawn pair on the same or adjacent files.
+// ppm: 0 = pawn pairs in contact, 1 = every pawn pair on the same or adjacent files, 2 = none.
 void find(const Bd& before, Move m, int ppm, const bool need[2], RowLists& out);
 
 // Every active row of one perspective on a board, in the order they are found. Returns their number.
@@ -248,7 +249,7 @@ static std::string g_report;
 // gen768t (docs/NNUE.md, V5-GEN768T): attack-relation and pawn-pair rows, summed into relation lanes of their own and
 // added into the first g_rel_T lanes of the feature layer at evaluation (RelLanes).
 static int g_rel_T = 0;
-constexpr int g_rel_ppm = 0;   // of the pawn pairs those in contact alone
+static int g_rel_ppm = 0;      // the pawn pairs in contact (0), or none (2) for a net with rows for touching pawns
 static LargeArray<Lane> g_rel_w;   // [rows][T], one row per relation or pawn-pair feature
 // gen768w and later: more families of rows stand in the same table after v5rel's.
 // The passed pawns' (passed_rows), found at an evaluation and added to its lanes there: the first row, 0 for a net
@@ -261,6 +262,20 @@ constexpr int SHAPE_WINDOWS = 6, SHAPE_COARSE = SHAPE_WINDOWS * 6 * 6 * 6;
 static bool g_shapes = false, g_balance = false;   // whether the net has them
 static int g_shape_first = 0, g_shape_exact = 0;   // the first shape row, and how many exact shapes come before the coarse ones
 static int g_balance_first = 0, g_balance_keys = 0;   // the first balance row, and how many keys come before the last row
+// Touching pawns (find_touching), kept with them: a row for the exact pawns on each two by two squares in which one pawn
+// defends or attacks another, in the place of the pawns' pairs. The first row, 0 for a net without them.
+static int g_touch_first = 0;
+constexpr int TOUCH_PLACES = 7 * 5, TOUCH_KINDS = 45;
+// What stands on such four squares counts in digits of 3, from the lower left one to the right and then up: 0 no pawn, 1 an
+// own one, 2 an enemy's. The number of each among the kinds in which pawns touch, from 1 on, and 0 for any other
+constexpr std::array<uint8_t, 81> TOUCH_KIND = [] {
+    std::array<uint8_t, 81> kind{};
+    const auto touch = [](int low, int high) { return low && high && !(low == 2 && high == 1); };   // else they have passed each other
+    for (int c = 0, n = 0; c < 81; ++c)
+        if (touch(c % 3, c / 27) || touch(c / 3 % 3, c / 9 % 3)) kind[size_t(c)] = uint8_t(++n);
+    return kind;
+}();
+static_assert(*std::max_element(TOUCH_KIND.begin(), TOUCH_KIND.end()) == TOUCH_KINDS);
 // A network's vocabulary of such rows, open-addressed: key << 16 | row + 1, 0 for an empty slot
 struct RowSlots {
     std::vector<uint64_t> slots;
@@ -746,9 +761,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // in those steps. LAYOUT 2 has more rows in rel after v5rel's 55,960 and says what they are before the tails: int32
     // families, then for each in the table's order its four-letter tag, int32 rows, int32 keys and int64 key[keys].
     // This engine knows PASS, the passed pawns' 10,368 rows, which have no keys, PAWN, the pawns' shapes, a row for
-    // each key and 1,296 coarse ones, and BALN, the balance, a row for each key and one for the rest. Then the NB
-    // tails: of L2, L3 and the output the int8 weights, the float biases and a float scale for each neuron, the
-    // output's without a count.
+    // each key and 1,296 coarse ones, BALN, the balance, a row for each key and one for the rest, and FOUR, the touching
+    // pawns' 1,575 rows, which have no keys and take the place of the pawns' pairs. Then the NB tails: of L2, L3 and the
+    // output the int8 weights, the float biases and a float scale for each neuron, the output's without a count.
     char magic[4];
     int32_t hdr[11];
     f.read(magic, 4);
@@ -790,9 +805,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_buckets = NB;
     g_L1 = L1; g_L2 = L2; g_L3 = L3;
     g_blocks = blocks;
-    g_rel_T = g_pass_base = 0;   // set again once the network has loaded whole
+    g_rel_T = g_pass_base = g_touch_first = 0;   // set again once the network has loaded whole
     g_shapes = g_balance = false;
-    int pass_base = 0;
+    int pass_base = 0, touch_first = 0;
     bool shapes = false, balance = false;
     g_windows = {256 - TOP, 256 - RTOP};
     // A whole number of `size` bytes each, after their count
@@ -828,6 +843,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         f.read(reinterpret_cast<char*>(keys.data()), std::streamsize(keys.size() * sizeof(int64_t)));
         const int first = at - attacks;   // of the rows kept in 16 bits
         if (std::strcmp(tag, "PASS") == 0 && fam[0] == PASS_ROWS && keys.empty()) pass_base = places + first;
+        else if (std::strcmp(tag, "FOUR") == 0 && fam[0] == TOUCH_PLACES * TOUCH_KINDS && keys.empty() && first) touch_first = first;
         else if (std::strcmp(tag, "PAWN") == 0 && fam[0] == fam[1] + SHAPE_COARSE && first + fam[0] <= 0xFFFF
                  && std::all_of(keys.begin(), keys.end(), [](int64_t k) { return k >= 0 && k >> 36 < SHAPE_WINDOWS; })) {
             shapes = true;
@@ -876,6 +892,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     g_pass_base = pass_base;
     g_shapes = shapes;
     g_balance = balance;
+    g_touch_first = touch_first;
+    g_rel_ppm = touch_first ? 2 : 0;
     const char* chk = std::getenv("LUMINEX_REL_CHECK");
     g_rel_check = chk ? std::atoi(chk) : 0;
     arrange_tails();
@@ -1079,12 +1097,16 @@ static inline void rel_apply(const Lane* parent, Lane* child, const v5rel::RowLi
 // its passed pawns (up to 2), where the vocabulary has that balance. Else a row by the pieces, each side's number of
 // pawns and whether one half of the board has none, or the last row where that is not in it either.
 //
+// A network may have a third family in the place of the pawns' pairs: one row for each two by two squares of ranks 2 to 7
+// in which a pawn defends or attacks another, by the exact pawns on the four. None or a few of the 35 places have one.
+//
 // Each ply has a record of its board's rows. A search meets the same pawns and the same balances again and again, so a
 // thread keeps what it has worked out for them (OwnKept).
 struct OwnRows {
     uint64_t row[2][2];   // each view's rows, counted from v5rel::n_rows(), 16 bits each: the six shapes', the balance's, a 0
     Bitboard passed;      // both sides' passed pawns on their fifth to seventh ranks (passed_rows)
     uint32_t pawns[2];    // what a view's balance reads of the pawns: their part of its key, then from bit 16 on that of its second key
+    uint64_t touch[2][(TOUCH_PLACES + 7) / 8];   // each view's touching pawns: a byte for each place, its TOUCH_KIND
 };
 static inline OwnRows* own_stack() { return per_ply<OwnRows>(); }
 struct OwnKept {
@@ -1131,6 +1153,19 @@ static int shape_row(uint64_t own, uint64_t enemy, int w) {
         row = row * 6 + (!o ? (e ? 2 : 0) : !e ? 1 : (o << 1 & e) ? 3 : e > (o & (0 - o)) ? 4 : 5);
     }
     return g_shape_first + g_shape_exact + row;
+}
+
+// A view's touching pawns out of its pawns by files. A place counts by its lower left square, seven to a rank
+static void find_touching(uint64_t own, uint64_t enemy, uint64_t (&touch)[(TOUCH_PLACES + 7) / 8]) {
+    constexpr uint64_t PLACES = 0x1F * 0x1041041041ULL;   // ranks 2 to 6 of files a to g
+    // By lower left squares: where the pawns on two squares of the four, the lower one named first, touch
+    const auto meet = [&](int low, int high) { return (own >> low & (own | enemy) >> high) | (enemy >> low & enemy >> high); };
+    std::fill(std::begin(touch), std::end(touch), 0);
+    for (uint64_t left = (meet(0, 7) | meet(6, 1)) & PLACES; left; left &= left - 1) {
+        const int s = std::countr_zero(left), place = s % 6 * 7 + s / 6;
+        const auto man = [&](int d) { return int(own >> (s + d) & 1) + 2 * int(enemy >> (s + d) & 1); };
+        touch[place >> 3] |= uint64_t(TOUCH_KIND[size_t(man(0) + 3 * man(6) + 9 * man(1) + 27 * man(7))]) << 8 * (place & 7);
+    }
 }
 
 // The pieces of a balance: White's knights, bishops, rooks and queens in seven bits, Black's in the next seven, then
@@ -1195,6 +1230,7 @@ static void find_pawn_rows(const v5rel::Bd& b, OwnRows& o) {
         const uint32_t halves = upto(own & 0xFFFFFF, 4) | upto(own >> 24, 4) << 3 | upto(enemy & 0xFFFFFF, 4) << 6 | upto(enemy >> 24, 4) << 9;
         const uint32_t numbers = upto(own, 8) << 5 | upto(enemy, 8) << 1 | uint32_t(!(all & 0xFFFFFF) || !(all >> 24));
         o.pawns[p] = upto(passed[p], 2) | upto(passed[1 - p], 2) << 2 | halves << 4 | numbers << 16;
+        if (g_touch_first) find_touching(own, enemy, o.touch[p]);
     }
 }
 
@@ -1223,6 +1259,11 @@ static void own_rows_at(int i, const v5rel::Bd* boards, PlyDelta* ds, OwnRows* r
 
 // The k-th of the four row numbers in a word of OwnRows::row, as a row of the table
 static inline uint32_t own_row(uint64_t word, int k) { return uint32_t(v5rel::n_places()) + uint32_t(word >> 16 * k & 0xFFFF); }
+// The row of the k-th of eight places in a word of OwnRows::touch, the h-th word, or 0 where no pawns touch
+static inline uint32_t touch_row(uint64_t word, int h, int k) {
+    const int kind = int(word >> 8 * k & 0xFF);
+    return kind ? uint32_t(v5rel::n_places() + g_touch_first + (8 * h + k) * TOUCH_KINDS + kind - 1) : 0;
+}
 
 // One side's relation lanes from the board alone, `own` its record.
 static void rel_rebuild(const v5rel::Bd& b, int p, Lane* lanes, const OwnRows& own) {
@@ -1231,6 +1272,8 @@ static void rel_rebuild(const v5rel::Bd& b, int p, Lane* lanes, const OwnRows& o
     uint32_t active[v5rel::MAX_ACTIVE + v5rel::MORE_ROWS];
     int n = v5rel::enumerate(b, p, g_rel_ppm, active);
     for (int k = g_shapes ? 0 : SHAPE_WINDOWS; k < SHAPE_WINDOWS + int(g_balance); ++k) active[n++] = own_row(own.row[p][k >> 2], k & 3);
+    for (int k = 0; g_touch_first && k < TOUCH_PLACES; ++k)
+        if (const uint32_t row = touch_row(own.touch[p][k >> 3], k >> 3, k & 7)) active[n++] = row;
     rel_apply(none, lanes, active, n, nullptr, 0);
 }
 
@@ -1314,6 +1357,15 @@ static void ply_rows(int i, const v5rel::Bd* boards, PlyDelta* ds, const bool ne
                 L.sub.row[p][L.sub.n[p]++] = own_row(was, k);
                 L.add.row[p][L.add.n[p]++] = own_row(now, k);
                 differ &= ~(0xFFFFULL << 16 * k);
+            }
+        }
+        for (int h = 0; g_touch_first && h < int(std::size(S[i].touch[p])); ++h) {
+            const uint64_t was = S[i - 1].touch[p][h], now = S[i].touch[p][h];
+            for (uint64_t differ = was ^ now; differ; ) {
+                const int k = std::countr_zero(differ) / 8;
+                if (const uint32_t row = touch_row(was, h, k)) L.sub.row[p][L.sub.n[p]++] = row;
+                if (const uint32_t row = touch_row(now, h, k)) L.add.row[p][L.add.n[p]++] = row;
+                differ &= ~(0xFFULL << 8 * k);
             }
         }
     }
@@ -2152,7 +2204,7 @@ struct Finder {
                      (m[7] & b->by[0]) | (m[6] & b->by[6]);
         hit_by &= k == 5 ? NO : occ;
         if (k == 0) {               // two pawns make a pair instead
-            for (u64 c = ppm ? kind[0] & occ & t.files3[z & 7] & ~bit(z) : (hits | hit_by) & kind[0]; c;) {
+            for (u64 c = ppm == 2 ? NO : ppm ? kind[0] & occ & t.files3[z & 7] & ~bit(z) : (hits | hit_by) & kind[0]; c;) {
                 const int y = pop(c);
                 pair(list, z, p, y, b->pc[y]);
             }
@@ -2259,7 +2311,7 @@ int enumerate(const Bd& b, int persp, int ppm, uint32_t* out) {
             if (c.has && n < MAX_ACTIVE) out[n++] = uint32_t(t.place(c, p % 6, s ^ ox, y ^ ox));
         }
         if (p % 6 == 0) {
-            const u64 partners = ppm ? (pawns & t.files3[s & 7]) : ((t.patt[p >= 6][s] & pawns) | (t.patt[1][s] & b.by[0]) | (t.patt[0][s] & b.by[6]));
+            const u64 partners = ppm == 2 ? 0 : ppm ? (pawns & t.files3[s & 7]) : ((t.patt[p >= 6][s] & pawns) | (t.patt[1][s] & b.by[0]) | (t.patt[0][s] & b.by[6]));
             for (u64 c = partners & ~(bit(s) | t.below[s]); c;) {
                 const int y = pop(c);
                 if (n < MAX_ACTIVE) out[n++] = uint32_t(pair_row(t, persp, ox, s, y, p, b.pc[y]));
