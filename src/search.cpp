@@ -1653,10 +1653,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         return !in_check && may_prune() && moves_met >= MOST_MOVES[improving][std::min(depth, 63)];
     };
 
-    // Set by the first quiet move that futility drops. The order reads the same log odds as the depth it was judged at, so
-    // those after it stand hardly better, and the list ends there. Ethereal ends its quiet moves so (Andrew Grant)
-    bool list_ends = false;
-
     // The squares whose pieces may have a generated move that is illegal: the king's and those of the pieces that shield
     // him. In check the lists hold the others' moves that answer it alone. An en passant capture is looked at in any case
     const Bitboard may_be_illegal = pos.king_blockers(stm) | square_bb(pos.king_sq(stm));
@@ -1745,7 +1741,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                     const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
-                        list_ends = true;
                         return false;
                     }
                 }
@@ -2061,7 +2056,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
 
             if (search_move(it->move, true)) return best_value;
-            if (list_ends) break;
         }
     }
 
@@ -2279,7 +2273,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
     }
     int fail_high_streak = 0;
     iter_depth = depth;
-    decided_game = depth >= 8 && last != -VALUE_INFINITE && std::abs(last) >= DECIDED_GAME;
+    // A further line of MultiPV brings no score and keeps what the first one has set
+    if (depth < 8 || last != -VALUE_INFINITE) decided_game = depth >= 8 && std::abs(last) >= DECIDED_GAME;
     sel_depth = 0;
     while (true) {
         r.aspiration_attempts++;

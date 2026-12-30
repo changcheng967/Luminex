@@ -120,9 +120,6 @@ never are.
   deeper the node, and most where the node is expected to fail low, since nobody
   looks again at what is skipped there. This is ours.
 
-The quiet moves come in the order of that chance. So the first one that is
-skipped for the static eval ends them.
-
 ### Reductions
 
 Late moves are searched to a smaller depth first, and again deeper when they
