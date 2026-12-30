@@ -530,11 +530,22 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 - The correction history, its tables and what they look at
 - Stopping by the stability of the best move
 
-### From elsewhere
+### From other chess engines
 
-- NNUE is Yu Nasu's, made for computer shogi.
-- The correction history learns by a Kalman filter (1960), simplified. That each
-  lesson takes a part of an entry back is known from Stockfish's histories.
+Most of these came to us by way of Stockfish or Stash.
+
+- The correction history began in Caissa (Michal Witanowski, 2023). The keys by
+  the minor and by the major pieces are from Sirius, those by the pieces of one
+  side from Starzix.
+- The cached sums of each king square are known as Finny tables and began in
+  Koivisto (Finn Eggers). So did stopping by node effort, and its threat history
+  is a part of how threats order the quiet moves.
+- The table of quiet moves by the pawn structure began in Seer.
+- From Ethereal (Andrew Grant) are three rules: the first quiet move that is
+  skipped ends the quiet moves, ProbCut tries a capture in the captures search
+  first, and a capture's history moves the limit of what it may lose.
+- That a cutoff teaches a depth more where the static eval did not foresee it is
+  from Stormphrax, Viridithas and Alexandria.
 - Piece-square tables by the number of men were published by the Triumviratus
   engine. Stockfish's K32H3 and nettest #531's K32Q2P4 are related work.
 - Relations between pieces are threat inputs, which other engines had first:
@@ -542,6 +553,12 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and
   Triumviratus.
 - Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio.
+
+### From elsewhere
+
+- NNUE is Yu Nasu's, made for computer shogi.
+- The correction history learns by a Kalman filter (1960), simplified. That each
+  lesson takes a part of an entry back is known from Stockfish's histories.
 - One row for a whole local pattern is Michael Buro's idea, from his Othello
   program Logistello.
 - Above beta the singular test follows the fail-high singular moves of
@@ -563,8 +580,6 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   Takashi Chikayama, 2002) also sets a move's depth from what earlier searches
   showed, by how likely the move is to be played. Here the misses are weighed
   against the nodes.
-- The first quiet move that is skipped ends the quiet moves, as in Ethereal
-  (Andrew Grant).
 
 ### Made for Luminex
 
