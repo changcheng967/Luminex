@@ -85,7 +85,7 @@ A node can end before it searches a move. These rules are tried in this order:
 | Rule | The node ends when |
 |---|---|
 | Mate distance | A mate already found is shorter than any from here |
-| Hash table | It holds a deep enough bound, or a mate proven at any depth |
+| Hash table | It holds a deep enough bound |
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
 | Razoring | Near the leaves the eval is far below alpha, and a quiescence search agrees |
@@ -129,8 +129,8 @@ Late moves are searched to a smaller depth first, and again deeper when they
 beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
 cut, the move's history and how far the eval lies below alpha. The sum can also
-search a move deeper, but not in a decided game, where depth alone finds the
-mate. A PV node gives its late moves one ply on top of what the sum says.
+search a move deeper. A PV node gives its late moves one ply on top of what the
+sum says.
 
 A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
@@ -161,6 +161,14 @@ does there is to give a singular hash move one ply more.
 
 A check that wins material by exchange, a long run of checks and a recapture on
 the principal variation go one ply deeper.
+
+### Decided games
+
+Once the last iteration's score says who wins, only the mate is left to find, and
+the search changes its habits. This is ours. The reductions search no move
+deeper any more and take one ply more off, since depth finds the mate. And the
+static eval no longer teaches the tables that order the moves: its changes do not
+tell which move comes nearer to the mate.
 
 ### Move order
 
@@ -512,7 +520,9 @@ other engines. This section lists the ideas.
 
 ### From Stockfish
 
-- The HalfKAv2_hm features, and a tail chosen by the number of men
+- The HalfKAv2_hm features, one of eight small layer stacks chosen by the number
+  of men (Tomasz Sobczyk, 2021) and the squared, clipped activation (vondele and
+  Tomasz Sobczyk, 2022)
 - How moves are skipped and reduced
 - What the histories are told apart by, and what is added to order quiet moves
 - The singular test and its hash entry, null moves at expected cut nodes and
@@ -595,6 +605,7 @@ Most of these came to us by way of Stockfish or Stash.
 - The chance of a quiet move from the move's tables and the node's together, and
   how fast each of them learns
 - The weights of the reductions, set by the moves they miss
+- The habits of the search in a decided game
 - The clock's schedule, its closed form and the stop rule's values
 - The budget that counts pondering as thinking time
 - The index tables of the Syzygy reader
