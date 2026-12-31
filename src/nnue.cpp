@@ -212,19 +212,6 @@ static const int KingBuckets[NUM_SQ] = {
     -1, -1, -1, -1,  3,  2,  1,  0,
 };
 
-static inline int orient(bool white_pov, int sq, int ksq) {
-    int kfile = ksq & 7;
-    return ((kfile < 4) ? 7 : 0) ^ (white_pov ? 0 : 56) ^ sq;
-}
-
-static inline int halfka_idx(bool white_pov, int king_sq, int sq, Piece p) {
-    int pt = static_cast<int>(piece_type_of(p));               // 0..5 (PAWN..KING)
-    bool is_white_piece = (color_of_piece(p) == WHITE);
-    int p_idx = pt * 2 + (is_white_piece != white_pov ? 1 : 0);
-    int o_ksq = orient(white_pov, king_sq, king_sq);
-    return orient(white_pov, sq, king_sq) + p_idx * NUM_SQ + KingBuckets[o_ksq] * NUM_PLANES;
-}
-
 // The feature rows, a byte a weight. In 2 MiB pages where the system allows (LargeArray): the updates read them at
 // random.
 static LargeArray<Lane> ft_w;
@@ -236,7 +223,8 @@ static bool g_loaded = false;
 static std::string g_report;
 // The attack relations' rows, summed into relation lanes of their own and added into the first NNUE_REL lanes of the
 // feature layer at evaluation (RelLanes).
-static LargeArray<Lane> g_rel_w;   // [rows][NNUE_REL], a row per relation by its place (v5rel::n_places()), then those of four more families
+static LargeArray<Lane> g_rel_w;   // [rows][NNUE_REL], a row per relation by its place, then those of four more families
+static int g_rel_places = 0;       // the relations' places (v5rel::n_places()), which is where the others begin
 // The passed pawns' (passed_rows), found at an evaluation and added to its lanes there: the first row.
 static int g_pass_base = 0;
 constexpr int PASS_ROWS = 2 * 3 * 4 * 4 * 2 * 6 * 3 * 3;   // 10,368: the parts are passed_rows()'s
@@ -825,6 +813,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         t.out_b = out_b[0];
     }
     choose_kernels();
+    g_rel_places = places;
     g_pass_base = places + pass;
     g_shape_first = shapes;
     g_balance_first = balance;
@@ -875,10 +864,19 @@ bool load_embedded() {
 #endif
 }
 
-static inline const Lane* feature_row(bool white_pov, int ksq, int sq, Piece piece, int block) {
-    return &ft_w[(static_cast<size_t>(block) * NUM_INPUTS + static_cast<size_t>(halfka_idx(white_pov, ksq, sq, piece)))
-                 * NNUE_L1];
-}
+// Side p's feature rows with its king on ksq, in a phase block (HalfKAv2_hm): the king's bucket, and in it a row for each
+// piece on each square, the board turned so that the side moves up and its king stands on files e to h
+struct FeatureRows {
+    int p, turn;         // turn: what a square is XORed with
+    const Lane* first;   // the bucket's first row
+    FeatureRows(int side, int ksq, int block) : p(side), turn((side ? 56 : 0) ^ ((ksq & 7) < 4 ? 7 : 0)) {
+        first = &ft_w[size_t(block * NUM_INPUTS + KingBuckets[ksq ^ turn] * NUM_PLANES) * NNUE_L1];
+    }
+    const Lane* operator()(int sq, Piece piece) const {
+        const int plane = int(piece_type_of(piece)) * 2 + (int(piece >= BLACK_PAWN) ^ p);   // an own piece's, then the same of the enemy
+        return first + size_t(plane * NUM_SQ + (sq ^ turn)) * NNUE_L1;
+    }
+};
 
 // Refresh cache: per perspective, own-king square and phase block, the lanes
 // of the board that king square last saw in that block. A king move then applies only the pieces that
@@ -904,7 +902,7 @@ static inline RefreshEntry* refresh_cache() {
 // depend on what the entry held before, which is what lets a rebuild wait until
 // an evaluation needs it.
 static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumulator& a, int p, int block) {
-    bool white_pov = (p == 0);
+    const FeatureRows row(p, ksq, block);
     RefreshEntry& e = refresh_cache()[(block * 2 + p) * NUM_SQ + ksq];
     if (e.net_id != g_net_id) {
         std::memcpy(e.acc, ft_b.data(), sizeof(e.acc));
@@ -920,10 +918,8 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
             Bitboard was = e.pieces[c][pt];
             if (now == was) continue;
             Piece pc = make_piece(Color(c), PieceType(pt));
-            for (Bitboard gone = was & ~now; gone; )
-                gone_rows[ngone++] = feature_row(white_pov, ksq, pop_lsb(gone), pc, block);
-            for (Bitboard added = now & ~was; added; )
-                added_rows[nadded++] = feature_row(white_pov, ksq, pop_lsb(added), pc, block);
+            for (Bitboard gone = was & ~now; gone; ) gone_rows[ngone++] = row(pop_lsb(gone), pc);
+            for (Bitboard added = now & ~was; added; ) added_rows[nadded++] = row(pop_lsb(added), pc);
             e.pieces[c][pt] = now;
         }
     NNUE_K(refresh_cached)(e.acc, gone_rows, ngone, added_rows, nadded, a.v[p]);
@@ -976,21 +972,10 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
     DeltaRows jobs[2];
     int njobs = 0;
     for (int p = p_begin; p < p_end; ++p) {
-        const bool white_pov = (p == 0);
-        const int ksq = d.ksq[p];
-        DeltaRows& r = jobs[njobs++];
-        r.parent = parent.v[p];
-        r.child = child.v[p];
-        r.add0 = feature_row(white_pov, ksq, to, to_pc, d.block);
-        r.sub0 = feature_row(white_pov, ksq, from, from_pc, d.block);
-        r.sub1 = nullptr;
-        r.add1 = nullptr;
-        if (castling) {
-            r.sub1 = feature_row(white_pov, ksq, rfrom, rook, d.block);
-            r.add1 = feature_row(white_pov, ksq, rto, rook, d.block);
-        } else if (cap_pc != NO_PIECE) {
-            r.sub1 = feature_row(white_pov, ksq, cap_sq, cap_pc, d.block);
-        }
+        const FeatureRows row(p, d.ksq[p], d.block);
+        jobs[njobs++] = {parent.v[p], child.v[p], row(to, to_pc), row(from, from_pc),
+                         castling ? row(rfrom, rook) : cap_pc != NO_PIECE ? row(cap_sq, cap_pc) : nullptr,
+                         castling ? row(rto, rook) : nullptr};
     }
     NNUE_K(update_lanes)(jobs, njobs);
 }
@@ -1192,11 +1177,11 @@ static void own_rows_at(int i, const v5rel::Bd* boards, PlyDelta* ds, OwnRows* r
 }
 
 // The k-th of the four row numbers in a word of OwnRows::row, as a row of the table
-static inline uint32_t own_row(uint64_t word, int k) { return uint32_t(v5rel::n_places()) + uint32_t(word >> 16 * k & 0xFFFF); }
+static inline uint32_t own_row(uint64_t word, int k) { return uint32_t(g_rel_places) + uint32_t(word >> 16 * k & 0xFFFF); }
 // The row of the k-th of eight places in a word of OwnRows::touch, the h-th word, or 0 where no pawns touch
 static inline uint32_t touch_row(uint64_t word, int h, int k) {
     const int kind = int(word >> 8 * k & 0xFF);
-    return kind ? uint32_t(v5rel::n_places() + g_touch_first + (8 * h + k) * TOUCH_KINDS + kind - 1) : 0;
+    return kind ? uint32_t(g_rel_places + g_touch_first + (8 * h + k) * TOUCH_KINDS + kind - 1) : 0;
 }
 
 // One side's relation lanes from the board alone, `own` its record.
@@ -1394,9 +1379,10 @@ static void check_psq_lanes(const Position& pos) {
     const Accumulator& a = nnue_acc_stack()[pos.state_ply()];
     for (int p = 0; p < 2; ++p) {
         std::vector<int32_t> sum(ft_b.begin(), ft_b.end());
+        const FeatureRows rows(p, pos.king_sq(Color(p)), phase_block(popcount(pos.pieces())));
         for (Bitboard b = pos.pieces(); b;) {
             const Square sq = pop_lsb(b);
-            const Lane* const row = feature_row(p == 0, pos.king_sq(Color(p)), sq, pos.piece_on(sq), phase_block(popcount(pos.pieces())));
+            const Lane* const row = rows(sq, pos.piece_on(sq));
             for (int l = 0; l < NNUE_L1; ++l) sum[l] += row[l];
         }
         for (int l = 0; l < NNUE_L1; ++l)
