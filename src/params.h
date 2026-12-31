@@ -85,7 +85,7 @@ inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it lose
 inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a hash move
 // Once the last iteration's score lies this far from 0 or farther the game is decided. With eight men or more the better
 // side wins 99 of 100 such games by our own win model (search.cpp). Then only the mate is left to find, and depth finds it:
-// the sum adds no plies any more and takes one more off, but not from a node's first move
+// the sum of a late move grows by a ply and makes none go deeper
 inline constexpr int DECIDED_GAME = 1000;         // centipawns
 inline constexpr int LMR_DECIDED = 1024;          // added in such a game
 

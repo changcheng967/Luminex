@@ -108,8 +108,8 @@ void TranspositionTable::save(uint64_t key, Value value, bool pv, Bound bound, D
     cluster.value16[place] = int16_t(value);
     cluster.eval16[place] = int16_t(eval);
     // qsearch entries keep depth 0, so a main-search node (depth >= 1) takes no
-    // cutoff from a qsearch bound but a proven mate. 126 is the deepest that 7
-    // bits hold beside the empty place's 0.
+    // cutoff from a qsearch bound. 126 is the deepest that 7 bits hold beside the
+    // empty place's 0.
     cluster.state[place] = uint16_t((std::min(depth, 126) + 1) | bound << 7 | pv << 9 | search_ << 10);
 }
 
