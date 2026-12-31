@@ -86,8 +86,8 @@ struct DeltaRows {
     const Lane* add1;   // or nullptr (only given with sub1)
 };
 
-// gen768t's relation lanes for the forward pass (docs/NNUE.md, V5-GEN768T section 3): lane l < T of each
-// side is read as the sum of its piece-square lane and rel[l], each in its own window, and this sum does not wrap.
+// The relation lanes for the forward pass (docs/NNUE.md, V9-GEN1024Y section 3): lane l < T of each side
+// is read as the sum of its piece-square lane and rel[l], each in its own window, and this sum does not wrap.
 struct RelLanes {
     const Lane* stm;    // the side to move's relation lanes, T of them
     const Lane* nstm;   // the other side's
@@ -114,8 +114,8 @@ struct Kernels {
     // bias to its integer dot d scaled by s. Exposed so nnuecheck can test the
     // base level's software version against hardware FMA.
     float (*bias_add)(float b, int32_t d, float s);
-    // gen768t's relation lanes (T of them, a multiple of 64): child = parent + the
-    // table's rows add[0..na) - its rows sub[0..ns), T weights a row, in wrapping arithmetic
+    // The relation lanes (T of them, a multiple of 64): child = parent + the table's
+    // rows add[0..na) - its rows sub[0..ns), T weights a row, in wrapping arithmetic
     void (*rel_rows)(const Lane* parent, Lane* child, const Lane* table, const uint32_t* add, int na,
                      const uint32_t* sub, int ns, int T);
     // The forward pass of an evaluation, which reads lanes 0..T-1 with the
@@ -153,7 +153,7 @@ namespace k_base       { extern const Kernels kernels; }   // what the rest of t
 // the including file (an unnamed namespace), and the code calls no standard
 // library function but memcpy and lrintf, which are the C library's.
 //
-// Every level computes the same evaluation, bit for bit, for int8 nets:
+// Every level computes the same evaluation, bit for bit:
 // - The integer dot products are exact everywhere (the AVX2 level's paired
 //   int16 sums in L2 too: see the kernel). AVX2's vpmaddubsw adds
 //   pairs of uint8 x int8 products with int16 saturation, which would differ
@@ -681,8 +681,8 @@ void rel_rows(const Lane* parent, Lane* child, const Lane* table, const uint32_t
 
 // SCReLU and quantization in one pass, both sides' activation bytes, the side to move's first. REL:
 // lanes 0..T-1 are read with their relation term, the sum of two lanes that each count from the lower end of a window.
-// It passes 255 long before it reaches the window of SCReLU (load() checks that), so what it has above 255 is all that
-// counts. T and L1 are multiples of 64 (load() checks both), so every vector lies on one side of T.
+// It has reached 255 where it comes to the window of SCReLU, if not before (load() checks that), so what it has above 255
+// is all that counts. T and L1 are multiples of 64 (load() checks both), so every vector lies on one side of T.
 template <bool REL>
 inline void activate(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unused]] const RelLanes* rel,
                      const TailView& t, int L1, uint8_t* out) {
