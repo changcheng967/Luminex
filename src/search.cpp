@@ -193,14 +193,21 @@ inline void history_step(int16_t& entry, int step) {
 // the upper half, then a byte that says how unsure the value is (variance_of, 0 for
 // an entry never taught), then a byte of the key, which tells the entry's own
 // positions from the others that share it. For those it counts as empty.
-constexpr int CORRECTION_BITS = 12;   // of the key find the entry, and the next 8 are kept in it
+// The lab builds the tables in other sizes too (the compiler's -D)
+#ifndef LAB_CORRECTION_BITS
+#define LAB_CORRECTION_BITS 12
+#endif
+#ifndef LAB_OWN_ROWS
+#define LAB_OWN_ROWS 8192
+#endif
+constexpr int CORRECTION_BITS = LAB_CORRECTION_BITS;   // of the key find the entry, and the next 8 are kept in it
 struct CorrectionTable {
     uint32_t data[2][1 << CORRECTION_BITS] = {};  // [side to move][key]
 };
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
 constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
-constexpr int OWN_ROWS = 8192;            // and the placements of a side's king and pieces, by those of theirs
+constexpr int OWN_ROWS = LAB_OWN_ROWS;    // and the placements of a side's king and pieces, by those of theirs
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
 // The key's low bits choose the slot and its high half tells the position, so an
