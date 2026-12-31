@@ -305,16 +305,14 @@ inline float bias_add(float b, int32_t d, float s) { return b + float(d) * s; }
 #endif
 
 #if defined(LK_AVX2)
-// Eight outputs' bytes for the next layer from their integer dots d: clip01(bias_add(b, d, s)) x 127 to the nearest
+// Eight outputs' activations for the next layer from their integer dots d: clip01(bias_add(b, d, s)) x 127 to the nearest
 // integer, ties to even, lane by lane. The FMA is bias_add's single rounding (AVX2 has FMA: explicit in the dispatch
 // build, the compilers' contraction otherwise), and max, min and the square are clip01's, so each lane equals the scalar
 // steps bit for bit.
-inline void tail8(uint8_t* out, __m256i d, const float* b, const float* s) {
+inline __m256i tail8(__m256i d, const float* b, const float* s) {
     const __m256 x = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), _mm256_loadu_ps(s), _mm256_loadu_ps(b));
     const __m256 c = _mm256_min_ps(_mm256_max_ps(x, _mm256_setzero_ps()), _mm256_set1_ps(1.0f));
-    const __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(c, c), _mm256_set1_ps(127.0f)));
-    const __m128i i16 = _mm_packs_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256(q, 1));
-    _mm_storel_epi64((__m128i*)out, _mm_packus_epi16(i16, i16));
+    return _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(c, c), _mm256_set1_ps(127.0f)));
 }
 // 32 uint8 x int8 products, summed in fours into 8 int32 lanes and added to acc.
 inline __m256i dpbusd256(__m256i acc, __m256i a, __m256i w) {
@@ -638,7 +636,9 @@ template <bool REL>
 float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unused]] const RelLanes* rel, const TailView& t) {
     constexpr int INPUTS = 2 * NNUE_L1;
     alignas(64) uint8_t h_i8[INPUTS];
+#if !defined(LK_AVX2)   // which keeps these in registers
     uint8_t h2_i8[NNUE_L2], h3_i8[NNUE_L3];
+#endif
     activate<REL>(acc_stm, acc_nstm, rel, t, h_i8);
 #if defined(LK_AVX2)
     __m256i sum[NNUE_L2];   // each of L2's dots, spread over a register's eight lanes
@@ -706,19 +706,25 @@ float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unuse
         for (int o = 0; o < NNUE_L2; ++o, w += 32) sum[o] = dpbusd256(sum[o], chunk, _mm256_loadu_si256((const __m256i*)w));
     }
 #endif
-    tail8(h2_i8, sums8(sum), t.l2_b, t.ics2);
+    // Nothing goes on before the value is known, so what follows stays in registers: bytes that are stored in parts and read
+    // back in one piece would have to wait for the cache
+    const __m256i h2 = tail8(sums8(sum), t.l2_b, t.ics2);
+    const __m128i h2_i16 = _mm_packs_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
     // L3, four outputs a register: L2's eight bytes in every quarter. One vphaddd ends each output's sum and leaves eight of
     // them in the order 0 1 4 5 2 3 6 7
-    const __m256i none = _mm256_setzero_si256(), in = _mm256_broadcastq_epi64(_mm_loadl_epi64((const __m128i*)h2_i8));
-    for (int o = 0; o < NNUE_L3; o += 8) {
-        const auto four = [&](int k) {
-            return dpbusd256(none, in, _mm256_loadu_si256((const __m256i*)(t.l3_w + 8 * (o + k))));
+    const __m256i none = _mm256_setzero_si256(), in = _mm256_broadcastq_epi64(_mm_packus_epi16(h2_i16, h2_i16));
+    static_assert(NNUE_L3 == 32);
+    __m256i h3[4];
+    for (int k = 0; k < 4; ++k) {
+        const auto four = [&](int o) {
+            return dpbusd256(none, in, _mm256_loadu_si256((const __m256i*)(t.l3_w + 8 * (8 * k + o))));
         };
         const __m256i r = _mm256_hadd_epi32(four(0), four(4));
-        tail8(h3_i8 + o, _mm256_permute4x64_epi64(r, _MM_SHUFFLE(3, 1, 2, 0)), t.l3_b + o, t.ics3 + o);
+        h3[k] = tail8(_mm256_permute4x64_epi64(r, _MM_SHUFFLE(3, 1, 2, 0)), t.l3_b + 8 * k, t.ics3 + 8 * k);
     }
-    static_assert(NNUE_L3 == 32);   // the output's dot in one register
-    const __m256i d = dpbusd256(none, _mm256_loadu_si256((const __m256i*)h3_i8), _mm256_loadu_si256((const __m256i*)t.out_w));
+    const __m256i h3_i8 = _mm256_packus_epi16(_mm256_packs_epi32(h3[0], h3[1]), _mm256_packs_epi32(h3[2], h3[3]));   // in fours, their order mixed
+    const __m256i d = dpbusd256(none, _mm256_permutevar8x32_epi32(h3_i8, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)),
+                                _mm256_loadu_si256((const __m256i*)t.out_w));
     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1));
     s = _mm_hadd_epi32(s, s);
     return bias_add(t.out_b, _mm_cvtsi128_si32(_mm_hadd_epi32(s, s)), t.icso);
