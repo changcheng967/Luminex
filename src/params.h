@@ -260,6 +260,10 @@ struct SPSAParams {
     // Ours in place of the end of the list: what futility would drop at the next rank leaves the list at once, by its log
     // odds, before the first pick that pruning allows, and takes no place among the moves met
     int bar_first = 0;
+    // Three for nodes with much depth left, ours. The best rival that a singular test found where it is no cut and not singular
+    // is the first quiet move after the captures (test_second) and loses so many 1024ths of a ply less (test_less). From
+    // this depth on the order of the quiet moves asks the network for every child's eval that no table holds (fresh_from)
+    int test_second = 0, test_less = 0, fresh_from = 99;
     // What the engine without these rules has in their place, so that a lab can stand on it: futility's margin at depth 0, and
     // no depth more for the lesson of a cutoff that the eval did not foresee. And the network's value in thousandths
     int fut_base = 119, learn_more = 1, eval_scale = 1000;
@@ -391,6 +395,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"SureMate",        &SPSAParams::sure_mate,           0,     1},
     {"ListEnds",        &SPSAParams::list_ends,           0,     1},
     {"BarFirst",        &SPSAParams::bar_first,           0,     1},
+    {"TestSecond",      &SPSAParams::test_second,         0,     1},
+    {"TestLess",        &SPSAParams::test_less,       -2048,  4096},
+    {"FreshFrom",       &SPSAParams::fresh_from,          1,    99},
     {"ProbLook",        &SPSAParams::prob_look,           0,     1},
     {"PawnTable",       &SPSAParams::pawn_table,          0,     1},
     {"FutBase",         &SPSAParams::fut_base,            0,   400},

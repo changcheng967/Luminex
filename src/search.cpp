@@ -1630,6 +1630,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Singular extension: check if TT move is significantly better than alternatives. A PV node asks too, but only with much
     // depth left. The test costs little of such a node's search, near the leaves it costs more than it brings
     int singular_extension = 0;
+    Move tested_best = MOVE_NONE;   // the best move of a test that found the hash move not singular (test_second, test_less)
     bool node_deeper = false;   // whether the test gave every move of the node a ply
     const bool near_root = sp.sing_pv_top && depth >= iter_depth - sp.sing_pv_top && ss->ply <= sp.sing_pv_ply;
     if (tt_move != MOVE_NONE && (!pv_node || depth >= grown(sp.sing_pv, sp.grow_sing) || near_root) && tt_depth >= depth - 4 && depth >= sp.sing_min &&
@@ -1647,6 +1648,11 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         const int half = (depth - sp.sing_less + (depth >= 14 ? sp.sing_deep : 0)) / 2;
         Value singular_value = search_worker(pos, ss, sBeta - 1, sBeta, std::max(1, half), cut_node);
         ss->excluded_move = MOVE_NONE;
+        if ((sp.test_second || sp.test_less) && singular_value >= sBeta) {   // the test keeps its best move in an entry of its own
+            bool has_entry;
+            const TTEntry of_test = TT.probe(pos.key() ^ uint64_t(tt_move.raw()) * 0x9E3779B97F4A7C15ULL, has_entry);
+            if (has_entry) tested_best = of_test.move();
+        }
         if (singular_value < sBeta) {
             // All moves of the node go a ply deeper, as in Stockfish, and the TT
             // move by one more where the rivals fail well below the bound, by two
@@ -1874,6 +1880,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             const int child_cutoffs = (ss + 1)->cutoff_count;
             r += cutoffs_part[std::min(child_cutoffs, 3)];
             if (m == tt_move && child_cutoffs <= 1) r -= sp.lmr_hash_move;
+            if (m == tested_best) r -= sp.test_less;
             if (is_quiet) {
                 r -= int(int64_t(LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply)
                          * (depth >= 8 ? sp.lmr_hist_deep : sp.lmr_hist) / 100 / 1024);
@@ -2125,12 +2132,23 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 const Key after = pos.key_after(m);
                 Value child = TT.peek_eval(after);
                 if (child == VALUE_INFINITE) child = peek_eval_cache(after);
+                if (child == VALUE_INFINITE && order_depth >= sp.fresh_from && pos.do_move(m)) {
+                    if (!pos.is_check()) child = cached_evaluate(pos);
+                    pos.undo_move(m);
+                }
                 if (child != VALUE_INFINITE) {
                     ++eval_ordered;
                     it->value += sp.order_eval * std::clamp(-int(child) - int(tt_store_eval), -300, 300);
                 }
             }
         }
+
+        if (sp.test_second && tested_best != MOVE_NONE)
+            for (int i = 0; i < quiets_made; ++i)
+                if (quiets[i].move == tested_best) {
+                    quiets[i].value = std::numeric_limits<Value>::max() / 2;   // before all others, and no bar for it
+                    quiet_odds[i] = std::numeric_limits<int32_t>::max();
+                }
 
         // THE BAR BEFORE THE MOVES (bar_first), as on branch list-bar, with the lab's own numbers
         if (sp.bar_first) {
