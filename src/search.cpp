@@ -758,6 +758,7 @@ static constexpr int LAG_SAMPLE_CAP_MS = 400;
 static struct {
     int time_left = 0, inc = 0, ply = -1, think_ms = 0;
     bool timed = false;
+    std::optional<double> score;   // the printed score that the search ended with, for time_after_fall()
 } prev_clock;
 // This search's clock, committed to prev_clock by finish_clock() if its move is
 // played. A ponder search keeps its sample here until the ponderhit
@@ -765,6 +766,7 @@ static struct {
     int time_left = 0, inc = 0, ply = -1;
     int64_t sample = 0;   // 64-bit: a clock near the int range plus its increment passes that range
     bool timed = false, valid = false, has_sample = false;
+    std::optional<double> score;
 } pending_clock;
 static double lag_ms = 0.0;   // the estimate
 
@@ -781,7 +783,7 @@ static void note_clock(const Position& pos, const SearchBudget& request) {
     const bool has_sample = timed && prev_clock.timed && pos.game_ply() == prev_clock.ply + 2;
     const int64_t sample = has_sample
         ? int64_t(prev_clock.time_left) + prev_clock.inc - time_left - prev_clock.think_ms : 0;
-    pending_clock = {time_left, inc, pos.game_ply(), sample, timed, true, has_sample && request.ponder};
+    pending_clock = {time_left, inc, pos.game_ply(), sample, timed, true, has_sample && request.ponder, std::nullopt};
     if (has_sample && !request.ponder)
         add_lag_sample(sample);
 }
@@ -839,15 +841,24 @@ static void set_time_budget(const Position& pos) {
         target = above * 100 / std::max(1000, 4200 - 120 * move_no) + gain * 9 / 10;
         hard   = std::min(above / 2 + gain * 9 / 10, time_left - overhead - floor / 2);
     }
-    // The stop rule spends about 0.86 of the ideal time on average, hence the 116/100. A move thinks for 10 ms at
-    // least while the clock can pay for it: with what a move gains and a fortieth of what stands above the floor, or less a
-    // tenth of what is missing
+    // The stop rule spent about 0.86 of the ideal time on average when the schedule was solved, hence the 116/100. A move
+    // thinks for 10 ms at least while the clock can pay for it: with what a move gains and a fortieth of what stands above
+    // the floor, or less a tenth of what is missing
     int64_t ideal = std::min(target * 116 / 100, hard);
-    const int64_t maximum = std::min(hard, std::max(ideal * 2, least));
+    const int64_t maximum = std::min(hard, std::max(ideal * 6, least));
     ideal = std::max(std::clamp<int64_t>(gain * 9 / 10 + above / (above > 0 ? 40 : 10), 1, 10), ideal);
     const int64_t cap = std::max<int64_t>(1, time_left - overhead);
     ideal_time = int(std::min(ideal, cap));
     max_time   = int(std::min(std::max(ideal, maximum), cap));
+}
+
+// The share of the usual time, in percent, for a move whose printed score has fallen by this much since the own last move
+// (below 0 it rose). It follows what more time gains. At a score of 1.00 a doubling is worth 1.9 thousandths of a point
+// where the score stands still, 5 after a fall of 0.10 to 0.20, 7 up to 0.35, 14 up to 0.60 and nothing after a rise of
+// 0.25, with the same ratios at other scores (7,549 positions of our own games, their moves judged by Stockfish 19). That
+// a falling score asks for more time was known, Stockfish looks at the last move's score as well
+static int time_after_fall(double fall) {
+    return int(std::clamp(75 + 800 * std::max(0.0, fall - 0.05) + 200 * std::clamp(fall, -0.225, 0.0), 30.0, 450.0));
 }
 
 // The ponderhit: the opponent played the predicted move. The own clock starts
@@ -2232,7 +2243,7 @@ void finish_clock(const SearchBudget& request) {
         return;
     if (!request.ponder || hit_taken) {
         const int own = ms_since(clock_start);
-        prev_clock = {pending_clock.time_left, pending_clock.inc, pending_clock.ply, own, pending_clock.timed};
+        prev_clock = {pending_clock.time_left, pending_clock.inc, pending_clock.ply, own, pending_clock.timed, pending_clock.score};
     }
     pending_clock.valid = false;
     pending_clock.has_sample = false;
@@ -2551,12 +2562,20 @@ Move search(Position& pos, const SearchBudget& request) {
     }
 
     Move best_move = MOVE_NONE;
-    // What the stop rule knows of the last finished iteration: its result, its nodes, its time, for how many iterations
-    // its best move has held and whether its score dropped sharply
+    // What the stop rule knows of the last finished iteration: its result, its nodes, its time and for how many iterations
+    // its best move has held
     RootIteration last;
     uint64_t last_nodes = 0;
     int last_ms = 0, stability = 0;
-    bool score_dropped = false;
+    // Its score as it is printed, held to 3.00 either way: more time gains nothing beyond it, and a mate or a table win must
+    // not seem to lose its worth with every man that is taken
+    const auto printed = [full_point = win_model(pos).a](Value v) {
+        if (tb_root_shown && std::abs(v) < VALUE_MATE_IN_MAX_PLY) v = tb_root_value;
+        return std::clamp(v / full_point, -3.0, 3.0);
+    };
+    // And the one that the own last move's search ended with, where there was one on this game's clock
+    const std::optional<double> score_before =
+        prev_clock.timed && prev_clock.ply + 2 == pos.game_ply() ? prev_clock.score : std::nullopt;
 
     for (int depth = 1; depth <= depth_limit(); ++depth) {
         // The stop rule, before a new iteration. While pondering its limit is
@@ -2578,12 +2597,13 @@ Move search(Position& pos, const SearchBudget& request) {
             int64_t soft_limit = int64_t(ideal_time) * STABILITY_PCT[std::min(stability, 6)] / 100;
             if (std::abs(last.best_value) > 4 * PAWN_VALUE) soft_limit /= 2;
             // Less where the best move took more than 80% of the nodes (an easy
-            // position, first asked in Koivisto), more where the score dropped
-            // sharply, and more where the window was widened again and again (the top
-            // moves are close)
+            // position, first asked in Koivisto), more where the score has fallen
+            // since the own last move, and more where the window was widened again
+            // and again (the top moves are close)
             if (last_nodes > 0 && last.nodes_on_best * 100 / last_nodes > 80) soft_limit = soft_limit * 3 / 4;
-            if (score_dropped) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
-            if (last.aspiration_attempts >= 4) soft_limit = std::min<int64_t>(soft_limit * 3 / 2, max_time);
+            if (score_before) soft_limit = soft_limit * time_after_fall(*score_before - printed(last.best_value)) / 100;
+            if (last.aspiration_attempts >= 4) soft_limit = soft_limit * 3 / 2;
+            soft_limit = std::min<int64_t>(soft_limit, max_time);   // so that pondering never makes it more than a move is worth
             past_soft_limit = single_reply || ms_between(search_start, now) > soft_limit;
             if (!pondering && past_soft_limit) break;
         }
@@ -2605,6 +2625,7 @@ Move search(Position& pos, const SearchBudget& request) {
             // that starts with this move follows it, its score a lower bound.
             if (iter.proven_move && iter.proven_move != best_move) {
                 best_move = iter.proven_move;
+                last.best_value = iter.proven_value;   // what the own next move compares its score with
                 report_nodes();
                 uci_info(pos, depth, iter.proven_value, best_move, 1, true);
             }
@@ -2614,7 +2635,6 @@ Move search(Position& pos, const SearchBudget& request) {
         check_time();   // the iteration has finished, so its result stands even if the time is over
 
         stability = iter.best_move == best_move ? stability + 1 : 0;
-        score_dropped = depth > 2 && iter.best_value < last.best_value - 30;
         last_nodes = nodes.load(std::memory_order_relaxed) - nodes_before;
         last = iter;
         best_move = iter.best_move;
@@ -2650,6 +2670,9 @@ Move search(Position& pos, const SearchBudget& request) {
 
     // Stopped before the first iteration ended
     if (!best_move) best_move = tb_root_count > 0 ? tb_root_moves[0] : initial_moves[0].move;
+
+    // The score for the next own move. A forced reply is played after a glance, so the score before it stays
+    pending_clock.score = last.best_move && !single_reply ? std::optional(printed(last.best_value)) : score_before;
 
     stop.store(true, std::memory_order_relaxed);   // for the helpers
     for (const auto& thread : helper_threads) thread->wait();
