@@ -92,6 +92,9 @@ inline constexpr int DECIDED_GAME = 1000;         // centipawns
 inline constexpr int RESEARCH_DEEPER = 45;        // a ply deeper from this far above the best, centipawns
 inline constexpr int RESEARCH_SHALLOWER = 7;      // a ply shallower up to this far above it, centipawns
 
+// The singular test at a PV node
+inline constexpr int SINGULAR_PV_DEPTH = 12;      // from this depth on, plies
+
 // A PV node after a move raised alpha
 inline constexpr int RAISED_PLIES = 2;            // what its other moves lose, plies
 inline constexpr int RAISED_MIN_DEPTH = 4;        // from this depth on, plies
@@ -208,7 +211,7 @@ struct SPSAParams {
     // Reverse futility (static null move): prune if eval - rev_fut_coeff * depth >= beta
     int rev_fut_coeff    = 69;
     // Aspiration window initial half-size
-    int aspiration_delta = 49;
+    int aspiration_delta = 20;
     // Singular extension margin: sBeta = min(tt_value, beta) - depth * _singular_margin / 320
     int _singular_margin = 255;
     // Reverse futility: extra margin where the eval has not risen since our last move
@@ -245,7 +248,7 @@ struct SPSAParams {
     int root_pct = 100, root_gap = 100, root_streak = 3;
     // Null moves from this ply on alone, the depth from which their cut is verified, how much less a move is reduced for
     // each ply that its node lies nearer to the root than the fourth, and the depth from which PV nodes are tested too
-    int null_from = 0, null_verify = 14, near_less = 0, sing_pv = 99;
+    int null_from = 0, null_verify = 14, near_less = 0, sing_pv = 12;
     // Or PV nodes near the root alone: whose depth is at most so many plies below the iteration's (sing_pv_top, 0 for none) and
     // which lie at most so many plies from the root (sing_pv_ply). The most plies their hash move gains, and their margin in
     // percent of the others'
@@ -260,12 +263,8 @@ struct SPSAParams {
     // that the hash table has never seen does (iir_unseen), and whether it comes after the null move (iir_late). The hindsight
     // ply is taken off where the parent was reduced by so many plies (hind_prior)
     int iir_all = 1, iir_pv = 0, iir_unseen = 0, iir_late = 0, hind_prior = 0;
-    // The PV flag of an entry: stays with the position when it is stored again (flag_keep), goes on to a node where every move
-    // failed low from its parent (flag_spread). And the alpha gap of the reduction is measured from the hash value (gap_hash)
-    int flag_keep = 0, flag_spread = 0, gap_hash = 0;
-    // The flag that fades: a PV node stores flag_most, every other node of that position flag_fade less than it found, and the
-    // relief in the reductions goes by what is left. 1 and 0 are the flag that stays
-    int flag_most = 1, flag_fade = 0;
+    // The alpha gap of the reduction is measured from the hash value
+    int gap_hash = 0;
     // What only nodes with much depth left are asked, which short searches hardly have. In 1024ths of a ply for each ply of
     // depth beyond the tenth: less reduction on the PV (pv_deep), more at cut nodes and at all nodes (cut_deep, all_deep).
     // From depth 12 on a second ply off for want of a hash move (iir_deep). The deepest nodes that hindsight, the multi-cut
@@ -381,11 +380,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"IirUnseen",       &SPSAParams::iir_unseen,          0,     1},
     {"IirLate",         &SPSAParams::iir_late,            0,     1},
     {"HindPrior",       &SPSAParams::hind_prior,          0,     6},
-    {"FlagKeep",        &SPSAParams::flag_keep,           0,     1},
-    {"FlagSpread",      &SPSAParams::flag_spread,         0,     1},
     {"GapHash",         &SPSAParams::gap_hash,            0,     1},
-    {"FlagMost",        &SPSAParams::flag_most,           1,    64},
-    {"FlagFade",        &SPSAParams::flag_fade,           0,    64},
     {"PvDeep",          &SPSAParams::pv_deep,          -300,   300},
     {"CutDeep",         &SPSAParams::cut_deep,         -300,   300},
     {"AllDeep",         &SPSAParams::all_deep,         -300,   300},

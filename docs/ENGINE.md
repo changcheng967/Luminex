@@ -130,7 +130,7 @@ beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
 cut, the move's history and how far the eval lies below alpha. The sum can also
 search a move deeper, but not in a decided game, where depth alone finds the
-mate.
+mate. A PV node gives its late moves one ply on top of what the sum says.
 
 A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
@@ -155,6 +155,9 @@ in a hash entry of its own, so the next test of the position starts from it:
 - When another move beats beta as well, the node ends at once (multi-cut).
 - When others only come close and the node was expected to cut, the hash move is
   searched shallower.
+
+On the principal variation the test is made only with much depth left, and all it
+does there is to give a singular hash move one ply more.
 
 A check that wins material by exchange, a long run of checks and a recapture on
 the principal variation go one ply deeper.
@@ -258,14 +261,21 @@ game phase from 1,500 positions and by how stable the best move is from 6,000.
 |---|---|---|
 | Schedule | A dynamic program over move number and clock, on the lengths of 16,732 games | [+72.22 +- 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1 |
 | Stop rule | The measured value of more time at each stability of the best move | [+8.32 +- 5.29](https://bench.luminexchess.com/test/52/) at 10+0.1 |
+| After a fall of the score | The measured value of more time by what the printed score has lost since the engine's own last move | [+9.95 +- 5.15](https://bench.luminexchess.com/test/1378/) at 10+0.1 |
+| Reserve with an increment | Half a second, one increment or ten lags, whichever is the most | [+4.20 +- 2.99](https://bench.luminexchess.com/test/1315/) at 10+0.1 |
 | No increment | The clock over the value-weighted number of moves left | [+5.60 +- 4.17](https://bench.luminexchess.com/test/56/) at 10+0 |
 | Moves to go | The same, up to the next time control | [+11.01 +- 6.21](https://bench.luminexchess.com/test/57/) at 40 moves in 10 s |
 
 The stop rule sets a soft limit. It is 2.4 times the ideal time just after the
 best move changes and falls to 0.5 times once the move has held for six
-iterations. A hard limit of at most twice the ideal time cuts the top of that
-range. The engine also measures what the clock loses on each move beyond its own
-thinking and pays for it, first out of the increment.
+iterations. Then it looks at what the printed score has lost since the engine's
+own last move, because more time gains three to seven times as much after a fall
+as it does where the score stands still. A score that stands still takes 0.75 of
+that limit, a fall of 0.25 takes 2.35 times, a larger one up to 4.5 times and a
+rise as little as 0.3. A hard limit cuts the top of the range: six times the
+ideal time, or half of the clock above the reserve where that is less. The engine
+also measures what the clock loses on each move beyond its own thinking and pays
+for it, first out of the increment.
 
 Time spent pondering counts as thinking time on the move, so a ponder hit
 continues the budget instead of starting a new one.
@@ -279,20 +289,24 @@ a [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs
 of every run.
 
 The current network learned from Leela Chess Zero data: test91's games (standard
-and Chess960) and test80 games from the BT4 training corpus, and for a part of its
-last run Leela's games of 2021 to 2023. In that run, 1.2 million steps long, 3
-percent of the weight lay on positions from inside Stockfish's search, sampled
-during its self-play
+and Chess960), test80 games from the BT4 training corpus and Leela's games of 2021
+to 2023. Its last run was five million steps long, 4.2 million of them at a
+constant rate and 800,000 at a falling one. 3 percent of the weight lay on
+positions from inside a search. They were sampled in Stockfish's search during its
+self-play
 ([sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
-by xushawn, at the share of Stockfish's own recipe), and 3 to 4.5 percent on
-positions one random quiet move away from Leela's games and on those behind the
-best answer to it
+by xushawn, at the share of Stockfish's own recipe), and in the last part a ninth
+of them in Luminex's own. In that part 4.5 percent of the weight lay on positions
+one random quiet move away from a game and on those behind the best answer to it.
+They come from Leela's games
 ([t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove), also by
-xushawn). A search meets such positions all the time and good games never show
-them. Every position carries the value of Leela's BT4 network.
+xushawn) and from Luminex's test games. A search meets such positions all the time
+and good games never show them. Every position carries the value of Leela's BT4
+network. Those out of Luminex's games and searches are public as
+[luminex-training-data](https://huggingface.co/datasets/changcheng967/luminex-training-data).
 
 A network's name gives its architecture and run. In
-`luminex_gen1024w_04q_i8.nnue`, `gen1024w` is the architecture, `04` the run, `q`
+`luminex_gen1024w_05q_i8.nnue`, `gen1024w` is the architecture, `05` the run, `q`
 quantization-aware training and `i8` the int8 format. The built-in network is
 pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 `pin_sha256`), and CMake reads its name there.
@@ -365,8 +379,8 @@ The first two run from the command line and the others inside the engine.
 A score of +1.00 means that the side to move wins half of its games. Stockfish
 prints its scores by the same convention, from a model of its own.
 
-Our model is an ordered logit fitted to 300,553 scored moves of our own games at
-40+0.4 (OpenBench test 1160, network gen1024w_04q). For an internal score $x$ the
+Our model is an ordered logit fitted to 151,857 scored moves of our own games at
+40+0.4 (OpenBench test 1272, network gen1024w_05q). For an internal score $x$ the
 side to move wins and loses with these chances:
 
 ```math
@@ -379,13 +393,13 @@ Here $a$ and $b$ depend on the men on the board through $u = \ln(\text{men} / 32
 
 ```math
 \begin{aligned}
-a &= 242.59 - 19.05\,u + 118.46\,u^2 - 48.02\,u^3 \\
-b &= 82.64 + 119.77\,u + 181.73\,u^2 + 49.28\,u^3
+a &= 221.68 - 153.52\,u - 134.25\,u^2 - 115.48\,u^3 \\
+b &= 74.88 + 109.18\,u + 145.30\,u^2 + 40.30\,u^3
 \end{aligned}
 ```
 
-The score prints as $100 x / a$. That is about $x / 2.4$ with every man on the
-board and $x / 5.0$ with ten.
+The score prints as $100 x / a$. That is about $x / 2.2$ with every man on the
+board and $x / 4.0$ with ten.
 
 - Known wins and sure results from the endgame tables print in internal units.
 - A table result that the 50-move rule may still turn counts as half a pawn
@@ -404,7 +418,7 @@ cmake --build build --config Release -j
 
 This builds for your own CPU with the network inside. Without the first line and
 `-DLUMINEX_EMBED_PINNED=ON` the binary has no network and loads
-`luminex_gen1024w_04q_i8.nnue` from the working directory or its own.
+`luminex_gen1024w_05q_i8.nnue` from the working directory or its own.
 
 Clang 23 builds main, every release from v6.7.0 and every OpenBench worker, and
 CI checks it. With lld and without PIE, which `CMakeLists.txt` sets on Linux, it
@@ -526,18 +540,37 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
 - The correction history, its tables and what they look at
 - Stopping by the stability of the best move
 
-### From elsewhere
+### From other chess engines
 
-- NNUE is Yu Nasu's, made for computer shogi.
-- The correction history learns by a Kalman filter (1960), simplified. That each
-  lesson takes a part of an entry back is known from Stockfish's histories.
+Most of these came to us by way of Stockfish or Stash.
+
+- The correction history began in Caissa (Michal Witanowski, 2023). The keys by
+  the minor and by the major pieces are from Sirius, those by the pieces of one
+  side from Starzix.
+- The cached sums of each king square are known as Finny tables and began in
+  Koivisto (Finn Eggers). So did stopping by node effort, and its threat history
+  is a part of how threats order the quiet moves.
+- The table of quiet moves by the pawn structure began in Seer.
+- From Ethereal (Andrew Grant) are three rules: the first quiet move that is
+  skipped ends the quiet moves, ProbCut tries a capture in the captures search
+  first, and a capture's history moves the limit of what it may lose.
+- That a cutoff teaches a depth more where the static eval did not foresee it is
+  from Stormphrax, Viridithas and Alexandria.
 - Piece-square tables by the number of men were published by the Triumviratus
   engine. Stockfish's K32H3 and nettest #531's K32Q2P4 are related work.
 - Relations between pieces are threat inputs, which other engines had first:
   Stockfish's Full_Threats (crediting Monty, Yukari and PlentyChess),
   PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and
-  Triumviratus.
-- Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio.
+  Triumviratus. Their weights in bytes, added up in 16 bits, began in Monty too
+  and came to PlentyChess next.
+- Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio
+  (Jonathan Hallstrom).
+
+### From elsewhere
+
+- NNUE is Yu Nasu's, made for computer shogi.
+- The correction history learns by a Kalman filter (1960), simplified. That each
+  lesson takes a part of an entry back is known from Stockfish's histories.
 - One row for a whole local pattern is Michael Buro's idea, from his Othello
   program Logistello.
 - Above beta the singular test follows the fail-high singular moves of
@@ -559,8 +592,6 @@ measurements of our own trees, and SPSA on OpenBench tunes the rest.
   Takashi Chikayama, 2002) also sets a move's depth from what earlier searches
   showed, by how likely the move is to be played. Here the misses are weighed
   against the nodes.
-- The first quiet move that is skipped ends the quiet moves, as in Ethereal
-  (Andrew Grant).
 
 ### Made for Luminex
 

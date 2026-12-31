@@ -53,7 +53,6 @@ public:
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
     int forced_ply_count = 0;  // Consecutive plies in forcing sequence (checks/low mobility)
     bool improving = false;
-    int pv_left = 0;   // what is left of the position's time on the PV (the lab's FlagKeep, FlagMost and FlagFade)
     // Set by the parent only around the zero-window re-search after a reduced fail-high, which takes no internal
     // iterative reduction
     bool re_search = false;
@@ -150,8 +149,8 @@ extern std::atomic<bool> ponderhit_received;
 // a played move's clock is recorded for the next own move's lag sample.
 void hold_reply(const SearchBudget& request);
 void finish_clock(const SearchBudget& request);
-// After hold_reply: the line a reply after a ponderhit needs when none was
-// printed since the hit.
-void report_after_hit(const Position& root);
+// After hold_reply: a last line where the search has done more than its lines
+// tell, or has printed none since a ponderhit.
+void report_end();
 
 } // namespace luminex

@@ -137,7 +137,7 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     // A ponder or infinite search replies only on ponderhit or stop, however
     // early its move was ready (a forced mate, the depth limit)
     hold_reply(request);
-    report_after_hit(pos_copy);
+    report_end();
     finish_clock(request);
 
     // The reply expected of the opponent, from the hash table. The entry may be a
@@ -145,7 +145,7 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     std::string line = std::format("bestmove {}", best_move);   // 0000 for none
     if (best_move && pos_copy.do_move(best_move)) {
         bool found;
-        const Move reply = TT.probe(pos_copy.key(), found)->move();
+        const Move reply = TT.probe(pos_copy.key(), found).move();
         if (found && pos_copy.legal(reply)) line += std::format(" ponder {}", reply);
     }
     safe_output(line + "\n");
@@ -244,7 +244,7 @@ bool run_nnuecheck(const std::string& net_file) {
     const bool ok = nnue::check_simd(report);
     safe_output(report + "\n");
     if (names_net_in_use(net_file)) return ok;
-    safe_output("nnuecheck FAILED: " + net_file + " did not load\n");
+    safe_output("nnuecheck FAILED: " + (net_file.empty() ? nnue::DEFAULT_NET : net_file) + " did not load\n");
     return false;
 }
 
@@ -314,6 +314,43 @@ static void handle_ucinewgame() {
     game.clear();
 }
 
+// Why no game can go on from a FEN, or "" where one can. The code relies on a whole board with one king a side, no pawn on a
+// last rank, at most 32 men and no king that can be taken. Position::set leaves out what else is wrong
+static std::string fen_fault(const std::string& fen) {
+    std::istringstream ss(fen);
+    std::string board, side;
+    ss >> board >> side;
+    int rank = 7, file = 0, men = 0;
+    for (const char c : board) {
+        if (c == '/' && file == 8 && rank > 0) {
+            --rank;
+            file = 0;
+        } else if (c >= '1' && c <= '8') {
+            file += c - '0';
+        } else if (std::string_view("PNBRQKpnbrqk").contains(c)) {
+            if ((c == 'P' || c == 'p') && (rank == 0 || rank == 7)) return "a pawn on a last rank";
+            ++file;
+            ++men;
+        } else
+            return "the board";
+        if (file > 8) return "the board";
+    }
+    if (rank != 0 || file != 8) return "the board";
+    const auto wk = std::count(board.begin(), board.end(), 'K'), bk = std::count(board.begin(), board.end(), 'k');
+    if (wk != 1 || bk != 1) return std::format("kings {}/{}", wk, bk);
+    if (men > 32) return "more than 32 men";
+    if (side != "w" && side != "b") return "the side to move";
+
+    static const std::unique_ptr<Position> trial = std::make_unique<Position>();
+    trial->set(fen);
+    const Color mover = trial->side_to_move();
+    if (trial->attackers_to(trial->king_sq(Color(mover ^ 1))) & trial->pieces(mover)) {
+        nnue::refresh(pos);   // a thread keeps its lanes by the ply alone, so the trial's may have taken the place of pos's
+        return "a king that can be taken";
+    }
+    return {};
+}
+
 // position startpos|fen <FEN> [moves <move> ...]
 static void handle_position(const std::string& cmd) {
     std::istringstream ss(cmd);
@@ -323,12 +360,8 @@ static void handle_position(const std::string& cmd) {
         if (token != "fen") fen += token + ' ';
     if (fen.empty() || fen == "startpos ") fen = START_FEN;
 
-    // A FEN without both kings is illegal and would crash king-centric code
-    // (set_check_info, NNUE features), so reject instead of dying.
-    const std::string board = fen.substr(0, fen.find(' '));
-    const auto wk = std::count(board.begin(), board.end(), 'K'), bk = std::count(board.begin(), board.end(), 'k');
-    if (wk != 1 || bk != 1) {
-        safe_output(std::format("info string invalid FEN (kings {}/{}) - position unchanged\n", wk, bk));
+    if (const std::string fault = fen_fault(fen); !fault.empty()) {
+        safe_output("info string invalid FEN (" + fault + "), position unchanged\n");
         return;
     }
     pos.set(fen);
@@ -484,6 +517,10 @@ static void handle_go(const std::string& cmd) {
 // option left as it was. A name the engine does not declare is reported and
 // ignored.
 static void handle_setoption(const std::string& cmd) {
+    // UCI sets options only while the engine waits. One that comes during a search ends it first, since the search reads
+    // what most of them change: a new Hash frees the table, a new number of Threads changes the list of helpers
+    end_search();
+
     std::istringstream ss(cmd);
     std::string token;
     ss >> token;
@@ -528,23 +565,17 @@ static void handle_setoption(const std::string& cmd) {
     } else if (name == "Clear Hash") {
         TT.clear();
     } else if (name == "NNUEFile") {
-        // The load writes over the network, so no search may be reading it.
-        end_search();
         // Every value that names another network loads now, the empty one too:
         // it selects the default network, which must replace a file loaded
         // under an earlier value.
         g_net_option = (value == "<empty>") ? std::string() : value;
         if (!names_net_in_use(g_net_option)) ensure_net_loaded(true);
     } else if (name == "SimdLevel") {
-        // The network's dense layers are rearranged for the new kernels, so
-        // no search may be reading them.
-        end_search();
         std::string level = value;
         std::transform(level.begin(), level.end(), level.begin(),
                        [](unsigned char ch) { return char(std::tolower(ch)); });
         safe_output("info string " + nnue::set_simd_level(level) + "\n");
     } else if (name == "SyzygyPath") {
-        end_search();
         const int files = tb::init(value);
         safe_output(std::format("info string {} endgame table files, up to {} men\n", files, tb::max_men()));
     } else {
