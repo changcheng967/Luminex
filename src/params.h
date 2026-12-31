@@ -36,7 +36,7 @@ inline constexpr int QUIET_ODDS_PLY = 3399;       // the points that move that d
 inline constexpr int QUIET_ODDS_CURVE = 6;        // more of them, times the depth's distances from 8 and from 9
 inline constexpr int QUIET_ODDS_DEPTH_MAX = 16;   // they grow no further from this depth on, plies
 inline constexpr int QUIET_FUT_DEPTH = 12;        // futility acts below this depth, plies
-inline constexpr int QUIET_FUT_BASE = 119;        // futility's margin at depth 0, centipawns
+inline constexpr int QUIET_FUT_BASE = 59;         // futility's margin at depth 0, centipawns
 inline constexpr int QUIET_FUT_PLY = 88;          // more of it for each ply, centipawns
 inline constexpr int QUIET_FUT_ABOVE = 67;        // more of it where the eval beats alpha, centipawns
 inline constexpr int QUIET_FUT_SHORT = 30;        // how far below alpha the two must stay together, centipawns
@@ -83,9 +83,9 @@ inline constexpr int LMR_DEEPER = 2;              // the most a move is searched
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
 inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a hash move
-// Once the last iteration's score lies this far from 0 or farther the game is decided. With twelve men or more the better
+// Once the last iteration's score lies this far from 0 or farther the game is decided. With eight men or more the better
 // side wins 99 of 100 such games by our own win model (search.cpp). Then only the mate is left to find, and depth finds it:
-// the sum adds no plies any more and takes one more off
+// the sum adds no plies any more and takes one more off, but not from a node's first move
 inline constexpr int DECIDED_GAME = 1000;         // centipawns
 inline constexpr int LMR_DECIDED = 1024;          // added in such a game
 

@@ -199,7 +199,7 @@ struct CorrectionTable {
 };
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
-constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
+constexpr int MATERIAL_ROWS = 2048;       // the balances of material told apart, by the low bits of their key
 constexpr int OWN_ROWS = 8192;            // and the placements of a side's king and pieces, by those of theirs
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
@@ -242,9 +242,9 @@ struct SearchWorker {
     int16_t capture_history[12][64][7] = {};
     // Per worker, not shared: these are written after every quiet move. They
     // stand on large pages, since each node reads rows far apart in them.
-    LargeArray<ReplyRows> replies;         // 9 MiB
-    LargeArray<PieceToHistory> pawn_odds;  // 12 MiB
-    LargeArray<PieceToHistory> own_odds;   // 12 MiB
+    LargeArray<ReplyRows> replies;             // 9 MiB
+    LargeArray<PieceToHistory> material_odds;  // 3 MiB
+    LargeArray<PieceToHistory> own_odds;       // 12 MiB
     // The other tables that hold log odds, which start at 0 (teach_voices):
     // by the side to move and the move's squares, at plies 1 to 3 (index 0
     // unused, emptied before every search), and what the node itself says.
@@ -266,7 +266,7 @@ struct SearchWorker {
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
-        pawn_odds.reset(PAWN_ROWS);
+        material_odds.reset(MATERIAL_ROWS);
         own_odds.reset(OWN_ROWS);
     }
 };
@@ -523,9 +523,9 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
 // branches: Jimenez and Lin's perceptron (2001), Seznec's O-GEHL (2005), Seznec and Michaud's TAGE (2006). A policy
 // that learns inside a search from its own chance is known from Go: Rosin (2011), Graf and Platzner (2015), Cazenave
 // (2020). PlentyChess, Viridithas and Stormphrax draw a history's step toward the sum of all. The lesson of the static
-// eval (Guenther Demetz, 2020), the replies two to four plies back (loco-loco, 2016, and Michael Chaly, 2023) and the
-// pawn structure (Michael Chaly, 2023, after Seer) are Stockfish's. The table by our own king and pieces is ours: a move
-// that worked while they stood so will often work again while they stand so
+// eval (Guenther Demetz, 2020) and the replies two to four plies back (loco-loco, 2016, and Michael Chaly, 2023) are
+// Stockfish's. Two tables are ours, by our own king and pieces and by the material left: a move that worked while they
+// stood so, or in such an ending, will often work again
 
 // The chance that goes with log odds in 65536ths of a unit, in 4096ths
 static const std::array<int16_t, 1024> chance_table = [] {
@@ -538,10 +538,19 @@ inline int chance(int odds) { return chance_table[std::clamp((odds >> 10) + 512,
 // The log odds that a sum of entries stands for, in 65536ths of a unit
 inline int odds_of(int sum) { return int(int64_t(sum) * 65536 / ODDS); }
 
-// Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose position has the rows pawn_row
-// and own_row, and returns their sum. A move's place in a row is the type of its piece times 64 plus the square it
-// enters
-inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, PieceToHistory& own_row, Piece pc,
+// How many men of each kind each side has left, as one number whose low bits tell them apart. That a table of quiet moves
+// goes by it is ours
+inline uint32_t material_key(const Position& pos) {
+    uint64_t men = 0;
+    for (int pt = PAWN; pt <= QUEEN; ++pt)
+        for (Color c : {WHITE, BLACK}) men = men * 11 + popcount(pos.pieces(c, PieceType(pt)));
+    return uint32_t(men * 0x9E3779B97F4A7C15 >> 40);
+}
+
+// Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose position has the rows
+// material_row and own_row, and returns their sum. A move's place in a row is the type of its piece times 64 plus the
+// square it enters
+inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& material_row, PieceToHistory& own_row, Piece pc,
                        Move m, Voices& v) {
     const int to = int(m.to()), place = int(piece_type_of(pc)) * 64 + to, of_piece = int(pc) * 64 + to;
     int sum = 0;
@@ -554,7 +563,7 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(2, &replies_to(ss, 2).two_ply_odds[0][0] + place);
     add(3, &replies_to(ss, 3).one_ply_odds[0][0] + place);
     add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
-    add(5, &pawn_row[0][0] + of_piece);
+    add(5, &material_row[0][0] + of_piece);
     add(6, &own_row[0][0] + of_piece);
     add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
                                         : &no_replies.two_ply_odds[0][0] + place);
@@ -1523,12 +1532,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             ss->reduction = 0;
             if (!pos.do_move(m)) continue;
 
-            // The capture must hold in qsearch first, as in Ethereal (Andrew Grant):
-            // one whose exchange does not reach ProbCut's beta there is not worth the
-            // reduced search, which at depths 4 and 5 has no depth and would only
-            // repeat it
-            Value value = -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0);
-            if (value >= rbeta && rdepth > 0)
+            // The reduced search is worth its nodes only where the static eval behind the capture reaches rbeta already. This
+            // is ours. Without an eval, in check, the search answers, and at depths 4 and 5, where it is the captures search
+            Value value = -VALUE_INFINITE;
+            if (rdepth <= 0 || pos.is_check() || -entry_eval(pos, nullptr) >= rbeta)
                 value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
 
             pos.undo_move(m);
@@ -1618,9 +1625,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
     const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? LMR_ON_PV : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
-                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0) + (decided_game ? LMR_DECIDED : 0);
+                            + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
     const QuietRows rows(worker, ss, stm);
-    PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
+    PieceToHistory& material_row = worker->material_odds[material_key(pos) & (MATERIAL_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
     ss->voices.apart = rows_apart(ss);
 
@@ -1704,7 +1711,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!check_squares) check_squares.emplace(pos);
         const bool gives_chk = check_squares->gives_check(pos, m, pt);
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
-        const int odds = is_quiet ? find_voices(worker, ss, pawn_row, own_row, mover, m, ss->voices) : 0;
+        const int odds = is_quiet ? find_voices(worker, ss, material_row, own_row, mover, m, ss->voices) : 0;
         // And what the node says of it at its place among the searched ones: the first four apart, then to the 6th, the
         // 9th, the 15th, and all later ones together
         NodeVoices node_voices{};
@@ -1813,7 +1820,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
                 // The plies added share the three of the extensions and end where those do. They buy accuracy where a
                 // result is still open. In a decided game only depth finds the mate, and the plies of one line take it
-                // from all others, so none is added
+                // from all others, so none is added and one more comes off
+                if (decided_game) r += LMR_DECIDED;
                 const int most = may_grow && !decided_game ? std::min(3 - ext_count, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
             } else {
@@ -1963,7 +1971,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Phase 3: quiet moves, not once late move pruning's count is reached
     if (!quiet_moves_done()) {
         // The rows of the tables that order the quiet moves, beside the one by the move's squares: what is known of the
-        // replies one, two, three and four plies back, the side to move's half of the pawn structure's row and of its own
+        // replies one, two, three and four plies back, the side to move's half of the material's row and of its own
         // pieces', and at plies 1 to 3 the low-ply table's. The first six load while the moves are generated
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
         const bool low_ply = ss->ply >= 1 && ss->ply <= 3;
@@ -1972,7 +1980,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         scores.rows[1] = replies_to(ss, 2).two_ply_odds[0];
         scores.rows[2] = replies_to(ss, 3).one_ply_odds[0];
         scores.rows[3] = replies_to(ss, 4).two_ply_odds[0];
-        scores.rows[4] = pawn_row[our_pawn];
+        scores.rows[4] = material_row[our_pawn];
         scores.rows[5] = own_row[our_pawn];
         scores.rows[6] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
         prefetch_rows(pos, stm, scores.rows);
@@ -2677,7 +2685,7 @@ void clear_learned() {
         std::memset(w->history, 0, sizeof(w->history));
         std::memset(w->capture_history, 0, sizeof(w->capture_history));
         std::memset(w->replies.data(), 0, w->replies.size() * sizeof(ReplyRows));
-        std::memset(w->pawn_odds.data(), 0, w->pawn_odds.size() * sizeof(PieceToHistory));
+        std::memset(w->material_odds.data(), 0, w->material_odds.size() * sizeof(PieceToHistory));
         std::memset(w->own_odds.data(), 0, w->own_odds.size() * sizeof(PieceToHistory));
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         w->node_odds = NodeOdds();

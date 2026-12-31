@@ -96,8 +96,9 @@ A node can end before it searches a move. These rules are tried in this order:
 On the principal variation only mate distance and the endgame tables apply. The
 four rules from reverse futility to ProbCut need a static eval, so a node in
 check skips them. Reverse futility and razoring read the value of the hash table
-in its place where the bound says more than the static eval. A hash entry loses
-a ply of depth with every new search.
+in its place where the bound says more than the static eval. ProbCut searches a
+capture only where the static eval behind it beats beta by that margin already,
+which is ours. A hash entry loses a ply of depth with every new search.
 
 A node where every move failed low returns a value drawn toward alpha, the more
 the shallower it is. This is ours.
@@ -161,11 +162,12 @@ the principal variation go one ply deeper.
 
 ### Decided games
 
-Once the last iteration's score says who wins, only the mate is left to find, and
-the search changes its habits. This is ours. The reductions search no move
-deeper any more and take one ply more off, since depth finds the mate. And the
-static eval no longer teaches the tables that order the moves: its changes do not
-tell which move comes nearer to the mate.
+A game counts as decided once the last iteration's score is 1,000 centipawns or
+more from zero. Then only the mate is left to find, and the search changes its
+habits. This is ours. Below the root no late move is searched deeper any more and
+each loses one ply more, since depth finds the mate. And the static eval no
+longer teaches the tables that order the moves: its changes do not tell which
+move comes nearer to the mate.
 
 ### Move order
 
@@ -192,7 +194,7 @@ of the quiet moves and which of them are skipped.
 |---|---|
 | Squares | The squares the move leaves and enters |
 | Replies, four tables | The moves played one, two, three and four plies before |
-| Pawn structure | The pawns on the board |
+| Material | How many men of each kind both sides have left, which is ours |
 | Own pieces | Where the king and pieces of the side to move stand, which is ours |
 | Low ply | The first three plies of the search |
 
@@ -215,7 +217,7 @@ the opponent's move that led there gains. Captures have a history of their own,
 by piece, square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
-tables take about 35 MB a thread. They keep what they know from one search to
+tables take about 26 MB a thread. They keep what they know from one search to
 the next, all but the low ply table.
 
 ### Correction history
@@ -557,12 +559,6 @@ Most of these came to us by way of Stockfish or Stash.
 - The cached sums of each king square are known as Finny tables and began in
   Koivisto (Finn Eggers). So did stopping by node effort, and its threat history
   is a part of how threats order the quiet moves.
-- The table of quiet moves by the pawn structure began in Seer.
-- From Ethereal (Andrew Grant) are three rules: the first quiet move that is
-  skipped ends the quiet moves, ProbCut tries a capture in the captures search
-  first, and a capture's history moves the limit of what it may lose.
-- That a cutoff teaches a depth more where the static eval did not foresee it is
-  from Stormphrax, Viridithas and Alexandria.
 - Piece-square tables by the number of men were published by the Triumviratus
   engine. Stockfish's K32H3 and nettest #531's K32Q2P4 are related work.
 - Relations between pieces are threat inputs, which other engines had first:
@@ -606,7 +602,9 @@ Most of these came to us by way of Stockfish or Stash.
 - The network's rows for pawn shapes, the balance and passed pawns
 - The correction table of kings and pawns
 - The chance of a quiet move from the move's tables and the node's together, and
-  how fast each of them learns
+  how fast each of them learns. Two of those tables go by the material left and
+  by one's own pieces
+- The look at the static eval behind a capture before ProbCut searches it
 - The weights of the reductions, set by the moves they miss
 - The habits of the search in a decided game
 - The clock's schedule, its closed form and the stop rule's values
