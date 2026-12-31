@@ -14,8 +14,7 @@
 
 namespace luminex::nnue {
 
-// The cap on L1 width (NNUE_L1_MAX) and the kernels' interface are in
-// nnue_kernels.h.
+// The network's sizes and the kernels' interface are in nnue_kernels.h.
 
 // Network shipped with each release, by its real name: CMake reads it from the
 // file name of the network .github/scripts/ci.sh pins (pin_url), so the default
