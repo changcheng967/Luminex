@@ -317,7 +317,7 @@ inline Value cached_evaluate(const Position& pos) {
     EvalCacheEntry& e = worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)];
     const uint32_t check = uint32_t(key >> 32) | 1u;
     if (e.check != check) {
-        e.value = int32_t(evaluate(pos));
+        e.value = int32_t(evaluate(pos)) * SPSAParams::get().eval_scale / 1000;
         e.check = check;
     }
     return Value(e.value);
@@ -1788,7 +1788,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
-                    const int sum = eval + (QUIET_FUT_BASE + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0);
+                    const int sum = eval + (sp.fut_base + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
                         list_ends = sp.list_ends;
@@ -1946,7 +1946,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // learn about seven times slower than the main one. The shape and the rates are Stockfish's, in these tables'
         // units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and
         // the higher depth by Shreeyans Dodda (2026), after Stormphrax, Viridithas and Alexandria
-        const int learn_depth = depth + (!in_check && eval <= value ? 1 : 0);
+        const int learn_depth = depth + (!in_check && eval <= value ? sp.learn_more : 0);
         int bonus = std::clamp(sp.bonus_ply * learn_depth - BONUS_OFFSET, 0, sp.bonus_max) + (m == tt_move ? BONUS_HASH_MOVE : 0);
         bonus += bonus * moves_played / BONUS_FAILED;
         const int penalty = std::clamp(sp.penalty_ply * learn_depth - PENALTY_OFFSET, 0, sp.penalty_max);

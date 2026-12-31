@@ -257,6 +257,9 @@ struct SPSAParams {
     // the first quiet move that futility drops ends the list. And two more: ProbCut asks the captures search first, and the
     // table of the quiet moves by the pawn structure
     int sure_mate = 1, list_ends = 1, prob_look = 1, pawn_table = 1;
+    // What the engine without these rules has in their place, so that a lab can stand on it: futility's margin at depth 0, and
+    // no depth more for the lesson of a cutoff that the eval did not foresee. And the network's value in thousandths
+    int fut_base = 119, learn_more = 1, eval_scale = 1000;
     // Small rules of the search that can be left out, to learn whether they still earn their place: the extension of a run of
     // checks, the plies that the low-ply table speaks at, reverse futility's margin in an ending, the quiet checks of the
     // captures search, the lesson six plies back, the deepest nodes that razoring acts at, and the ply less that a pass is
@@ -386,6 +389,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ListEnds",        &SPSAParams::list_ends,           0,     1},
     {"ProbLook",        &SPSAParams::prob_look,           0,     1},
     {"PawnTable",       &SPSAParams::pawn_table,          0,     1},
+    {"FutBase",         &SPSAParams::fut_base,            0,   400},
+    {"LearnMore",       &SPSAParams::learn_more,          0,     1},
+    {"EvalScale",       &SPSAParams::eval_scale,        800,  1200},
     {"Forcing",         &SPSAParams::forcing,             0,     1},
     {"LowPlies",        &SPSAParams::low_plies,           0,     3},
     {"RfpEnding",       &SPSAParams::rfp_ending,          0,   200},
