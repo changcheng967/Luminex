@@ -1236,6 +1236,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     return best_value;
 }
 
+// A depth limit near the root that was chosen in searches of 18 iterations, grown by share percent of what the iteration has
+// gone beyond them
+inline int grown(int limit, int share) { return limit + limit * std::max(0, iter_depth - 18) * share / 1800; }
+
 // Hindsight depth, the ply that a node gains or loses by what its parent did: a
 // parent reduced 3 or more while the opponent is not worsening was likely
 // reduced too far, so add a ply. Otherwise a high sum of both plies' evals takes
@@ -1333,7 +1337,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // since a wrong one costs the most there, and a singular test, which only
     // wants to know whether the node has another move, takes one a ply short.
     // The node's two plies matter to an entry at that border or up to two below
-    const int more = int(depth >= sp.trust_from) - int(left_out != MOVE_NONE);
+    const int more = int(depth >= grown(sp.trust_from, sp.grow_trust)) - int(left_out != MOVE_NONE);
     Depth asked = depth;
     if (bound_cuts && tt_depth <= depth + more && tt_depth >= depth + more - 2) {
         if (!in_check && tt_entry.eval() != VALUE_INFINITE) {
@@ -1457,7 +1461,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // the eval that allowed the pass
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
                                        + sp.queens_rfp * queens_on - sp.rfp_ending * (popcount(pos.pieces()) <= 12));
-    if (!pv_node && !in_check && depth <= sp.rfp_max && refined_eval - rev_margin >= beta && !left_out && !ss->revisit) {
+    if (!pv_node && !in_check && depth <= grown(sp.rfp_max, sp.grow_rfp) && refined_eval - rev_margin >= beta && !left_out && !ss->revisit) {
         // The static eval stays in the hash table where the node had no entry,
         // for its next visit and for the order of the quiet moves above it.
         // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
@@ -1588,7 +1592,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     int singular_extension = 0;
     bool node_deeper = false;   // whether the test gave every move of the node a ply
     const bool near_root = sp.sing_pv_top && depth >= iter_depth - sp.sing_pv_top && ss->ply <= sp.sing_pv_ply;
-    if (tt_move != MOVE_NONE && (!pv_node || depth >= sp.sing_pv || near_root) && tt_depth >= depth - 4 && depth >= sp.sing_min &&
+    if (tt_move != MOVE_NONE && (!pv_node || depth >= grown(sp.sing_pv, sp.grow_sing) || near_root) && tt_depth >= depth - 4 && depth >= sp.sing_min &&
         (tt_bound_probed & BOUND_LOWER) && abs(tt_value) < VALUE_KNOWN_WIN
         // No singular test inside a verification search: the inner test's
         // reset of excluded_move would wipe the outer exclusion
@@ -1917,7 +1921,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 alpha = value;
                 // Once a move raised alpha without a cutoff, the other moves of a PV node are searched shallower. The
                 // rule is Stockfish's (Stephane Nicolet, 2022)
-                if (depth >= RAISED_MIN_DEPTH && depth < sp.raised_max && std::abs(value) < VALUE_TB_WIN_IN_MAX_PLY)
+                if (depth >= RAISED_MIN_DEPTH && depth < grown(sp.raised_max, sp.grow_raised) && std::abs(value) < VALUE_TB_WIN_IN_MAX_PLY)
                     depth = std::max(1, depth - sp.raised_plies);
             }
             return false;
@@ -2396,6 +2400,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             }
             best_alpha = std::max(best_alpha, value);
             if (value >= beta) break;
+            // Where the first move falls out of the window, its score is found before the others are asked (root_first)
+            if (SPSAParams::get().root_first && moves_searched == 1 && value <= alpha && alpha > -VALUE_INFINITE) break;
         }
 
         // Where the clock ran out, a move that beat this attempt's alpha in a
@@ -2416,7 +2422,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             fail_high_streak = 0;
             const Value old_alpha = alpha;
             alpha = std::max(-VALUE_INFINITE, r.best_value - delta);
-            beta = std::max((alpha + beta) / 2, old_alpha);
+            if (SPSAParams::get().root_first != 2) beta = std::max((alpha + beta) / 2, old_alpha);
         } else if (r.best_value >= beta) {
             // Fail high: raise beta only, and the move that failed high leads the re-search
             fail_high_streak++;

@@ -265,6 +265,13 @@ struct SPSAParams {
     // The rivals: a root move that led one of the last rival_age iterations stands right behind the best one (rival_first), is
     // reduced by so much less (rival_less) and asked whether it comes within so many centipawns (rival_margin)
     int rival_first = 0, rival_age = 99, rival_less = 0, rival_margin = 0;
+    // Whether a first root move that falls out of the window is searched again at once, before the others are asked against
+    // the old bound (1), and with the window's upper end left where it was (2)
+    int root_first = 0;
+    // How far four depth limits grow with the iteration's depth, in percent (grown): the depth from which a hash answer has to
+    // be a ply deeper, the deepest nodes that reverse futility acts at, the depth from which PV nodes are tested for a singular
+    // move, and the depth below which a raised alpha takes plies off
+    int grow_trust = 0, grow_rfp = 0, grow_sing = 0, grow_raised = 0;
     // The internal reduction: whether expected all nodes take it (iir_all) and PV nodes (iir_pv), whether only a position
     // that the hash table has never seen does (iir_unseen), and whether it comes after the null move (iir_late). The hindsight
     // ply is taken off where the parent was reduced by so many plies (hind_prior)
@@ -387,6 +394,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"RazorMax",        &SPSAParams::razor_max,           0,    12},
     {"NullFew",         &SPSAParams::null_few,            0,     1},
     {"RivalFirst",      &SPSAParams::rival_first,         0,     1},
+    {"RootFirst",       &SPSAParams::root_first,          0,     2},
+    {"GrowTrust",       &SPSAParams::grow_trust,          0,   300},
+    {"GrowRfp",         &SPSAParams::grow_rfp,            0,   300},
+    {"GrowSing",        &SPSAParams::grow_sing,           0,   300},
+    {"GrowRaised",      &SPSAParams::grow_raised,         0,   300},
     {"RivalAge",        &SPSAParams::rival_age,           0,    99},
     {"RivalLess",       &SPSAParams::rival_less,          0,  8192},
     {"RivalMargin",     &SPSAParams::rival_margin,        0,   200},
