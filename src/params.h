@@ -53,7 +53,6 @@ inline constexpr int CAPTURE_FUT_PLY = 186;       // more of it for each ply, ce
 inline constexpr int CAPTURE_FUT_HIST = 60;       // more of it for 1024 points of capture history, centipawns
 inline constexpr int CAPTURE_FUT_VICTIM[6] = {163, 610, 645, 997, 1983, 0};   // and for the victim, centipawns of eval
 inline constexpr int CAPTURE_EXCHANGE = 79;       // what it may lose by exchange, centipawns a ply of depth
-inline constexpr int CAPTURE_EXCHANGE_HIST = 9;   // more of that for 1024 points of capture history, centipawns
 
 // The whole reduction, on top of the rank reduction, in 1024ths of a ply where the line gives no unit
 inline constexpr int LMR_OFFSET = 47;             // added for every move

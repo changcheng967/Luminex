@@ -1725,7 +1725,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
         // history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange at every depth after
-        // Joona Kiiski (2010) and Stefano80 (2016), a capture's history in it by Dubslow (2024), after Ethereal
+        // Joona Kiiski (2010) and Stefano80 (2016)
         if (may_prune() && !m.is_promotion()) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
             // A node in check has no eval, and a known win's is no scale for a margin
@@ -1737,12 +1737,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                     && eval + CAPTURE_FUT_BASE + CAPTURE_FUT_PLY * left + CAPTURE_FUT_VICTIM[captured_pt]
                        + CAPTURE_FUT_HIST * cap_hist / 1024 <= alpha)
                     return false;
-                // A capture or a quiet check goes when it loses more by exchange than its depth and history allow. Not
-                // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
+                // A capture or a quiet check goes when it loses more by exchange than its depth allows. Not where it gives
+                // up our last piece while we stand worse than a draw, which may lead to stalemate
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
-                if (!may_stalemate
-                    && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + CAPTURE_EXCHANGE_HIST * cap_hist / 1024))))
-                    return false;
+                if (!may_stalemate && !pos.see_ge(m, Value(-CAPTURE_EXCHANGE * depth))) return false;
             } else {
                 // The log odds of any other quiet move move the depth it is judged at, most at depths 8 and 9
                 left += plies_of_odds(odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET, depth);
@@ -1898,17 +1896,15 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         best_value = value;
         ss->cutoff_count += pv_node || ext_count + (node_deeper && m == tt_move ? 1 : 0) < 2 ? 1 : 0;
 
-        // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth one higher
-        // where the static eval did not foresee the cutoff, is larger for the hash move and grows with the moves that
-        // failed. The penalty is far larger, and falls by a tenth with each failed quiet move. The quiet moves pay only
-        // where a quiet move cuts, since a capture that cuts says nothing of which quiet move was right. The reply tables
-        // learn about seven times slower than the main one. The shape and the rates are Stockfish's, in these tables'
-        // units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and
-        // the higher depth by Shreeyans Dodda (2026), after Stormphrax, Viridithas and Alexandria
-        const int learn_depth = depth + (!in_check && eval <= value ? 1 : 0);
-        int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
+        // The histories learn the move that cut and the moves that failed before it. The bonus is larger for the hash move
+        // and grows with the moves that failed. The penalty is far larger, and falls by a tenth with each failed quiet
+        // move. The quiet moves pay only where a quiet move cuts, since a capture that cuts says nothing of which quiet
+        // move was right. The reply tables learn about seven times slower than the main one. The shape and the rates are
+        // Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty
+        // by Michael Chaly (2025)
+        int bonus = std::clamp(BONUS_PLY * depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
         bonus += bonus * moves_played / BONUS_FAILED;
-        const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
+        const int penalty = std::clamp(PENALTY_PLY * depth - PENALTY_OFFSET, 0, PENALTY_MAX);
         if (is_quiet) {
             teach_quiet(worker, ss, in_check, mover, m, bonus * BONUS_MAIN / 100,
                         (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
