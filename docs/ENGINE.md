@@ -18,26 +18,37 @@ download and play, start with the [README](../README.md).
 
 ## Evaluation
 
-A neural network (NNUE) scores each position. The current one is gen1024w, and
-[NNUE.md](NNUE.md#v8-gen1024w) specifies it in full.
+A neural network (NNUE) scores each position. The current one is gen1024y, and
+[NNUE.md](NNUE.md#v9-gen1024y) specifies it in full.
 
 ### What the network reads
 
 Each side has 1,024 numbers, called lanes, that describe the board as that side
-sees it. Five kinds of features fill them:
+sees it. Six kinds of features fill them:
 
 | Features | Rows | What one row stands for |
 |---|---|---|
 | Piece squares | 3 x 24,576 | A piece on a square, for one of 32 king squares |
-| Relations | 55,960 | A piece that attacks another, or two pawns in contact |
+| Attacks | 54,472 | A piece that attacks or protects another |
+| Touching pawns | 1,575 | The exact pawns on two by two squares where one attacks or protects another |
 | Pawn shapes | 39,117 | Every pawn on three neighbouring files, exactly as they stand |
 | Balance | 16,279 | The pieces both sides have left and how their pawns are spread |
 | Passed pawns | 10,368 | A passed pawn near the end of its way, with what decides whether it queens |
 
 The piece squares (HalfKAv2_hm, mirrored horizontally) have three tables: one
-for 26 men or more, one for 13 to 25 and one for 12 or fewer. The other four
+for 26 men or more, one for 13 to 25 and one for 12 or fewer. The other five
 kinds add to 256 of the 1,024 lanes. Shapes and balances that training met
 often have a row of their own, and the rest share coarser ones.
+
+### Lanes in bytes
+
+A lane is a sum of up to 32 numbers of the piece squares, and in the first 256
+lanes there is a second sum of the other rows. Each is kept in 8 bits, so a sum
+that leaves them comes round. That does no harm as long as it lies in a window of
+256 steps, one for the piece squares and one for the other rows, whose places the
+network file names. The network learned from its first step on to stay there: a sum
+that strays is pulled back. A register holds twice as many such lanes as lanes of
+16 bits, and the piece squares' tables are half as large.
 
 ### From lanes to a score
 
@@ -51,8 +62,8 @@ and 1.
   evaluated, since many nodes end at the hash table before that.
 - A king move, or a capture that leads to another of the three tables, rebuilds
   the lanes from a cache.
-- A thread keeps the shapes and balances it has looked up, since a search meets
-  the same pawns again and again. Passed pawns are looked at only when a
+- A thread keeps the rows it has found for pawns and balances, since a search
+  meets the same pawns again and again. Passed pawns are looked at only when a
   position is evaluated.
 - The kernels are written once and compiled for AVX-512 VNNI, AVX-512,
   AVX-VNNI, AVX2, SSE and NEON. Every level gives the same evaluation.
@@ -287,25 +298,25 @@ trainer, quantization-aware training, the data converters, network forensics and
 a [development log](https://github.com/changcheng967/Luminex-NNUE/blob/main/docs/DEVLOG.md)
 of every run.
 
-The current network learned from Leela Chess Zero data: test91's games (standard
-and Chess960), test80 games from the BT4 training corpus and Leela's games of 2021
-to 2023. Its last run was five million steps long, 4.2 million of them at a
-constant rate and 800,000 at a falling one. 3 percent of the weight lay on
-positions from inside a search. They were sampled in Stockfish's search during its
-self-play
+The current network began with random weights and learned for 2.4 million steps,
+the last 800,000 of them at a falling rate. It learned from Leela Chess Zero data:
+test91's games (standard and Chess960), test80 games from the BT4 training corpus
+and Leela's games of 2021 to 2023. 3 percent of the weight lay on positions from
+inside a search, half of them sampled in Luminex's own and half in Stockfish's
+during its self-play
 ([sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4)
-by xushawn, at the share of Stockfish's own recipe), and in the last part a ninth
-of them in Luminex's own. In that part 4.5 percent of the weight lay on positions
-one random quiet move away from a game and on those behind the best answer to it.
-They come from Leela's games
+by xushawn). 6 percent lay on positions one random quiet move away from a game and
+on those behind the best answer to it. They come from Leela's games
 ([t80-randmove](https://huggingface.co/datasets/xushawn/t80-randmove), also by
 xushawn) and from Luminex's test games. A search meets such positions all the time
 and good games never show them. Every position carries the value of Leela's BT4
 network. Those out of Luminex's games and searches are public as
 [luminex-training-data](https://huggingface.co/datasets/changcheng967/luminex-training-data).
+For 290,000 steps in the middle older networks of this project taught beside Leela:
+the value to learn lay three quarters of the way from hers to theirs.
 
 A network's name gives its architecture and run. In
-`luminex_gen1024w_05q_i8.nnue`, `gen1024w` is the architecture, `05` the run, `q`
+`luminex_gen1024y_01q_i8.nnue`, `gen1024y` is the architecture, `01` the run, `q`
 quantization-aware training and `i8` the int8 format. The built-in network is
 pinned in [`.github/scripts/ci.sh`](../.github/scripts/ci.sh) (`pin_url`,
 `pin_sha256`), and CMake reads its name there.
@@ -378,8 +389,8 @@ The first two run from the command line and the others inside the engine.
 A score of +1.00 means that the side to move wins half of its games. Stockfish
 prints its scores by the same convention, from a model of its own.
 
-Our model is an ordered logit fitted to 151,857 scored moves of our own games at
-40+0.4 (OpenBench test 1272, network gen1024w_05q). For an internal score $x$ the
+Our model is an ordered logit fitted to 257,775 scored moves of our own games at
+40+0.4 (OpenBench test 1397, network gen1024y_01q). For an internal score $x$ the
 side to move wins and loses with these chances:
 
 ```math
@@ -392,13 +403,13 @@ Here $a$ and $b$ depend on the men on the board through $u = \ln(\text{men} / 32
 
 ```math
 \begin{aligned}
-a &= 221.68 - 153.52\,u - 134.25\,u^2 - 115.48\,u^3 \\
-b &= 74.88 + 109.18\,u + 145.30\,u^2 + 40.30\,u^3
+a &= 245.29 + 19.87\,u + 146.95\,u^2 - 52.74\,u^3 \\
+b &= 80.69 + 121.78\,u + 170.20\,u^2 + 43.72\,u^3
 \end{aligned}
 ```
 
-The score prints as $100 x / a$. That is about $x / 2.2$ with every man on the
-board and $x / 4.0$ with ten.
+The score prints as $100 x / a$. That is about $x / 2.5$ with every man on the
+board and $x / 5.0$ with ten.
 
 - Known wins and sure results from the endgame tables print in internal units.
 - A table result that the 50-move rule may still turn counts as half a pawn
@@ -417,7 +428,7 @@ cmake --build build --config Release -j
 
 This builds for your own CPU with the network inside. Without the first line and
 `-DLUMINEX_EMBED_PINNED=ON` the binary has no network and loads
-`luminex_gen1024w_05q_i8.nnue` from the working directory or its own.
+`luminex_gen1024y_01q_i8.nnue` from the working directory or its own.
 
 Clang 23 builds main, every release from v6.7.0 and every OpenBench worker, and
 CI checks it. With lld and without PIE, which `CMakeLists.txt` sets on Linux, it
@@ -517,7 +528,11 @@ other engines. This section lists the ideas.
 
 ### From Stockfish
 
-- The HalfKAv2_hm features, and a tail chosen by the number of men
+- The HalfKAv2_hm features, and a tail chosen by the number of men (Tomasz
+  Sobczyk, 2021)
+- The activation of the network's layers, a number cut off at 0 and 1 and
+  multiplied by itself (proposed by Joost VandeVondele, 2022). The square as an
+  activation is from David So and others (2021)
 - How moves are skipped and reduced
 - What the histories are told apart by, and what is added to order quiet moves
 - The singular test and its hash entry, null moves at expected cut nodes and
@@ -559,14 +574,20 @@ Most of these came to us by way of Stockfish or Stash.
 - Relations between pieces are threat inputs, which other engines had first:
   Stockfish's Full_Threats (crediting Monty, Yukari and PlentyChess),
   PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and
-  Triumviratus. Their weights in bytes, added up in 16 bits, began in Monty too
-  and came to PlentyChess next.
-- Relations between pawns follow Stockfish's PP_3Wide, which is from Pawnocchio
-  (Jonathan Hallstrom).
+  Triumviratus. Their weights in bytes began in Monty too and came to PlentyChess
+  next.
 
 ### From elsewhere
 
 - NNUE is Yu Nasu's, made for computer shogi.
+- Networks whose sums come round were trained by Renkun Ni and others (WrapNet,
+  2021), who pushed the sums that left the range back into it. Ian Colbert and
+  others (A2Q, 2023) keep the weights small enough that no sum leaves it, and
+  Karlis Freivalds and Renars Liepins (2017) made a unit beyond its limits cost
+  something.
+- Finished networks as teachers of a new one are from Geoffrey Hinton and others
+  (2015) and Simon Schmitt and others (2018), and several that take turns, a batch
+  each, from Takashi Fukuda and others (2017).
 - The correction history learns by a Kalman filter (1960), simplified. That each
   lesson takes a part of an entry back is known from Stockfish's histories.
 - One row for a whole local pattern is Michael Buro's idea, from his Othello
@@ -593,8 +614,10 @@ Most of these came to us by way of Stockfish or Stash.
 
 ### Made for Luminex
 
-- The set of relations and how 256 lanes carry them
-- The network's rows for pawn shapes, the balance and passed pawns
+- Lanes in bytes: the two windows that a network file places for its sums, and
+  networks that grow up in them from nothing
+- The set of attacks and how 256 lanes carry them
+- The network's rows for touching pawns, pawn shapes, the balance and passed pawns
 - The correction table of kings and pawns
 - The chance of a quiet move from the move's tables and the node's together, and
   how fast each of them learns

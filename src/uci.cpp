@@ -651,13 +651,8 @@ void uci_loop() {
             Value v = evaluate(pos);
             std::string out = "eval cp " + std::to_string(int(v));
             safe_output(out + "\n");
-        } else if (cmd == "relrows") {
-            // relrows [0|1]: gen768t's relation rows of the current position (debugging, 1 = all pawn pairs)
-            int ppm = 0;
-            ss >> ppm;
-            safe_output(nnue::relation_rows(pos, ppm));
         } else if (cmd == "lanes") {
-            // the feature-layer lanes the forward pass reads for the current position (debugging)
+            // the two sums of each feature-layer lane that the forward pass adds up for the current position (debugging)
             ensure_net_loaded();
             print_net_report();
             safe_output(nnue::lane_dump(pos));
