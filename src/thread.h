@@ -6,7 +6,7 @@
 
 // A thread for the searches, one after another. It starts with the first and waits for the next, because what a search
 // keeps for its thread is large: the network's lanes for every ply of a game, the attack rows and the king cache come to
-// 19 MB. A thread for each search would allocate and clear them before every move.
+// 9 MB. A thread for each search would allocate and clear them before every move.
 //
 // Its stack has SEARCH_THREAD_STACK bytes whatever the platform's default for secondary threads is (1 MiB on Windows,
 // 512 KiB on macOS), since every search frame holds 4 KiB move lists: with 512 KiB the first search overflows. The size is
