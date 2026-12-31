@@ -225,7 +225,6 @@ static inline int halfka_idx(bool white_pov, int king_sq, int sq, Piece p) {
     return orient(white_pov, sq, king_sq) + p_idx * NUM_SQ + KingBuckets[o_ksq] * NUM_PLANES;
 }
 
-static int g_L1 = 0, g_L2 = 0, g_L3 = 0;
 // The feature rows, a byte a weight. In 2 MiB pages where the system allows (LargeArray): the updates read them at
 // random.
 static LargeArray<Lane> ft_w;
@@ -235,10 +234,9 @@ static std::vector<Lane> ft_b;   // the lanes without a row: the bias, counted f
 static bool g_loaded = false;
 // The last load's report, until take_report() hands it to the UCI layer
 static std::string g_report;
-// The attack relations' rows, summed into relation lanes of their own and added into the first g_rel_T lanes of the
+// The attack relations' rows, summed into relation lanes of their own and added into the first NNUE_REL lanes of the
 // feature layer at evaluation (RelLanes).
-static int g_rel_T = 0;
-static LargeArray<Lane> g_rel_w;   // [rows][T], a row per relation by its place (v5rel::n_places()), then those of four more families
+static LargeArray<Lane> g_rel_w;   // [rows][NNUE_REL], a row per relation by its place (v5rel::n_places()), then those of four more families
 // The passed pawns' (passed_rows), found at an evaluation and added to its lanes there: the first row.
 static int g_pass_base = 0;
 constexpr int PASS_ROWS = 2 * 3 * 4 * 4 * 2 * 6 * 3 * 3;   // 10,368: the parts are passed_rows()'s
@@ -299,9 +297,9 @@ static int g_rel_check = 0;
 // time.
 using WeightBytes = std::vector<int8_t, CacheAligned<int8_t>>;
 struct DenseTail {
-    std::vector<int8_t> l2_w_file, l3_w_file;   // L2 and L3 as the file stores them (output-major)
-    WeightBytes l2_w_i8, l3_w_i8;       // the same, arranged for the kernels in use (arrange_tails)
-    WeightBytes out_w_i8;
+    std::vector<int8_t> l2_w_file;   // L2 as the file stores it (output-major)
+    WeightBytes l2_w_i8;             // the same, arranged for the kernels in use (arrange_tails)
+    WeightBytes l3_w_i8, out_w_i8;
     std::vector<uint16_t> l2_slot;   // L2Layout::Groups: where each input chunk's slot begins (group_chunks)
     std::vector<float> l2_b, l3_b;
     // A dot of int8 weights (w x s) with uint8 activations (a x their steps to
@@ -311,15 +309,11 @@ struct DenseTail {
     float out_b = 0.0f;
     TailView view;   // what the kernels read: the vectors above, and the layouts they got
 };
-constexpr int MAX_BUCKETS = 16;
-static std::vector<DenseTail> g_tails(1);
-static int g_buckets = 1;
+static std::array<DenseTail, NNUE_BUCKETS> g_tails;
 
-// Output bucket: (pieces on the board, kings included, minus 1) x buckets / 32,
-// so 8 buckets split 2-4, 5-8, ..., 29-32 pieces. The trainer uses the same rule.
-static inline int bucket_of(const Position& pos) {
-    return std::min((popcount(pos.pieces()) - 1) * g_buckets / 32, g_buckets - 1);
-}
+// Output bucket: (pieces on the board, kings included, minus 1) / 4, so 2-4, 5-8, ..., 29-32 pieces. The trainer uses the
+// same rule.
+static inline int bucket_of(const Position& pos) { return (popcount(pos.pieces()) - 1) / (32 / NNUE_BUCKETS); }
 
 static uint32_t g_net_id = 0;   // incremented by every successful load() and keys the refresh cache
 
@@ -334,7 +328,7 @@ static uint32_t g_net_id = 0;   // incremented by every successful load() and ke
 // section 2.12). The padding is zeroed, so copying a whole Accumulator never
 // reads indeterminate bytes, but nothing should copy one (its 1 KB of padding
 // would move too). Every use is a reference, and the null move copies the lanes only.
-struct alignas(64) Accumulator { Lane v[2][NNUE_L1_MAX]; char pad_[3072 - 2 * NNUE_L1_MAX] = {}; };
+struct alignas(64) Accumulator { Lane v[2][NNUE_L1]; char pad_[3072 - 2 * NNUE_L1] = {}; };
 static_assert(sizeof(Accumulator) % 4096 == 3072, "accumulator stride: see above");
 
 // Heap-allocated per thread, not a thread_local array, which would reserve its
@@ -386,16 +380,10 @@ static inline T* per_ply() {
 static inline PlyDelta* nnue_deltas() { return per_ply<PlyDelta>(); }
 static inline KingBoard* nnue_king_boards() { return per_ply<KingBoard>(); }
 
-// Per ply, both sides' relation lanes (T each) and the board after the ply's move (a move's rows
-// are found from the board before it). Allocated on a thread's first use, for the loaded net's T.
+// Per ply, both sides' relation lanes and the board after the ply's move (a move's rows are found from the board before it)
+struct RelSides { Lane v[2][NNUE_REL]; };
 constexpr int REL_WALK = 16;   // plies whose rows one catch-up finds ahead of the piece-square work
-static inline Lane* rel_lane_stack() {
-    thread_local std::vector<Lane> store;
-    const size_t need = size_t(NNUE_MAX_PLY) * 2 * size_t(g_rel_T);
-    if (store.size() < need) store.assign(need, 0);
-    return store.data();
-}
-static inline Lane* rel_side(Lane* stack, int ply, int p) { return stack + (size_t(ply) * 2 + size_t(p)) * size_t(g_rel_T); }
+static inline RelSides* rel_lane_stack() { return per_ply<RelSides>(); }
 static inline v5rel::Bd* rel_boards() { return per_ply<v5rel::Bd>(); }
 static inline v5rel::RowLists* rel_buf() {
     thread_local std::vector<v5rel::RowLists> store(REL_WALK);
@@ -576,16 +564,16 @@ std::string set_simd_level(const std::string& request) {
 // group with room whose lanes it meets least. Then, while a sum does not fit, the group with the largest overload
 // swaps the chunk that lowers it most. In whole numbers, so every machine finds the same groups. Returns the size of
 // a group, and order gets the chunks slot by slot, a group's side by side.
-static int group_chunks(const std::vector<int8_t>& w, int L2, int total_in, std::vector<uint8_t>& order) {
-    const int n = total_in / 32, lim = 32767 / LANE_TOP;
-    const size_t m = size_t(L2) * 32;
+static int group_chunks(const std::vector<int8_t>& w, std::vector<uint8_t>& order) {
+    constexpr int n = 2 * NNUE_L1 / 32, lim = 32767 / LANE_TOP;
+    constexpr size_t m = size_t(NNUE_L2) * 32;
     // s[c * m + i]: what chunk c's weights add to each output's 16 lanes, the positive ones, then the negative ones' |w|
     std::vector<int> s(size_t(n) * m);
     std::vector<int64_t> size(size_t(n), 0);
-    for (int o = 0; o < L2; ++o)
+    for (int o = 0; o < NNUE_L2; ++o)
         for (int c = 0; c < n; ++c)
             for (int i = 0; i < 32; ++i) {
-                const int v = w[size_t(o) * total_in + 32 * c + i];
+                const int v = w[size_t(o) * 2 * NNUE_L1 + 32 * c + i];
                 s[size_t(c) * m + size_t(o) * 32 + size_t(i / 2 + (v < 0 ? 16 : 0))] += std::abs(v);
             }
     for (int c = 0; c < n; ++c)
@@ -594,7 +582,6 @@ static int group_chunks(const std::vector<int8_t>& w, int L2, int total_in, std:
     for (int c = 0; c < n; ++c) falling[c] = c;
     std::stable_sort(falling.begin(), falling.end(), [&](int a, int b) { return size[a] > size[b]; });
     for (int G = 8; G > 1; G /= 2) {
-        if (n % G) continue;
         const int groups = n / G;
         std::vector<std::vector<int>> member(groups);
         std::vector<int> sum(size_t(groups) * m, 0);
@@ -654,71 +641,39 @@ static int group_chunks(const std::vector<int8_t>& w, int L2, int total_in, std:
     return 1;
 }
 
-// Arrange every tail's L2 and L3 weights the way the kernels in use read them,
-// from the file's output-major order, and point the kernels' view at them.
+// Arrange every tail's L2 weights the way the kernels in use read them, from the
+// file's output-major order, and point the kernels' view at the tail.
 static void arrange_tails() {
-    const Kernels& k = *g_k;
-    const int L1 = g_L1, L2 = g_L2, L3 = g_L3;
-    const int total_in = 2 * L1;
+    constexpr int inputs = 2 * NNUE_L1;
+    const L2Layout layout = g_k->l2_layout;
     for (DenseTail& t : g_tails) {
         TailView v;
         v.windows = g_windows;
         t.l2_slot.clear();
-        const bool by_input = k.l2_layout == L2Layout::ByInput4 && L2 == 16;
-        const bool batched = k.l3_batched && L2 == 16 && L3 % 4 == 0;
-        if (batched) {
-            // Batched-L3 layout: dpbusd lane (o*4+j) accumulates h2-slice j against
-            // l3_w[o] slice j, one interleaved 64-byte row and one dpbusd per 4 outputs.
-            t.l3_w_i8.assign(t.l3_w_file.size(), 0);
-            for (int o = 0; o < L3; ++o)
-                for (int j = 0; j < 4; ++j)
-                    std::memcpy(&t.l3_w_i8[(static_cast<size_t>(o) * 4 + j) * 4], &t.l3_w_file[static_cast<size_t>(o) * L2 + j * 4], 4);
-        } else {
-            t.l3_w_i8.assign(t.l3_w_file.begin(), t.l3_w_file.end());
-        }
-        if (by_input) {
-            // Input-chunk L2 layout: block c (64 bytes) holds, for each of the 16
-            // outputs, its 4 weights for inputs 4c..4c+3, so one VPDPBUSD of a
-            // broadcast 4-byte input chunk updates all 16 output sums at once.
-            t.l2_w_i8.assign(t.l2_w_file.size(), 0);
-            for (int c = 0; c < total_in / 4; ++c)
-                for (int o = 0; o < L2; ++o)
-                    std::memcpy(&t.l2_w_i8[(static_cast<size_t>(c) * L2 + o) * 4],
-                                &t.l2_w_file[static_cast<size_t>(o) * total_in + c * 4], 4);
-        } else if (k.l2_layout == L2Layout::Groups) {
-            // Grouped chunks (group_chunks), four outputs a pass: for each pass, slot by slot, the chunk's 32
-            // weights for each of the four outputs
-            const int nslot = total_in / 32;
+        t.l2_w_i8.clear();
+        // Output o's weights for the n inputs from input i on
+        const auto put = [&](int o, int i, int n) {
+            const auto w = t.l2_w_file.begin() + o * inputs + i;
+            t.l2_w_i8.insert(t.l2_w_i8.end(), w, w + n);
+        };
+        if (layout == L2Layout::Groups) {
+            // Four outputs a pass: for each pass, slot by slot, the chunk's 32 weights for each of the four
             std::vector<uint8_t> order;
-            v.l2_group = group_chunks(t.l2_w_file, L2, total_in, order);
-            t.l2_slot.assign(nslot, 0);
-            for (int s = 0; s < nslot; ++s) t.l2_slot[order[s]] = uint16_t(32 * s);
-            t.l2_w_i8.assign(t.l2_w_file.size(), 0);
-            size_t at = 0;
-            auto put = [&](int o, int c) {
-                std::memcpy(&t.l2_w_i8[at], &t.l2_w_file[static_cast<size_t>(o) * total_in + 32 * c], 32);
-                at += 32;
-            };
-            for (int q = 0; q < L2; q += 4)
-                for (int s = 0; s < nslot; ++s)
-                    for (int o = q; o < q + 4; ++o) put(o, order[s]);
-        } else if (k.l2_layout == L2Layout::Chunk32) {
-            // AVX2 SF-style chunk access: the file's [output][chunk] order becomes
-            // [chunk][output], each chunk's L2 weight rows contiguous
-            t.l2_w_i8.assign(t.l2_w_file.size(), 0);
-            for (int c = 0; c < total_in / 32; ++c)
-                for (int o = 0; o < L2; ++o)
-                    std::memcpy(&t.l2_w_i8[(static_cast<size_t>(c) * L2 + o) * 32],
-                                &t.l2_w_file[static_cast<size_t>(o) * total_in + c * 32], 32);
+            v.l2_group = group_chunks(t.l2_w_file, order);
+            t.l2_slot.resize(order.size());
+            for (size_t s = 0; s < order.size(); ++s) t.l2_slot[order[s]] = uint16_t(32 * s);
+            for (int q = 0; q < NNUE_L2; q += 4)
+                for (const int c : order)
+                    for (int o = q; o < q + 4; ++o) put(o, 32 * c, 32);
         } else {
-            t.l2_w_i8.assign(t.l2_w_file.begin(), t.l2_w_file.end());
+            const int n = layout == L2Layout::Chunk32 ? 32 : layout == L2Layout::Chunk64 ? 64 : inputs;
+            for (int i = 0; i < inputs; i += n)
+                for (int o = 0; o < NNUE_L2; ++o) put(o, i, n);
         }
         v.l2_w = t.l2_w_i8.data();
         v.l3_w = t.l3_w_i8.data();
         v.out_w = t.out_w_i8.data();
-        v.l2_by_input = by_input;
-        v.l3_batched = batched;
-        v.l2_slot = t.l2_slot.empty() ? nullptr : t.l2_slot.data();
+        v.l2_slot = t.l2_slot.data();
         v.l2_b = t.l2_b.data();
         v.l3_b = t.l3_b.data();
         v.ics2 = t.ics2.data(); v.ics3 = t.ics3.data(); v.icso = t.icso;
@@ -740,7 +695,7 @@ static bool read_tensor(std::istream& f, std::vector<float>& v, int expected) {
 // what the report calls it.
 static bool load_stream(std::istream& f, const std::string& name) {
     // LNY8, little-endian, every tensor after its int32 element count: "LNY8". int32 L1, L2, L3, NI (piece-square
-    // rows), NB (output buckets), T (relation lanes, a multiple of 64), NR (rows of the relation table), ONE (a lane's
+    // rows), NB (output buckets), T (relation lanes), NR (rows of the relation table), ONE (a lane's
     // steps to the top of SCReLU's window), TOP and RTOP (the first step above the window of the piece-square sums and
     // above that of the relation sums), LAYOUT, which is 2. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
     // rel[NR][T] in those steps: v5rel's 54,472 relations, 1,488 rows that nothing reads (gen1024w had its pawn pairs
@@ -755,7 +710,11 @@ static bool load_stream(std::istream& f, const std::string& name) {
     f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
     if (!f || std::memcmp(magic, "LNY8", 4) != 0) { std::fprintf(stderr, "nnue: no network with lanes in bytes\n"); return false; }
     const auto [L1, L2, L3, NI, NB, T, NR, ONE, TOP, RTOP, LAYOUT] = hdr;
-    if (NB < 1 || NB > MAX_BUCKETS) { std::fprintf(stderr, "nnue: bucket count %d out of range\n", NB); return false; }
+    if (L1 != NNUE_L1 || T != NNUE_REL || L2 != NNUE_L2 || L3 != NNUE_L3 || NB != NNUE_BUCKETS) {
+        std::fprintf(stderr, "nnue: L1=%d with T=%d and %d tails with L2=%d and L3=%d, this engine reads %d, %d, %d, %d and %d\n",
+                     L1, T, NB, L2, L3, NNUE_L1, NNUE_REL, NNUE_BUCKETS, NNUE_L2, NNUE_L3);
+        return false;
+    }
     v5rel::init();
     const int more = v5rel::n_rows() + 1488;   // the first of the four families' rows
     if (LAYOUT != 2 || NR <= more || NR >= 1 << 20) {
@@ -771,24 +730,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // One block, or PB3's three
     const int blocks = NI == NUM_INPUTS ? 1 : NI == NUM_INPUTS * PHASE_BLOCKS_MAX ? PHASE_BLOCKS_MAX : 0;
     if (!blocks) { std::fprintf(stderr, "nnue: NUM_INPUTS mismatch %d\n", NI); return false; }
-    if (L1 <= 0 || L1 > NNUE_L1_MAX) { std::fprintf(stderr, "nnue: L1=%d out of range (max %d)\n", L1, NNUE_L1_MAX); return false; }
-    // The SIMD loops step L1 in blocks of up to 64 lanes and L2/L3 in 8-lane blocks, and
-    // the small VNNI dots read 8, 16, 32 or 64 bytes.
-    const auto dense = [](int n) { return n == 8 || n == 16 || n == 32 || n == 64; };
-    if (L1 % 64 != 0 || !dense(L2) || !dense(L3)) {
-        std::fprintf(stderr, "nnue: unsupported layer sizes L1=%d L2=%d L3=%d\n", L1, L2, L3);
-        return false;
-    }
-    if (T <= 0 || T % 64 != 0 || T > L1) {
-        std::fprintf(stderr, "nnue: relation lanes T=%d: a multiple of 64 up to L1=%d\n", T, L1);
-        return false;
-    }
     // From here on the globals are overwritten. A failure part-way must not
     // leave a half-loaded net marked usable.
     g_loaded = false;
-    g_tails.assign(NB, DenseTail{});
-    g_buckets = NB;
-    g_L1 = L1; g_L2 = L2; g_L3 = L3;
     g_blocks = blocks;
     g_windows = {256 - TOP, 256 - RTOP};
     // Reads the count before a table and compares it, before any room is made for that table
@@ -861,7 +805,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
         int32_t n = 0; f.read(reinterpret_cast<char*>(&n), 4);
         if (n != expected) { std::fprintf(stderr, "nnue: i8 size %d != %d\n", n, expected); return false; }
         v.resize(n); f.read(reinterpret_cast<char*>(v.data()), n); return f.good(); };
-    // L2 and L3 are kept as stored, and arrange_tails lays them out for the kernels.
+    // L2 is kept as stored, and arrange_tails lays it out for the kernels.
     // The factor 1 / (s x top) of each output, top an input byte's value for an activation of 1, computed once here
     // (the same floats, bit for bit, as computing it at every evaluation). False for a factor that is no positive number.
     const auto to_factor = [](float& x, float top) { x = 1.0f / (x * top); return x > 0.0f && std::isfinite(x); };
@@ -872,7 +816,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     for (DenseTail& t : g_tails) {
         std::vector<float> out_b;
         if (!read_i8(t.l2_w_file, L2 * 2 * L1) || !read_tensor(f, t.l2_b, L2) || !read_scales(t.ics2, L2, LANE_LEVELS)
-            || !read_i8(t.l3_w_file, L3 * L2) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
+            || !read_i8(t.l3_w_i8, L3 * L2) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
             || !read_i8(t.out_w_i8, L3) || !read_tensor(f, out_b, 1) || !f.read(reinterpret_cast<char*>(&t.icso), 4)
             || !to_factor(t.icso, 127)) {
             std::fprintf(stderr, "nnue: a dense tail that is cut off or has a number of no use\n");
@@ -881,7 +825,6 @@ static bool load_stream(std::istream& f, const std::string& name) {
         t.out_b = out_b[0];
     }
     choose_kernels();
-    g_rel_T = T;
     g_pass_base = places + pass;
     g_shape_first = shapes;
     g_balance_first = balance;
@@ -896,7 +839,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // for take_report(), not printed here.
     g_report = std::format("info string NNUE evaluation using {} (gen{}y: int8 L1={} L2={} L3={}, {} phase blocks, {} output buckets, "
                            "relation lanes T={}, {} rows, lanes in bytes of {} steps with sums up to {} and {}{}), SIMD level {}\n",
-                           name, g_L1, g_L1, g_L2, g_L3, g_blocks, g_buckets, g_rel_T, NR, LANE_ONE,
+                           name, L1, L1, L2, L3, blocks, NB, T, NR, LANE_ONE,
                            255 - g_windows.board, 255 - g_windows.rel, g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
     return true;
 }
@@ -934,7 +877,7 @@ bool load_embedded() {
 
 static inline const Lane* feature_row(bool white_pov, int ksq, int sq, Piece piece, int block) {
     return &ft_w[(static_cast<size_t>(block) * NUM_INPUTS + static_cast<size_t>(halfka_idx(white_pov, ksq, sq, piece)))
-                 * g_L1];
+                 * NNUE_L1];
 }
 
 // Refresh cache: per perspective, own-king square and phase block, the lanes
@@ -945,7 +888,7 @@ static inline const Lane* feature_row(bool white_pov, int ksq, int sq, Piece pie
 // drifts. Entries built under a different net (net_id) start over from the
 // bias.
 struct alignas(64) RefreshEntry {
-    Lane acc[NNUE_L1_MAX];
+    Lane acc[NNUE_L1];
     Bitboard pieces[2][6];   // [color][piece type] of the board acc describes
     uint32_t net_id = 0;
 };
@@ -964,7 +907,7 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
     bool white_pov = (p == 0);
     RefreshEntry& e = refresh_cache()[(block * 2 + p) * NUM_SQ + ksq];
     if (e.net_id != g_net_id) {
-        std::memcpy(e.acc, ft_b.data(), size_t(g_L1));
+        std::memcpy(e.acc, ft_b.data(), sizeof(e.acc));
         std::memset(e.pieces, 0, sizeof(e.pieces));
         e.net_id = g_net_id;
     }
@@ -983,7 +926,7 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
                 added_rows[nadded++] = feature_row(white_pov, ksq, pop_lsb(added), pc, block);
             e.pieces[c][pt] = now;
         }
-    NNUE_K(refresh_cached)(e.acc, gone_rows, ngone, added_rows, nadded, a.v[p], g_L1);
+    NNUE_K(refresh_cached)(e.acc, gone_rows, ngone, added_rows, nadded, a.v[p]);
 }
 
 static void note_board(const Position& pos, KingBoard& b) {
@@ -1005,7 +948,7 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
                         int p_begin, int p_end) {
     if (d.null_move) {
         for (int p = p_begin; p < p_end; ++p)
-            std::memcpy(child.v[p], parent.v[p], sizeof(Lane) * size_t(g_L1));
+            std::memcpy(child.v[p], parent.v[p], sizeof(child.v[p]));
         return;
     }
     const Move m = d.move;
@@ -1049,7 +992,7 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
             r.sub1 = feature_row(white_pov, ksq, cap_sq, cap_pc, d.block);
         }
     }
-    NNUE_K(update_lanes)(jobs, njobs, g_L1);
+    NNUE_K(update_lanes)(jobs, njobs);
 }
 
 // ---- the relation lanes ----
@@ -1071,7 +1014,7 @@ static inline void rel_snapshot(const Position& pos, v5rel::Bd& b) {
 }
 
 static inline void rel_apply(const Lane* parent, Lane* child, const uint32_t* add, int na, const uint32_t* sub, int ns) {
-    NNUE_K(rel_rows)(parent, child, g_rel_w.data(), add, na, sub, ns, g_rel_T);
+    NNUE_K(rel_rows)(parent, child, g_rel_w.data(), add, na, sub, ns);
 }
 static inline void rel_apply(const Lane* parent, Lane* child, const v5rel::RowLists& L, int p) {
     rel_apply(parent, child, L.add.row[p], L.add.n[p], L.sub.row[p], L.sub.n[p]);
@@ -1258,8 +1201,8 @@ static inline uint32_t touch_row(uint64_t word, int h, int k) {
 
 // One side's relation lanes from the board alone, `own` its record.
 static void rel_rebuild(const v5rel::Bd& b, int p, Lane* lanes, const OwnRows& own) {
-    alignas(64) Lane none[NNUE_L1_MAX];   // the lanes without a row
-    std::memset(none, g_windows.rel, size_t(g_rel_T));
+    alignas(64) Lane none[NNUE_REL];   // the lanes without a row
+    std::memset(none, g_windows.rel, sizeof(none));
     uint32_t active[v5rel::MAX_ACTIVE + v5rel::MORE_ROWS];
     int n = v5rel::enumerate(b, p, active);
     for (int k = 0; k <= SHAPE_WINDOWS; ++k) active[n++] = own_row(own.row[p][k >> 2], k & 3);   // the shapes', then the balance's
@@ -1311,9 +1254,8 @@ static int passed_rows(const Position& pos, Bitboard both, uint32_t (&rows)[2][M
 // Both sides' relation lanes as an evaluation reads them: the lanes kept move by move, or, where the position has passed
 // pawns on their fifth rank or further, those with the pawns' rows added in buf (nothing of it is kept, so a move costs
 // these rows nothing).
-static void relation_lanes(const Position& pos, const Lane* (&lanes)[2], Lane (&buf)[2][NNUE_L1_MAX]) {
-    Lane* const R = rel_lane_stack();
-    for (int p = 0; p < 2; ++p) lanes[p] = rel_side(R, pos.state_ply(), p);
+static void relation_lanes(const Position& pos, const Lane* (&lanes)[2], Lane (&buf)[2][NNUE_REL]) {
+    for (int p = 0; p < 2; ++p) lanes[p] = rel_lane_stack()[pos.state_ply()].v[p];
     const Bitboard passed = own_stack()[pos.state_ply()].passed;
     if (!passed) return;
     uint32_t rows[2][MAX_PASSED];
@@ -1390,7 +1332,7 @@ static void rel_plan(int ply, PlyDelta* ds, RelPlan& rp) {
 
 // After the piece-square work: bring this ply's relation lanes up to date.
 static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan& rp) {
-    Lane* const R = rel_lane_stack();
+    RelSides* const R = rel_lane_stack();
     OwnRows* const S = own_stack();
     v5rel::Bd* const boards = rel_boards();
     for (int p = 0; p < 2; ++p) {
@@ -1398,19 +1340,19 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
         if (rp.cold[p]) {
             rel_snapshot(pos, boards[ply]);
             own_rows(boards[ply], S[ply]);
-            rel_rebuild(boards[ply], p, rel_side(R, ply, p), S[ply]);
+            rel_rebuild(boards[ply], p, R[ply].v[p], S[ply]);
             ds[ply].relc[p] = ds[ply].own = true;
             continue;
         }
         const int j = rp.start[p];
         if (!ds[j].relc[p]) {   // this side's king crossed d/e at j: every row changed
             own_rows_at(j, boards, ds, S);
-            rel_rebuild(boards[j], p, rel_side(R, j, p), S[j]);
+            rel_rebuild(boards[j], p, R[j].v[p], S[j]);
             ds[j].relc[p] = true;
         }
         for (int i = j + 1; i <= ply; ++i) {
             own_rows_at(i, boards, ds, S);
-            if (ds[i].null_move) std::memcpy(rel_side(R, i, p), rel_side(R, i - 1, p), sizeof(Lane) * size_t(g_rel_T));
+            if (ds[i].null_move) std::memcpy(R[i].v[p], R[i - 1].v[p], sizeof(R[i].v[p]));
             else {
                 v5rel::RowLists local;
                 const v5rel::RowLists* L;
@@ -1420,14 +1362,14 @@ static void rel_finish(const Position& pos, int ply, PlyDelta* ds, const RelPlan
                     ply_rows(i, boards, ds, need, local);
                     L = &local;
                 }
-                rel_apply(rel_side(R, i - 1, p), rel_side(R, i, p), *L, p);
+                rel_apply(R[i - 1].v[p], R[i].v[p], *L, p);
             }
             ds[i].relc[p] = true;
         }
     }
 }
 
-// A lane l < g_rel_T as the forward pass reads it: the sum of its two in the window of the piece-square one, which holds
+// A lane l < NNUE_REL as the forward pass reads it: the sum of its two in the window of the piece-square one, which holds
 // all of SCReLU's
 static Lane lane_with_rel(int psq, int rel) { return Lane(std::clamp(psq + rel - g_windows.rel, 0, 255)); }
 
@@ -1435,12 +1377,12 @@ static Lane lane_with_rel(int psq, int rel) { return Lane(std::clamp(psq + rel -
 // through the same tail: the outputs must be the same float. Out of line, to keep it out of evaluate()'s code.
 [[gnu::noinline]] static void rel_check_output(const Position& pos, const Lane* acc_stm, const Lane* acc_nstm,
                                                const RelLanes& rel, const TailView& tail, float ov) {
-    alignas(64) Lane cs[NNUE_L1_MAX], cn[NNUE_L1_MAX];
-    for (int l = 0; l < g_L1; ++l) {
-        cs[l] = l < g_rel_T ? lane_with_rel(acc_stm[l], rel.stm[l]) : acc_stm[l];
-        cn[l] = l < g_rel_T ? lane_with_rel(acc_nstm[l], rel.nstm[l]) : acc_nstm[l];
+    alignas(64) Lane cs[NNUE_L1], cn[NNUE_L1];
+    for (int l = 0; l < NNUE_L1; ++l) {
+        cs[l] = l < NNUE_REL ? lane_with_rel(acc_stm[l], rel.stm[l]) : acc_stm[l];
+        cn[l] = l < NNUE_REL ? lane_with_rel(acc_nstm[l], rel.nstm[l]) : acc_nstm[l];
     }
-    const float ref = NNUE_K(forward_int8)(cs, cn, tail, g_L1, g_L2, g_L3);
+    const float ref = NNUE_K(forward_int8)(cs, cn, tail);
     if (ref != ov) {
         std::fprintf(stderr, "NNUE RELATION COMBINATION MISMATCH kernel=%.9g formula=%.9g fen=%s\n", ov, ref, pos.fen().c_str());
         std::abort();
@@ -1455,9 +1397,9 @@ static void check_psq_lanes(const Position& pos) {
         for (Bitboard b = pos.pieces(); b;) {
             const Square sq = pop_lsb(b);
             const Lane* const row = feature_row(p == 0, pos.king_sq(Color(p)), sq, pos.piece_on(sq), phase_block(popcount(pos.pieces())));
-            for (int l = 0; l < g_L1; ++l) sum[l] += row[l];
+            for (int l = 0; l < NNUE_L1; ++l) sum[l] += row[l];
         }
-        for (int l = 0; l < g_L1; ++l)
+        for (int l = 0; l < NNUE_L1; ++l)
             if (Lane(sum[l]) != a.v[p][l]) {
                 std::fprintf(stderr, "NNUE ACC MISMATCH ply=%d p=%d l=%d ref=%d inc=%d fen=%s\n", pos.state_ply(), p, l, int(sum[l]),
                              int(a.v[p][l]), pos.fen().c_str());
@@ -1471,7 +1413,6 @@ static void rel_check(const Position& pos) {
     v5rel::Bd b;
     rel_snapshot(pos, b);
     const int ply = pos.state_ply();
-    Lane* const R = rel_lane_stack();
     OwnRows own;   // worked out here, not looked up
     find_pawn_rows(b, own);
     uint32_t balance[2];
@@ -1482,10 +1423,10 @@ static void rel_check(const Position& pos) {
         std::abort();
     }
     for (int p = 0; p < 2; ++p) {
-        alignas(64) Lane want[NNUE_L1_MAX];
+        alignas(64) Lane want[NNUE_REL];
         rel_rebuild(b, p, want, own);
-        const Lane* have = rel_side(R, ply, p);
-        if (std::memcmp(want, have, sizeof(Lane) * size_t(g_rel_T)) != 0) {
+        const Lane* have = rel_lane_stack()[ply].v[p];
+        if (std::memcmp(want, have, sizeof(want)) != 0) {
             int l = 0;
             while (want[l] == have[l]) ++l;
             std::fprintf(stderr, "NNUE RELATION LANES MISMATCH ply=%d side=%d lane=%d rebuilt=%d kept=%d fen=%s\n",
@@ -1522,8 +1463,8 @@ static inline bool one_step(PlyDelta* ds, int ply) {
     ply_rows(ply, rel_boards(), ds, BOTH, rows);
     Accumulator* const acc = nnue_acc_stack();
     apply_delta(ds[ply], acc[ply - 1], acc[ply], 0, 2);
-    Lane* const R = rel_lane_stack();
-    for (int p = 0; p < 2; ++p) rel_apply(rel_side(R, ply - 1, p), rel_side(R, ply, p), rows, p);
+    RelSides* const R = rel_lane_stack();
+    for (int p = 0; p < 2; ++p) rel_apply(R[ply - 1].v[p], R[ply].v[p], rows, p);
     ds[ply].current[0] = ds[ply].current[1] = ds[ply].relc[0] = ds[ply].relc[1] = true;
     return true;
 }
@@ -1582,11 +1523,9 @@ void refresh(Position& pos) {
     d.current[0] = d.current[1] = true;
     v5rel::Bd& b = rel_boards()[pos.state_ply()];
     rel_snapshot(pos, b);
-    Lane* const R = rel_lane_stack();
     OwnRows& own = own_stack()[pos.state_ply()];
     own_rows(b, own);
-    rel_rebuild(b, 0, rel_side(R, pos.state_ply(), 0), own);
-    rel_rebuild(b, 1, rel_side(R, pos.state_ply(), 1), own);
+    for (int p = 0; p < 2; ++p) rel_rebuild(b, p, rel_lane_stack()[pos.state_ply()].v[p], own);
     d.relc[0] = d.relc[1] = d.own = true;
     d.relflip[0] = d.relflip[1] = false;
 }
@@ -1652,14 +1591,12 @@ Value evaluate(const Position& pos) {
     if (SELFCHECK || g_rel_check) check_lanes(pos);
     const Accumulator& a = nnue_acc_stack()[pos.state_ply()];
     const int us = pos.side_to_move(), them = us ^ 1;
-    // This position's dense tail (the only one unless the net has output
-    // buckets), as the kernels read it.
-    const TailView& tail = g_tails[bucket_of(pos)].view;
-    alignas(64) Lane with_passed[2][NNUE_L1_MAX];   // relation_lanes()'s, written only where a position needs it
+    const TailView& tail = g_tails[size_t(bucket_of(pos))].view;   // this position's dense tail
+    alignas(64) Lane with_passed[2][NNUE_REL];   // relation_lanes()'s, written only where a position needs it
     const Lane* lanes[2];
     relation_lanes(pos, lanes, with_passed);
-    const RelLanes rel = {lanes[us], lanes[them], g_rel_T};
-    const float ov = NNUE_K(forward_int8_rel)(a.v[us], a.v[them], rel, tail, g_L1, g_L2, g_L3);
+    const RelLanes rel = {lanes[us], lanes[them]};
+    const float ov = NNUE_K(forward_int8_rel)(a.v[us], a.v[them], rel, tail);
     if (g_rel_check >= 3) rel_check_output(pos, a.v[us], a.v[them], rel, tail, ov);
     return static_cast<Value>(round_half_away(ov * OUT_SCALE));
 }
@@ -1670,15 +1607,15 @@ std::string lane_dump(const Position& pos) {
     if (!g_loaded) return "lanes: no network loaded\n";
     make_current(pos);
     const Accumulator& a = nnue_acc_stack()[pos.state_ply()];
-    alignas(64) Lane buf[2][NNUE_L1_MAX];
+    alignas(64) Lane buf[2][NNUE_REL];
     const Lane* rel[2];
     relation_lanes(pos, rel, buf);
     std::string out;
     for (int p = 0; p < 2; ++p) {
         out += "lanes " + std::to_string(p);
-        for (int l = 0; l < g_L1; ++l) out += " " + std::to_string(a.v[p][l] - g_windows.board);
+        for (int l = 0; l < NNUE_L1; ++l) out += " " + std::to_string(a.v[p][l] - g_windows.board);
         out += "\nrel " + std::to_string(p);
-        for (int l = 0; l < g_rel_T; ++l) out += " " + std::to_string(rel[p][l] - g_windows.rel);
+        for (int l = 0; l < NNUE_REL; ++l) out += " " + std::to_string(rel[p][l] - g_windows.rel);
         out += "\n";
     }
     return out;
