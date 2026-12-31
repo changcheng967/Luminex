@@ -33,8 +33,8 @@ std::atomic<uint64_t> nodes;
 std::atomic<bool> stop;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
-// Whether the iteration before this thread's current one, from depth 8 on, scored a decided game (DECIDED_GAME). The first
-// scores swing too far to tell
+// Whether this thread's last iteration, at depth 7 or deeper, scored a decided game (DECIDED_GAME) and no attempt at the
+// present one has taken it back. The first scores swing too far to tell. MultiPV's later lines never count as decided
 static thread_local bool decided_game = false;
 // The deepest ply any node of this thread's current root iteration reached, printed as seldepth
 static thread_local int sel_depth = 0;
@@ -1393,8 +1393,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // The opponent's last move, when it was quiet, learns from the change it made to the static eval, seen from its own
     // side and before any search: every table that spoke for it, and the main history. Neither side in check, and once
-    // a visit. The rule is Stockfish's (Guenther Demetz, 2020). Not in a decided game, which is ours: there the network
-    // says who wins and no longer which move comes nearer to the mate, so its lessons only disturb the order that finds it
+    // a visit. The rule is Stockfish's (Guenther Demetz, 2020). Not in a decided game, which is ours: with these lessons
+    // the search needs more nodes to find the mate
     const Move prev_move = (ss - 1)->current_move;
     const Piece prev_pc = (ss - 1)->moved_piece;   // none after a pass
     const bool parent_eval_known = (ss - 1)->forced_ply_count == 0;   // its own, not a carried one
@@ -1458,13 +1458,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Null move pruning, at expected cut nodes alone, as in Stockfish (Shahin M.
     // Shahin, 2024), so never two in a row, and not inside a verification
     // search's ply window. The side to move needs a piece of its own: with only
-    // king and pawns, passing is the move zugzwang forbids. piece_count (both
-    // sides' pieces) still sizes R.
+    // king and pawns, passing is the move zugzwang forbids. Nor where the hash
+    // entry proves that it is mated, since the shallow search after the pass may
+    // not see the threat. piece_count (both sides' pieces) still sizes R.
     const int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
     const int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     if (cut_node && !in_check && depth >= 2 && own_pieces >= 1 && !left_out && ss->ply >= worker->nmp_disabled_ply
-        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)) {
+        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) && refined_eval > -VALUE_MATE_IN_MAX_PLY) {
         // The child reads this ply as its (ss-1): a pass has no replies to learn
         // or to read and no place among the moves, and no LMR reduction was
         // applied to reach it.
@@ -1722,11 +1723,11 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         const int log_product = log_table[std::min(depth, 255)] * log_table[moves_met];
         const int rank_reduction = log_product * rank_slope / 512 + rank_node_part;
 
-        // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
-        // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
-        // history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange at every depth after
-        // Joona Kiiski (2010) and Stefano80 (2016)
-        if (may_prune() && !m.is_promotion()) {
+        // Pruning. A move is judged at the depth its rank leaves it, never a promotion to a queen or by a capture. The
+        // shape of these rules is Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016),
+        // futility there with the history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange
+        // at every depth after Joona Kiiski (2010) and Stefano80 (2016)
+        if (may_prune() && (is_quiet || !m.is_promotion())) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
             // A node in check has no eval, and a known win's is no scale for a margin
             const bool eval_tells = !in_check && std::abs(int(eval)) < VALUE_KNOWN_WIN;
@@ -2280,8 +2281,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         beta = last + delta;
     }
     int fail_high_streak = 0;
+    decided_game = iter_depth >= 7 && last != -VALUE_INFINITE && std::abs(last) >= DECIDED_GAME;   // iter_depth is last's
     iter_depth = depth;
-    decided_game = depth >= 8 && last != -VALUE_INFINITE && std::abs(last) >= DECIDED_GAME;
     sel_depth = 0;
     while (true) {
         r.aspiration_attempts++;
@@ -2383,6 +2384,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             beta = std::min(VALUE_INFINITE, r.best_value + delta);
         } else
             break;   // the score stands inside the window
+        decided_game = decided_game && std::abs(r.best_value) >= DECIDED_GAME;   // the win, or the loss, may slip away
         delta += delta / 2;
         if (r.aspiration_attempts == 5) {
             alpha = -VALUE_INFINITE;
