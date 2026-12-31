@@ -1437,10 +1437,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Reverse futility pruning. With both queens on the margin is queens_rfp
     // tighter, and in an ending (12 men or fewer, kings and pawns counted) 30.
     // It never falls below 0, where the options could take it, so a node cuts
-    // only with its eval at beta or above. Not in a singular verification:
-    // ProbCut and the null move skip it too, since pruning there shortcuts the
-    // measurement it exists to make. Nor in a null move's, which would repeat
-    // the eval that allowed the pass
+    // only with its eval at beta or above. Not in a singular verification: the
+    // null move skips it too, since pruning there shortcuts the measurement it
+    // exists to make. Nor in a null move's, which would repeat the eval that
+    // allowed the pass
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
                                        + sp.queens_rfp * queens_on - 30 * (popcount(pos.pieces()) <= 12));
     if (!pv_node && !in_check && depth <= 11 && refined_eval - rev_margin >= beta && !left_out && !ss->revisit) {
@@ -1501,48 +1501,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             ss->revisit = false;
             worker->nmp_disabled_ply = saved;
             if (verified >= beta) return null_value;
-        }
-    }
-
-    // ProbCut. Not in excluded nodes: pruning would shortcut the singular
-    // verification's measurement. With both queens on the bar is queens_pc
-    // higher.
-    if (!pv_node && depth >= 4 && !in_check && ss->ply >= 1 && !left_out) {
-        const Value rbeta = beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0);
-        const int rdepth = depth - 5;
-
-        MoveStorage<MAX_MOVES> probcut_storage;
-        ScoredMove* const probcut_moves = probcut_storage.data();
-        ScoredMove* const probcut_end = generate<MOVES_CAPTURES>(pos, probcut_moves);
-        for (ScoredMove* it = probcut_moves; it != probcut_end; ++it) {
-            // The capture must gain enough by exchange to reach rbeta from the eval
-            const Move m = it->move;
-            if (!pos.see_ge(m, std::max(rbeta - eval, 0)) || !pos.legal(m, true)) continue;
-
-            // The child's (ss-1) must describe this capture, not a stale move. It
-            // counts as a first move
-            note_move(worker, ss, false, m, pos.piece_on(m.from()));
-            ss->move_count = 1;
-            ss->reduction = 0;
-            if (!pos.do_move(m)) continue;
-
-            // The capture must hold in qsearch first, as in Ethereal (Andrew Grant):
-            // one whose exchange does not reach ProbCut's beta there is not worth the
-            // reduced search, which at depths 4 and 5 has no depth and would only
-            // repeat it
-            Value value = -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0);
-            if (value >= rbeta && rdepth > 0)
-                value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
-
-            pos.undo_move(m);
-
-            if (value >= rbeta) {
-                // The bound and the capture stay in the hash table, a ply deeper than
-                // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
-                if (!stop.load(std::memory_order_relaxed))
-                    TT.save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval);
-                return value;
-            }
         }
     }
 

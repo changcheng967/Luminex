@@ -216,8 +216,6 @@ struct SPSAParams {
     int _singular_margin = 255;
     // Reverse futility: extra margin where the eval has not risen since our last move
     int rfp_not_improving = 26;
-    // ProbCut: rbeta = beta + probcut_margin
-    int probcut_margin   = 173;
     // Null-move R: the depth term is depth * 100 / nmp_depth_div, the eval
     // term min((eval - beta) / nmp_eval_div, 3)
     int nmp_depth_div    = 239;
@@ -237,9 +235,8 @@ struct SPSAParams {
     // this reaches the entry's (0 keeps only results as deep or deeper, and a
     // shallower search of the same position then loses its best move)
     int tt_store_slack = 7;
-    // With both queens on the board: reverse futility's margin and ProbCut's, in centipawns (negative: tighter,
-    // positive: a higher bar)
-    int queens_rfp = -9, queens_pc = 83;
+    // Reverse futility's margin with both queens on the board, in centipawns (negative: tighter)
+    int queens_rfp = -9;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -263,7 +260,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
     {"SingularMargin",  &SPSAParams::_singular_margin,  100,   400},
     {"RfpNotImproving", &SPSAParams::rfp_not_improving,   0,   100},
-    {"ProbcutMargin",   &SPSAParams::probcut_margin,     50,   400},
     {"NmpDepthDiv",     &SPSAParams::nmp_depth_div,     150,   800},
     {"NmpEvalDiv",      &SPSAParams::nmp_eval_div,       50,   600},
     {"DoubleExtMargin", &SPSAParams::dext_margin,         0,    64},
@@ -272,7 +268,6 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
-    {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
 };
 
 // A default outside its own range makes the match runners refuse the engine

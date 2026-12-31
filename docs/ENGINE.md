@@ -90,14 +90,13 @@ A node can end before it searches a move. These rules are tried in this order:
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
 | Razoring | Near the leaves the eval is far below alpha, and a quiescence search agrees |
 | Null move | At an expected cut node passing still beats beta, and the side to move has a piece besides pawns |
-| ProbCut | A capture beats beta by a margin in a shallower search |
 | Small ProbCut | The hash table holds a bound far above beta from up to four plies less |
 
 On the principal variation only mate distance and the endgame tables apply. The
-four rules from reverse futility to ProbCut need a static eval, so a node in
-check skips them. Reverse futility and razoring read the value of the hash table
-in its place where the bound says more than the static eval. A hash entry loses
-a ply of depth with every new search.
+three rules from reverse futility to the null move need a static eval, so a node
+in check skips them. Reverse futility and razoring read the value of the hash
+table in its place where the bound says more than the static eval. A hash entry
+loses a ply of depth with every new search.
 
 A node where every move failed low returns a value drawn toward alpha, the more
 the shallower it is. This is ours.
@@ -522,8 +521,7 @@ other engines. This section lists the ideas.
 - How moves are skipped and reduced
 - What the histories are told apart by, and what is added to order quiet moves
 - The singular test and its hash entry, null moves at expected cut nodes and
-  their verification, ProbCut with what it leaves in the hash table, and
-  razoring
+  their verification, the small ProbCut and razoring
 - Which captures the quiescence search tries
 - The choice of the hash entry that a new one replaces
 - The value returned between beta and the eval
@@ -551,9 +549,9 @@ Most of these came to us by way of Stockfish or Stash.
   Koivisto (Finn Eggers). So did stopping by node effort, and its threat history
   is a part of how threats order the quiet moves.
 - The table of quiet moves by the pawn structure began in Seer.
-- From Ethereal (Andrew Grant) are three rules: the first quiet move that is
-  skipped ends the quiet moves, ProbCut tries a capture in the captures search
-  first, and a capture's history moves the limit of what it may lose.
+- From Ethereal (Andrew Grant) are two rules: the first quiet move that is
+  skipped ends the quiet moves, and a capture's history moves the limit of what
+  it may lose.
 - That a cutoff teaches a depth more where the static eval did not foresee it is
   from Stormphrax, Viridithas and Alexandria.
 - Piece-square tables by the number of men were published by the Triumviratus
