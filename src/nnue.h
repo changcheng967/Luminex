@@ -7,8 +7,8 @@
 // =====================================================================================================================
 
 // The network that evaluates. The engine does not play without one, and only
-// `bench` searches so (evaluation.cpp). The net formats, written by
-// Luminex-NNUE's trainer, are described in nnue.cpp's loader.
+// `bench` searches so (evaluation.cpp). The file's format, written by
+// Luminex-NNUE's trainer, is described in nnue.cpp's loader.
 #include <string>
 #include <vector>
 
@@ -51,12 +51,9 @@ bool loaded();
 // Only valid when loaded() is true.
 Value evaluate(const Position& pos);
 
-// gen768t (LNT8) debugging, for the relrows and lanes UCI commands. relation_rows: the position's relation and
-// pawn-pair rows for White's and Black's perspective, sorted, one "relrows <side> <n> <rows...>" line each
-// (ppm: pawn pairs in contact 0, all 1). It needs no network. lane_dump: the lanes the forward pass reads, per
-// perspective ("lanes <side> <L1 values>", the relation term included below T, then "rel <side> <T values>"),
-// brought current first.
-std::string relation_rows(const Position& pos, int ppm);
+// Debugging, for the lanes UCI command: the two sums that the forward pass adds up, in a lane's steps, per perspective
+// ("lanes <side> <L1 values>" of the piece-square rows, then "rel <side> <T values>" of all others), brought current
+// first.
 std::string lane_dump(const Position& pos);
 
 // ---- incremental accumulator hooks (no-ops when !loaded(), cheap branch otherwise) ----
@@ -94,7 +91,7 @@ std::string set_simd_level(const std::string& request);
 // nnuecheck: the evaluations of a fixed set of games under every level the
 // CPU supports, which must agree exactly, and their digest for comparing
 // builds. Fills report (lines, the last "nnuecheck ok" or "nnuecheck FAILED:
-// ..."). False on a difference or without an int8 network.
+// ..."). False on a difference or without a network.
 bool check_simd(std::string& report);
 
 } // namespace luminex::nnue
