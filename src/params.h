@@ -288,9 +288,9 @@ struct SPSAParams {
     // The correction of the eval: the most of a table and of a lesson, how fast an entry grows unsure, what it gives back, and
     // the noise of the lessons (percent of today's)
     int corr_most = 64, corr_lesson = 200, corr_drift = 5, corr_leak = 150, corr_noise = 100;
-    // The reduction's terms: the three histories, the cutoffs of the child's ply and the hash entry on the PV (percent of
-    // today's), and the others in their own units
-    int lmr_hist = 100, lmr_cutoffs = 100, lmr_hash_pv = 100, lmr_rank = 32, lmr_gap = 984, lmr_cut_no_hash = 877;
+    // The reduction's terms: the three histories below depth 8 and from there on, the cutoffs of the child's ply and the hash
+    // entry on the PV (percent of today's), and the others in their own units
+    int lmr_hist = 100, lmr_hist_deep = 100, lmr_cutoffs = 100, lmr_hash_pv = 100, lmr_rank = 32, lmr_gap = 984, lmr_cut_no_hash = 877;
     int lmr_hash_capture = 1057, lmr_hash_move = 1909, lmr_correction = 195, lmr_cap_hist = 68, raised_plies = 2;
     // Pruning in the move loop, what a node where every move failed keeps of its own value, and the bar of the small ProbCut
     int quiet_loss = 110, loss_ply = 44, odds_offset = 3500, fut_above = 67, cap_fut_ply = 186, cap_see_hist = 9;
@@ -414,6 +414,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CorrLeak",        &SPSAParams::corr_leak,           0,   400},
     {"CorrNoise",       &SPSAParams::corr_noise,         20,   300},
     {"LmrHist",         &SPSAParams::lmr_hist,            0,   250},
+    {"LmrHistDeep",     &SPSAParams::lmr_hist_deep,       0,   250},
     {"LmrCutoffs",      &SPSAParams::lmr_cutoffs,         0,   300},
     {"LmrHashPv",       &SPSAParams::lmr_hash_pv,         0,   300},
     {"LmrRank",         &SPSAParams::lmr_rank,            0,   100},

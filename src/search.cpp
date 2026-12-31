@@ -1832,7 +1832,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             if (m == tt_move && child_cutoffs <= 1) r -= sp.lmr_hash_move;
             if (is_quiet) {
                 r -= int(int64_t(LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply)
-                         * sp.lmr_hist / 100 / 1024);
+                         * (depth >= 8 ? sp.lmr_hist_deep : sp.lmr_hist) / 100 / 1024);
                 // How far the eval falls short of alpha
                 if (std::abs(alpha) < VALUE_TB_WIN_IN_MAX_PLY)
                     r += sp.lmr_gap * std::clamp(alpha - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
