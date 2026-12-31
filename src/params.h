@@ -254,8 +254,9 @@ struct SPSAParams {
     // percent of the others'
     int sing_pv_top = 0, sing_pv_ply = 99, sing_pv_ext = 1, sing_pv_margin = 100;
     // Two rules that came from other engines, to learn what they are worth: a mate counts at any depth of its hash entry, and
-    // the first quiet move that futility drops ends the list
-    int sure_mate = 1, list_ends = 1;
+    // the first quiet move that futility drops ends the list. And two more: ProbCut asks the captures search first, and the
+    // table of the quiet moves by the pawn structure
+    int sure_mate = 1, list_ends = 1, prob_look = 1, pawn_table = 1;
     // The rivals: a root move that led one of the last rival_age iterations stands right behind the best one (rival_first), is
     // reduced by so much less (rival_less) and asked whether it comes within so many centipawns (rival_margin)
     int rival_first = 0, rival_age = 99, rival_less = 0, rival_margin = 0;
@@ -327,7 +328,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
     {"NmpShallowMargin", &SPSAParams::nmp_shallow_margin, 0,  300},
     {"NmpShallowDepth", &SPSAParams::nmp_shallow_depth,   0,   12},
-    {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
+    {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,    99},
     {"QueensRfp",       &SPSAParams::queens_rfp,       -200,   200},
     {"QueensProbcut",   &SPSAParams::queens_pc,        -200,   200},
     {"LmrOffset",       &SPSAParams::lmr_offset,      -2048,  2048},
@@ -371,6 +372,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"SingPvMargin",    &SPSAParams::sing_pv_margin,   -200,   500},
     {"SureMate",        &SPSAParams::sure_mate,           0,     1},
     {"ListEnds",        &SPSAParams::list_ends,           0,     1},
+    {"ProbLook",        &SPSAParams::prob_look,           0,     1},
+    {"PawnTable",       &SPSAParams::pawn_table,          0,     1},
     {"RivalFirst",      &SPSAParams::rival_first,         0,     1},
     {"RivalAge",        &SPSAParams::rival_age,           0,    99},
     {"RivalLess",       &SPSAParams::rival_less,          0,  8192},

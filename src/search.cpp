@@ -560,7 +560,7 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(2, &replies_to(ss, 2).two_ply_odds[0][0] + place);
     add(3, &replies_to(ss, 3).one_ply_odds[0][0] + place);
     add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
-    add(5, &pawn_row[0][0] + of_piece);
+    add(5, SPSAParams::get().pawn_table ? &pawn_row[0][0] + of_piece : &no_replies.two_ply_odds[0][0] + place);
     add(6, &own_row[0][0] + of_piece);
     add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
                                         : &no_replies.two_ply_odds[0][0] + place);
@@ -1545,7 +1545,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // one whose exchange does not reach ProbCut's beta there is not worth the
             // reduced search, which at depths 4 and 5 has no depth and would only
             // repeat it
-            Value value = -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0);
+            Value value = sp.prob_look || rdepth <= 0 ? -qsearch(pos, ss + 1, -rbeta, -rbeta + 1, 0) : rbeta;
             if (value >= rbeta && rdepth > 0)
                 value = -search_worker(pos, ss + 1, -rbeta, -rbeta + 1, rdepth, !cut_node);
 
@@ -2006,7 +2006,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         scores.rows[1] = replies_to(ss, 2).two_ply_odds[0];
         scores.rows[2] = replies_to(ss, 3).one_ply_odds[0];
         scores.rows[3] = replies_to(ss, 4).two_ply_odds[0];
-        scores.rows[4] = pawn_row[our_pawn];
+        scores.rows[4] = sp.pawn_table ? pawn_row[our_pawn] : no_replies.two_ply_odds[0];
         scores.rows[5] = own_row[our_pawn];
         scores.rows[6] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
         prefetch_rows(pos, stm, scores.rows);
