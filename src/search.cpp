@@ -199,8 +199,7 @@ struct CorrectionTable {
 };
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
-constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
-constexpr int OWN_ROWS = 8192;            // and the placements of a side's king and pieces, by those of theirs
+constexpr int OWN_ROWS = 8192;            // the placements of a side's king and pieces told apart, by their key's low bits
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
 // The key's low bits choose the slot and its high half tells the position, so an
@@ -242,9 +241,8 @@ struct SearchWorker {
     int16_t capture_history[12][64][7] = {};
     // Per worker, not shared: these are written after every quiet move. They
     // stand on large pages, since each node reads rows far apart in them.
-    LargeArray<ReplyRows> replies;         // 9 MiB
-    LargeArray<PieceToHistory> pawn_odds;  // 12 MiB
-    LargeArray<PieceToHistory> own_odds;   // 12 MiB
+    LargeArray<ReplyRows> replies;        // 9 MiB
+    LargeArray<PieceToHistory> own_odds;  // 12 MiB
     // The other tables that hold log odds, which start at 0 (teach_voices):
     // by the side to move and the move's squares, at plies 1 to 3 (index 0
     // unused, emptied before every search), and what the node itself says.
@@ -266,7 +264,6 @@ struct SearchWorker {
 
     SearchWorker() {
         replies.reset(REPLY_ROWS);
-        pawn_odds.reset(PAWN_ROWS);
         own_odds.reset(OWN_ROWS);
     }
 };
@@ -481,11 +478,11 @@ inline int combined_history(const QuietHistory& h) {
     return h.main + h.one_ply * EVASION_ONE_PLY / 100 + h.two_ply * EVASION_TWO_PLY / 100;
 }
 
-// Loads ahead what the quiet moves of the side to move can read of six rows: two cache lines, a half of the board each,
+// Loads ahead what the quiet moves of the side to move can read of five rows: two cache lines, a half of the board each,
 // for every type of piece that it has, and of the king's the half that he can enter
 inline void prefetch_rows(const Position& pos, Color us, const int16_t* const* rows) {
     const auto load = [&](PieceType pt, int square) {
-        for (int i = 0; i < 6; ++i) __builtin_prefetch(rows[i] + int(pt) * 64 + square);
+        for (int i = 0; i < 5; ++i) __builtin_prefetch(rows[i] + int(pt) * 64 + square);
     };
     for (const PieceType pt : {PAWN, KNIGHT, BISHOP, ROOK, QUEEN})
         if (pos.pieces(us, pt)) load(pt, 0), load(pt, 32);
@@ -523,9 +520,9 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
 // branches: Jimenez and Lin's perceptron (2001), Seznec's O-GEHL (2005), Seznec and Michaud's TAGE (2006). A policy
 // that learns inside a search from its own chance is known from Go: Rosin (2011), Graf and Platzner (2015), Cazenave
 // (2020). PlentyChess, Viridithas and Stormphrax draw a history's step toward the sum of all. The lesson of the static
-// eval (Guenther Demetz, 2020), the replies two to four plies back (loco-loco, 2016, and Michael Chaly, 2023) and the
-// pawn structure (Michael Chaly, 2023, after Seer) are Stockfish's. The table by our own king and pieces is ours: a move
-// that worked while they stood so will often work again while they stand so
+// eval (Guenther Demetz, 2020) and the replies two to four plies back (loco-loco, 2016, and Michael Chaly, 2023) are
+// Stockfish's. The table by our own king and pieces is ours: a move that worked while they stood so will often work
+// again while they stand so
 
 // The chance that goes with log odds in 65536ths of a unit, in 4096ths
 static const std::array<int16_t, 1024> chance_table = [] {
@@ -538,11 +535,9 @@ inline int chance(int odds) { return chance_table[std::clamp((odds >> 10) + 512,
 // The log odds that a sum of entries stands for, in 65536ths of a unit
 inline int odds_of(int sum) { return int(int64_t(sum) * 65536 / ODDS); }
 
-// Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose position has the rows pawn_row
-// and own_row, and returns their sum. A move's place in a row is the type of its piece times 64 plus the square it
-// enters
-inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, PieceToHistory& own_row, Piece pc,
-                       Move m, Voices& v) {
+// Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose position has the row own_row,
+// and returns their sum. A move's place in a row is the type of its piece times 64 plus the square it enters
+inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& own_row, Piece pc, Move m, Voices& v) {
     const int to = int(m.to()), place = int(piece_type_of(pc)) * 64 + to, of_piece = int(pc) * 64 + to;
     int sum = 0;
     const auto add = [&](int i, int16_t* e) {
@@ -554,9 +549,8 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(2, &replies_to(ss, 2).two_ply_odds[0][0] + place);
     add(3, &replies_to(ss, 3).one_ply_odds[0][0] + place);
     add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
-    add(5, &pawn_row[0][0] + of_piece);
-    add(6, &own_row[0][0] + of_piece);
-    add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
+    add(5, &own_row[0][0] + of_piece);
+    add(6, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
                                         : &no_replies.two_ply_odds[0][0] + place);
     return sum;
 }
@@ -591,14 +585,15 @@ static constexpr std::array<int, 16> EARLY_WEIGHT = [] {
 inline void teach_voices(const Voices& v, int error, int weight) {
     constexpr int VALUE_UNIT = ODDS / 16, LIMIT = VALUE_UNIT * ODDS_LIMIT / 1000;
 #if defined(__AVX2__)
-    // Eight entries at once, where no two of them are the same. The weights by the lessons fit a byte each, the rates by
-    // them 24 bits, and a product below 2^24 has the same quotient in floating point once its fraction is cut off
+    // All at once, where no two of them are the same, and one lane of eight holds none. The weights by the lessons fit a
+    // byte each, the rates by them 24 bits, and a product below 2^24 has the same quotient in floating point once its
+    // fraction is cut off
     if (v.apart) {
         static constexpr auto RATE = [](int i) { return int(int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000); };
         static constexpr auto EARLY = [](int n) { return char(EARLY_WEIGHT[n]); };
         static_assert(EARLY_WEIGHT[0] < 256);
         const __m256i entries = _mm256_cvtepi16_epi32(_mm_setr_epi16(*v.entry[0], *v.entry[1], *v.entry[2], *v.entry[3],
-                                                                     *v.entry[4], *v.entry[5], *v.entry[6], *v.entry[7]));
+                                                                     *v.entry[4], *v.entry[5], *v.entry[6], 0));
         const __m256i all = _mm256_set1_epi32(15), lessons = _mm256_and_si256(entries, all);
         const __m256i value = _mm256_srai_epi32(entries, 4);
         const __m256i early = _mm256_shuffle_epi8(
@@ -607,7 +602,7 @@ inline void teach_voices(const Voices& v, int error, int weight) {
                                                       EARLY(14), EARLY(15))),
             _mm256_or_si256(lessons, _mm256_set1_epi32(int(0x80808000))));
         const __m256i rate = _mm256_mullo_epi32(early, _mm256_setr_epi32(RATE(0), RATE(1), RATE(2), RATE(3), RATE(4),
-                                                                         RATE(5), RATE(6), RATE(7)));
+                                                                         RATE(5), RATE(6), 0));
         const __m256i push = _mm256_set1_epi32(error * weight), half = _mm256_set1_epi64x(int64_t(1) << 33);
         const __m256i even = _mm256_add_epi64(_mm256_mul_epi32(rate, push), half);
         const __m256i odd = _mm256_add_epi64(_mm256_mul_epi32(_mm256_srli_epi64(rate, 32), push), half);
@@ -1006,7 +1001,7 @@ static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
 // the one that its two squares find, and by the type of the piece that moves the squares that a lesser piece attacks
 // and those from which it gives check
 struct QuietScores {
-    const int16_t* rows[7];
+    const int16_t* rows[6];
     const int16_t* by_squares;
     Bitboard lesser[6];
     Bitboard checks[6];
@@ -1623,7 +1618,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
     const QuietRows rows(worker, ss, stm);
-    PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
     ss->voices.apart = rows_apart(ss);
 
@@ -1711,7 +1705,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!check_squares) check_squares.emplace(pos);
         const bool gives_chk = check_squares->gives_check(pos, m, pt);
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
-        const int odds = is_quiet ? find_voices(worker, ss, pawn_row, own_row, mover, m, ss->voices) : 0;
+        const int odds = is_quiet ? find_voices(worker, ss, own_row, mover, m, ss->voices) : 0;
         // And what the node says of it at its place among the searched ones: the first four apart, then to the 6th, the
         // 9th, the 15th, and all later ones together
         NodeVoices node_voices{};
@@ -1975,8 +1969,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Phase 3: quiet moves, not once late move pruning's count is reached
     if (!quiet_moves_done()) {
         // The rows of the tables that order the quiet moves, beside the one by the move's squares: what is known of the
-        // replies one, two, three and four plies back, the side to move's half of the pawn structure's row and of its own
-        // pieces', and at plies 1 to 3 the low-ply table's. The first six load while the moves are generated
+        // replies one, two, three and four plies back, the side to move's half of its own pieces' row, and at plies 1 to 3
+        // the low-ply table's. The first five load while the moves are generated
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
         const bool low_ply = ss->ply >= 1 && ss->ply <= 3;
         QuietScores scores;
@@ -1984,9 +1978,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         scores.rows[1] = replies_to(ss, 2).two_ply_odds[0];
         scores.rows[2] = replies_to(ss, 3).one_ply_odds[0];
         scores.rows[3] = replies_to(ss, 4).two_ply_odds[0];
-        scores.rows[4] = pawn_row[our_pawn];
-        scores.rows[5] = own_row[our_pawn];
-        scores.rows[6] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
+        scores.rows[4] = own_row[our_pawn];
+        scores.rows[5] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
         prefetch_rows(pos, stm, scores.rows);
 
         // Nineteen lists of twenty have at most so many moves. They are looked at in one length, with the lowest score in
@@ -2022,8 +2015,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         scores.hash_move = tt_move;
         std::copy_n(check_squares->from, 6, scores.checks);
         ScoredMove* to_check[MAX_MOVES];
-        ScoredMove** const to_check_end = low_ply ? score_quiets<7>(scores, quiets, quiet_end, to_check)
-                                                  : score_quiets<6>(scores, quiets, quiet_end, to_check);
+        ScoredMove** const to_check_end = low_ply ? score_quiets<6>(scores, quiets, quiet_end, to_check)
+                                                  : score_quiets<5>(scores, quiets, quiet_end, to_check);
         const Bitboard leaves = (pos.pieces(stm, KNIGHT, BISHOP) & lesser[KNIGHT]) | (pos.pieces(stm, ROOK) & lesser[ROOK])
                               | (pos.pieces(stm, QUEEN) & lesser[QUEEN]);
         if (leaves)
@@ -2689,7 +2682,6 @@ void clear_learned() {
         std::memset(w->history, 0, sizeof(w->history));
         std::memset(w->capture_history, 0, sizeof(w->capture_history));
         std::memset(w->replies.data(), 0, w->replies.size() * sizeof(ReplyRows));
-        std::memset(w->pawn_odds.data(), 0, w->pawn_odds.size() * sizeof(PieceToHistory));
         std::memset(w->own_odds.data(), 0, w->own_odds.size() * sizeof(PieceToHistory));
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         w->node_odds = NodeOdds();

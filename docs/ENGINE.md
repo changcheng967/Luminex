@@ -180,14 +180,13 @@ or in the cache of evals.
 
 ### What the search remembers of moves
 
-Eight tables tell how likely a quiet move is to beat alpha. They set the order
+Seven tables tell how likely a quiet move is to beat alpha. They set the order
 of the quiet moves and which of them are skipped.
 
 | Tables | Told apart by |
 |---|---|
 | Squares | The squares the move leaves and enters |
 | Replies, four tables | The moves played one, two, three and four plies before |
-| Pawn structure | The pawns on the board |
 | Own pieces | Where the king and pieces of the side to move stand, which is ours |
 | Low ply | The first three plies of the search |
 
@@ -199,7 +198,7 @@ stands for a chance, and all of them learn from one error:
 - After a move's search each entry moves by its share of the outcome less that
   chance. A surprise teaches a lot, and what was expected teaches next to
   nothing.
-- The change a move makes to the static eval teaches the eight tables in the
+- The change a move makes to the static eval teaches the seven tables in the
   same way, before the search does.
 
 The reductions read older histories, by the squares and by the replies one and
@@ -210,7 +209,7 @@ the opponent's move that led there gains. Captures have a history of their own,
 by piece, square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
-tables take about 35 MB a thread. They keep what they know from one search to
+tables take about 23 MB a thread. They keep what they know from one search to
 the next, all but the low ply table.
 
 ### Correction history
@@ -550,7 +549,6 @@ Most of these came to us by way of Stockfish or Stash.
 - The cached sums of each king square are known as Finny tables and began in
   Koivisto (Finn Eggers). So did stopping by node effort, and its threat history
   is a part of how threats order the quiet moves.
-- The table of quiet moves by the pawn structure began in Seer.
 - From Ethereal (Andrew Grant) are three rules: the first quiet move that is
   skipped ends the quiet moves, ProbCut tries a capture in the captures search
   first, and a capture's history moves the limit of what it may lose.
