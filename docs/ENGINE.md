@@ -161,10 +161,10 @@ the principal variation go one ply deeper.
 
 ### Decided games
 
-From depth 8 on a game counts as decided when the last iteration's score says that
-99 of 100 such games are won. That is a score of 4.5 with all men on the board and
-of 2 with eight. Then only the mate is left to find, and the search changes its
-habits. This is ours. Below the root the sum of a late move's reduction grows by
+From depth 8 on a game counts as decided when the last iteration's score is 4.5 or
+more with all men on the board, or 2 with eight. More than 99 of 100 such games
+are won. Then only the mate is left to find, and the search changes its habits.
+This is ours. Below the root the sum of a late move's reduction grows by
 a ply and no longer makes a move go deeper, since depth finds the mate. And the
 static eval no longer teaches the tables that order the moves: its changes do not
 tell which move comes nearer to the mate.
