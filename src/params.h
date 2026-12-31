@@ -257,6 +257,11 @@ struct SPSAParams {
     // the first quiet move that futility drops ends the list. And two more: ProbCut asks the captures search first, and the
     // table of the quiet moves by the pawn structure
     int sure_mate = 1, list_ends = 1, prob_look = 1, pawn_table = 1;
+    // Small rules of the search that can be left out, to learn whether they still earn their place: the extension of a run of
+    // checks, the plies that the low-ply table speaks at, reverse futility's margin in an ending, the quiet checks of the
+    // captures search, the lesson six plies back, the deepest nodes that razoring acts at, and the ply less that a pass is
+    // reduced where few pieces are left
+    int forcing = 1, low_plies = 3, rfp_ending = 30, qs_checks = 1, reply_six = 1, razor_max = 4, null_few = 1;
     // The rivals: a root move that led one of the last rival_age iterations stands right behind the best one (rival_first), is
     // reduced by so much less (rival_less) and asked whether it comes within so many centipawns (rival_margin)
     int rival_first = 0, rival_age = 99, rival_less = 0, rival_margin = 0;
@@ -374,6 +379,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"ListEnds",        &SPSAParams::list_ends,           0,     1},
     {"ProbLook",        &SPSAParams::prob_look,           0,     1},
     {"PawnTable",       &SPSAParams::pawn_table,          0,     1},
+    {"Forcing",         &SPSAParams::forcing,             0,     1},
+    {"LowPlies",        &SPSAParams::low_plies,           0,     3},
+    {"RfpEnding",       &SPSAParams::rfp_ending,          0,   200},
+    {"QsChecks",        &SPSAParams::qs_checks,           0,     1},
+    {"ReplySix",        &SPSAParams::reply_six,           0,     1},
+    {"RazorMax",        &SPSAParams::razor_max,           0,    12},
+    {"NullFew",         &SPSAParams::null_few,            0,     1},
     {"RivalFirst",      &SPSAParams::rival_first,         0,     1},
     {"RivalAge",        &SPSAParams::rival_age,           0,    99},
     {"RivalLess",       &SPSAParams::rival_less,          0,  8192},

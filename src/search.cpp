@@ -512,7 +512,7 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
     if (in_check) return;
     if (ReplyRows& r = replies_to(ss, 4); &r != &no_replies)
         history_step(r.two_ply[pt][to], two_ply_step * REPLY_FOUR_PLY / REPLY_PARTS);
-    if (ReplyRows& r = replies_to(ss, 6); &r != &no_replies)
+    if (ReplyRows& r = replies_to(ss, 6); &r != &no_replies && SPSAParams::get().reply_six)
         history_step(r.two_ply[pt][to], two_ply_step * REPLY_SIX_PLY / REPLY_PARTS);
 }
 
@@ -562,7 +562,7 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
     add(5, SPSAParams::get().pawn_table ? &pawn_row[0][0] + of_piece : &no_replies.two_ply_odds[0][0] + place);
     add(6, &own_row[0][0] + of_piece);
-    add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
+    add(7, ss->ply >= 1 && ss->ply <= SPSAParams::get().low_plies ? &w->low_ply_odds[ss->ply][0][0] + of_piece
                                         : &no_replies.two_ply_odds[0][0] + place);
     return sum;
 }
@@ -1223,7 +1223,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // quiet move that gives check and loses nothing by exchange is searched (the
     // chessprogramming wiki's checks in quiescence). At the first ply they brought
     // nothing in games. The capture list's storage is reused
-    if (!in_check && depth == -1) {
+    if (!in_check && depth == -1 && SPSAParams::get().qs_checks) {
         end = gen_quiet_checks(pos, moves);
         for (ScoredMove* it = moves; it != end; ++it)
             if (pos.legal(it->move, true) && pos.see_ge(it->move, VALUE_ZERO) && search_ends(it->move)) return best_value;
@@ -1456,7 +1456,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // measurement it exists to make. Nor in a null move's, which would repeat
     // the eval that allowed the pass
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
-                                       + sp.queens_rfp * queens_on - 30 * (popcount(pos.pieces()) <= 12));
+                                       + sp.queens_rfp * queens_on - sp.rfp_ending * (popcount(pos.pieces()) <= 12));
     if (!pv_node && !in_check && depth <= sp.rfp_max && refined_eval - rev_margin >= beta && !left_out && !ss->revisit) {
         // The static eval stays in the hash table where the node had no entry,
         // for its next visit and for the order of the quiet moves above it.
@@ -1468,7 +1468,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Razoring: at low depths, if eval is far below alpha, try qsearch to confirm. What it returns at alpha is an upper
     // bound and confirms nothing. Not where alpha is a known win or loss, which is no scale for a margin of the eval:
     // below a known win every node would be razored, and a mate near the horizon missed
-    if (!pv_node && !in_check && depth <= 4 && std::abs(alpha) < VALUE_KNOWN_WIN
+    if (!pv_node && !in_check && depth <= sp.razor_max && std::abs(alpha) < VALUE_KNOWN_WIN
         && refined_eval + sp.razor_base + depth * depth * sp.razor_coeff < alpha)
         if (const Value value = qsearch(pos, ss, alpha - 1, alpha, 0); value < alpha) return value;
 
@@ -1496,7 +1496,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // The child may have no depth left. Then it is a quiescence search, as in
         // Stockfish
         const int R = std::min(sp.nmp_base + depth * 100 / sp.nmp_depth_div + std::min((eval - beta) / sp.nmp_eval_div, 3)
-                               - (piece_count < 4 ? 1 : 0), depth);
+                               - (piece_count < 4 ? sp.null_few : 0), depth);
         Value null_value = -search_worker(pos, ss + 1, -beta, -beta + 1, depth - R, false);
         pos.undo_null_move();
 
@@ -1806,7 +1806,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (gives_chk && pos.see_ge(m, Value(sp.check_see))) ++ext_count;
         if (sp.recapture && pv_node && m.is_capture() && prev_move.is_capture() && m.to() == prev_move.to() && pos.see_ge(m, VALUE_ZERO))
             ++ext_count;
-        if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) ++ext_count;
+        if (sp.forcing && ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) ++ext_count;
         if (!may_grow) ext_count = std::min(ext_count, 0);
         const int full_depth = depth - 1 + ext_count;
 
@@ -2000,7 +2000,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // replies one, two, three and four plies back, the side to move's half of the pawn structure's row and of its own
         // pieces', and at plies 1 to 3 the low-ply table's. The first six load while the moves are generated
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
-        const bool low_ply = ss->ply >= 1 && ss->ply <= 3;
+        const bool low_ply = ss->ply >= 1 && ss->ply <= sp.low_plies;
         QuietScores scores;
         scores.rows[0] = replies_to(ss, 1).one_ply_odds[0];
         scores.rows[1] = replies_to(ss, 2).two_ply_odds[0];
