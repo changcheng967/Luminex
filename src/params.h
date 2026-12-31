@@ -257,6 +257,9 @@ struct SPSAParams {
     // the first quiet move that futility drops ends the list. And two more: ProbCut asks the captures search first, and the
     // table of the quiet moves by the pawn structure
     int sure_mate = 1, list_ends = 1, prob_look = 1, pawn_table = 1;
+    // Ours in place of the end of the list: what futility would drop at the next rank leaves the list at once, by its log
+    // odds, before the first pick that pruning allows, and takes no place among the moves met
+    int bar_first = 0;
     // What the engine without these rules has in their place, so that a lab can stand on it: futility's margin at depth 0, and
     // no depth more for the lesson of a cutoff that the eval did not foresee. And the network's value in thousandths
     int fut_base = 119, learn_more = 1, eval_scale = 1000;
@@ -387,6 +390,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"SingPvMargin",    &SPSAParams::sing_pv_margin,   -200,   500},
     {"SureMate",        &SPSAParams::sure_mate,           0,     1},
     {"ListEnds",        &SPSAParams::list_ends,           0,     1},
+    {"BarFirst",        &SPSAParams::bar_first,           0,     1},
     {"ProbLook",        &SPSAParams::prob_look,           0,     1},
     {"PawnTable",       &SPSAParams::pawn_table,          0,     1},
     {"FutBase",         &SPSAParams::fut_base,            0,   400},

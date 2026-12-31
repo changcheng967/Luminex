@@ -1025,8 +1025,13 @@ struct QuietScores {
     const int16_t* by_squares;
     Bitboard lesser[6];
     Bitboard checks[6];
+    Bitboard shields;   // our pieces that uncover a check when they leave their line
     Move hash_move;
+    Value hash_score;   // -1, or no score where bar_first takes it out of the list
 };
+
+// The score of a place in a list of quiet moves that holds no move or one that is no longer asked for
+constexpr Value NOTHING_HERE = std::numeric_limits<Value>::min();
 
 // Two numbers for each type of piece: 0, and what a move loses that enters a square attacked by a lesser piece
 static constexpr std::array<int, 12> LESSER_WORTH = [] {
@@ -1040,21 +1045,49 @@ static constexpr std::array<int, 12> LESSER_WORTH = [] {
 // new end is returned. Every node that looks at its quiet moves comes here, so nothing in the loop is a jump, and it is
 // a function of its own because the rows find room in the registers only here
 template <int ROWS>
-[[gnu::noinline]] static ScoredMove** score_quiets(const QuietScores& q, ScoredMove* it, ScoredMove* const end,
+[[gnu::noinline]] static ScoredMove** score_quiets(const QuietScores& q, ScoredMove* it, ScoredMove* const end, int32_t* odds,
                                                    ScoredMove** found) {
     const int16_t* rows[ROWS];
     for (int i = 0; i < ROWS; ++i) rows[i] = q.rows[i];
     const int16_t* const by_squares = q.by_squares;
-    for (; it != end; ++it) {
-        const unsigned place = it->place, kind = place >> 6;
-        int score = by_squares[it->move.raw() & 0xFFF];
-        for (int i = 0; i < ROWS; ++i) score += rows[i][place];
-        score -= LESSER_WORTH[kind * 2 + (q.lesser[kind] >> (place & 63) & 1)];
-        it->value = it->move == q.hash_move ? -1 : score;
+    for (; it != end; ++it, ++odds) {
+        const unsigned place = it->place, kind = place >> 6, move = it->move.raw();
+        int sum = by_squares[move & 0xFFF];
+        for (int i = 0; i < ROWS; ++i) sum += rows[i][place];
+        const unsigned check = q.checks[kind] >> (place & 63) & 1, uncovers = q.shields >> (move >> 6 & 63) & 1;
+        *odds = check | uncovers | move >> 13 ? std::numeric_limits<int32_t>::max() : sum;
+        sum -= LESSER_WORTH[kind * 2 + (q.lesser[kind] >> (place & 63) & 1)];
+        it->value = it->move == q.hash_move ? q.hash_score : Value(sum);
         *found = it;
-        found += q.checks[kind] >> (place & 63) & 1;
+        found += check;
     }
     return found;
+}
+
+// Takes the quiet moves out of the list whose log odds lie below least, eight at a time. The list and its odds may be read
+// and written up to the next multiple of eight, where the odds hold the largest number. Returns the best odds that went,
+// or the lowest number
+static int drop_hopeless(ScoredMove* list, const int32_t* odds, int count, int least) {
+    typedef int32_t I32x8 __attribute__((vector_size(32)));
+    I32x8 best = {}, none = {};
+    none += std::numeric_limits<int32_t>::min();
+    best = none;
+    for (int i = 0; i < count; i += 8) {
+        I32x8 o, a, b;
+        std::memcpy(&o, odds + i, sizeof o);
+        std::memcpy(&a, list + i, sizeof a);
+        std::memcpy(&b, list + i + 4, sizeof b);
+        const I32x8 out = o < least, gone = out ? o : none;
+        best = gone > best ? gone : best;
+        const I32x8 stay = {};   // the first half of a move's eight bytes, the move and its place, is never touched
+        a = __builtin_shufflevector(out, stay, 8, 0, 8, 1, 8, 2, 8, 3) ? none : a;
+        b = __builtin_shufflevector(out, stay, 8, 4, 8, 5, 8, 6, 8, 7) ? none : b;
+        std::memcpy(list + i, &a, sizeof a);
+        std::memcpy(list + i + 4, &b, sizeof b);
+    }
+    int most = best[0];
+    for (int i = 1; i < 8; ++i) most = std::max(most, best[i]);
+    return most;
 }
 
 // The quiet moves that give check, without promotions or castling, built from the enemy king's square instead of
@@ -2025,7 +2058,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Nineteen lists of twenty have at most so many moves. They are looked at in one length, with the lowest score in
         // every entry that holds no move or one already picked, since no processor can guess how long a list is
         constexpr int SHORT_LIST = 48;
-        constexpr Value NOTHING_HERE = std::numeric_limits<Value>::min();
         MoveStorage<MAX_MOVES> quiet_storage;
         ScoredMove* const quiets = quiet_storage.data();
         std::fill_n(quiets, SHORT_LIST, ScoredMove{MOVE_NONE, 0, NOTHING_HERE});
@@ -2053,10 +2085,15 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!check_squares) check_squares.emplace(pos);
         scores.by_squares = &worker->move_odds[int(stm)][0][0];
         scores.hash_move = tt_move;
+        scores.hash_score = sp.bar_first ? NOTHING_HERE : -1;
+        scores.shields = check_squares->blockers;
         std::copy_n(check_squares->from, 6, scores.checks);
+        const int quiets_made = int(quiet_end - quiets);
+        int32_t quiet_odds[MAX_MOVES];
         ScoredMove* to_check[MAX_MOVES];
-        ScoredMove** const to_check_end = low_ply ? score_quiets<7>(scores, quiets, quiet_end, to_check)
-                                                  : score_quiets<6>(scores, quiets, quiet_end, to_check);
+        ScoredMove** const to_check_end = low_ply ? score_quiets<7>(scores, quiets, quiet_end, quiet_odds, to_check)
+                                                  : score_quiets<6>(scores, quiets, quiet_end, quiet_odds, to_check);
+        std::fill_n(quiet_odds + quiets_made, 8, std::numeric_limits<int32_t>::max());
         const Bitboard leaves = (pos.pieces(stm, KNIGHT, BISHOP) & lesser[KNIGHT]) | (pos.pieces(stm, ROOK) & lesser[ROOK])
                               | (pos.pieces(stm, QUEEN) & lesser[QUEEN]);
         if (leaves)
@@ -2095,9 +2132,41 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             }
         }
 
+        // THE BAR BEFORE THE MOVES (bar_first), as on branch list-bar, with the lab's own numbers
+        if (sp.bar_first) {
+            const bool bar_stands = !in_check && std::abs(int(eval)) < VALUE_KNOWN_WIN;
+            const int ply_worth = std::max(QUIET_FUT_PLY * sp.fut_pct / 100, 1);
+            const auto most_worth = [&](int left) {
+                return eval + (sp.fut_base + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0);
+            };
+            int asked = std::numeric_limits<int>::min();
+            while (!quiet_moves_done()) {
+                if (bar_stands && may_prune()) {
+                    const int left = depth - 1 - (log_table[std::min(depth, 255)] * log_table[moves_met + 1] * rank_slope / 512
+                                                  * sp.rank_pct / 100 + rank_node_part) / LMR_PLY;
+                    const int gap = alpha - QUIET_FUT_SHORT - most_worth(0);
+                    const int spared = (gap < 0 ? gap - ply_worth + 1 : gap) / ply_worth + 1;
+                    if (const int plies = std::min(spared, QUIET_FUT_DEPTH) - left; plies > asked) {
+                        asked = plies;
+                        const int n = std::min(depth, QUIET_ODDS_DEPTH_MAX);
+                        const int points = (plies > 0 ? plies : plies - 1) * (QUIET_ODDS_PLY + QUIET_ODDS_CURVE * (n - 9) * (n - 8));
+                        const int least = (points - sp.odds_offset) * 100 / std::max(sp.quiet_odds, 1) - 1;
+                        const int best_gone = drop_hopeless(quiets, quiet_odds, quiets_made, least);
+                        if (best_gone != std::numeric_limits<int32_t>::min())
+                            best_value = std::max(best_value, Value(most_worth(left + plies_of_odds(best_gone * sp.quiet_odds / 100
+                                                                                                   + sp.odds_offset, depth))));
+                    }
+                }
+                ScoredMove* const best = quiets_made <= SHORT_LIST ? best_scored<SHORT_LIST>(quiets, quiets + SHORT_LIST)
+                                                                   : best_scored(quiets, quiet_end);
+                if (best->value == NOTHING_HERE) break;
+                best->value = NOTHING_HERE;
+                if (search_move(best->move, true)) return best_value;
+            }
+        } else
         // Pick-best through quiets
-        const bool is_short = quiet_end - quiets <= SHORT_LIST;
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
+            const bool is_short = quiet_end - quiets <= SHORT_LIST;
             if (quiet_moves_done()) break;
 
             // Pick best remaining
