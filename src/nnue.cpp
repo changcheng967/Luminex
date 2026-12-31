@@ -1030,7 +1030,7 @@ struct OwnRows {
 };
 static inline OwnRows* own_stack() { return per_ply<OwnRows>(); }
 struct OwnKept {
-    static constexpr size_t PAWNS = 1024, BALANCES = 1024;   // about one in four is worked out again
+    static constexpr size_t PAWNS = 1024, BALANCES = 1024;   // a third of the first and a tenth of the second are worked out again
     struct Pawns { uint64_t key = 0; OwnRows rows; };                // by the pawns and the kings' halves, no balance in the rows
     struct Balance { uint64_t key = 0; uint32_t row[2] = {0, 0}; };  // both views' rows by everything a balance reads
     std::vector<Pawns> pawns{PAWNS};
@@ -1118,7 +1118,7 @@ static void balance_rows(uint64_t pieces, const uint32_t (&pawns)[2], uint32_t (
 static void put_balance(const v5rel::Bd& b, OwnRows& o) {
     const uint64_t pieces = balance_pieces(b);
     const uint64_t key = 1ULL << 63 | pieces << 41 | uint64_t(o.pawns[1] & 0xFFFF) << 25 | o.pawns[0];   // the rest of pawns[1] is in pawns[0]
-    OwnKept::Balance& k = own_kept().balances[(key * 0x9E3779B97F4A7C15ULL >> 40) % OwnKept::BALANCES];
+    OwnKept::Balance& k = own_kept().balances[key * 0x9E3779B97F4A7C15ULL >> (64 - std::countr_zero(OwnKept::BALANCES))];   // the top bits, which hang on the whole key
     if (k.key != key) {
         k.key = key;
         balance_rows(pieces, o.pawns, k.row);
@@ -1129,8 +1129,9 @@ static void put_balance(const v5rel::Bd& b, OwnRows& o) {
 // Is side p's king on files a to d, so that its view is mirrored?
 static inline bool mirrored_view(const v5rel::Bd& b, int p) { return (std::countr_zero(b.by[p * 6 + KING]) & 7) < 4; }
 
-// Everything of a record but the balance's rows, worked out from the board
-static void find_pawn_rows(const v5rel::Bd& b, OwnRows& o) {
+// Everything of a record but the balance's rows, worked out from the board. A shape of the same pawns comes from the record
+// `was` of the board `before`, where they are given
+static void find_pawn_rows(const v5rel::Bd& b, OwnRows& o, const v5rel::Bd* before = nullptr, const OwnRows* was = nullptr) {
     const Bitboard white = b.by[PAWN], black = b.by[6 + PAWN];
     // Where a pawn still has an enemy pawn ahead of it on its file or a file beside: below Black's pawns, above White's
     Bitboard below = black >> 8, above = white << 8;
@@ -1139,11 +1140,15 @@ static void find_pawn_rows(const v5rel::Bd& b, OwnRows& o) {
     const Bitboard passed[2] = {white & ~(below | shift_e(below) | shift_w(below)), black & ~(above | shift_e(above) | shift_w(above))};
     o.passed = (passed[0] & FAR_RANKS[0]) | (passed[1] & FAR_RANKS[1]);
     const auto upto = [](uint64_t pawns, int most) { return uint32_t(std::min(popcount(pawns), most)); };
+    Bitboard moved = before ? (white ^ before->by[PAWN]) | (black ^ before->by[6 + PAWN]) : 0;
+    moved |= moved >> 32; moved |= moved >> 16; moved |= moved >> 8;   // the lowest byte has the files on which the pawns differ
     for (int p = 0; p < 2; ++p) {
         const bool mirrored = mirrored_view(b, p);
         const uint64_t own = pawn_places(b.by[p * 6 + PAWN], p, mirrored), enemy = pawn_places(b.by[(1 - p) * 6 + PAWN], p, mirrored), all = own | enemy;
+        const unsigned files = before && mirrored_view(*before, p) == mirrored ? unsigned(moved & 0xFF) : 0xFF;
         uint64_t row[SHAPE_WINDOWS];
-        for (int w = 0; w < SHAPE_WINDOWS; ++w) row[w] = uint64_t(shape_row(own, enemy, w));
+        for (int w = 0; w < SHAPE_WINDOWS; ++w)
+            row[w] = files >> (mirrored ? SHAPE_WINDOWS - 1 - w : w) & 7 ? uint64_t(shape_row(own, enemy, w)) : was->row[p][w >> 2] >> 16 * (w & 3) & 0xFFFF;
         o.row[p][0] = row[0] | row[1] << 16 | row[2] << 32 | row[3] << 48;
         o.row[p][1] = row[4] | row[5] << 16;
         const uint32_t halves = upto(own & 0xFFFFFF, 4) | upto(own >> 24, 4) << 3 | upto(enemy & 0xFFFFFF, 4) << 6 | upto(enemy >> 24, 4) << 9;
@@ -1153,12 +1158,12 @@ static void find_pawn_rows(const v5rel::Bd& b, OwnRows& o) {
     }
 }
 
-// The record of the board b
-static void own_rows(const v5rel::Bd& b, OwnRows& o) {
+// The record of the board b, with the board before it and that one's record where it has one
+static void own_rows(const v5rel::Bd& b, OwnRows& o, const v5rel::Bd* before = nullptr, const OwnRows* was = nullptr) {
     const uint64_t key = b.pawns ^ (1 + uint64_t(mirrored_view(b, 0)) + 2 * uint64_t(mirrored_view(b, 1))) * 0x9E3779B97F4A7C15ULL;
     OwnKept::Pawns& k = own_kept().pawns[key % OwnKept::PAWNS];
     if (k.key != key) {
-        find_pawn_rows(b, k.rows);
+        find_pawn_rows(b, k.rows, before, was);
         k.key = key;
     }
     o = k.rows;
@@ -1170,10 +1175,12 @@ static void own_rows_at(int i, const v5rel::Bd* boards, PlyDelta* ds, OwnRows* r
     PlyDelta& d = ds[i];
     if (d.own) return;
     d.own = true;
-    if (i > 0 && ds[i - 1].own && boards[i].pawns == boards[i - 1].pawns && !d.relflip[0] && !d.relflip[1]) {
+    if (i == 0 || !ds[i - 1].own) own_rows(boards[i], records[i]);
+    else if (boards[i].pawns != boards[i - 1].pawns || d.relflip[0] || d.relflip[1]) own_rows(boards[i], records[i], &boards[i - 1], &records[i - 1]);
+    else {
         records[i] = records[i - 1];
         if (!d.null_move && d.captured != PT_NONE) put_balance(boards[i], records[i]);
-    } else own_rows(boards[i], records[i]);
+    }
 }
 
 // The k-th of the four row numbers in a word of OwnRows::row, as a row of the table
