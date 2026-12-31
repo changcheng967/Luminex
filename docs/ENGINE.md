@@ -266,15 +266,21 @@ game phase from 1,500 positions and by how stable the best move is from 6,000.
 |---|---|---|
 | Schedule | A dynamic program over move number and clock, on the lengths of 16,732 games | [+72.22 +- 16.84](https://bench.luminexchess.com/test/51/) at 10+0.1 |
 | Stop rule | The measured value of more time at each stability of the best move | [+8.32 +- 5.29](https://bench.luminexchess.com/test/52/) at 10+0.1 |
+| After a fall of the score | The measured value of more time by what the printed score has lost since the engine's own last move | [+9.95 +- 5.15](https://bench.luminexchess.com/test/1378/) at 10+0.1 |
 | Reserve with an increment | Half a second, one increment or ten lags, whichever is the most | [+4.20 +- 2.99](https://bench.luminexchess.com/test/1315/) at 10+0.1 |
 | No increment | The clock over the value-weighted number of moves left | [+5.60 +- 4.17](https://bench.luminexchess.com/test/56/) at 10+0 |
 | Moves to go | The same, up to the next time control | [+11.01 +- 6.21](https://bench.luminexchess.com/test/57/) at 40 moves in 10 s |
 
 The stop rule sets a soft limit. It is 2.4 times the ideal time just after the
 best move changes and falls to 0.5 times once the move has held for six
-iterations. A hard limit of at most twice the ideal time cuts the top of that
-range. The engine also measures what the clock loses on each move beyond its own
-thinking and pays for it, first out of the increment.
+iterations. Then it looks at what the printed score has lost since the engine's
+own last move, because more time gains three to seven times as much after a fall
+as it does where the score stands still. A score that stands still takes 0.75 of
+that limit, a fall of 0.25 takes 2.35 times, a larger one up to 4.5 times and a
+rise as little as 0.3. A hard limit cuts the top of the range: six times the
+ideal time, or half of the clock above the reserve where that is less. The engine
+also measures what the clock loses on each move beyond its own thinking and pays
+for it, first out of the increment.
 
 Time spent pondering counts as thinking time on the move, so a ponder hit
 continues the budget instead of starting a new one.
