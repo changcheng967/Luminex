@@ -1338,9 +1338,10 @@ static void ply_rows(int i, const v5rel::Bd* boards, PlyDelta* ds, const bool ne
     OwnRows* const S = own_stack();
     own_rows_at(i - 1, boards, ds, S);
     own_rows_at(i, boards, ds, S);
+    const bool same_pawns = boards[i].pawns == boards[i - 1].pawns;   // then only the balance can differ, in the second word
     for (int p = 0; p < 2; ++p) {
         if (!need[p]) continue;
-        for (int h = 0; h < 2; ++h) {
+        for (int h = same_pawns; h < 2; ++h) {
             const uint64_t was = S[i - 1].row[p][h], now = S[i].row[p][h];
             for (uint64_t differ = was ^ now; differ; ) {
                 const int k = std::countr_zero(differ) / 16;
@@ -1349,7 +1350,7 @@ static void ply_rows(int i, const v5rel::Bd* boards, PlyDelta* ds, const bool ne
                 differ &= ~(0xFFFFULL << 16 * k);
             }
         }
-        for (int h = 0; h < int(std::size(S[i].touch[p])); ++h) {
+        for (int h = 0; !same_pawns && h < int(std::size(S[i].touch[p])); ++h) {
             const uint64_t was = S[i - 1].touch[p][h], now = S[i].touch[p][h];
             for (uint64_t differ = was ^ now; differ; ) {
                 const int k = std::countr_zero(differ) / 8;

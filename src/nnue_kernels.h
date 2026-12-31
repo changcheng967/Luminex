@@ -693,16 +693,22 @@ inline void activate(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unused]]
         const int T = REL ? rel->T : 0;
 #if LANEV
         const LaneV top = lanev_set1(LANE_ONE), most = lanev_set1(255), below = lanev_set1(one), beside = lanev_set1(two);
-        for (int l = 0; l < L1; l += LANEV) {
-            const LaneV x = lanev_load(acc + l);
-            const LaneV c = l < T ? lanev_over(lanev_over(x, lanev_sub(most, lanev_load(r + l))), beside) : lanev_over(x, below);
+        // The vector c of clipped lanes 64 * i + k and on, squared, to its place
+        const auto put = [&](size_t i, size_t k, LaneV c) {
 #if defined(LK_L2_GROUPS)
-            uint8_t* const at = out + t.l2_slot[(side * L1 + l) / 32] + l % 32;   // the chunk's slot
+            uint8_t* const at = out + t.l2_slot[size_t(side * L1 / 32) + 2 * i + k / 32] + k % 32;   // the chunk's slot
 #else
-            uint8_t* const at = out + side * L1 + l;
+            uint8_t* const at = out + size_t(side * L1) + 64 * i + k;
 #endif
             lanev_store(at, lanev_squares(lanev_min(c, top)));
-        }
+        };
+        // Two loops of 64 lanes a turn, so that none has to ask where the relation lanes end
+        size_t i = 0;
+        for (; i < size_t(T / 64); ++i)
+            for (size_t k = 0; k < 64; k += LANEV)
+                put(i, k, lanev_over(lanev_over(lanev_load(acc + 64 * i + k), lanev_sub(most, lanev_load(r + 64 * i + k))), beside));
+        for (; i < size_t(L1 / 64); ++i)
+            for (size_t k = 0; k < 64; k += LANEV) put(i, k, lanev_over(lanev_load(acc + 64 * i + k), below));
 #else
         for (int l = 0; l < L1; ++l) {
             const int c = std::clamp(l < T ? acc[l] + r[l] - 255 - two : acc[l] - one, 0, LANE_ONE);
