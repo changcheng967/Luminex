@@ -2158,6 +2158,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 return eval + (sp.fut_base + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0);
             };
             int asked = std::numeric_limits<int>::min();
+            Value most_gone = NOTHING_HERE;   // what the best that went is worth at most, kept for the end of the list (bar_late)
+            for (int i = 0; i < quiets_made; ++i)   // neither the hash move nor the one left out speaks for those that go
+                if (quiets[i].move == tt_move || quiets[i].move == left_out) quiet_odds[i] = std::numeric_limits<int32_t>::max();
             while (!quiet_moves_done()) {
                 if (bar_stands && may_prune()) {
                     const int left = depth - 1 - (log_table[std::min(depth, 255)] * log_table[moves_met + 1] * rank_slope / 512
@@ -2171,16 +2174,19 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                         const int least = (points - sp.odds_offset) * 100 / std::max(sp.quiet_odds, 1) - 1;
                         const int best_gone = drop_hopeless(quiets, quiet_odds, quiets_made, least);
                         if (best_gone != std::numeric_limits<int32_t>::min())
-                            best_value = std::max(best_value, Value(most_worth(left + plies_of_odds(best_gone * sp.quiet_odds / 100
-                                                                                                   + sp.odds_offset, depth))));
+                            most_gone = std::max(most_gone, Value(most_worth(left + plies_of_odds(best_gone * sp.quiet_odds / 100
+                                                                                                 + sp.odds_offset, depth))));
+                        if (!sp.bar_late) best_value = std::max(best_value, most_gone);
                     }
                 }
                 ScoredMove* const best = quiets_made <= SHORT_LIST ? best_scored<SHORT_LIST>(quiets, quiets + SHORT_LIST)
                                                                    : best_scored(quiets, quiet_end);
                 if (best->value == NOTHING_HERE) break;
                 best->value = NOTHING_HERE;
+                quiet_odds[best - quiets] = std::numeric_limits<int32_t>::max();   // its own search speaks for it from now on
                 if (search_move(best->move, true)) return best_value;
             }
+            best_value = std::max(best_value, most_gone);
         } else
         // Pick-best through quiets
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {

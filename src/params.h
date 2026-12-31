@@ -257,9 +257,10 @@ struct SPSAParams {
     // the first quiet move that futility drops ends the list. And two more: ProbCut asks the captures search first, and the
     // table of the quiet moves by the pawn structure
     int sure_mate = 1, list_ends = 1, prob_look = 1, pawn_table = 1;
-    // Ours in place of the end of the list: what futility would drop at the next rank leaves the list at once, by its log
-    // odds, before the first pick that pruning allows, and takes no place among the moves met
-    int bar_first = 0;
+    // In place of the end of the list: futility for the whole list at once. What it would drop at the next rank leaves the
+    // list by its log odds, before the first pick that pruning allows, and takes no place among the moves met (bar_first).
+    // The bound of what went counts at once, or only after the last quiet move (bar_late)
+    int bar_first = 0, bar_late = 0;
     // Three for nodes with much depth left, ours. The best rival that a singular test found where it is no cut and not singular
     // is the first quiet move after the captures (test_second) and loses so many 1024ths of a ply less (test_less). From
     // this depth on the order of the quiet moves asks the network for every child's eval that no table holds (fresh_from)
@@ -395,6 +396,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"SureMate",        &SPSAParams::sure_mate,           0,     1},
     {"ListEnds",        &SPSAParams::list_ends,           0,     1},
     {"BarFirst",        &SPSAParams::bar_first,           0,     1},
+    {"BarLate",         &SPSAParams::bar_late,            0,     1},
     {"TestSecond",      &SPSAParams::test_second,         0,     1},
     {"TestLess",        &SPSAParams::test_less,       -2048,  4096},
     {"FreshFrom",       &SPSAParams::fresh_from,          1,    99},
