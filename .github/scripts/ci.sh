@@ -21,7 +21,7 @@
 # ----- the network pin
 # The network the release binaries carry. fetch-net downloads it and checks
 # its sha256, so every build embeds exactly the shipped file. The pin is
-# gen1024w_05q (luminex_gen1024w_05q_i8.nnue on the engine-archives
+# gen1024y_01q (luminex_gen1024y_01q_i8.nnue on the engine-archives
 # pre-release). Shipping a new network means attaching it to a release and
 # moving pin_url, pin_sha256 and pin_about here. The url's file name is the
 # network's real name and its only source: fetch-net saves the file under it,
@@ -31,9 +31,9 @@
 # pin_about, the network's name and one sentence on what it is, goes into the
 # development build's notes (dev-release). How it was trained stands in its
 # pull request.
-pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen1024w_05q_i8.nnue
-pin_sha256=1f6a05a464265c967d8a522885c7633e4d60310f8077c14f819caca64d7a7e42
-pin_about="gen1024w_05q: V8 (gen1024w in docs/NNUE.md), trained on Leela Chess Zero's games, on positions from inside Stockfish's search and Luminex's own and on positions one random move away from a game, all with the values of Leela's BT4 network"
+pin_url=https://github.com/changcheng967/Luminex/releases/download/engine-archives/luminex_gen1024y_01q_i8.nnue
+pin_sha256=56923e0db3e0cefc4847f9e89bee44fc9d08392598b997d9764466ca09c37037
+pin_about="gen1024y_01q: V9 (gen1024y in docs/NNUE.md), whose first layer adds up in 8 bits, trained from random weights on Leela Chess Zero's games, on positions from inside Stockfish's search and Luminex's own and on positions one random move away from a game, all with the values of Leela's BT4 network"
 
 # ----- fetch-net
 # Download the pinned network and check its sha256. Prints the file's path and
@@ -258,10 +258,10 @@ exit 1
 # dotprod is the Apple silicon one. The markers come from the network kernels,
 # each level's own instructions:
 #   avx512vnni  vpdpbusd on zmm registers (the dense layers)
-#   avx512      vpaddw or vpsubw on zmm (the accumulator's wrapping adds)
+#   avx512      vpaddw or vpsubw on zmm (the squares of the accumulator's lanes)
 #   avxvnni     vpdpbusd in its VEX form, which objdump prints as {vex}
 #   avx2        vpmaddubsw on ymm (the dense layers)
-#   base        paddw or psubw without the VEX v prefix (the SSE2 accumulator)
+#   base        paddw or psubw without the VEX v prefix (the same squares)
 # In the universal build every zmm vpaddw/vpsubw comes from the two AVX-512
 # kernel files and every legacy paddw/psubw from nnue_k_base.
 #   dotprod     sdot (NEON), and ARM's base level adds its products by sadalp
