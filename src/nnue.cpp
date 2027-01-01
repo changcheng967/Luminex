@@ -212,47 +212,21 @@ static const int KingBuckets[NUM_SQ] = {
     -1, -1, -1, -1,  3,  2,  1,  0,
 };
 
-// What the row of a side's own king tells (FeatureRows::king): 0 his square, else which pawns stand around him, as a number of
-// six bits. Files count from the king's as his side sees them, those toward the middle below 0, and ranks from his rank on.
-// 1: own pawns on files -1, 0 and 1 a rank before him, then two ranks. 3: own ones on these files within two ranks, then
-// the other side's within four. 4: whether no own pawn is on his file (on the g-file if he stands on the last one), whether
-// one is there within two ranks, then the other side's on files -3 and -2 within three ranks, on -1 and 1 within four
-static int g_shelter = 0;
-static Bitboard g_before[2][2][NUM_SQ];    // the squares of either part of the number, by the side and its king's square
-static Bitboard g_watched[2][2][NUM_SQ];   // the squares whose own pawns count, and those whose pawns of the other side do
-static uint8_t g_told[2][8][256];          // the bits that a part gives, by the king's file, for a set of files with a pawn on its squares
-static void set_shelter(int kind) {
-    g_shelter = kind;
-    const auto off = [&](int king_file, int file) {
-        const int turn = king_file < 4 ? 7 : 0, mid = king_file ^ turn;
-        return (file ^ turn) - (kind == 4 ? std::min(mid, 6) : mid);
-    };
+// The pawns that the row of a side's own king tells of (FeatureRows::king): its own within two ranks before him and the other
+// side's within four, on his file and the two beside it
+struct KingPawns { Bitboard own, other; };
+static constexpr auto KING_PAWNS = [] {
+    std::array<std::array<KingPawns, NUM_SQ>, 2> at{};
     for (int side = 0; side < 2; ++side)
-        for (int k = 0; k < NUM_SQ; ++k) {
-            Bitboard part[2] = {0, 0}, file = 0;
+        for (int k = 0; k < NUM_SQ; ++k)
             for (int q = 0; q < NUM_SQ; ++q) {
-                const int up = ((q >> 3) - (k >> 3)) * (side ? -1 : 1), at = off(k & 7, q & 7), far = std::abs(at);
-                if (kind == 4 && at == 0) file |= square_bb(Square(q));
-                if (kind == 0 || up < 1) continue;
-                if (kind == 4 ? at == 0 && up <= 2 : far <= 1 && up <= (kind == 1 ? 1 : 2)) part[0] |= square_bb(Square(q));
-                if (kind == 4 ? (far == 1 && up <= 4) || ((at == -3 || at == -2) && up <= 3) : far <= 1 && (kind == 1 ? up == 2 : up <= 4))
-                    part[1] |= square_bb(Square(q));
+                const int up = ((q >> 3) - (k >> 3)) * (side ? -1 : 1), aside = (q & 7) - (k & 7);
+                if (up < 1 || aside < -1 || aside > 1) continue;
+                if (up <= 2) at[size_t(side)][size_t(k)].own |= Bitboard(1) << q;
+                if (up <= 4) at[size_t(side)][size_t(k)].other |= Bitboard(1) << q;
             }
-            for (int half = 0; half < 2; ++half) g_before[side][half][k] = part[half];
-            g_watched[side][0][k] = part[0] | file | (kind == 1 ? part[1] : 0);
-            g_watched[side][1][k] = kind == 1 ? 0 : part[1];
-        }
-    for (int k = 0; k < 8; ++k)
-        for (int files = 0; files < 256; ++files) {
-            g_told[0][k][files] = g_told[1][k][files] = 0;
-            for (int f = 0; f < 8; ++f) {
-                const int at = off(k, f);
-                if (!(files >> f & 1) || at < (kind == 4 ? -3 : -1) || at > 1) continue;
-                g_told[0][k][files] |= uint8_t(kind != 4 ? 1 << (at + 1) : at == 0 ? 2 : 0);
-                g_told[1][k][files] |= uint8_t(kind != 4 ? 8 << (at + 1) : at == 0 ? 0 : 1 << (at < 0 ? at + 5 : 5));
-            }
-        }
-}
+    return at;
+}();
 
 // The feature rows, a byte a weight. In 2 MiB pages where the system allows (LargeArray): the updates read them at
 // random.
@@ -728,9 +702,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // LNY8, little-endian, every tensor after its int32 element count: "LNY8". int32 L1, L2, L3, NI (piece-square
     // rows), NB (output buckets), T (relation lanes), NR (rows of the relation table), ONE (a lane's
     // steps to the top of SCReLU's window), TOP and RTOP (the first step above the window of the piece-square sums and
-    // above that of the relation sums), LAYOUT, which is 2, and 8, 24 or 64 more where the rows of a side's own king tell of the
-    // pawns around him (g_shelter 1, 3 or 4), and 32 more where L3 has weights for both directions of L2's sums (TailView), as many
-    // again behind the first ones. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
+    // above that of the relation sums), LAYOUT, which is 58: a side's own king's rows tell of the pawns before him
+    // (FeatureRows::king) and L3 reads both directions of L2's sums (TailView), its weights for those below 0 behind the
+    // others. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
     // rel[NR][T] in those steps: v5rel's 54,472 relations, 1,488 rows that nothing reads (gen1024w had its pawn pairs
     // there), then four families of rows, which the file names before the tails: int32 families, then for each in the
     // table's order its four-letter tag, int32 rows, int32 keys and int64 key[keys]. They are PAWN, the pawns' shapes, a
@@ -750,10 +724,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     }
     v5rel::init();
     const int more = v5rel::n_rows() + 1488;   // the first of the four families' rows
-    const int kind = (LAYOUT >> 3 & 3) | (LAYOUT >> 4 & 4);   // g_shelter
-    if (LAYOUT >> 7 || (LAYOUT & 7) != 2 || kind == 2 || kind > 4 || NR <= more || NR >= 1 << 20) {
-        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows 2, 10, 26, 66 and these with 32 more, with more than %d\n",
-                     LAYOUT, NR, more);
+    if (LAYOUT != 58 || NR <= more || NR >= 1 << 20) {
+        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layout 58 with more than %d\n", LAYOUT, NR, more);
         return false;
     }
     // The windows hold SCReLU's, and together they reach 255 steps and more below 0, as activate() has it
@@ -769,7 +741,6 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // leave a half-loaded net marked usable.
     g_loaded = false;
     g_blocks = blocks;
-    set_shelter(kind);
     g_windows = {256 - TOP, 256 - RTOP};
     // Reads the count before a table and compares it, before any room is made for that table
     const auto counted = [&](int32_t n, const char* what) -> bool {
@@ -849,12 +820,11 @@ static bool load_stream(std::istream& f, const std::string& name) {
         bool good = read_tensor(f, ics, n);
         for (float& x : ics) good &= to_factor(x, top);
         return good; };
-    const int l3_in = LAYOUT & 32 ? 2 * L2 : L2;
     for (DenseTail& t : g_tails) {
         std::vector<float> out_b;
         std::vector<int8_t> l3_w;
         if (!read_i8(t.l2_w_file, L2 * 2 * L1) || !read_tensor(f, t.l2_b, L2) || !read_scales(t.ics2, L2, LANE_LEVELS)
-            || !read_i8(l3_w, L3 * l3_in) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
+            || !read_i8(l3_w, L3 * 2 * L2) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
             || !read_i8(t.out_w_i8, L3) || !read_tensor(f, out_b, 1) || !f.read(reinterpret_cast<char*>(&t.icso), 4)
             || !to_factor(t.icso, 127)) {
             std::fprintf(stderr, "nnue: a dense tail that is cut off or has a number of no use\n");
@@ -863,10 +833,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
         t.l3_w_i8.clear();
         for (int block = 0; block < L3_BLOCKS; ++block)   // the order that TailView names
             for (int o = 0; o < L3; ++o)
-                for (int k = 0; k < 4; ++k) {
-                    const int in = (block >> 4) * 4 + k + (block >> k & 1 ? L2 : 0);   // the sum, then its other direction
-                    t.l3_w_i8.push_back(in < l3_in ? l3_w[size_t(o * l3_in + in)] : int8_t(0));
-                }
+                for (int k = 0; k < 4; ++k)
+                    t.l3_w_i8.push_back(l3_w[size_t(o * 2 * L2 + (block >> 4) * 4 + k + (block >> k & 1 ? L2 : 0))]);
         t.out_b = out_b[0];
     }
     choose_kernels();
@@ -884,10 +852,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // kernels' instruction-set level (SimdLevel), then any warning. It is kept
     // for take_report(), not printed here.
     g_report = std::format("info string NNUE evaluation using {} (gen{}y: int8 L1={} L2={} L3={}, {} phase blocks, {} output buckets, "
-                           "relation lanes T={}, {} rows, lanes in bytes of {} steps with sums up to {} and {}{}{}{}), SIMD level {}\n",
-                           name, L1, L1, L2, L3, blocks, NB, T, NR, LANE_ONE, 255 - g_windows.board, 255 - g_windows.rel,
-                           g_shelter ? std::format(", the king's row of kind {}", g_shelter) : "", LAYOUT & 32 ? ", L3 reads both directions" : "",
-                           g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
+                           "relation lanes T={}, {} rows, lanes in bytes of {} steps with sums up to {} and {}{}), SIMD level {}\n",
+                           name, L1, L1, L2, L3, blocks, NB, T, NR, LANE_ONE,
+                           255 - g_windows.board, 255 - g_windows.rel, g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
     return true;
 }
 
@@ -934,23 +901,27 @@ struct FeatureRows {
         const int plane = int(piece_type_of(piece)) * 2 + (int(piece >= BLACK_PAWN) ^ p);   // an own piece's, then the same of the enemy
         return first + size_t(plane * NUM_SQ + (sq ^ turn)) * NNUE_L1;
     }
-    // The row of the side's own king on the board `by`, twelve bitboards, White's first. The bucket names his square, so his
-    // plane's 64 rows can tell which pawns stand around him (g_shelter)
+    // The row of the side's own king on the board `by`, twelve bitboards, White's first. The bucket names his square, so which
+    // of his plane's 64 rows it is tells of the pawns before him (KING_PAWNS): bits 0 to 2 that one of his own stands on the
+    // file beside his toward the middle, on his and on the one beyond, bits 3 to 5 the same of the other side's
     const Lane* king(const Bitboard* by) const {
-        const Bitboard own = by[6 * p + PAWN], other = by[6 * (p ^ 1) + PAWN];
-        const auto told = [&](int half, Bitboard pawns) {
-            pawns &= g_before[p][half][ksq];
+        const KingPawns& before = KING_PAWNS[size_t(p)][size_t(ksq)];
+        const auto files = [&](Bitboard pawns) {   // the same three from the left to the right
             pawns |= pawns >> 32;
             pawns |= pawns >> 16;
             pawns |= pawns >> 8;
-            return int(g_told[half][ksq & 7][pawns & 0xFF]);
+            return int((pawns & 0xFF) << 1 >> (ksq & 7) & 7);
         };
-        int at = ksq ^ turn;
-        if (g_shelter) at = told(0, own) | told(1, g_shelter == 1 ? own : other) | int(g_shelter == 4 && !(own & g_watched[p][0][ksq]));
+        static constexpr uint8_t REVERSED[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+        const int own = files(by[6 * p + PAWN] & before.own), other = files(by[6 * (p ^ 1) + PAWN] & before.other);
+        const int at = turn & 7 ? REVERSED[own] | REVERSED[other] << 3 : own | other << 3;
         return first + size_t(2 * KING * NUM_SQ + at) * NNUE_L1;
     }
     // Whether that row may be another one once pawns of White (by[0]) or Black (by[1]) have come or gone on these squares
-    bool tells(const Bitboard (&by)[2]) const { return (by[p] & g_watched[p][0][ksq]) | (by[p ^ 1] & g_watched[p][1][ksq]); }
+    bool tells(const Bitboard (&by)[2]) const {
+        const KingPawns& before = KING_PAWNS[size_t(p)][size_t(ksq)];
+        return (by[p] & before.own) | (by[p ^ 1] & before.other);
+    }
 };
 
 // Refresh cache: per perspective, own-king square and phase block, the lanes
