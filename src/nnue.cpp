@@ -201,6 +201,17 @@ static inline int phase_block(int men) {
     return g_blocks == 1 ? 0 : (men >= 26 ? 0 : men >= 13 ? 1 : 2);
 }
 
+// The men that are gone, where the network has rows for them. Where a side has fewer men of a kind than at the start, how many
+// it has left is a row too, at a place of that side's pawns on the first or last rank, where none can stand. The loader turns
+// these rows into steps, each less the row for one man more, so that a man that goes changes one row, and a position's rows are
+// the steps from the start down to the men it has.
+static bool g_gone = false;
+constexpr int MEN_AT_START[5] = {8, 2, 2, 2, 1};   // pawns, knights, bishops, rooks, queens
+static inline int gone_place(int pt, int left) {
+    const int at = pt == PAWN ? left : 6 + 2 * pt + left;
+    return at < 7 ? at + 1 : at + 49;
+}
+
 static const int KingBuckets[NUM_SQ] = {
     -1, -1, -1, -1, 31, 30, 29, 28,
     -1, -1, -1, -1, 27, 26, 25, 24,
@@ -389,9 +400,11 @@ struct PlyDelta {
     PieceType captured = PT_NONE;
     uint8_t ksq[2] = {0, 0};       // both kings' squares after the move
     uint8_t block = 0;             // the phase block after the move (PB3, 0 for every other net)
+    uint8_t left = 0;              // how many men of the captured kind that side has after the move
     // What is special about the ply, then what of it is computed (eight bytes, which one_step reads as two words)
-    uint8_t rebuild = 0;           // bit p: side p is rebuilt here, not updated (its own king moved, or a
-                                   // capture changed the phase block: both sides)
+    uint8_t rebuild = 0;           // bit p: side p is rebuilt here, not updated (its own king moved, a capture
+                                   // changed the phase block or, with rows for the men that are gone, a pawn promoted:
+                                   // both sides)
     bool null_move = false;
     bool relflip[2] = {false, false};   // this side's own king crossed the d/e files here
     bool current[2] = {false, false};
@@ -728,9 +741,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // LNY8, little-endian, every tensor after its int32 element count: "LNY8". int32 L1, L2, L3, NI (piece-square
     // rows), NB (output buckets), T (relation lanes), NR (rows of the relation table), ONE (a lane's
     // steps to the top of SCReLU's window), TOP and RTOP (the first step above the window of the piece-square sums and
-    // above that of the relation sums), LAYOUT, which is 2, and 8, 24 or 64 more where the rows of a side's own king tell of the
-    // pawns around him (g_shelter 1, 3 or 4), and 32 more where L3 has weights for both directions of L2's sums (TailView), as many
-    // again behind the first ones. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
+    // above that of the relation sums), LAYOUT, which is 2, or 4 with rows for the men that are gone, and 8, 24 or 64 more where
+    // the rows of a side's own king tell of the pawns around him (g_shelter 1, 3 or 4), and 32 more where L3 has weights for both
+    // directions of L2's sums (TailView), as many again behind the first ones. With 4 and three phase blocks the two int32 0 and 1
+    // and the bytes 0 to 95 follow. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
     // rel[NR][T] in those steps: v5rel's 54,472 relations, 1,488 rows that nothing reads (gen1024w had its pawn pairs
     // there), then four families of rows, which the file names before the tails: int32 families, then for each in the
     // table's order its four-letter tag, int32 rows, int32 keys and int64 key[keys]. They are PAWN, the pawns' shapes, a
@@ -751,9 +765,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
     v5rel::init();
     const int more = v5rel::n_rows() + 1488;   // the first of the four families' rows
     const int kind = (LAYOUT >> 3 & 3) | (LAYOUT >> 4 & 4);   // g_shelter
-    if (LAYOUT >> 7 || (LAYOUT & 7) != 2 || kind == 2 || kind > 4 || NR <= more || NR >= 1 << 20) {
-        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows 2, 10, 26, 66 and these with 32 more, with more than %d\n",
-                     LAYOUT, NR, more);
+    const bool gone = (LAYOUT & 7) == 4;
+    if (LAYOUT >> 7 || (!gone && (LAYOUT & 7) != 2) || kind == 2 || kind > 4 || NR <= more || NR >= 1 << 20) {
+        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows 2 and 4, these with 8, 24 or 64 more and all of "
+                             "them with 32 more, with more than %d\n", LAYOUT, NR, more);
         return false;
     }
     // The windows hold SCReLU's, and together they reach 255 steps and more below 0, as activate() has it
@@ -765,10 +780,20 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // One block, or PB3's three
     const int blocks = NI == NUM_INPUTS ? 1 : NI == NUM_INPUTS * PHASE_BLOCKS_MAX ? PHASE_BLOCKS_MAX : 0;
     if (!blocks) { std::fprintf(stderr, "nnue: NUM_INPUTS mismatch %d\n", NI); return false; }
+    if (gone && blocks > 1) {   // which block serves each place of the king: each its own
+        int32_t fact[2] = {-1, -1};
+        uint8_t own[32 * PHASE_BLOCKS_MAX] = {};
+        f.read(reinterpret_cast<char*>(fact), sizeof(fact));
+        f.read(reinterpret_cast<char*>(own), sizeof(own));
+        bool each = f && fact[0] == 0 && fact[1] == 1;
+        for (int i = 0; i < 32 * PHASE_BLOCKS_MAX; ++i) each &= own[i] == i;
+        if (!each) { std::fprintf(stderr, "nnue: king places that share their rows\n"); return false; }
+    }
     // From here on the globals are overwritten. A failure part-way must not
     // leave a half-loaded net marked usable.
     g_loaded = false;
     g_blocks = blocks;
+    g_gone = gone;
     set_shelter(kind);
     g_windows = {256 - TOP, 256 - RTOP};
     // Reads the count before a table and compares it, before any room is made for that table
@@ -781,6 +806,14 @@ static bool load_stream(std::istream& f, const std::string& name) {
     if (!counted(NI * L1, "a piece-square table")) return false;
     ft_w.reset(size_t(NI) * size_t(L1));
     f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(NI) * L1);
+    for (int bucket = 0; gone && bucket < NI; bucket += NUM_PLANES)
+        for (int pawns = bucket; pawns < bucket + 2 * NUM_SQ; pawns += NUM_SQ)   // the view's own, then the other side's
+            for (int pt = PAWN; pt <= QUEEN; ++pt)
+                for (int left = 0; left + 1 < MEN_AT_START[pt]; ++left) {   // a row becomes its step, less the one for a man more
+                    Lane* const row = &ft_w[size_t(pawns + gone_place(pt, left)) * NNUE_L1];
+                    const Lane* const one_more = &ft_w[size_t(pawns + gone_place(pt, left + 1)) * NNUE_L1];
+                    for (int l = 0; l < NNUE_L1; ++l) row[l] = Lane(row[l] - one_more[l]);
+                }
     if (!counted(L1, "a bias")) return false;
     std::vector<int32_t> bias(static_cast<size_t>(L1));
     f.read(reinterpret_cast<char*>(bias.data()), std::streamsize(L1) * 4);
@@ -884,8 +917,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // kernels' instruction-set level (SimdLevel), then any warning. It is kept
     // for take_report(), not printed here.
     g_report = std::format("info string NNUE evaluation using {} (gen{}y: int8 L1={} L2={} L3={}, {} phase blocks, {} output buckets, "
-                           "relation lanes T={}, {} rows, lanes in bytes of {} steps with sums up to {} and {}{}{}{}), SIMD level {}\n",
+                           "relation lanes T={}, {} rows, lanes in bytes of {} steps with sums up to {} and {}{}{}{}{}), SIMD level {}\n",
                            name, L1, L1, L2, L3, blocks, NB, T, NR, LANE_ONE, 255 - g_windows.board, 255 - g_windows.rel,
+                           g_gone ? ", rows for the men that are gone" : "",
                            g_shelter ? std::format(", the king's row of kind {}", g_shelter) : "", LAYOUT & 32 ? ", L3 reads both directions" : "",
                            g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
     return true;
@@ -934,6 +968,11 @@ struct FeatureRows {
         const int plane = int(piece_type_of(piece)) * 2 + (int(piece >= BLACK_PAWN) ^ p);   // an own piece's, then the same of the enemy
         return first + size_t(plane * NUM_SQ + (sq ^ turn)) * NNUE_L1;
     }
+    // The step for one more man of a kind gone from a side that has `left` of them now, or nullptr if that is no fewer than at
+    // the start or the network has no such rows
+    const Lane* gone(int side, int pt, int left) const {
+        return g_gone && left < MEN_AT_START[pt] ? first + size_t((side ^ p) * NUM_SQ + gone_place(pt, left)) * NNUE_L1 : nullptr;
+    }
     // The row of the side's own king on the board `by`, twelve bitboards, White's first. The bucket names his square, so his
     // plane's 64 rows can tell which pawns stand around him (g_shelter)
     const Lane* king(const Bitboard* by) const {
@@ -980,13 +1019,14 @@ static inline RefreshEntry* refresh_cache() {
 static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumulator& a, int p, int block) {
     const FeatureRows row(p, ksq, block);
     RefreshEntry& e = refresh_cache()[(block * 2 + p) * NUM_SQ + ksq];
-    if (e.net_id != g_net_id) {
+    const bool fresh = e.net_id != g_net_id;   // the entry has no board yet, and nobody counts as gone
+    if (fresh) {
         std::memcpy(e.acc, ft_b.data(), sizeof(e.acc));
         std::memset(e.pieces, 0, sizeof(e.pieces));
         e.king = nullptr;
         e.net_id = g_net_id;
     }
-    const Lane* gone_rows[NUM_SQ];
+    const Lane* gone_rows[NUM_SQ];   // 32 men and 30 steps at the most, in either
     const Lane* added_rows[NUM_SQ];
     int ngone = 0, nadded = 0;
     if (const Lane* const king = row.king(&pieces[0][0]); king != e.king) {
@@ -997,7 +1037,13 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
         for (int pt = PAWN; pt <= KING; ++pt) {
             Bitboard now = pieces[c][pt];
             Bitboard was = e.pieces[c][pt];
-            if (now == was || (pt == KING && c == p)) continue;
+            if ((now == was && !fresh) || (pt == KING && c == p)) continue;
+            if (g_gone && pt != KING)
+                for (int left = fresh ? MEN_AT_START[pt] : popcount(was), to = popcount(now); left != to; ) {
+                    const bool goes = left > to;
+                    const Lane* const step = row.gone(c, pt, goes ? --left : left++);
+                    if (step) (goes ? added_rows[nadded++] : gone_rows[ngone++]) = step;
+                }
             Piece pc = make_piece(Color(c), PieceType(pt));
             for (Bitboard gone = was & ~now; gone; ) gone_rows[ngone++] = row(pop_lsb(gone), pc);
             for (Bitboard added = now & ~was; added; ) added_rows[nadded++] = row(pop_lsb(added), pc);
@@ -1070,14 +1116,14 @@ static void apply_delta(const PlyDelta& d, const v5rel::Bd* board, const Accumul
     }
     const Piece rook = make_piece(us, ROOK);
     // Per side: + the moved piece on its new square, - it on the old one, then
-    // - the captured piece, or for castling - and + the rook.
+    // - the captured piece and + the step for one more man gone, or for castling - and + the rook.
     DeltaRows jobs[2];
     int njobs = 0;
     for (int p = p_begin; p < p_end; ++p) {
         const FeatureRows row(p, d.ksq[p], d.block);
         jobs[njobs++] = {parent.v[p], child.v[p], row(to, to_pc), row(from, from_pc),
                          castling ? row(rfrom, rook) : cap_pc != NO_PIECE ? row(cap_sq, cap_pc) : nullptr,
-                         castling ? row(rto, rook) : nullptr};
+                         castling ? row(rto, rook) : cap_pc != NO_PIECE ? row.gone(them, piece_type_of(cap_pc), d.left) : nullptr};
     }
     if (moved_pt == PAWN || (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN)) pawn_delta(d, board, jobs, p_begin, p_end);
     else NNUE_K(update_lanes)(jobs, njobs);
@@ -1490,13 +1536,16 @@ static void check_psq_lanes(const Position& pos) {
     for (int p = 0; p < 2; ++p) {
         std::vector<int32_t> sum(ft_b.begin(), ft_b.end());
         const FeatureRows rows(p, pos.king_sq(Color(p)), phase_block(popcount(pos.pieces())));
+        const auto add = [&](const Lane* row) { for (int l = 0; l < NNUE_L1; ++l) sum[l] += row[l]; };
         KingBoard board;
         note_board(pos, board);
         for (Bitboard b = pos.pieces(); b;) {
             const Square sq = pop_lsb(b);
-            const Lane* const row = sq == pos.king_sq(Color(p)) ? rows.king(&board.pieces[0][0]) : rows(sq, pos.piece_on(sq));
-            for (int l = 0; l < NNUE_L1; ++l) sum[l] += row[l];
+            add(sq == pos.king_sq(Color(p)) ? rows.king(&board.pieces[0][0]) : rows(sq, pos.piece_on(sq)));
         }
+        for (int side = 0; g_gone && side < 2; ++side)
+            for (int pt = PAWN; pt <= QUEEN; ++pt)
+                for (int left = popcount(pos.pieces(Color(side), PieceType(pt))); left < MEN_AT_START[pt]; ++left) add(rows.gone(side, pt, left));
         for (int l = 0; l < NNUE_L1; ++l)
             if (Lane(sum[l]) != a.v[p][l]) {
                 std::fprintf(stderr, "NNUE ACC MISMATCH ply=%d p=%d l=%d ref=%d inc=%d fen=%s\n", pos.state_ply(), p, l, int(sum[l]),
@@ -1663,8 +1712,13 @@ void update(Position& pos, Move m, Piece moved, PieceType captured) {
     // passant arrives with no captured type: its square was empty).
     const int men = popcount(pos.pieces());
     d.block = uint8_t(phase_block(men));
-    if (g_blocks > 1 && (captured != PT_NONE || m.is_en_passant()) && phase_block(men + 1) != d.block)
+    const PieceType taken = m.is_en_passant() ? PAWN : captured;
+    if (g_blocks > 1 && taken != PT_NONE && phase_block(men + 1) != d.block)
         d.rebuild = 3;
+    if (g_gone) {
+        if (m.is_promotion()) d.rebuild = 3;   // it changes the numbers of two kinds of men
+        if (taken != PT_NONE) d.left = uint8_t(popcount(pos.pieces(~us, taken)));
+    }
     d.null_move = false;
     d.current[0] = d.current[1] = false;
     rel_snapshot(pos, rel_boards()[ply]);
