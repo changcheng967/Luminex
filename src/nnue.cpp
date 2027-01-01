@@ -1028,30 +1028,36 @@ static void apply_delta(const PlyDelta& d, const v5rel::Bd* board, const Accumul
         cap_pc = make_piece(them, d.captured);
     }
     const Piece rook = make_piece(us, ROOK);
-    Bitboard pawns[2] = {0, 0};   // where pawns of White and of Black come or go, which the row of a king may tell
-    if (moved_pt == PAWN) pawns[us] = square_bb(from) | (promo ? 0 : square_bb(to));
-    if (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN) pawns[them] = square_bb(cap_sq);
-    // Per side: + the moved piece on its new square, - it on the old one, then - the captured piece, or for castling - and +
-    // the rook, or - and + the row of its own king. After a capture that one takes a pass of its own.
+    // Per side: + the moved piece on its new square, - it on the old one, then
+    // - the captured piece, or for castling - and + the rook.
     DeltaRows jobs[2];
-    const Lane* kings[2][2] = {};
     int njobs = 0;
     for (int p = p_begin; p < p_end; ++p) {
         const FeatureRows row(p, d.ksq[p], d.block);
-        const Lane *was = nullptr, *now = nullptr;
-        if ((pawns[0] | pawns[1]) && row.tells(pawns)) {
-            was = row.king(board[-1].by);
-            now = row.king(board->by);
-            if (was == now) was = now = nullptr;
-        }
-        const bool capture = cap_pc != NO_PIECE;
         jobs[njobs++] = {parent.v[p], child.v[p], row(to, to_pc), row(from, from_pc),
-                         castling ? row(rfrom, rook) : capture ? row(cap_sq, cap_pc) : was, castling ? row(rto, rook) : capture ? nullptr : now};
-        if (capture) { kings[p][0] = was; kings[p][1] = now; }
+                         castling ? row(rfrom, rook) : cap_pc != NO_PIECE ? row(cap_sq, cap_pc) : nullptr,
+                         castling ? row(rto, rook) : nullptr};
+    }
+    if (moved_pt != PAWN && (cap_pc == NO_PIECE || piece_type_of(cap_pc) != PAWN)) {
+        NNUE_K(update_lanes)(jobs, njobs);
+        return;
+    }
+    // Where a pawn comes or goes, a side's own king may get another row: - and + it, in the same pass if nothing was captured
+    Bitboard pawns[2] = {0, 0};   // the squares where pawns of White and of Black come or go
+    if (moved_pt == PAWN) pawns[us] = square_bb(from) | (promo ? 0 : square_bb(to));
+    if (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN) pawns[them] = square_bb(cap_sq);
+    struct { const Lane *was = nullptr, *now = nullptr; } late[2];
+    for (int p = p_begin; p < p_end; ++p) {
+        const FeatureRows row(p, d.ksq[p], d.block);
+        if (!row.tells(pawns)) continue;
+        const Lane *const was = row.king(board[-1].by), *const now = row.king(board->by);
+        if (was == now) continue;
+        if (cap_pc != NO_PIECE) late[p] = {was, now};
+        else { jobs[p - p_begin].sub1 = was; jobs[p - p_begin].add1 = now; }
     }
     NNUE_K(update_lanes)(jobs, njobs);
     for (int p = p_begin; p < p_end; ++p)
-        if (kings[p][0]) NNUE_K(refresh_cached)(child.v[p], &kings[p][0], 1, &kings[p][1], 1, child.v[p]);
+        if (late[p].was) NNUE_K(refresh_cached)(child.v[p], &late[p].was, 1, &late[p].now, 1, child.v[p]);
 }
 
 // ---- the relation lanes ----
