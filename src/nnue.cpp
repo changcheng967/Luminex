@@ -212,18 +212,14 @@ static const int KingBuckets[NUM_SQ] = {
     -1, -1, -1, -1,  3,  2,  1,  0,
 };
 
-// The pawns that the row of a side's own king tells of (FeatureRows::king): its own within two ranks before him and the other
-// side's within four, on his file and the two beside it
-struct KingPawns { Bitboard own, other; };
-static constexpr auto KING_PAWNS = [] {
-    std::array<std::array<KingPawns, NUM_SQ>, 2> at{};
+// The six squares before a side's king, on his file and the two beside it, whose own pawns his row tells of (FeatureRows::king)
+static constexpr auto BEFORE_KING = [] {
+    std::array<std::array<Bitboard, NUM_SQ>, 2> at{};
     for (int side = 0; side < 2; ++side)
         for (int k = 0; k < NUM_SQ; ++k)
             for (int q = 0; q < NUM_SQ; ++q) {
                 const int up = ((q >> 3) - (k >> 3)) * (side ? -1 : 1), aside = (q & 7) - (k & 7);
-                if (up < 1 || aside < -1 || aside > 1) continue;
-                if (up <= 2) at[size_t(side)][size_t(k)].own |= Bitboard(1) << q;
-                if (up <= 4) at[size_t(side)][size_t(k)].other |= Bitboard(1) << q;
+                if (up >= 1 && up <= 2 && aside >= -1 && aside <= 1) at[size_t(side)][size_t(k)] |= Bitboard(1) << q;
             }
     return at;
 }();
@@ -702,7 +698,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // LNY8, little-endian, every tensor after its int32 element count: "LNY8". int32 L1, L2, L3, NI (piece-square
     // rows), NB (output buckets), T (relation lanes), NR (rows of the relation table), ONE (a lane's
     // steps to the top of SCReLU's window), TOP and RTOP (the first step above the window of the piece-square sums and
-    // above that of the relation sums), LAYOUT, which is 58: a side's own king's rows tell of the pawns before him
+    // above that of the relation sums), LAYOUT, which is 42: a side's own king's rows tell of the pawns before him
     // (FeatureRows::king) and L3 reads both directions of L2's sums (TailView), its weights for those below 0 behind the
     // others. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
     // rel[NR][T] in those steps: v5rel's 54,472 relations, 1,488 rows that nothing reads (gen1024w had its pawn pairs
@@ -724,8 +720,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     }
     v5rel::init();
     const int more = v5rel::n_rows() + 1488;   // the first of the four families' rows
-    if (LAYOUT != 58 || NR <= more || NR >= 1 << 20) {
-        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layout 58 with more than %d\n", LAYOUT, NR, more);
+    if (LAYOUT != 42 || NR <= more || NR >= 1 << 20) {
+        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layout 42 with more than %d\n", LAYOUT, NR, more);
         return false;
     }
     // The windows hold SCReLU's, and together they reach 255 steps and more below 0, as activate() has it
@@ -902,26 +898,19 @@ struct FeatureRows {
         return first + size_t(plane * NUM_SQ + (sq ^ turn)) * NNUE_L1;
     }
     // The row of the side's own king on the board `by`, twelve bitboards, White's first. The bucket names his square, so which
-    // of his plane's 64 rows it is tells of the pawns before him (KING_PAWNS): bits 0 to 2 that one of his own stands on the
-    // file beside his toward the middle, on his and on the one beyond, bits 3 to 5 the same of the other side's
+    // of his plane's 64 rows it is tells where own pawns stand before him (BEFORE_KING): bits 0 to 2 right before him, on the
+    // file beside his toward the middle, on his and on the one beyond, bits 3 to 5 the same a rank further
     const Lane* king(const Bitboard* by) const {
-        const KingPawns& before = KING_PAWNS[size_t(p)][size_t(ksq)];
-        const auto files = [&](Bitboard pawns) {   // the same three from the left to the right
-            pawns |= pawns >> 32;
-            pawns |= pawns >> 16;
-            pawns |= pawns >> 8;
-            return int((pawns & 0xFF) << 1 >> (ksq & 7) & 7);
-        };
+        Bitboard pawns = by[6 * p + PAWN] & BEFORE_KING[size_t(p)][size_t(ksq)];
+        if (p) pawns = std::byteswap(pawns);
+        pawns >>= (ksq ^ (p ? 56 : 0)) + 7 & 63;   // from the square up and left of him on
         static constexpr uint8_t REVERSED[8] = {0, 4, 2, 6, 1, 5, 3, 7};
-        const int own = files(by[6 * p + PAWN] & before.own), other = files(by[6 * (p ^ 1) + PAWN] & before.other);
-        const int at = turn & 7 ? REVERSED[own] | REVERSED[other] << 3 : own | other << 3;
+        const int rank1 = int(pawns & 7), rank2 = int(pawns >> 8 & 7);
+        const int at = turn & 7 ? REVERSED[rank1] | REVERSED[rank2] << 3 : rank1 | rank2 << 3;
         return first + size_t(2 * KING * NUM_SQ + at) * NNUE_L1;
     }
-    // Whether that row may be another one once pawns of White (by[0]) or Black (by[1]) have come or gone on these squares
-    bool tells(const Bitboard (&by)[2]) const {
-        const KingPawns& before = KING_PAWNS[size_t(p)][size_t(ksq)];
-        return (by[p] & before.own) | (by[p ^ 1] & before.other);
-    }
+    // Whether that row is another one once own pawns have come or gone on these squares
+    bool tells(Bitboard pawns) const { return pawns & BEFORE_KING[size_t(p)][size_t(ksq)]; }
 };
 
 // Refresh cache: per perspective, own-king square and phase block, the lanes
@@ -993,14 +982,12 @@ static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
 // it, in the same pass if nothing was captured, else in one more. jobs are those of sides [p_begin, p_end)
 [[gnu::noinline]] static void pawn_delta(const PlyDelta& d, const v5rel::Bd* board, DeltaRows* jobs, int p_begin, int p_end) {
     const Bitboard *const was = board[-1].by, *const now = board->by;
-    const Bitboard pawns[2] = {was[PAWN] ^ now[PAWN], was[6 + PAWN] ^ now[6 + PAWN]};   // where White's and Black's come or go
     DeltaRows late[2];
     int nlate = 0;
     for (int p = p_begin; p < p_end; ++p) {
         const FeatureRows row(p, d.ksq[p], d.block);
-        if (!row.tells(pawns)) continue;
+        if (!row.tells(was[6 * p + PAWN] ^ now[6 * p + PAWN])) continue;
         const Lane *const gone = row.king(was), *const added = row.king(now);
-        if (gone == added) continue;
         DeltaRows& job = jobs[p - p_begin];
         if (job.sub1) late[nlate++] = {job.child, job.child, added, gone, nullptr, nullptr};
         else { job.sub1 = gone; job.add1 = added; }
