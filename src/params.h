@@ -77,9 +77,6 @@ inline constexpr int LMR_CAPTURE_HIST = 68;       // taken off for 1024 points o
 inline constexpr int LMR_VICTIM[6] = {166, 622, 657, 1016, 2021, 0};   // taken off for the piece a capture takes
 inline constexpr int LMR_ALPHA_GAP = 984;         // added for each centipawn the eval lies below alpha, hundredths
 inline constexpr int LMR_GAP_MIN = -50, LMR_GAP_MAX = 75;   // that gap counts between these, centipawns
-inline constexpr int LMR_ALL_NODE = 268;          // an all node adds the sum times this over the divisor that follows
-inline constexpr int LMR_ALL_PLY = 256;           // that divisor for each ply of depth
-inline constexpr int LMR_ALL_OFFSET = 286;        // and what is added to it
 inline constexpr int LMR_DEEPER = 2;              // the most a move is searched deeper, plies
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one

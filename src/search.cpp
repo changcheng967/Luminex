@@ -1794,9 +1794,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // shape is Stockfish's, its terms that read an eval, a correction, a history or a piece are in our units: more
         // at cut nodes by Marco Costalba (2013) and there without a hash move by candirufish (2023), less on the PV by
         // MJZ1977 (2019), the hash move and the history of captures by VoyagerOne (2017 and 2016), the child's cutoffs
-        // by candirufish (2022), a move searched deeper by Michael Chaly (2021), the correction by Shawn Xu (2024), the
-        // scale at all nodes by Stefan Geschwentner (2025), alpha less the eval by Adarsh Das (2026) and the bound by
-        // the root's depth by Joost VandeVondele (2026). The chessprogramming wiki describes the product of logarithms
+        // by candirufish (2022), a move searched deeper by Michael Chaly (2021), the correction by Shawn Xu (2024), alpha
+        // less the eval by Adarsh Das (2026) and the bound by the root's depth by Joost VandeVondele (2026). The
+        // chessprogramming wiki describes the product of logarithms
         const bool reduced = depth >= 2 && moves_played > 0;
         Depth new_depth = full_depth;
         if (reduced || (depth >= 2 && !pv_node)) {
@@ -1817,7 +1817,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             } else if (m.is_capture()) {
                 r -= LMR_VICTIM[captured_pt] + LMR_CAPTURE_HIST * cap_hist / 1024;
             }
-            if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
