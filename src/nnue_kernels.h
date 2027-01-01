@@ -82,7 +82,8 @@ struct TailView {
 
 // One side of a child accumulator, from its parent's lanes and the feature
 // rows its move changes: parent + add0 - sub0, then - sub1 and + add1 where
-// given (a capture has sub1, castling both), in wrapping arithmetic.
+// given (a capture has sub1, castling both), in wrapping arithmetic. The child
+// may be the parent itself.
 struct DeltaRows {
     const Lane* parent;
     Lane* child;
