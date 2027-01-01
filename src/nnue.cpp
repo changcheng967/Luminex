@@ -212,9 +212,23 @@ static const int KingBuckets[NUM_SQ] = {
     -1, -1, -1, -1,  3,  2,  1,  0,
 };
 
-// What the row of a side's own king tells (FeatureRows::king): 0 his square, 1 the own pawns before him, 2 the pawns before
-// both kings, 3 both sides' pawns before him
+// What the row of a side's own king tells (FeatureRows::king): 0 his square, 1 the own pawns before him, 3 both sides' pawns
+// before him, and the squares where these pawns stand, by the side, the half of the row's six bits and the king's square
 static int g_shelter = 0;
+static Bitboard g_before[2][2][NUM_SQ];
+static void set_shelter(int kind) {
+    g_shelter = kind;
+    for (int side = 0; side < 2; ++side)
+        for (int k = 0; k < NUM_SQ; ++k) {
+            g_before[side][0][k] = g_before[side][1][k] = 0;
+            for (int q = 0; q < NUM_SQ; ++q) {
+                const int up = ((q >> 3) - (k >> 3)) * (side ? -1 : 1);
+                if (std::abs((q & 7) - (k & 7)) > 1 || up < 1) continue;   // his file and the two beside it, in the ranks before him
+                if (up <= (kind == 3 ? 2 : 1)) g_before[side][0][k] |= square_bb(Square(q));
+                if (kind == 3 ? up <= 4 : up == 2) g_before[side][1][k] |= square_bb(Square(q));
+            }
+        }
+}
 
 // The feature rows, a byte a weight. In 2 MiB pages where the system allows (LargeArray): the updates read them at
 // random.
@@ -690,9 +704,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // LNY8, little-endian, every tensor after its int32 element count: "LNY8". int32 L1, L2, L3, NI (piece-square
     // rows), NB (output buckets), T (relation lanes), NR (rows of the relation table), ONE (a lane's
     // steps to the top of SCReLU's window), TOP and RTOP (the first step above the window of the piece-square sums and
-    // above that of the relation sums), LAYOUT, which is 2, and 8, 16 or 24 more where the rows of a side's own king tell one of
-    // three kinds of pawns before the kings (FeatureRows::king), and 32 more where L3 has weights for both directions of L2's
-    // sums (TailView), L2's first and then as many again. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
+    // above that of the relation sums), LAYOUT, which is 2, and 8 or 24 more where the rows of a side's own king tell of the pawns
+    // before him (FeatureRows::king), and 32 more where L3 has weights for both directions of L2's sums (TailView), as many
+    // again behind the first ones. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
     // rel[NR][T] in those steps: v5rel's 54,472 relations, 1,488 rows that nothing reads (gen1024w had its pawn pairs
     // there), then four families of rows, which the file names before the tails: int32 families, then for each in the
     // table's order its four-letter tag, int32 rows, int32 keys and int64 key[keys]. They are PAWN, the pawns' shapes, a
@@ -712,8 +726,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     }
     v5rel::init();
     const int more = v5rel::n_rows() + 1488;   // the first of the four families' rows
-    if (LAYOUT >> 6 || (LAYOUT & 7) != 2 || NR <= more || NR >= 1 << 20) {
-        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layouts of 2 and steps of 8 to 58 with more than %d\n", LAYOUT, NR, more);
+    const int kind = LAYOUT >> 3 & 3;   // g_shelter
+    if (LAYOUT >> 6 || (LAYOUT & 7) != 2 || kind == 2 || NR <= more || NR >= 1 << 20) {
+        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows 2, 10, 26 and these with 32 more, with more than %d\n", LAYOUT, NR, more);
         return false;
     }
     // The windows hold SCReLU's, and together they reach 255 steps and more below 0, as activate() has it
@@ -729,7 +744,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // leave a half-loaded net marked usable.
     g_loaded = false;
     g_blocks = blocks;
-    g_shelter = LAYOUT >> 3 & 3;
+    set_shelter(kind);
     g_windows = {256 - TOP, 256 - RTOP};
     // Reads the count before a table and compares it, before any room is made for that table
     const auto counted = [&](int32_t n, const char* what) -> bool {
@@ -885,9 +900,9 @@ bool load_embedded() {
 // Side p's feature rows with its king on ksq, in a phase block (HalfKAv2_hm): the king's bucket, and in it a row for each
 // piece on each square, the board turned so that the side moves up and its king stands on files e to h
 struct FeatureRows {
-    int p, turn;         // turn: what a square is XORed with
+    int p, ksq, turn;    // turn: what a square is XORed with
     const Lane* first;   // the bucket's first row
-    FeatureRows(int side, int ksq, int block) : p(side), turn((side ? 56 : 0) ^ ((ksq & 7) < 4 ? 7 : 0)) {
+    FeatureRows(int side, int king_sq, int block) : p(side), ksq(king_sq), turn((side ? 56 : 0) ^ ((king_sq & 7) < 4 ? 7 : 0)) {
         first = &ft_w[size_t(block * NUM_INPUTS + KingBuckets[ksq ^ turn] * NUM_PLANES) * NNUE_L1];
     }
     const Lane* operator()(int sq, Piece piece) const {
@@ -895,25 +910,25 @@ struct FeatureRows {
         return first + size_t(plane * NUM_SQ + (sq ^ turn)) * NNUE_L1;
     }
     // The row of the side's own king on the board `by`, twelve bitboards, White's first. The bucket names his square, so his
-    // plane's 64 rows tell which pawns stand before the kings, by six bits: three files, his own and the two beside it as the
-    // side sees them, for each of two facts. In a network of the first kind an own pawn right before him, then one a rank
-    // further up. Of the second kind an own pawn right before him, then one of the other side's right before the other king. Of
-    // the third kind an own pawn within two ranks before him, then one of the other side's within four
+    // plane's 64 rows can tell which pawns stand before him, by six bits: the three files of g_before as the side sees them,
+    // for each of two facts. In a network of the first kind an own pawn stands right before him, or a rank further up. In one
+    // of the third kind an own pawn stands within two ranks before him, or one of the other side's within four
     const Lane* king(const Bitboard* by) const {
-        const auto before = [&](int side, int men, int up) {   // the pawns of `men` that stand up ranks before a side's king, as three bits
-            const int ksq = lsb(by[6 * side + KING]), rank = (ksq >> 3) + (side ? -up : up);
-            const unsigned x = unsigned(rank) > 7 ? 0 : unsigned((by[6 * men + PAWN] >> (8 * rank) & 0xFF) << 1) >> (ksq & 7) & 7;
+        const auto files = [&](int half) {
+            Bitboard b = by[6 * whose(half) + PAWN] & g_before[p][half][ksq];
+            b |= b >> 32;
+            b |= b >> 16;
+            b |= b >> 8;
+            const unsigned x = unsigned(b & 0xFF) << 1 >> (ksq & 7) & 7;
             return turn & 7 ? x >> 2 | (x & 2) | (x & 1) << 2 : x;
         };
-        unsigned at = before(p, p, 1);
-        if (!g_shelter) at = unsigned(lsb(by[6 * p + KING]) ^ turn);
-        else if (g_shelter == 1) at |= before(p, p, 2) << 3;
-        else if (g_shelter == 2) at |= before(p ^ 1, p ^ 1, 1) << 3;
-        else {
-            at |= before(p, p, 2);
-            for (int up = 1; up <= 4; ++up) at |= before(p, p ^ 1, up) << 3;
-        }
+        const unsigned at = g_shelter ? files(0) | files(1) << 3 : unsigned(ksq ^ turn);
         return first + size_t(2 * KING * NUM_SQ + at) * NNUE_L1;
+    }
+    int whose(int half) const { return half && g_shelter == 3 ? p ^ 1 : p; }   // the side of the pawns that half of the row tells of
+    // Whether that row may be another one once pawns of White (by[0]) or Black (by[1]) have come or gone on these squares
+    bool tells(const Bitboard (&by)[2]) const {
+        return (by[whose(0)] & g_before[p][0][ksq]) | (by[whose(1)] & g_before[p][1][ksq]);
     }
 };
 
@@ -1013,23 +1028,30 @@ static void apply_delta(const PlyDelta& d, const v5rel::Bd* board, const Accumul
         cap_pc = make_piece(them, d.captured);
     }
     const Piece rook = make_piece(us, ROOK);
-    // Per side: + the moved piece on its new square, - it on the old one, then
-    // - the captured piece, or for castling - and + the rook.
+    Bitboard pawns[2] = {0, 0};   // where pawns of White and of Black come or go, which the row of a king may tell
+    if (moved_pt == PAWN) pawns[us] = square_bb(from) | (promo ? 0 : square_bb(to));
+    if (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN) pawns[them] = square_bb(cap_sq);
+    // Per side: + the moved piece on its new square, - it on the old one, then - the captured piece, or for castling - and +
+    // the rook, or - and + the row of its own king. After a capture that one takes a pass of its own.
     DeltaRows jobs[2];
+    const Lane* kings[2][2] = {};
     int njobs = 0;
     for (int p = p_begin; p < p_end; ++p) {
         const FeatureRows row(p, d.ksq[p], d.block);
+        const Lane *was = nullptr, *now = nullptr;
+        if ((pawns[0] | pawns[1]) && row.tells(pawns)) {
+            was = row.king(board[-1].by);
+            now = row.king(board->by);
+            if (was == now) was = now = nullptr;
+        }
+        const bool capture = cap_pc != NO_PIECE;
         jobs[njobs++] = {parent.v[p], child.v[p], row(to, to_pc), row(from, from_pc),
-                         castling ? row(rfrom, rook) : cap_pc != NO_PIECE ? row(cap_sq, cap_pc) : nullptr,
-                         castling ? row(rto, rook) : nullptr};
+                         castling ? row(rfrom, rook) : capture ? row(cap_sq, cap_pc) : was, castling ? row(rto, rook) : capture ? nullptr : now};
+        if (capture) { kings[p][0] = was; kings[p][1] = now; }
     }
     NNUE_K(update_lanes)(jobs, njobs);
-    if (moved_pt == PAWN || moved_pt == KING || (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN))   // a king's row tells of these
-        for (int p = p_begin; p < p_end; ++p) {
-            const FeatureRows row(p, d.ksq[p], d.block);
-            const Lane *const was = row.king(board[-1].by), *const now = row.king(board->by);
-            if (was != now) NNUE_K(refresh_cached)(child.v[p], &was, 1, &now, 1, child.v[p]);
-        }
+    for (int p = p_begin; p < p_end; ++p)
+        if (kings[p][0]) NNUE_K(refresh_cached)(child.v[p], &kings[p][0], 1, &kings[p][1], 1, child.v[p]);
 }
 
 // ---- the relation lanes ----
