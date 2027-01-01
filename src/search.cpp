@@ -2159,8 +2159,25 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             };
             int asked = std::numeric_limits<int>::min();
             Value most_gone = NOTHING_HERE;   // what the best that went is worth at most, kept for the end of the list (bar_late)
-            for (int i = 0; i < quiets_made; ++i)   // neither the hash move nor the one left out speaks for those that go
-                if (quiets[i].move == tt_move || quiets[i].move == left_out) quiet_odds[i] = std::numeric_limits<int32_t>::max();
+            // Neither the hash move nor the one left out nor one that is not legal speaks for those that go, and no check goes
+            const auto judge_apart = [&](int i, bool legal, bool checks) {
+                if (!legal) quiets[i].value = NOTHING_HERE;
+                if (!legal || checks) quiet_odds[i] = std::numeric_limits<int32_t>::max();
+            };
+            const Bitboard look_at = pos.king_blockers(stm) | check_squares->blockers
+                                   | (pos.pieces(stm, PAWN) & (stm == WHITE ? BB_RANK_7 : BB_RANK_2));
+            for (int i = 0; i < quiets_made; ++i) {
+                const Move m = quiets[i].move;
+                if ((look_at & square_bb(m.from())) || m == left_out)
+                    judge_apart(i, m != left_out && pos.legal(m, true),
+                                check_squares->gives_check(pos, m, PieceType(quiets[i].place >> 6)));
+                if (m == tt_move) quiet_odds[i] = std::numeric_limits<int32_t>::max();
+            }
+            for (int i = quiets_made; i-- > 0 && quiets[i].place >> 6 == KING;) {
+                const Move m = quiets[i].move;
+                if (m.is_castling()) judge_apart(i, pos.legal(m, true), check_squares->gives_check(pos, m, KING));
+                else if (attacked & square_bb(m.to())) judge_apart(i, false, false);
+            }
             while (!quiet_moves_done()) {
                 if (bar_stands && may_prune()) {
                     const int left = depth - 1 - (log_table[std::min(depth, 255)] * log_table[moves_met + 1] * rank_slope / 512
