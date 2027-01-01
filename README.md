@@ -96,7 +96,7 @@ of every run.
 
 ## Credits and license
 
-Luminex is copyright (C) 2025-2026 Cheng Chang and licensed under the
+Luminex is copyright (C) 2025-2027 Cheng Chang and licensed under the
 [GNU General Public License v3.0](LICENSE). Its networks (the `.nnue` files
 attached to releases and the one built into every binary) are under
 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). All copyright
