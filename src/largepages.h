@@ -7,8 +7,8 @@
 // =====================================================================================================================
 
 // Memory for the big tables the search reads at random: the transposition
-// table, the network's feature weights and each thread's reply and pawn
-// histories.
+// table, the network's feature weights and each thread's tables by the
+// replies and by its own pieces.
 //
 // Their pages are 2 MiB where the system allows, since a random read on a
 // 4 KiB page of a big table often waits for a page walk. On Linux the memory

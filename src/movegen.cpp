@@ -14,7 +14,7 @@ namespace luminex {
 // square a1 upwards, and a piece's captures before its quiet moves. The order is a part of the search, where moves of
 // equal scores keep it.
 template<MoveSet T>
-ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
+ScoredMove* generate_moves(const Position& pos, ScoredMove* list, Reach* found = nullptr) {
     constexpr bool CAPTURES = T != MOVES_QUIETS, QUIETS = T != MOVES_CAPTURES;
     const Color us = pos.side_to_move(), them = Color(us ^ 1);
     const Square ksq = pos.king_sq(us);
@@ -98,10 +98,13 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
     }
 
     // Pieces
+    Reach reached{king_attacks_bb(ksq), 0};
     const auto add_kind = [&](PieceType kind, auto attacks_from) {
         for (Bitboard b = pos.pieces(us, kind); b;) {
             const Square from = pop_lsb(b);
-            const Bitboard attacks = attacks_from(from) & reach;
+            const Bitboard all = attacks_from(from), attacks = all & reach;
+            reached.twice |= reached.once & all;
+            reached.once |= all;
             add_all(kind, from, attacks & prey, attacks & empty);
         }
     };
@@ -110,6 +113,7 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list) {
     add_kind(ROOK, [&](Square s) { return rook_attacks_bb(s, ~empty); });
     add_kind(QUEEN, [&](Square s) { return queen_attacks_bb(s, ~empty); });
     add_all(KING, ksq, king_attacks_bb(ksq) & prey, king_attacks_bb(ksq) & empty);
+    if (found) *found = reached;
 
     // Castling, out of check, with the king and the rook on their first squares. legal() checks the path
     if constexpr (QUIETS) {
@@ -145,6 +149,9 @@ ScoredMove* generate(const Position& pos, ScoredMove* moveList) {
 // Explicit template instantiations
 template ScoredMove* generate<MOVES_LEGAL>(const Position& pos, ScoredMove* moveList);
 template ScoredMove* generate<MOVES_CAPTURES>(const Position& pos, ScoredMove* moveList);
-template ScoredMove* generate<MOVES_QUIETS>(const Position& pos, ScoredMove* moveList);
+
+ScoredMove* generate_quiets(const Position& pos, ScoredMove* moveList, Reach& reach) {
+    return generate_moves<MOVES_QUIETS>(pos, moveList, &reach);
+}
 
 } // namespace luminex

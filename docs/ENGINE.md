@@ -115,8 +115,8 @@ the shallower it is. This is ours.
 
 ### Skipping a move
 
-Once one move is searched and does not lose, others may be skipped. Promotions
-never are.
+Once one move is searched and does not lose, others may be skipped. A promotion to
+a queen never is.
 
 - No further quiet move is searched after a number of legal moves that grows
   with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
@@ -172,9 +172,9 @@ the principal variation go one ply deeper.
 
 ### Decided games
 
-From depth 8 on a game counts as decided when the last iteration's score lies 4.5
-or more from zero with all men on the board, or 2 with eight, until an attempt at
-the next iteration takes that back. With eight men or more the better side wins
+From depth 8 on a game counts as decided when the last iteration's score lies 4.1
+or more from zero with all men on the board, or 1.6 with eight, until an attempt
+at the next iteration takes that back. With ten men or more the better side wins
 over 99 of 100 such games. Then only the mate is left to find, and the search
 changes its habits. This is ours. Below the root the sum of a late move's
 reduction grows by a ply and no longer makes a move go deeper, since depth finds
@@ -206,9 +206,14 @@ of the quiet moves and which of them are skipped.
 |---|---|
 | Squares | The squares the move leaves and enters |
 | Replies, four tables | The moves played one, two, three and four plies before |
-| Pawn structure | The pawns on the board |
 | Own pieces | Where the king and pieces of the side to move stand, which is ours |
+| The square | Who fights for the square that the move enters, and whether the piece leaves the attack of a lesser one, which is ours too |
 | Low ply | The first three plies of the search |
+
+A move finds its entry by the type of its piece and the square it enters, in the
+table of the fight by the type alone: whether a lesser piece of the opponent
+attacks that square, whether any does, and whether one more of its own side
+guards it. The engine learns what such a fight is worth.
 
 Their entries are log odds and add up. Five small tables add what the node
 itself says: its type and depth, the moves already searched, the static eval
@@ -229,7 +234,7 @@ the opponent's move that led there gains. Captures have a history of their own,
 by piece, square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
-tables take about 35 MB a thread. They keep what they know from one search to
+tables take about 23 MB a thread. They keep what they know from one search to
 the next, all but the low ply table.
 
 ### Correction history
@@ -573,7 +578,6 @@ Most of these came to us by way of Stockfish or Stash.
 - The cached sums of each king square are known as Finny tables and began in
   Koivisto (Finn Eggers). So did stopping by node effort, and its threat history
   is a part of how threats order the quiet moves.
-- The table of quiet moves by the pawn structure began in Seer.
 - That ProbCut tries a capture in the captures search first is from Ethereal
   (Andrew Grant).
 - Piece-square tables by the number of men were published by the Triumviratus
@@ -598,7 +602,8 @@ Most of these came to us by way of Stockfish or Stash.
 - The correction history learns by a Kalman filter (1960), simplified. That each
   lesson takes a part of an entry back is known from Stockfish's histories.
 - One row for a whole local pattern is Michael Buro's idea, from his Othello
-  program Logistello.
+  program Logistello. ProbCut is his too (1995), with trial searches that grow
+  deeper (1997).
 - Above beta the singular test follows the fail-high singular moves of
   Anantharaman, Campbell and Hsu (1988).
 - Quiet checks at the end of a line, recapture extensions, the exchange test
@@ -628,6 +633,10 @@ Most of these came to us by way of Stockfish or Stash.
 - The correction table of kings and pawns
 - The chance of a quiet move from the move's tables and the node's together, and
   how fast each of them learns
+- The tables of quiet moves by where the own pieces stand and by who fights for
+  the square. The second has relatives: Ethereal (Andrew Grant), Berserk, Halogen,
+  Viridithas and Koivisto tell a history apart by whether the move's squares are
+  attacked
 - The weights of the reductions, set by the moves they miss
 - The habits of the search in a decided game
 - The clock's schedule, its closed form and the stop rule's values

@@ -83,7 +83,7 @@ inline constexpr int LMR_DEEPER = 2;              // the most a move is searched
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
 inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a hash move
-// Once the last iteration's score lies this far from 0 or farther the game is decided. With eight men or more the better
+// Once the last iteration's score lies this far from 0 or farther the game is decided. With ten men or more the better
 // side wins 99 of 100 such games by our own win model (search.cpp). Then only the mate is left to find, and depth finds it:
 // the sum of a late move grows by a ply and makes none go deeper
 inline constexpr int DECIDED_GAME = 1000;         // centipawns
@@ -160,8 +160,8 @@ inline constexpr int HELD_CAPTURE = 1300;         // capture history when that m
 inline constexpr int ODDS = 7040;                 // points of an entry for one unit of the log odds
 inline constexpr int ODDS_LIMIT = 4545;           // no entry goes further than this from 0, thousandths of a unit
 // How far an entry of each table moves for a whole error, thousandths of a unit: main, the replies one, two, three and
-// four plies back, pawns, our own pieces, low-ply
-inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 70, 70, 70};
+// four plies back, who fights for the square, our own pieces, low-ply
+inline constexpr int LESSON_RATE[8] = {25, 110, 80, 80, 50, 62, 70, 70};
 inline constexpr int LESSON_EARLY = 350;          // the first lesson of an entry weighs up to this much more, percent
 inline constexpr int LESSON_EARLY_FADE = 5;       // that part is down to a half after so many, lessons
 inline constexpr int LESSON_PLY = 5;              // a lesson weighs more by this for each ply of depth, percent
