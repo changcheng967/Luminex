@@ -212,6 +212,9 @@ static const int KingBuckets[NUM_SQ] = {
     -1, -1, -1, -1,  3,  2,  1,  0,
 };
 
+// What the row of a side's own king tells (FeatureRows::king): 0 his square, 1 the pawns before him, 2 the pawns before both kings
+static int g_shelter = 0;
+
 // The feature rows, a byte a weight. In 2 MiB pages where the system allows (LargeArray): the updates read them at
 // random.
 static LargeArray<Lane> ft_w;
@@ -685,7 +688,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // LNY8, little-endian, every tensor after its int32 element count: "LNY8". int32 L1, L2, L3, NI (piece-square
     // rows), NB (output buckets), T (relation lanes), NR (rows of the relation table), ONE (a lane's
     // steps to the top of SCReLU's window), TOP and RTOP (the first step above the window of the piece-square sums and
-    // above that of the relation sums), LAYOUT, which is 2. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
+    // above that of the relation sums), LAYOUT, which is 2, or 10 or 18 where the rows of a side's own king tell the first or the
+    // second kind of pawns before the kings (FeatureRows::king). int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
     // rel[NR][T] in those steps: v5rel's 54,472 relations, 1,488 rows that nothing reads (gen1024w had its pawn pairs
     // there), then four families of rows, which the file names before the tails: int32 families, then for each in the
     // table's order its four-letter tag, int32 rows, int32 keys and int64 key[keys]. They are PAWN, the pawns' shapes, a
@@ -705,8 +709,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     }
     v5rel::init();
     const int more = v5rel::n_rows() + 1488;   // the first of the four families' rows
-    if (LAYOUT != 2 || NR <= more || NR >= 1 << 20) {
-        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layout 2 with more than %d\n", LAYOUT, NR, more);
+    if ((LAYOUT != 2 && LAYOUT != 10 && LAYOUT != 18) || NR <= more || NR >= 1 << 20) {
+        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layouts 2, 10 and 18 with more than %d\n", LAYOUT, NR, more);
         return false;
     }
     // The windows hold SCReLU's, and together they reach 255 steps and more below 0, as activate() has it
@@ -722,6 +726,7 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // leave a half-loaded net marked usable.
     g_loaded = false;
     g_blocks = blocks;
+    g_shelter = LAYOUT >> 3;
     g_windows = {256 - TOP, 256 - RTOP};
     // Reads the count before a table and compares it, before any room is made for that table
     const auto counted = [&](int32_t n, const char* what) -> bool {
@@ -827,9 +832,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // kernels' instruction-set level (SimdLevel), then any warning. It is kept
     // for take_report(), not printed here.
     g_report = std::format("info string NNUE evaluation using {} (gen{}y: int8 L1={} L2={} L3={}, {} phase blocks, {} output buckets, "
-                           "relation lanes T={}, {} rows, lanes in bytes of {} steps with sums up to {} and {}{}), SIMD level {}\n",
-                           name, L1, L1, L2, L3, blocks, NB, T, NR, LANE_ONE,
-                           255 - g_windows.board, 255 - g_windows.rel, g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
+                           "relation lanes T={}, {} rows, lanes in bytes of {} steps with sums up to {} and {}{}{}), SIMD level {}\n",
+                           name, L1, L1, L2, L3, blocks, NB, T, NR, LANE_ONE, 255 - g_windows.board, 255 - g_windows.rel,
+                           g_shelter == 1 ? ", the king's row tells his pawns" : g_shelter ? ", the king's row tells both kings' pawns" : "",
+                           g_rel_check ? ", LUMINEX_REL_CHECK on" : "", g_k->name);
     return true;
 }
 
@@ -876,6 +882,19 @@ struct FeatureRows {
         const int plane = int(piece_type_of(piece)) * 2 + (int(piece >= BLACK_PAWN) ^ p);   // an own piece's, then the same of the enemy
         return first + size_t(plane * NUM_SQ + (sq ^ turn)) * NNUE_L1;
     }
+    // The row of the side's own king on the board `by`, twelve bitboards, White's first. The bucket names his square, so his
+    // plane's 64 rows tell which pawns stand before the kings: of six bits the lower three are the squares right before him, on
+    // his file and the two beside it, that hold own pawns, and the upper three those a rank further up or, in a network of the
+    // second kind, those right before the other king that hold that side's pawns. As the side sees the board
+    const Lane* king(const Bitboard* by) const {
+        const auto before = [&](int side, int up) {   // the pawns of a side before its king, up ranks away, as three bits
+            const int ksq = lsb(by[6 * side + KING]), rank = (ksq >> 3) + (side ? -up : up);
+            const unsigned x = unsigned(rank) > 7 ? 0 : unsigned((by[6 * side + PAWN] >> (8 * rank) & 0xFF) << 1) >> (ksq & 7) & 7;
+            return turn & 7 ? x >> 2 | (x & 2) | (x & 1) << 2 : x;
+        };
+        const int at = !g_shelter ? lsb(by[6 * p + KING]) ^ turn : int(before(p, 1) | (g_shelter == 1 ? before(p, 2) : before(p ^ 1, 1)) << 3);
+        return first + size_t(2 * KING * NUM_SQ + at) * NNUE_L1;
+    }
 };
 
 // Refresh cache: per perspective, own-king square and phase block, the lanes
@@ -888,6 +907,7 @@ struct FeatureRows {
 struct alignas(64) RefreshEntry {
     Lane acc[NNUE_L1];
     Bitboard pieces[2][6];   // [color][piece type] of the board acc describes
+    const Lane* king;        // the row in acc of the side's own king, which other men change too
     uint32_t net_id = 0;
 };
 
@@ -907,16 +927,21 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
     if (e.net_id != g_net_id) {
         std::memcpy(e.acc, ft_b.data(), sizeof(e.acc));
         std::memset(e.pieces, 0, sizeof(e.pieces));
+        e.king = nullptr;
         e.net_id = g_net_id;
     }
     const Lane* gone_rows[NUM_SQ];
     const Lane* added_rows[NUM_SQ];
     int ngone = 0, nadded = 0;
+    if (const Lane* const king = row.king(&pieces[0][0]); king != e.king) {
+        if (e.king) gone_rows[ngone++] = e.king;
+        added_rows[nadded++] = e.king = king;
+    }
     for (int c = 0; c < 2; ++c)
         for (int pt = PAWN; pt <= KING; ++pt) {
             Bitboard now = pieces[c][pt];
             Bitboard was = e.pieces[c][pt];
-            if (now == was) continue;
+            if (now == was || (pt == KING && c == p)) continue;
             Piece pc = make_piece(Color(c), PieceType(pt));
             for (Bitboard gone = was & ~now; gone; ) gone_rows[ngone++] = row(pop_lsb(gone), pc);
             for (Bitboard added = now & ~was; added; ) added_rows[nadded++] = row(pop_lsb(added), pc);
@@ -938,9 +963,10 @@ static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
 }
 
 // Sides [p_begin, p_end) of `child` from those of `parent` and the move
-// recorded in d (a ply that rebuilds none of these sides). The move is decoded
+// recorded in d (a ply that rebuilds none of these sides), whose board after
+// the move is *board, the one before it just ahead. The move is decoded
 // once for both sides.
-static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulator& child,
+static void apply_delta(const PlyDelta& d, const v5rel::Bd* board, const Accumulator& parent, Accumulator& child,
                         int p_begin, int p_end) {
     if (d.null_move) {
         for (int p = p_begin; p < p_end; ++p)
@@ -978,6 +1004,12 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
                          castling ? row(rto, rook) : nullptr};
     }
     NNUE_K(update_lanes)(jobs, njobs);
+    if (moved_pt == PAWN || moved_pt == KING || (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN))   // a king's row tells of these
+        for (int p = p_begin; p < p_end; ++p) {
+            const FeatureRows row(p, d.ksq[p], d.block);
+            const Lane *const was = row.king(board[-1].by), *const now = row.king(board->by);
+            if (was != now) NNUE_K(refresh_cached)(child.v[p], &was, 1, &now, 1, child.v[p]);
+        }
 }
 
 // ---- the relation lanes ----
@@ -1387,9 +1419,11 @@ static void check_psq_lanes(const Position& pos) {
     for (int p = 0; p < 2; ++p) {
         std::vector<int32_t> sum(ft_b.begin(), ft_b.end());
         const FeatureRows rows(p, pos.king_sq(Color(p)), phase_block(popcount(pos.pieces())));
+        KingBoard board;
+        note_board(pos, board);
         for (Bitboard b = pos.pieces(); b;) {
             const Square sq = pop_lsb(b);
-            const Lane* const row = rows(sq, pos.piece_on(sq));
+            const Lane* const row = sq == pos.king_sq(Color(p)) ? rows.king(&board.pieces[0][0]) : rows(sq, pos.piece_on(sq));
             for (int l = 0; l < NNUE_L1; ++l) sum[l] += row[l];
         }
         for (int l = 0; l < NNUE_L1; ++l)
@@ -1455,7 +1489,7 @@ static inline bool one_step(PlyDelta* ds, int ply) {
     v5rel::RowLists rows;
     ply_rows(ply, rel_boards(), ds, BOTH, rows);
     Accumulator* const acc = nnue_acc_stack();
-    apply_delta(ds[ply], acc[ply - 1], acc[ply], 0, 2);
+    apply_delta(ds[ply], rel_boards() + ply, acc[ply - 1], acc[ply], 0, 2);
     RelSides* const R = rel_lane_stack();
     for (int p = 0; p < 2; ++p) rel_apply(R[ply - 1].v[p], R[ply].v[p], rows, p);
     ds[ply].current[0] = ds[ply].current[1] = ds[ply].relc[0] = ds[ply].relc[1] = true;
@@ -1496,7 +1530,7 @@ static void make_current(const Position& pos) {
     for (int i = std::min(start[0], start[1]) + 1; i <= ply; ++i) {
         const int p_begin = start[0] < i ? 0 : 1;
         const int p_end   = start[1] < i ? 2 : 1;
-        apply_delta(ds[i], acc_stack[i - 1], acc_stack[i], p_begin, p_end);
+        apply_delta(ds[i], rel_boards() + i, acc_stack[i - 1], acc_stack[i], p_begin, p_end);
         // Two stores, not a loop over [p_begin, p_end), which clang turns into a call to memset.
         if (p_begin == 0) ds[i].current[0] = true;
         if (p_end == 2) ds[i].current[1] = true;
