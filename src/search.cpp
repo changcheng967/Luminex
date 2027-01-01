@@ -299,6 +299,9 @@ inline void prefetch_eval_cache(uint64_t key) {
     __builtin_prefetch(&worker->eval_cache[uint32_t(key) & (EVAL_CACHE_SIZE - 1)], 0, 3);
 }
 
+// Lab: the state index of the root, from which a row's moves count
+static int tree_root = 0;
+
 // The uncorrected eval from the thread's cache, or computed and kept there.
 // Every check is odd, so a slot never written, which holds 0, matches no position.
 inline Value cached_evaluate(const Position& pos) {
@@ -308,6 +311,17 @@ inline Value cached_evaluate(const Position& pos) {
     if (e.check != check) {
         e.value = int32_t(evaluate(pos));
         e.check = check;
+        // Lab: chosen by the key, so that the choice knows nothing of the search. The moves behind the FEN are those
+        // that the stack holds, 0000 for a pass. A child that is only looked at for its eval has none of its own there,
+        // so whoever reads them plays them and compares
+        if (const int rows = SPSAParams::get().tree_rows; rows && uint32_t(key >> 16) % uint32_t(rows) == 0) {
+            std::string line = "row " + pos.fen() + " moves";
+            for (int i = 0; i < pos.state_ply() - tree_root; ++i) {
+                const Move m = worker->stack[i].current_move;
+                line += " " + (m == MOVE_NULL || m == MOVE_NONE ? std::string("0000") : to_uci_string(m));
+            }
+            safe_output(line + "\n");
+        }
     }
     return Value(e.value);
 }
@@ -2499,6 +2513,7 @@ Move search(Position& pos, const SearchBudget& request) {
     worker = main_search_worker;   // the evals of the last moves come from its tables
     play_to_root(pos);
     pos.mark_root();
+    tree_root = pos.state_ply();
     root_side.store(int(pos.side_to_move()), std::memory_order_relaxed);
 
     ScoredMove initial_moves[MAX_MOVES];
