@@ -251,7 +251,7 @@ struct SearchWorker {
     // the move enters, and what the node itself says.
     int16_t move_odds[2][64][64] = {};
     int16_t low_ply_odds[4][12][64] = {};
-    int16_t fight_odds[2][6][8] = {};     // whether the piece leaves a lesser man's attack, its type, Contest::at
+    int16_t fight_odds[6][8] = {};        // the type of the piece that moves, Contest::at
     NodeOdds node_odds;
     // What each root move, by its squares, was worth when it was last searched. Emptied before every search
     int16_t root_value[64][64];
@@ -583,10 +583,11 @@ struct Contest {
 // returns their sum. A move's place in a row is the type of its piece times 64 plus the square it enters. The hash move
 // comes before the others are listed, so nothing is known of the fight for its square
 static const SPSAParams& lab = SPSAParams::get();   // the lab's own switches and numbers
-static const int16_t no_squares[4096] = {}, no_fight[2][6][8] = {};   // what a silent table says to the order
+static const int16_t no_squares[4096] = {}, no_fight[6][8] = {};   // what a silent table says to the order
 inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& own_row, PieceToHistory& pawn_row,
                        const Contest* contest, Piece pc, Move m, Voices& v) {
-    const int to = int(m.to()), place = int(piece_type_of(pc)) * 64 + to, of_piece = int(pc) * 64 + to;
+    const PieceType pt = piece_type_of(pc);
+    const int to = int(m.to()), place = int(pt) * 64 + to, of_piece = int(pc) * 64 + to;
     int16_t* const silent = &no_replies.two_ply_odds[0][0];
     int sum = 0;
     const auto add = [&](int i, int16_t* e) {
@@ -598,9 +599,7 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& own_row
     add(2, &replies_to(ss, 2).two_ply_odds[0][0] + place);
     add(3, lab.sw_r3 ? &replies_to(ss, 3).one_ply_odds[0][0] + place : silent);
     add(4, lab.sw_r4 ? &replies_to(ss, 4).two_ply_odds[0][0] + place : silent);
-    add(5, contest && lab.sw_fight
-               ? &w->fight_odds[contest->chased >> int(m.from()) & 1][piece_type_of(pc)][contest->at(piece_type_of(pc), m.to())]
-               : silent);
+    add(5, contest && lab.sw_fight ? &w->fight_odds[pt][contest->at(pt, m.to())] : silent);
     add(6, lab.sw_own ? &own_row[0][0] + of_piece : silent);
     add(7, lab.sw_low && ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece : silent);
     add(8, lab.sw_pawns ? &pawn_row[0][0] + of_piece : silent);
@@ -2052,8 +2051,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!check_squares) check_squares.emplace(pos);
         scores.by_squares = lab.sw_squares ? &worker->move_odds[int(stm)][0][0] : no_squares;
         scores.contest = &*contest;
-        const auto* const fight_odds = lab.sw_fight ? worker->fight_odds : no_fight;
-        scores.fight_odds = fight_odds[0];
+        scores.fight_odds = lab.sw_fight ? worker->fight_odds : no_fight;
         scores.checks = check_squares->from;
         scores.hash_move = tt_move;
         ScoredMove* to_check[MAX_MOVES];
@@ -2061,11 +2059,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                                                   : score_quiets<6>(scores, quiets, quiet_end, to_check);
         if (contest->chased)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
-                if ((contest->chased & square_bb(it->move.from())) && it->move != tt_move) {
-                    const PieceType pt = PieceType(it->place >> 6);
-                    const unsigned at = contest->at(pt, it->move.to());
-                    it->value += lesser_worth(pt) + fight_odds[1][pt][at] - fight_odds[0][pt][at];
-                }
+                if ((contest->chased & square_bb(it->move.from())) && it->move != tt_move)
+                    it->value += lesser_worth(it->place >> 6);
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
                 (*it)->value += lab.order_check * ODDS / 1000;
