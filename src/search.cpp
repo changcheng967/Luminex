@@ -2425,12 +2425,15 @@ struct RootIteration {
     Value proven_value = -VALUE_INFINITE;
     int aspiration_attempts = 0;
     uint64_t nodes_on_best = 0;           // node effort of the best move's subtree
+    // It ended above or (fell) below its window, and the next iteration asks how far, a ply deeper (root_skip)
+    bool no_height = false, fell = false;
 };
 
 // One root iteration at `depth`: the aspiration loop around a root PVS, whose window opens around `last`, the score of
 // the iteration before, from depth 4 on, and in full where that is no score (-VALUE_INFINITE) or a known win. The main
 // thread and every helper run it, so a helper's hash entries are the ones the main thread probes for.
-static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove* end, int depth, Value last) {
+static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove* end, int depth, Value last,
+                                    bool may_skip = false) {
     RootIteration r;
     Value alpha = -VALUE_INFINITE, beta = VALUE_INFINITE;
     int delta = SPSAParams::get().aspiration_delta + SPSAParams::get().asp_follow * std::max(0, worker->score_step) / 100;
@@ -2450,7 +2453,9 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         // the position is clearly winning, only the exact height of the
         // bound is in question, and proving it at full depth is waste.
         // Never below depth 1 (the depth-1 iteration itself searches the root's children at depth 0)
-        const int full_depth = std::max(depth - 1 - std::clamp(fail_high_streak - 1, 0, SPSAParams::get().root_streak), std::min(depth - 1, 1));
+        // repeat_high takes so many plies more off each of them, the first one too
+        const int full_depth = std::max(depth - 1 - std::clamp(fail_high_streak - 1, 0, SPSAParams::get().root_streak)
+                                            - (fail_high_streak > 0 ? SPSAParams::get().repeat_high : 0), std::min(depth - 1, 1));
 
         // The nodes at ply 0 read the cutoffs of ply 1, which every other node clears two plies down
         worker->stack[2].cutoff_count = 0;
@@ -2534,6 +2539,11 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         // A score equal to alpha is an upper bound (fail-hard returns land
         // exactly on the bound), so it fails low as well
         if (r.best_value <= alpha && alpha > -VALUE_INFINITE) {
+            if (may_skip && SPSAParams::get().root_skip_low && std::abs(r.best_value) < VALUE_KNOWN_WIN) {
+                r.best_move = moves->move;   // the move that led stays
+                r.no_height = r.fell = true;
+                break;
+            }
             // Fail low: widen downward and pull beta halfway down, but not below
             // the old alpha, since the fail-low refuted nothing above it
             fail_high_streak = 0;
@@ -2548,6 +2558,10 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             r.proven_value = r.best_value;
             ScoredMove* const best = std::find_if(moves, end, [&](const ScoredMove& sm) { return sm.move == r.best_move; });
             std::rotate(moves, best, best + 1);
+            if (may_skip && SPSAParams::get().root_skip && std::abs(r.best_value) < VALUE_KNOWN_WIN) {
+                r.no_height = true;
+                break;
+            }
             beta = std::min(VALUE_INFINITE, r.best_value + delta);
         } else {
             if (r.best_move) led_at(r.best_move) = int16_t(depth);
@@ -2782,7 +2796,8 @@ Move search(Position& pos, const SearchBudget& request) {
         main_depth.store(depth, std::memory_order_relaxed);   // the helpers keep up with it (helper_thread_func)
         ScoredMove moves[MAX_MOVES];
         ScoredMove* const end = ordered_root_moves(pos, moves, best_move, depth);
-        const RootIteration iter = root_iteration(pos, moves, end, depth, last.best_value);
+        const RootIteration iter = root_iteration(pos, moves, end, depth, last.best_value,
+                                                  !last.no_height && depth >= SPSAParams::get().root_skip_from && params.multi_pv == 1);
         if (stop.load(std::memory_order_relaxed)) {
             // Unfinished, but a move that it has proven better is played all the
             // same. The last line printed is the previous iteration's, so one
@@ -2806,7 +2821,8 @@ Move search(Position& pos, const SearchBudget& request) {
         // An entry speaks for all moves of the position, so none is stored where "go searchmoves" left some out. The root's
         // moves are searched at ply 0, so the root itself stands at ply -1, and its mate is stored by the distance from there
         if (!stop.load(std::memory_order_relaxed) && budget.search_moves.empty())
-            TT.save(pos.key(), value_to_tt(iter.best_value, -1), true, BOUND_EXACT, depth, best_move, VALUE_INFINITE);
+            TT.save(pos.key(), value_to_tt(iter.best_value, -1), true, iter.fell ? BOUND_UPPER : iter.no_height ? BOUND_LOWER : BOUND_EXACT,
+                    depth, best_move, VALUE_INFINITE);
 
         // The lines found lead the list, each with its score. With MultiPV,
         // lines 2..N are the same root search over the moves no
