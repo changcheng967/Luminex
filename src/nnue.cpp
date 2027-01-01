@@ -65,8 +65,9 @@ EmbeddedNet embedded_net();
 // removes, for one perspective or both. The rules and the index layout are below. The network code sums the rows into
 // the relation lanes.
 // These are threat inputs, which other engines had first: Stockfish's Full_Threats (crediting Monty, Yukari and
-// PlentyChess), PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and Triumviratus. This relation set and
-// its encoding into the lanes are our own.
+// PlentyChess), PlentyChess, Viridithas, Stormphrax, Berserk, Caissa, Integral and Triumviratus. Long before them Morph
+// (Robert Levinson and Richard Snyder, 1991) learned a weight for each of its patterns of what attacks and defends
+// what. This relation set and its encoding into the lanes are our own.
 //
 // Frame. Squares are a1 = 0 ... h8 = 63. For perspective P with its own king on k:
 // - o(s) = s XOR (56 if P is Black) XOR (7 if k is on files a-d), group 1's orientation.
@@ -194,7 +195,9 @@ constexpr int NNUE_MAX_PLY = Position::MAX_STATES;
 // piece, kings and pawns included), 1 at 13 to 25, 2 at 12 or fewer, the
 // trainer's count. Every other net has one block. Input buckets by piece
 // count are an idea the Triumviratus engine published. Stockfish's K32H3 and
-// nettest #531's K32Q2P4 are related work.
+// nettest #531's K32Q2P4 are related work. Long before them two Othello programs
+// learned apart by the number of discs: Bill (Kai-Fu Lee and Sanjoy Mahajan,
+// 1990) and Logistello with its 13 sets of tables (Michael Buro, 1994).
 constexpr int PHASE_BLOCKS_MAX = 3;
 static int g_blocks = 1;
 static inline int phase_block(int men) {

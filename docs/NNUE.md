@@ -518,7 +518,7 @@ Heads (per bucket, stored after the tails but not computed by the engine):
 ---
 
 ### 2. Input Features & Transformer Layer
-- **Feature Set Name**: HalfKAv2_hm by phase block + attack relations + pawn pairs (phase blocks: Triumviratus's input buckets by piece count, related to Stockfish's K32H3. Threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines, listed in docs/ENGINE.md)
+- **Feature Set Name**: HalfKAv2_hm by phase block + attack relations + pawn pairs (phase blocks: Triumviratus's input buckets by piece count, related to Stockfish's K32H3. Threat inputs: prior art in Stockfish's Full_Threats and PP_3Wide (from Pawnocchio) and in other engines. docs/ENGINE.md lists those and where both ideas are older)
 - **Input Feature Dimension**: `[73728]` + `[55960]` per perspective (Sparse boolean vector)
 - **Feature Breakdown**:
   1. **Feature Group 1**: Phase block (3, by the men on the board, kings and pawns included: block 0 for 26 or more, 1 for 13 to 25, 2 for 12 or fewer) x king bucket (32, horizontally mirrored) x piece-square (12 piece types x 64 squares = 768), kings included: feature = block x 24,576 + the HalfKAv2_hm index, the same block for both perspectives. At most 32 active rows
