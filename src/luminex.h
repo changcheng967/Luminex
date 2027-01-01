@@ -1,4 +1,4 @@
-// Luminex, a UCI chess engine. Copyright (C) 2025-2026 Cheng Chang. Free software under the GNU General Public License
+// Luminex, a UCI chess engine. Copyright (C) 2025-2027 Cheng Chang. Free software under the GNU General Public License
 // v3.0, whose text is in LICENSE. NOTICE names the code and the data that Luminex derives from, and their copyrights.
 //
 // luminex.h holds the engine's name and version, and every header in one: a source file that includes it sees every
