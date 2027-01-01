@@ -200,6 +200,7 @@ struct CorrectionTable {
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
 constexpr int OWN_ROWS = 8192;            // the placements of a side's king and pieces, by the low bits of their key
+constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
 using PieceToHistory = int16_t[12][64];   // a history by the piece that moves and its destination
 
 // The key's low bits choose the slot and its high half tells the position, so an
@@ -243,6 +244,7 @@ struct SearchWorker {
     // stand on large pages, since each node reads rows far apart in them.
     LargeArray<ReplyRows> replies;        // 9 MiB
     LargeArray<PieceToHistory> own_odds;  // 12 MiB
+    LargeArray<PieceToHistory> pawn_odds; // 12 MiB, main's table by the pawn structure
     // The other tables that hold log odds, which start at 0 (teach_voices):
     // by the side to move and the move's squares, at plies 1 to 3 (index 0
     // unused, emptied before every search), by who fights for the square that
@@ -267,6 +269,7 @@ struct SearchWorker {
     SearchWorker() {
         replies.reset(REPLY_ROWS);
         own_odds.reset(OWN_ROWS);
+        pawn_odds.reset(PAWN_ROWS);
     }
 };
 
@@ -484,7 +487,7 @@ inline int combined_history(const QuietHistory& h) {
 // for every type of piece that it has, and of the king's the half that he can enter
 inline void prefetch_rows(const Position& pos, Color us, const int16_t* const* rows) {
     const auto load = [&](PieceType pt, int square) {
-        for (int i = 0; i < 5; ++i) __builtin_prefetch(rows[i] + int(pt) * 64 + square);
+        for (int i = 0; i < 6; ++i) __builtin_prefetch(rows[i] + int(pt) * 64 + square);
     };
     for (const PieceType pt : {PAWN, KNIGHT, BISHOP, ROOK, QUEEN})
         if (pos.pieces(us, pt)) load(pt, 0), load(pt, 32);
@@ -579,24 +582,28 @@ struct Contest {
 // Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose position has the row own_row, and
 // returns their sum. A move's place in a row is the type of its piece times 64 plus the square it enters. The hash move
 // comes before the others are listed, so nothing is known of the fight for its square
-inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& own_row, const Contest* contest, Piece pc, Move m,
-                       Voices& v) {
+static const SPSAParams& lab = SPSAParams::get();   // the lab's own switches and numbers
+static const int16_t no_squares[4096] = {}, no_fight[2][6][8] = {};   // what a silent table says to the order
+inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& own_row, PieceToHistory& pawn_row,
+                       const Contest* contest, Piece pc, Move m, Voices& v) {
     const int to = int(m.to()), place = int(piece_type_of(pc)) * 64 + to, of_piece = int(pc) * 64 + to;
+    int16_t* const silent = &no_replies.two_ply_odds[0][0];
     int sum = 0;
     const auto add = [&](int i, int16_t* e) {
         v.entry[i] = e;
         sum += *e;
     };
-    add(0, &w->move_odds[int(piece_color(pc))][0][0] + (m.raw() & 0xFFF));
+    add(0, lab.sw_squares ? &w->move_odds[int(piece_color(pc))][0][0] + (m.raw() & 0xFFF) : silent);
     add(1, &replies_to(ss, 1).one_ply_odds[0][0] + place);
     add(2, &replies_to(ss, 2).two_ply_odds[0][0] + place);
-    add(3, &replies_to(ss, 3).one_ply_odds[0][0] + place);
-    add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
-    add(5, contest ? &w->fight_odds[contest->chased >> int(m.from()) & 1][piece_type_of(pc)][contest->at(piece_type_of(pc), m.to())]
-                   : &no_replies.two_ply_odds[0][0]);
-    add(6, &own_row[0][0] + of_piece);
-    add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
-                                        : &no_replies.two_ply_odds[0][0] + place);
+    add(3, lab.sw_r3 ? &replies_to(ss, 3).one_ply_odds[0][0] + place : silent);
+    add(4, lab.sw_r4 ? &replies_to(ss, 4).two_ply_odds[0][0] + place : silent);
+    add(5, contest && lab.sw_fight
+               ? &w->fight_odds[contest->chased >> int(m.from()) & 1][piece_type_of(pc)][contest->at(piece_type_of(pc), m.to())]
+               : silent);
+    add(6, lab.sw_own ? &own_row[0][0] + of_piece : silent);
+    add(7, lab.sw_low && ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece : silent);
+    add(8, lab.sw_pawns ? &pawn_row[0][0] + of_piece : silent);
     return sum;
 }
 
@@ -661,14 +668,15 @@ inline void teach_voices(const Voices& v, int error, int weight) {
             if (!is_silent(v.entry[I])) *v.entry[I] = int16_t(_mm_extract_epi16(packed, I));
         };
         [&]<int... I>(std::integer_sequence<int, I...>) { (write.template operator()<I>(), ...); }(
-            std::make_integer_sequence<int, Voices::COUNT>());
-        return;
+            std::make_integer_sequence<int, 8>());
     }
-#endif
+    for (int i = v.apart ? 8 : 0; i < Voices::COUNT; ++i) {
+#else
     for (int i = 0; i < Voices::COUNT; ++i) {
+#endif
         if (is_silent(v.entry[i])) continue;
         const int lessons = *v.entry[i] & 15, value = *v.entry[i] >> 4;
-        const int64_t rate = int64_t(LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000;
+        const int64_t rate = int64_t(i == 8 ? 70 : LESSON_RATE[i]) * VALUE_UNIT * 1024 / 1000;
         const int step = int((int64_t(error) * weight * EARLY_WEIGHT[lessons] * rate + (int64_t(1) << 33)) >> 34);
         *v.entry[i] = int16_t((value + step - value * std::abs(step) / LIMIT) * 16 + std::min(lessons + 1, 15));
     }
@@ -679,7 +687,7 @@ constexpr int LEAST_ERROR = LESSON_LEAST * 4096 / 1000;
 inline void teach_by_eval(const Voices& v, int change) {
     const int error = chance(std::clamp(change + LESSON_EVAL_OFFSET, -1000, 1000) * 65536 / LESSON_EVAL_UNIT)
                     - chance(odds_of(v.sum()));
-    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * LESSON_EVAL / 100);
+    if (std::abs(error) >= LEAST_ERROR) teach_voices(v, error, 64 * lab.lesson_eval / 100 * lab.lesson_pct / 100);
 }
 
 // What the node says of one move beside the moves' tables: an entry of each of its small tables
@@ -694,7 +702,7 @@ inline void teach_by_search(const Voices& v, const NodeVoices& node, bool beat_a
     for (int32_t* entry : node.entry) *entry += error * 16 * LESSON_NODE / 1000;
     if (std::abs(error) < LEAST_ERROR) return;
     const int weight = 64 * (100 + LESSON_PLY * std::min(depth - 1, LESSON_PLY_MAX)) / 100;
-    teach_voices(v, error, beat_alpha ? weight * LESSON_SUCCESS / 100 : weight);
+    teach_voices(v, error, (beat_alpha ? weight * lab.lesson_success / 100 : weight) * lab.lesson_pct / 100);
 }
 
 // The static eval of a node not in check, by the raw eval that the tables keep: every read adds the current correction, and
@@ -1045,7 +1053,7 @@ static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
 // the one that its two squares find, who fights for its square with the table that reads it, and by the type of the piece
 // that moves the squares from which it gives check
 struct QuietScores {
-    const int16_t* rows[6];
+    const int16_t* rows[7];
     const int16_t* by_squares;
     const Contest* contest;
     const int16_t (*fight_odds)[8];
@@ -1054,7 +1062,7 @@ struct QuietScores {
 };
 
 // What a move of each type of piece loses that enters a square attacked by a lesser piece
-constexpr int lesser_worth(int pt) { return ORDER_LESSER[pt] * ODDS / 1000; }
+inline int lesser_worth(int pt) { return ORDER_LESSER[pt] * ODDS / 1000 * lab.lesser_pct / 100; }
 
 // Gives every quiet move in [it, end) the sum of its log odds, less its worth where it enters a square that a lesser piece
 // attacks. The hash move, already searched, gets -1. The moves to a square that gives check are listed in found, whose
@@ -1364,7 +1372,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (tt_move == MOVE_NONE && !left_out && asked >= 4 && !ss->re_search) asked--;
     }
     // No mate counts where it no longer stands: a repetition may have broken it since
-    if (bound_cuts && tt_depth >= asked + more
+    const bool sure_mate = lab.old_mate && (tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY);
+    if (bound_cuts && (tt_depth >= asked + more || sure_mate)
         && (std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry))) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
@@ -1438,7 +1447,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const Move prev_move = (ss - 1)->current_move;
     const Piece prev_pc = (ss - 1)->moved_piece;   // none after a pass
     const bool parent_eval_known = (ss - 1)->forced_ply_count == 0;   // its own, not a carried one
-    if (!in_check && parent_eval_known && !left_out && !ss->revisit && !decided_game) {
+    if (!in_check && parent_eval_known && !left_out && !ss->revisit && (!decided_game || lab.old_decided)) {
         const int change = -(eval + (ss - 1)->static_eval);
         if ((ss - 1)->voices.speaks) teach_by_eval((ss - 1)->voices, change);
         if (prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion())
@@ -1505,7 +1514,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const Color stm = pos.side_to_move();
     const int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     if (cut_node && !in_check && depth >= 2 && own_pieces >= 1 && !left_out && ss->ply >= worker->nmp_disabled_ply
-        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) && refined_eval > -VALUE_MATE_IN_MAX_PLY) {
+        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)
+        && (lab.old_slips || refined_eval > -VALUE_MATE_IN_MAX_PLY)) {
         // The child reads this ply as its (ss-1): a pass has no replies to learn
         // or to read and no place among the moves, and no LMR reduction was
         // applied to reach it.
@@ -1657,11 +1667,12 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // By how many nodes at the children's ply have cut, three and more alike
     const int cutoffs_part[4] = {0, 0, LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0),
                                  LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)};
-    const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? LMR_ON_PV : 0)
+    const int lmr_node_part = lab.lmr_offset - LMR_CORRECTION * std::abs(correction) / 100 - (on_pv ? LMR_ON_PV : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE && !left_out ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
+    PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     ss->voices.apart = rows_apart(ss);
 
     // What the node says of the chance of its quiet moves, but for the parts that the move decides (node_voices). A null
@@ -1701,8 +1712,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     }();
     static_assert(MOST_MOVES[0][63] > MAX_MOVES);   // so a deeper node has no limit either
     auto quiet_moves_done = [&]() -> bool {
-        return !in_check && may_prune() && moves_met >= MOST_MOVES[improving][std::min(depth, 63)];
+        return !in_check && may_prune() && moves_met * 100 >= MOST_MOVES[improving][std::min(depth, 63)] * lab.late_pct;
     };
+    bool list_ends = false;   // main's form: set by the first quiet move that futility drops
 
     // The squares whose pieces may have a generated move that is illegal: the king's and those of the pieces that shield
     // him. In check the lists hold the others' moves that answer it alone. An en passant capture is looked at in any case
@@ -1742,7 +1754,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!check_squares) check_squares.emplace(pos);
         const bool gives_chk = check_squares->gives_check(pos, m, pt);
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
-        const int odds = is_quiet ? find_voices(worker, ss, own_row, contest ? &*contest : nullptr, mover, m, ss->voices) : 0;
+        const int odds = is_quiet ? find_voices(worker, ss, own_row, pawn_row, contest ? &*contest : nullptr, mover, m, ss->voices) : 0;
+        const int prune_odds = is_quiet && !lab.fight_prunes ? odds - *ss->voices.entry[5] : odds;
         // And what the node says of it at its place among the searched ones: the first four apart, then to the 6th, the
         // 9th, the 15th, and all later ones together
         NodeVoices node_voices{};
@@ -1764,7 +1777,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // shape of these rules is Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016),
         // futility there with the history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange
         // at every depth after Joona Kiiski (2010) and Stefano80 (2016)
-        if (may_prune() && (is_quiet || !m.is_promotion())) {
+        if (may_prune() && ((is_quiet && !lab.old_slips) || !m.is_promotion())) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
             // A node in check has no eval, and a known win's is no scale for a margin
             const bool eval_tells = !in_check && std::abs(int(eval)) < VALUE_KNOWN_WIN;
@@ -1778,16 +1791,20 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // A capture or a quiet check goes when it loses more by exchange than its depth allows. Not where it gives
                 // up our last piece while we stand worse than a draw, which may lead to stalemate
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
-                if (!may_stalemate && !pos.see_ge(m, Value(-CAPTURE_EXCHANGE * depth))) return false;
+                if (!may_stalemate
+                    && !pos.see_ge(m, Value(-(CAPTURE_EXCHANGE * depth + (lab.old_take ? 9 * cap_hist / 1024 : 0)))))
+                    return false;
             } else {
                 // The log odds of any other quiet move move the depth it is judged at, most at depths 8 and 9
-                left += plies_of_odds(odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET, depth);
+                left += plies_of_odds(prune_odds * lab.quiet_odds / 100 + lab.quiet_offset, depth);
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
-                    const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0);
+                    const int sum = eval + QUIET_FUT_BASE + lab.fut_more + (lab.old_end ? 60 : 0) + lab.fut_ply * left
+                                  + (eval > alpha ? QUIET_FUT_ABOVE : 0);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
+                        list_ends = lab.old_end;
                         return false;
                     }
                 }
@@ -1796,9 +1813,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // to stand above a bar that falls with the depth. This is ours. Nothing can take the move where the square it
                 // enters is not attacked and no slider looks through the one it leaves, and no more than the piece can be lost
                 if ((contest->attacked & square_bb(m.to())) | (contest->open_lines & square_bb(m.from()))) {
-                    const int spare = odds_of(odds) + node_voices.sum()
-                                    + int(int64_t(loss_bar + QUIET_LOSS_BAR_PLY * depth) * 65536 / 100);
-                    const int may_lose = QUIET_LOSS * std::max(spare / 1024, 0) / 64;
+                    const int spare = odds_of(prune_odds) + node_voices.sum()
+                                    + int(int64_t(loss_bar + lab.loss_bar + lab.loss_ply * depth) * 65536 / 100);
+                    const int may_lose = lab.quiet_loss * std::max(spare / 1024, 0) / 64;
                     if (PIECE_VALUE[pt] > may_lose && !pos.see_ge(m, -may_lose)) return false;
                 }
             }
@@ -1845,14 +1862,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             } else if (m.is_capture()) {
                 r -= LMR_VICTIM[captured_pt] + LMR_CAPTURE_HIST * cap_hist / 1024;
             }
-            if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
+            if (all_node) r += r * lab.lmr_all / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
                 // The plies added share the three of the extensions and end where those do. They buy accuracy where a
                 // result is still open. In a decided game only depth finds the mate, and the plies of one line take it
                 // from all others, so none is added and the sum grows by one
-                if (decided_game) r += LMR_DECIDED;
+                if (decided_game && !lab.old_decided) r += LMR_DECIDED;
                 const int most = may_grow && !decided_game ? std::min(3 - ext_count, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
             } else {
@@ -1941,9 +1958,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // move was right. The reply tables learn about seven times slower than the main one. The shape and the rates are
         // Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty
         // by Michael Chaly (2025)
-        int bonus = std::clamp(BONUS_PLY * depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
+        const int learn_depth = depth + (lab.old_learn && !in_check && eval <= value ? 1 : 0);
+        int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
         bonus += bonus * moves_played / BONUS_FAILED;
-        const int penalty = std::clamp(PENALTY_PLY * depth - PENALTY_OFFSET, 0, PENALTY_MAX);
+        const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
         if (is_quiet) {
             teach_quiet(worker, ss, in_check, mover, m, bonus * BONUS_MAIN / 100,
                         (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
@@ -2009,10 +2027,11 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         QuietScores scores;
         scores.rows[0] = replies_to(ss, 1).one_ply_odds[0];
         scores.rows[1] = replies_to(ss, 2).two_ply_odds[0];
-        scores.rows[2] = replies_to(ss, 3).one_ply_odds[0];
-        scores.rows[3] = replies_to(ss, 4).two_ply_odds[0];
-        scores.rows[4] = own_row[our_pawn];
-        scores.rows[5] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
+        scores.rows[2] = lab.sw_r3 ? replies_to(ss, 3).one_ply_odds[0] : no_replies.two_ply_odds[0];
+        scores.rows[3] = lab.sw_r4 ? replies_to(ss, 4).two_ply_odds[0] : no_replies.two_ply_odds[0];
+        scores.rows[4] = lab.sw_own ? own_row[our_pawn] : no_replies.two_ply_odds[0];
+        scores.rows[5] = lab.sw_pawns ? pawn_row[our_pawn] : no_replies.two_ply_odds[0];
+        scores.rows[6] = low_ply && lab.sw_low ? worker->low_ply_odds[ss->ply][our_pawn] : no_replies.two_ply_odds[0];
         prefetch_rows(pos, stm, scores.rows);
 
         // Nineteen lists of twenty have at most so many moves. They are looked at in one length, with the lowest score in
@@ -2031,24 +2050,25 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // (entering, 2023) and mstembera (checks, 2022)
         contest.emplace(pos, reach);
         if (!check_squares) check_squares.emplace(pos);
-        scores.by_squares = &worker->move_odds[int(stm)][0][0];
+        scores.by_squares = lab.sw_squares ? &worker->move_odds[int(stm)][0][0] : no_squares;
         scores.contest = &*contest;
-        scores.fight_odds = worker->fight_odds[0];
+        const auto* const fight_odds = lab.sw_fight ? worker->fight_odds : no_fight;
+        scores.fight_odds = fight_odds[0];
         scores.checks = check_squares->from;
         scores.hash_move = tt_move;
         ScoredMove* to_check[MAX_MOVES];
-        ScoredMove** const to_check_end = low_ply ? score_quiets<6>(scores, quiets, quiet_end, to_check)
-                                                  : score_quiets<5>(scores, quiets, quiet_end, to_check);
+        ScoredMove** const to_check_end = low_ply ? score_quiets<7>(scores, quiets, quiet_end, to_check)
+                                                  : score_quiets<6>(scores, quiets, quiet_end, to_check);
         if (contest->chased)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
                 if ((contest->chased & square_bb(it->move.from())) && it->move != tt_move) {
                     const PieceType pt = PieceType(it->place >> 6);
                     const unsigned at = contest->at(pt, it->move.to());
-                    it->value += lesser_worth(pt) + worker->fight_odds[1][pt][at] - worker->fight_odds[0][pt][at];
+                    it->value += lesser_worth(pt) + fight_odds[1][pt][at] - fight_odds[0][pt][at];
                 }
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
-                (*it)->value += ORDER_CHECK * ODDS / 1000;
+                (*it)->value += lab.order_check * ODDS / 1000;
 
         // Eval-change ordering from depth 9: a quiet move's change of the raw
         // static eval (the child's, from our side, less the node's) joins its
@@ -2091,6 +2111,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             if (it->move == tt_move) continue;   // not by its -1 mark: a quiet's history can be -1 too
 
             if (search_move(it->move, true)) return best_value;
+            if (list_ends) break;
         }
     }
 
@@ -2307,7 +2328,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         beta = last + delta;
     }
     int fail_high_streak = 0;
-    decided_game = iter_depth >= 7 && last != -VALUE_INFINITE && std::abs(last) >= DECIDED_GAME;   // iter_depth is last's
+    decided_game = (lab.old_decided ? depth >= 8 : iter_depth >= 7) && last != -VALUE_INFINITE && std::abs(last) >= DECIDED_GAME;
     iter_depth = depth;
     sel_depth = 0;
     while (true) {
@@ -2352,7 +2373,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                 const int rank = moves_searched + 1;
                 const int gap = last_best - last_value(it->move);
                 const int reduction = log_table[std::min(depth, 255)] * log_table[std::min(rank, 255)] + RANK_OFFSET - RANK_PV_NODE
-                                    + RANK_ON_PV + LMR_OFFSET - LMR_ON_PV - LMR_RANK * rank
+                                    + RANK_ON_PV + lab.lmr_offset - LMR_ON_PV - LMR_RANK * rank
                                     + std::clamp((gap - 30) * 10, -300, LMR_PLY);
                 const int first_depth = std::min(full_depth, std::max(1, full_depth - reduction / LMR_PLY) + 1);
                 worker->stack[0].reduction = full_depth - first_depth;   // the reply's hindsight rule reads it
@@ -2410,7 +2431,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             beta = std::min(VALUE_INFINITE, r.best_value + delta);
         } else
             break;   // the score stands inside the window
-        decided_game = decided_game && std::abs(r.best_value) >= DECIDED_GAME;   // the win, or the loss, may slip away
+        if (!lab.old_decided) decided_game = decided_game && std::abs(r.best_value) >= DECIDED_GAME;   // it may slip away
         delta += delta / 2;
         if (r.aspiration_attempts == 5) {
             alpha = -VALUE_INFINITE;
@@ -2707,6 +2728,7 @@ void clear_learned() {
         std::memset(w->replies.data(), 0, w->replies.size() * sizeof(ReplyRows));
         std::memset(w->fight_odds, 0, sizeof(w->fight_odds));
         std::memset(w->own_odds.data(), 0, w->own_odds.size() * sizeof(PieceToHistory));
+        std::memset(w->pawn_odds.data(), 0, w->pawn_odds.size() * sizeof(PieceToHistory));
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         w->node_odds = NodeOdds();
         std::memset(w->corrections, 0, sizeof(w->corrections));

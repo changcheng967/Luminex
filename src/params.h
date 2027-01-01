@@ -242,6 +242,21 @@ struct SPSAParams {
     // positive: a higher bar)
     int queens_rfp = -9, queens_pc = 83;
 
+    // The lab of the five borrowed rules at the games' own time control, on the candidate that takes them out. Which tables
+    // speak (0: silent, 2: speaks), and whether the fight's odds count in the pruning too
+    int sw_fight = 2, sw_pawns = 0, sw_own = 2, sw_low = 2, sw_r3 = 2, sw_r4 = 2, sw_squares = 2, fight_prunes = 2;
+    // Main's form of each rule at 2: a mate of the hash table counts at any depth, a decided game changes nothing but the
+    // plies added, the first quiet move that futility drops ends the list and its margin is 60 wider, a capture's history
+    // moves what it may lose by exchange, a cutoff that the eval did not foresee teaches a depth more, and two small repairs
+    int old_mate = 0, old_decided = 0, old_end = 0, old_take = 0, old_learn = 0, old_slips = 0;
+    // And numbers: percent of all lessons, weight of the eval's and of a success's, percent of the late move count, what is
+    // added to futility's margin and its margin a ply, what a unit of the odds may lose by exchange, what is added to the bar
+    // and how far it falls a ply, the weight of the odds in the depth and what is added to them, what is added to every
+    // reduction and at all nodes, percent of the fixed worth of a lesser man's attack, and the worth of a check
+    int lesson_pct = 100, lesson_eval = 90, lesson_success = 120, late_pct = 100, fut_more = 0, fut_ply = 88;
+    int quiet_loss = 110, loss_bar = 0, loss_ply = 44, quiet_odds = 166, quiet_offset = 3500, lmr_offset = 47, lmr_all = 268;
+    int lesser_pct = 100, order_check = 1010;
+
     static SPSAParams& get() {
         static SPSAParams instance;
         return instance;
@@ -257,6 +272,35 @@ struct SPSAOption {
 };
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
+    {"SwFight",         &SPSAParams::sw_fight,            0,     2},
+    {"SwPawns",         &SPSAParams::sw_pawns,            0,     2},
+    {"SwOwn",           &SPSAParams::sw_own,              0,     2},
+    {"SwLow",           &SPSAParams::sw_low,              0,     2},
+    {"SwReply3",        &SPSAParams::sw_r3,               0,     2},
+    {"SwReply4",        &SPSAParams::sw_r4,               0,     2},
+    {"SwSquares",       &SPSAParams::sw_squares,          0,     2},
+    {"FightPrunes",     &SPSAParams::fight_prunes,        0,     2},
+    {"OldMate",         &SPSAParams::old_mate,            0,     2},
+    {"OldDecided",      &SPSAParams::old_decided,         0,     2},
+    {"OldEnd",          &SPSAParams::old_end,             0,     2},
+    {"OldTake",         &SPSAParams::old_take,            0,     2},
+    {"OldLearn",        &SPSAParams::old_learn,           0,     2},
+    {"OldSlips",        &SPSAParams::old_slips,           0,     2},
+    {"LessonPct",       &SPSAParams::lesson_pct,         20,   200},
+    {"LessonEval",      &SPSAParams::lesson_eval,        20,   240},
+    {"LessonSuccess",   &SPSAParams::lesson_success,     50,   250},
+    {"LatePct",         &SPSAParams::late_pct,           40,   200},
+    {"FutMore",         &SPSAParams::fut_more,         -100,   200},
+    {"FutPly",          &SPSAParams::fut_ply,            20,   200},
+    {"QuietLoss",       &SPSAParams::quiet_loss,         30,   240},
+    {"LossBar",         &SPSAParams::loss_bar,         -300,   300},
+    {"LossPly",         &SPSAParams::loss_ply,            0,   120},
+    {"QuietOdds",       &SPSAParams::quiet_odds,         40,   400},
+    {"QuietOffset",     &SPSAParams::quiet_offset,    -3000, 12000},
+    {"LmrOffset",       &SPSAParams::lmr_offset,      -1000,  1000},
+    {"LmrAll",          &SPSAParams::lmr_all,             0,   800},
+    {"LesserPct",       &SPSAParams::lesser_pct,          0,   200},
+    {"OrderCheck",      &SPSAParams::order_check,         0,  3000},
     {"NmpBase",         &SPSAParams::nmp_base,            2,     9},
     {"RazorBase",       &SPSAParams::razor_base,        150,   500},
     {"RazorCoeff",      &SPSAParams::razor_coeff,        30,   120},
