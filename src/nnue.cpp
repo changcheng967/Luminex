@@ -1018,6 +1018,26 @@ static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
     refresh_from_board(b.pieces, pos.king_sq(Color(p)), a, p, phase_block(popcount(pos.pieces())));
 }
 
+// The end of apply_delta for a ply where a pawn comes or goes, after which a side's own king may have another row: - and +
+// it, in the same pass if nothing was captured. jobs are those of sides [p_begin, p_end)
+[[gnu::noinline]] static void pawn_delta(const PlyDelta& d, const v5rel::Bd* board, DeltaRows* jobs, int p_begin, int p_end) {
+    const Bitboard *const was = board[-1].by, *const now = board->by;
+    const Bitboard pawns[2] = {was[PAWN] ^ now[PAWN], was[6 + PAWN] ^ now[6 + PAWN]};   // where White's and Black's come or go
+    struct { Lane* lanes; const Lane *gone, *added; } late[2];
+    int nlate = 0;
+    for (int p = p_begin; p < p_end; ++p) {
+        const FeatureRows row(p, d.ksq[p], d.block);
+        if (!row.tells(pawns)) continue;
+        const Lane *const gone = row.king(was), *const added = row.king(now);
+        if (gone == added) continue;
+        DeltaRows& job = jobs[p - p_begin];
+        if (job.sub1) late[nlate++] = {job.child, gone, added};
+        else { job.sub1 = gone; job.add1 = added; }
+    }
+    NNUE_K(update_lanes)(jobs, p_end - p_begin);
+    for (int i = 0; i < nlate; ++i) NNUE_K(refresh_cached)(late[i].lanes, &late[i].gone, 1, &late[i].added, 1, late[i].lanes);
+}
+
 // Sides [p_begin, p_end) of `child` from those of `parent` and the move
 // recorded in d (a ply that rebuilds none of these sides), whose board after
 // the move is *board, the one before it just ahead. The move is decoded
@@ -1059,26 +1079,8 @@ static void apply_delta(const PlyDelta& d, const v5rel::Bd* board, const Accumul
                          castling ? row(rfrom, rook) : cap_pc != NO_PIECE ? row(cap_sq, cap_pc) : nullptr,
                          castling ? row(rto, rook) : nullptr};
     }
-    if (moved_pt != PAWN && (cap_pc == NO_PIECE || piece_type_of(cap_pc) != PAWN)) {
-        NNUE_K(update_lanes)(jobs, njobs);
-        return;
-    }
-    // Where a pawn comes or goes, a side's own king may get another row: - and + it, in the same pass if nothing was captured
-    Bitboard pawns[2] = {0, 0};   // the squares where pawns of White and of Black come or go
-    if (moved_pt == PAWN) pawns[us] = square_bb(from) | (promo ? 0 : square_bb(to));
-    if (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN) pawns[them] = square_bb(cap_sq);
-    struct { const Lane *was = nullptr, *now = nullptr; } late[2];
-    for (int p = p_begin; p < p_end; ++p) {
-        const FeatureRows row(p, d.ksq[p], d.block);
-        if (!row.tells(pawns)) continue;
-        const Lane *const was = row.king(board[-1].by), *const now = row.king(board->by);
-        if (was == now) continue;
-        if (cap_pc != NO_PIECE) late[p] = {was, now};
-        else { jobs[p - p_begin].sub1 = was; jobs[p - p_begin].add1 = now; }
-    }
-    NNUE_K(update_lanes)(jobs, njobs);
-    for (int p = p_begin; p < p_end; ++p)
-        if (late[p].was) NNUE_K(refresh_cached)(child.v[p], &late[p].was, 1, &late[p].now, 1, child.v[p]);
+    if (moved_pt == PAWN || (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN)) pawn_delta(d, board, jobs, p_begin, p_end);
+    else NNUE_K(update_lanes)(jobs, njobs);
 }
 
 // ---- the relation lanes ----
