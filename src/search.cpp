@@ -2743,6 +2743,34 @@ static void play_to_root(Position& pos) {
     }
 }
 
+// Takes a part of what the searches before have taught a worker's tables (hist_keep, odds_keep, corr_keep)
+static void fade_memory(SearchWorker* w) {
+    const SPSAParams& sp = SPSAParams::get();
+    const auto fade = [](int16_t* entries, size_t count, int percent) {
+        for (size_t i = 0; i < count; ++i) entries[i] = int16_t(entries[i] * percent / 100);
+    };
+    const auto fade_odds = [](int16_t* entries, size_t count, int percent) {   // the low four bits count an entry's lessons
+        for (size_t i = 0; i < count; ++i) entries[i] = int16_t((entries[i] >> 4) * percent / 100 * 16 + (entries[i] & 15));
+    };
+    constexpr size_t REPLIES = 2 * 6 * 64;   // the entries of a row's two histories, and of its two tables of log odds
+    if (sp.hist_keep != 100) {
+        fade(&w->history[0][0][0], sizeof(w->history) / 2, sp.hist_keep);
+        fade(&w->capture_history[0][0][0], sizeof(w->capture_history) / 2, sp.hist_keep);
+        for (size_t i = 0; i < w->replies.size(); ++i) fade(&w->replies[i].one_ply[0][0], REPLIES, sp.hist_keep);
+    }
+    if (sp.odds_keep != 100) {
+        fade_odds(&w->move_odds[0][0][0], sizeof(w->move_odds) / 2, sp.odds_keep);
+        for (size_t i = 0; i < w->replies.size(); ++i) fade_odds(&w->replies[i].one_ply_odds[0][0], REPLIES, sp.odds_keep);
+        for (auto* table : {&w->pawn_odds, &w->own_odds})
+            for (size_t i = 0; i < table->size(); ++i) fade_odds(&(*table)[i][0][0], 12 * 64, sp.odds_keep);
+    }
+    if (sp.corr_keep != 100)
+        for (CorrectionTable& table : w->corrections)
+            for (auto& side : table.data)
+                for (uint32_t& entry : side)
+                    entry = uint32_t((int32_t(entry) >> 16) * sp.corr_keep / 100) << 16 | (entry & 0xFFFF);
+}
+
 // Readies this thread to search pos with a worker, which persists across searches: its tables keep all they know but
 // what they learned near the last root
 static void begin_worker_search(SearchWorker* w, const Position& pos) {
@@ -2858,7 +2886,9 @@ Move search(Position& pos, const SearchBudget& request) {
     // Age TT authority: each new "go" discounts entries from earlier searches
     TT.ensure_allocated();
     TT.begin_search();
+    TT.age_step = SPSAParams::get().age_step;
 
+    fade_memory(main_search_worker);
     begin_worker_search(main_search_worker, pos);
 
     // Time management comes before the helpers are spawned: check_time() polls

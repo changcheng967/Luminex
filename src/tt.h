@@ -60,6 +60,7 @@ public:
 
     void begin_search() { search_ = (search_ + 1) & 63; }  // once per "go": entry ages by 1/search
     size_t hashfull() const;
+    int age_step = 1;   // the plies that an entry loses for each of them (an option of the lab)
 
 private:
     // The cluster that holds key, in a table of any size N: the high half of

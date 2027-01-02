@@ -78,7 +78,7 @@ TTEntry TranspositionTable::probe(uint64_t key, bool& found) {
     // entry drops out of both the cutoff check and the replacement ranking
     if (const int age = age_of(entry))
         cluster.state[place] = entry.state =
-            uint16_t((std::max(0, entry.depth() - age) + 1) | (entry.state & 0x380) | search_ << 10);
+            uint16_t((std::max(0, entry.depth() - age * age_step) + 1) | (entry.state & 0x380) | search_ << 10);
     return entry;
 }
 
@@ -95,7 +95,7 @@ void TranspositionTable::save(uint64_t key, Value value, bool pv, Bound bound, D
     const bool same_position = holds(cluster, place, key);
     if (same_position) {
         const TTEntry old = {0, 0, 0, cluster.state[place]};
-        if (depth + spare < old.depth() - age_of(old)) return;
+        if (depth + spare < old.depth() - age_of(old) * age_step) return;
     }
     if (place == 6) place = least_worth(cluster, search_);
 
