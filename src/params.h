@@ -256,6 +256,11 @@ struct SPSAParams {
     // which lie at most so many plies from the root (sing_pv_ply). The most plies their hash move gains, and their margin in
     // percent of the others'
     int sing_pv_top = 0, sing_pv_ply = 99, sing_pv_ext = 1, sing_pv_margin = 100;
+    // What a PV node's test may do beside that, as elsewhere: a ply for the node's other moves too, and the cut and the plies off
+    // where the hash move is not singular. And what a PV node may lack for it: it opens its window also for a move whose scout
+    // reached beta, at the root as well (open_root), and its hash move gets a ply where it would end in the captures search
+    // though its entry was deeper than that
+    int sing_pv_all = 0, sing_pv_cut = 0, open_at_beta = 0, open_root = 0, hash_tail = 0;
     // Two rules that came from other engines, to learn what they are worth: a mate counts at any depth of its hash entry, and
     // the first quiet move that futility drops ends the list. And two more: ProbCut asks the captures search first, and the
     // table of the quiet moves by the pawn structure
@@ -504,6 +509,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"SingPvPly",       &SPSAParams::sing_pv_ply,         0,    99},
     {"SingPvExt",       &SPSAParams::sing_pv_ext,         0,     3},
     {"SingPvMargin",    &SPSAParams::sing_pv_margin,   -200,   500},
+    {"SingPvAll",       &SPSAParams::sing_pv_all,         0,     1},
+    {"SingPvCut",       &SPSAParams::sing_pv_cut,         0,     1},
+    {"OpenAtBeta",      &SPSAParams::open_at_beta,        0,     1},
+    {"OpenRoot",        &SPSAParams::open_root,           0,     1},
+    {"HashTail",        &SPSAParams::hash_tail,           0,     1},
     {"SureMate",        &SPSAParams::sure_mate,           0,     1},
     {"ListEnds",        &SPSAParams::list_ends,           0,     1},
     {"BarFirst",        &SPSAParams::bar_first,           0,     1},

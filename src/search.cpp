@@ -1850,12 +1850,13 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // where they fail by more than three centipawns a ply
             const int short_by = sBeta - singular_value + sp.sing_corr * std::abs(correction) / 100;
             if (short_by > depth * sp.dext_margin / 16) singular_extension = short_by > sp.sing_triple * depth ? 2 : 1;
-            if (pv_node) singular_extension = std::min(sp.sing_pv_ext, 1 + singular_extension);   // on the PV the hash move alone
+            if (pv_node && !sp.sing_pv_all) singular_extension = std::min(sp.sing_pv_ext, 1 + singular_extension);   // the hash move alone
             else {
+                if (pv_node) singular_extension = std::min(sp.sing_pv_ext - 1, singular_extension);
                 depth++;
                 node_deeper = true;
             }
-        } else if (pv_node) {   // no cut and no ply less there
+        } else if (pv_node && !sp.sing_pv_cut) {   // no cut and no ply less there
         } else if (singular_value >= beta && depth <= sp.multi_upto && !(sp.trunk_multi && on_trunk)) {
             // Multi-cut: other moves beat beta too
             return singular_value;
@@ -2152,6 +2153,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 new_depth -= (r > sp.lmr_first ? 1 : 0) + (r > sp.lmr_first + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
             }
         }
+        if (sp.hash_tail && pv_node && m == tt_move && new_depth < 1 && tt_depth > 1 && iter_depth > 8) new_depth = 1;
 
         // The child reads the move, its piece, its place among the moves searched and its reduction (the hindsight
         // rule), which leaves the extensions out and is below 0 for a move searched deeper
@@ -2192,13 +2194,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                     value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, r_depth, !cut_node);
                     (ss + 1)->re_search = false;
                 }
-                if (pv_node && value > alpha && value < beta)
+                if (pv_node && value > alpha && (value < beta || sp.open_at_beta))
                     value = -search_worker(pos, ss + 1, -beta, -alpha, r_depth, false);
             }
         } else if (moves_played > 0) {
             // PVS: at depth 1, where no move is reduced, the moves after the first get a zero-window scout search
             value = -search_worker(pos, ss + 1, -alpha - 1, -alpha, full_depth, !cut_node);
-            if (value > alpha && value < beta) value = -search_worker(pos, ss + 1, -beta, -alpha, full_depth, false);
+            if (value > alpha && (value < beta || (pv_node && sp.open_at_beta)))
+                value = -search_worker(pos, ss + 1, -beta, -alpha, full_depth, false);
         } else
             // First move: full window search. At a non-PV node the child is the opposite node type
             value = -search_worker(pos, ss + 1, -beta, -alpha, new_depth, all_node);
@@ -2793,7 +2796,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
                     worker->stack[1].re_search = false;
                 }
             }
-            if (moves_searched == 0 || (value > bar && value < beta)) value = search_child(best_alpha, beta, full_depth, false);
+            if (moves_searched == 0 || (value > bar && (value < beta || SPSAParams::get().open_root)))
+                value = search_child(best_alpha, beta, full_depth, false);
 
             pos.undo_move(it->move);
             if (stop.load(std::memory_order_relaxed)) break;   // a stopped search's value is not used
