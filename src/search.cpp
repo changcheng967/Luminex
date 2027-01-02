@@ -1622,7 +1622,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // measurement it exists to make. Nor in a null move's, which would repeat
     // the eval that allowed the pass
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
-                                       + sp.queens_rfp * queens_on - sp.rfp_ending * (popcount(pos.pieces()) <= 12));
+                                       + sp.queens_rfp * queens_on - sp.rfp_ending * (popcount(pos.pieces()) <= 12)
+                                       + sp.rfp_corr * std::abs(correction) / 100);
     if (!pv_node && !in_check && depth <= grown(sp.rfp_max, sp.grow_rfp) && refined_eval - rev_margin >= beta && !left_out && !ss->revisit
         && !(sp.flag_rfp && ttPv) && !(on_trunk && depth >= sp.trunk_rfp)) {
         // The static eval stays in the hash table where the node had no entry,
@@ -1648,7 +1649,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const Color stm = pos.side_to_move();
     const int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     if (cut_node && !in_check && depth >= 2 && own_pieces >= 1 && !left_out && ss->ply >= worker->nmp_disabled_ply && ss->ply >= sp.null_from
-        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)) {
+        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) + sp.null_corr * std::abs(correction) / 100) {
         // The child reads this ply as its (ss-1): a pass has no replies to learn
         // or to read and no place among the moves, and no LMR reduction was
         // applied to reach it.
@@ -1780,7 +1781,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // All moves of the node go a ply deeper, as in Stockfish, and the TT
             // move by one more where the rivals fail well below the bound, by two
             // where they fail by more than three centipawns a ply
-            const int short_by = sBeta - singular_value;
+            const int short_by = sBeta - singular_value + sp.sing_corr * std::abs(correction) / 100;
             if (short_by > depth * sp.dext_margin / 16) singular_extension = short_by > sp.sing_triple * depth ? 2 : 1;
             if (pv_node) singular_extension = std::min(sp.sing_pv_ext, 1 + singular_extension);   // on the PV the hash move alone
             else {
@@ -1959,7 +1960,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
-                    const int sum = eval + (sp.fut_base + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0);
+                    const int sum = eval + (sp.fut_base + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0)
+                                  + sp.fut_corr * std::abs(correction) / 100;
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
                         list_ends = sp.list_ends;

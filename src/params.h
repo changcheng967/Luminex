@@ -323,6 +323,11 @@ struct SPSAParams {
     // verified from this depth on (trunk_null), no ProbCut (trunk_prob), and so many percent more quiet moves before the late
     // ones are dropped (trunk_count)
     int trunk_rfp = 99, trunk_null = 99, trunk_prob = 0, trunk_count = 0;
+    // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
+    // of it are added to the margins of reverse futility (rfp_corr) and of the null move (null_corr), to what futility grants
+    // a quiet move (fut_corr), and taken off what a singular move needs for a second and a third ply (sing_corr). The first and
+    // the last are known from Stockfish
+    int rfp_corr = 0, null_corr = 0, fut_corr = 0, sing_corr = 0;
     // What only nodes with much depth left are asked, which short searches hardly have. In 1024ths of a ply for each ply of
     // depth beyond the tenth: less reduction on the PV (pv_deep), more at cut nodes and at all nodes (cut_deep, all_deep).
     // From depth 12 on a second ply off for want of a hash move (iir_deep). The deepest nodes that hindsight, the multi-cut
@@ -485,6 +490,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TrunkNull",       &SPSAParams::trunk_null,          2,    99},
     {"TrunkProb",       &SPSAParams::trunk_prob,          0,     1},
     {"TrunkCount",      &SPSAParams::trunk_count,         0,   300},
+    {"RfpCorr",         &SPSAParams::rfp_corr,            0,   300},
+    {"NullCorr",        &SPSAParams::null_corr,           0,   300},
+    {"FutCorr",         &SPSAParams::fut_corr,            0,   300},
+    {"SingCorr",        &SPSAParams::sing_corr,           0,   300},
     {"PvDeep",          &SPSAParams::pv_deep,          -300,   300},
     {"CutDeep",         &SPSAParams::cut_deep,         -300,   300},
     {"AllDeep",         &SPSAParams::all_deep,         -300,   300},
