@@ -259,6 +259,7 @@ struct SearchWorker {
     LargeArray<PieceToHistory> pawn_odds;  // 12 MiB
     LargeArray<PieceToHistory> own_odds;   // 12 MiB
     LargeArray<PairTable> pair_corrections;   // the other side's last move with the own one two plies back, and four
+    LargeArray<int16_t> yardstick;   // corr_rule's four tables, each by the side to move and 16 bits of its key
     // The other tables that hold log odds, which start at 0 (teach_voices):
     // by the side to move and the move's squares, at plies 1 to 3 (index 0
     // unused, emptied before every search), and what the node itself says.
@@ -287,6 +288,7 @@ struct SearchWorker {
         pawn_odds.reset(PAWN_ROWS);
         own_odds.reset(OWN_ROWS);
         pair_corrections.reset(2);
+        yardstick.reset(4 * 2 * 65536);
     }
 };
 
@@ -369,9 +371,35 @@ inline uint32_t& pair_entry(int table, Color stm, uint64_t key) {
 }
 inline uint8_t pair_tag(uint64_t key) { return uint8_t(key >> PAIR_BITS); }
 
+// The yardstick's entries of a position (corr_rule), within +- 1024, and what a full one adds to the eval, in our centipawns
+// (one of Stockfish's units is 2.33 of ours, the scale at which its search plays best on our evaluation)
+constexpr int YARD_WORTH[4] = {188, 160, 203, 203};
+constexpr int YARD_STEP[4] = {128, 156, 178, 178};   // and how fast each learns, 128ths
+inline std::array<int16_t*, 4> yard_entries(const Position& pos) {
+    const uint64_t keys[4] = {pos.pawn_key(), pos.minor_key(), pos.nonpawn_key(WHITE), pos.nonpawn_key(BLACK)};
+    std::array<int16_t*, 4> entries;
+    for (int i = 0; i < 4; ++i)
+        entries[i] = &worker->yardstick[size_t((i * 2 + int(pos.side_to_move())) * 65536) + size_t(keys[i] & 65535)];
+    return entries;
+}
+inline void teach_yardstick(const Position& pos, int error, int depth) {
+    const int bonus = std::clamp(error * 43 * depth / 800, -256, 256);
+    const std::array<int16_t*, 4> entries = yard_entries(pos);
+    for (int i = 0; i < 4; ++i) {
+        const int step = bonus * YARD_STEP[i] / 128;
+        *entries[i] = int16_t(*entries[i] + step - *entries[i] * std::abs(step) / 1024);
+    }
+}
+
 // What the correction history adds to the position's eval, 200 centipawns at the most. The tables by pairs of moves speak
 // only where the line is known (ss)
 inline int get_total_correction(const Position& pos, const Stack* ss = nullptr) {
+    if (SPSAParams::get().corr_rule) {
+        const std::array<int16_t*, 4> entries = yard_entries(pos);
+        int sum = 0;
+        for (int i = 0; i < 4; ++i) sum += *entries[i] * YARD_WORTH[i];
+        return sum * SPSAParams::get().corr_pct / 102400;
+    }
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
@@ -1854,6 +1882,12 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Teaches the correction history how far the node's value lies from its eval. Not at a PV node or at depth 1, not in a
     // singular test, whose value omits the hash move, and nothing of known wins and known endgames
     const auto teach_eval = [&](Value value, int noise) {
+        if (sp.corr_rule) {   // the yardstick hears every depth and the PV, and nothing of a capture that cuts
+            if (!left_out && !in_check && !known_eg && noise != CORRECTION_NOISE_TAKE && std::abs(value) < VALUE_KNOWN_WIN
+                && std::abs(eval) < VALUE_KNOWN_WIN)
+                teach_yardstick(pos, value - eval, depth);
+            return;
+        }
         if (!pv_node && !left_out && !in_check && !known_eg && depth >= 2 && std::abs(value) < VALUE_KNOWN_WIN
             && std::abs(eval) < VALUE_KNOWN_WIN)
             // The deeper the search, the less noise its lesson has (corr_depth, 0 for all alike, at depth 3 as ever)
@@ -2983,6 +3017,7 @@ void clear_learned() {
         w->node_odds = NodeOdds();
         std::memset(w->corrections, 0, sizeof(w->corrections));
         std::memset(w->pair_corrections.data(), 0, w->pair_corrections.size() * sizeof(PairTable));
+        std::memset(w->yardstick.data(), 0, w->yardstick.size() * sizeof(int16_t));
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));   // its evals may be another network's
     }
 }

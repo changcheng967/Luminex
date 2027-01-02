@@ -313,6 +313,9 @@ struct SPSAParams {
     int corr_pairs = 0;
     // The correction's limits twice as wide: 126 for an entry and 400 in all, for 64 and 200 (corr_wide)
     int corr_wide = 0;
+    // A YARDSTICK, never to ship: the correction learns as Stockfish's does, by four tables (pawns, minor pieces, each side's
+    // pieces) whose entries move toward their limit by the sign of a miss, its size and the depth (corr_rule 1)
+    int corr_rule = 0;
     // The trunk, ours: a node to which the way from the root has lost at most trunk_lost plies (reductions, passes, tests)
     // reduces its moves by trunk_less 1024ths of a ply less
     int trunk_less = 0, trunk_lost = 1;
@@ -471,6 +474,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"FollowPv",        &SPSAParams::follow_pv,           0,     1},
     {"CorrPairs",       &SPSAParams::corr_pairs,          0,  1000},
     {"CorrWide",        &SPSAParams::corr_wide,           0,     1},
+    {"CorrRule",        &SPSAParams::corr_rule,           0,     1},
     {"TrunkLess",       &SPSAParams::trunk_less,      -2048,  2048},
     {"TrunkLost",       &SPSAParams::trunk_lost,          0,    20},
     {"PvDeep",          &SPSAParams::pv_deep,          -300,   300},
