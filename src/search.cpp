@@ -1628,7 +1628,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // the eval that allowed the pass
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
                                        + sp.queens_rfp * queens_on - sp.rfp_ending * (popcount(pos.pieces()) <= 12)
-                                       + sp.rfp_corr * std::abs(correction) / 100);
+                                       + sp.rfp_corr * std::abs(correction) / 100 + sp.rfp_iter * std::clamp(iter_depth - 16, 0, 8));
     if (!pv_node && !in_check && depth <= grown(sp.rfp_max, sp.grow_rfp) && refined_eval - rev_margin >= beta && !left_out && !ss->revisit
         && !(sp.flag_rfp && ttPv) && !(on_trunk && depth >= sp.trunk_rfp)) {
         // The static eval stays in the hash table where the node had no entry,
@@ -1971,7 +1971,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
                     const int sum = eval + (sp.fut_base + QUIET_FUT_PLY * left) * sp.fut_pct / 100 + (eval > alpha ? sp.fut_above : 0)
-                                  + sp.fut_corr * std::abs(correction) / 100;
+                                  + sp.fut_corr * std::abs(correction) / 100 + sp.fut_iter * std::clamp(iter_depth - 16, 0, 8);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
                         best_value = std::max(best_value, Value(sum));
                         list_ends = sp.list_ends;
@@ -2054,6 +2054,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // The plies added share the three of the extensions and end where those do. They buy accuracy where a
                 // result is still open. In a decided game only depth finds the mate, and the plies of one line take it
                 // from all others, so none is added
+                if (pv_node && depth >= 12 && moves_met <= sp.pv_top) r = std::min(r, 0);
                 const int most = may_grow && !decided_game ? std::min(3 - ext_count, sp.lmr_deeper) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? sp.pv_ply : 0);
             } else {
@@ -2087,10 +2088,12 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // window, as a PV child.
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
             if (value > alpha) {
+                const SPSAParams& sp = SPSAParams::get();
+                const bool on_trunk = ss->lost <= sp.trunk_lost;
                 const int r_depth = full_depth
-                                  + (new_depth < full_depth && value > best_value + SPSAParams::get().second_deeper && !decided_game ? 1 : 0)
-                                  - (value < best_value + SPSAParams::get().second_shallower
-                                     && !(SPSAParams::get().trunk_second && ss->lost <= SPSAParams::get().trunk_lost) ? 1 : 0);
+                                  + (new_depth < full_depth && !decided_game
+                                     && (value > best_value + sp.second_deeper || (sp.trunk_confirm && on_trunk)) ? 1 : 0)
+                                  - (value < best_value + sp.second_shallower && !(sp.trunk_second && on_trunk) ? 1 : 0);
                 // Not at a depth the reduced search already ran. The flag keeps the
                 // child from its internal iterative reduction
                 if (r_depth > new_depth) {
@@ -2164,7 +2167,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         for (int i = 0; i < take_count; ++i) history_step(*takes_failed[i], -(penalty * PENALTY_CAPTURE / 100));
 
         TT.save(node_key, value_to_tt(value, ss->ply), pv_node || (sp.flag_keep && ss->on_pv), BOUND_LOWER, depth, m, tt_store_eval,
-                sp.tt_store_slack);
+                sp.trunk_store && ss->lost <= sp.trunk_lost ? 0 : sp.tt_store_slack);
         // The node is worth at least `value`, so an eval below it was too low. What a capture wins says little of that
         if (value > eval) teach_eval(value, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
         return true;
@@ -2407,7 +2410,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // earlier search found (TranspositionTable::save)
     if (failed_low && (ss - 1)->on_pv) ss->on_pv = true;
     TT.save(node_key, value_to_tt(best_value, ss->ply), pv_node || (sp.flag_keep && ss->on_pv), failed_low ? BOUND_UPPER : BOUND_EXACT, depth,
-            failed_low ? MOVE_NONE : best_move_found, tt_store_eval, sp.tt_store_slack);
+            failed_low ? MOVE_NONE : best_move_found, tt_store_eval, sp.trunk_store && on_trunk ? 0 : sp.tt_store_slack);
     if (left_out) return best_value;   // it omits the hash move, so it teaches nothing
 
     // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A

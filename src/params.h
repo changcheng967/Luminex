@@ -328,6 +328,9 @@ struct SPSAParams {
     int trunk_multi = 0, trunk_second = 0, trunk_sing = 100;
     // And from depth 9 on a hash answer has to be so many plies deeper there than elsewhere (trunk_trust)
     int trunk_trust = 0;
+    // A late move that beats alpha there is confirmed a ply deeper (trunk_confirm), and no shallower search takes the place of a
+    // deeper entry (trunk_store). On the PV from depth 12 on the first pv_top moves are not reduced
+    int trunk_confirm = 0, trunk_store = 0, pv_top = 1;
     // How far a late move fell short of alpha when it was last searched, read from its child's hash entry at nodes of depth
     // last_short_from and more, moves its depth as the gap of a root move does, in so many percent (last_short). Ours
     int last_short = 0, last_short_from = 8;
@@ -342,6 +345,8 @@ struct SPSAParams {
     // The whole tree grows wider with each iteration from the 17th to the 24th, ours: every reduction smaller by so many
     // 1024ths of a ply (widen_iter), so many percent more quiet moves before the late ones are dropped (count_iter)
     int widen_iter = 0, count_iter = 0;
+    // And so many centipawns more margin in the futility of a quiet move and in reverse futility (fut_iter, rfp_iter)
+    int fut_iter = 0, rfp_iter = 0;
     // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
     // of it are added to the margins of reverse futility (rfp_corr) and of the null move (null_corr), to what futility grants
     // a quiet move (fut_corr), and taken off what a singular move needs for a second and a third ply (sing_corr). The first and
@@ -528,6 +533,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"FallCut",         &SPSAParams::fall_cut,        -2048,  4096},
     {"WidenIter",       &SPSAParams::widen_iter,       -512,   512},
     {"CountIter",       &SPSAParams::count_iter,         -9,    50},
+    {"FutIter",         &SPSAParams::fut_iter,           -9,    50},
+    {"RfpIter",         &SPSAParams::rfp_iter,           -9,    50},
+    {"TrunkConfirm",    &SPSAParams::trunk_confirm,       0,     1},
+    {"TrunkStore",      &SPSAParams::trunk_store,         0,     1},
+    {"PvTop",           &SPSAParams::pv_top,              1,    99},
     {"RfpCorr",         &SPSAParams::rfp_corr,            0,   300},
     {"NullCorr",        &SPSAParams::null_corr,           0,   300},
     {"FutCorr",         &SPSAParams::fut_corr,            0,   300},
