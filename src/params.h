@@ -319,6 +319,9 @@ struct SPSAParams {
     // Two more tables of the correction, by the other side's last move with the own one two and four plies back, as in
     // Stockfish. They learn by our rule, and this is how unsure a new entry is, in square centipawns (0: no such tables)
     int corr_pairs = 0;
+    // Two more by what stands on the nine squares around the last move and around the own one before it. Ours for chess, after
+    // KataGo's correction of subtree values by the shape around a move. How unsure a new entry is, as above (0: no such tables)
+    int corr_local = 0;
     // The correction's limits twice as wide: 126 for an entry and 400 in all, for 64 and 200 (corr_wide)
     int corr_wide = 0;
     // A YARDSTICK, never to ship: the correction learns as Stockfish's does, by four tables (pawns, minor pieces, each side's
@@ -401,6 +404,34 @@ struct SPSAParams {
     // percent that the histories, the learned log odds and the eval's corrections keep of their values (hist_keep, odds_keep,
     // corr_keep)
     int age_step = 1, hist_keep = 100, odds_keep = 100, corr_keep = 100;
+    // Whole groups of rules as one number each, to learn which of them gains with the length of a search: 1 is the group, 0 what
+    // stands on main, and with -1 each of its numbers speaks for itself. The PV flag with all that reads it, the internal
+    // reduction with hindsight, and the conditions of a hash answer, all three as Stockfish has them. And ours: a singular move
+    // gets its second and third ply only from twice the margin on
+    int gr_flag = -1, gr_internal = -1, gr_hash = -1, gr_sober = -1;
+    void set_groups() {
+        if (gr_flag >= 0) {
+            flag_keep = flag_rfp = follow_pv = gap_hash = gr_flag;
+            flag_sing = gr_flag ? 205 : 100;
+        }
+        if (gr_internal >= 0) {
+            iir_all = !gr_internal;
+            iir_pv = iir_late = gr_internal;
+            iir_min = gr_internal ? 6 : 4;
+            hind_prior = gr_internal ? 2 : 0;
+            hind_sum = gr_internal ? 130 : 195;
+        }
+        if (gr_hash >= 0) {
+            hash_above = gr_hash;
+            hash_type = gr_hash ? 4 : 0;
+            hash_agree = gr_hash ? 7 : 99;
+            trust_from = gr_hash ? 99 : 9;
+        }
+        if (gr_sober >= 0) {
+            dext_margin = gr_sober ? 32 : 16;
+            sing_triple = gr_sober ? 6 : 3;
+        }
+    }
     // An error planted in the network's eval to measure what a right one is worth: one amount for each position by its key,
     // even over +- 1.73 times this spread, in centipawns
     int eval_noise = 0;
@@ -564,6 +595,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TrustAgainst",    &SPSAParams::trust_against,       0,    99},
     {"FollowPv",        &SPSAParams::follow_pv,           0,     1},
     {"CorrPairs",       &SPSAParams::corr_pairs,          0,  1000},
+    {"CorrLocal",       &SPSAParams::corr_local,          0,  1000},
     {"CorrWide",        &SPSAParams::corr_wide,           0,     1},
     {"CorrRule",        &SPSAParams::corr_rule,           0,     1},
     {"TrunkLess",       &SPSAParams::trunk_less,      -2048,  2048},
@@ -611,6 +643,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"FutCorr",         &SPSAParams::fut_corr,            0,   300},
     {"SingCorr",        &SPSAParams::sing_corr,           0,   300},
     {"AgeStep",         &SPSAParams::age_step,            0,    20},
+    {"GrFlag",          &SPSAParams::gr_flag,            -1,     1},
+    {"GrInternal",      &SPSAParams::gr_internal,        -1,     1},
+    {"GrHash",          &SPSAParams::gr_hash,            -1,     1},
+    {"GrSober",         &SPSAParams::gr_sober,           -1,     1},
     {"HistKeep",        &SPSAParams::hist_keep,           0,   100},
     {"OddsKeep",        &SPSAParams::odds_keep,           0,   100},
     {"CorrKeep",        &SPSAParams::corr_keep,           0,   100},

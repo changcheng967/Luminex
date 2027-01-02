@@ -296,7 +296,7 @@ struct SearchWorker {
         replies.reset(REPLY_ROWS);
         pawn_odds.reset(PAWN_ROWS);
         own_odds.reset(OWN_ROWS);
-        pair_corrections.reset(2);
+        pair_corrections.reset(4);
         yardstick.reset(4 * 2 * 65536);
         line_bounds.reset(LINE_BOUNDS);
     }
@@ -380,6 +380,21 @@ inline std::array<uint64_t, 2> pair_keys(const Stack* ss) {
     };
     return {joined(two_back), joined(four_back)};
 }
+// What stands on a square and around it, as a key: the nine squares with the last move in their middle, and those with the
+// own side's last move (corr_local). A network errs again where the same shape comes up, as KataGo's search learns for Go by
+// the 5 x 5 points around the last move. 0 where the move is missing
+inline std::array<uint64_t, 2> local_keys(const Position& pos, const Stack* ss) {
+    const auto shape = [&](const Stack* of) -> uint64_t {
+        if (of->moved_piece == NO_PIECE) return 0;
+        const int to = int(of->current_move.to()), file = to & 7, rank = to >> 3;
+        uint64_t key = uint64_t(to) + 1;
+        for (int r = rank - 1; r <= rank + 1; ++r)
+            for (int f = file - 1; f <= file + 1; ++f)
+                key = key * 14 + (((r | f) & ~7) ? 13 : int(pos.piece_on(Square(r * 8 + f))));   // 13: off the board
+        return key * 0x9E3779B97F4A7C15ULL >> 24;
+    };
+    return {shape(ss - 1), shape(ss - 2)};
+}
 inline uint32_t& pair_entry(int table, Color stm, uint64_t key) {
     return worker->pair_corrections[table].data[stm][key & ((1 << PAIR_BITS) - 1)];
 }
@@ -428,6 +443,12 @@ inline int get_total_correction(const Position& pos, const Stack* ss = nullptr) 
             if (const uint32_t entry = pairs[i] ? pair_entry(i, stm, pairs[i]) : 0; uint8_t(entry) == pair_tag(pairs[i]))
                 sum += int32_t(entry) >> 16;
     }
+    if (SPSAParams::get().corr_local && ss) {
+        const std::array<uint64_t, 2> shapes = local_keys(pos, ss);
+        for (int i = 0; i < 2; ++i)
+            if (const uint32_t entry = shapes[i] ? pair_entry(2 + i, stm, shapes[i]) : 0; uint8_t(entry) == pair_tag(shapes[i]))
+                sum += int32_t(entry) >> 16;
+    }
     const int most = SPSAParams::get().corr_wide ? 400 : 200;
     return std::clamp(sum * SPSAParams::get().corr_pct / 25600, -most, most);
 }
@@ -470,9 +491,9 @@ inline void teach_correction(const Position& pos, const Stack* ss, int error, in
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
-    uint32_t* entries[8];
-    uint8_t tags[8];
-    int values[8], variances[8];
+    uint32_t* entries[10];
+    uint8_t tags[10];
+    int values[10], variances[10];
     int total = noise * 16, count = 0;
     const auto take = [&](uint32_t& entry, uint8_t tag, int fresh) {
         const bool known = uint8_t(entry) == tag && uint8_t(entry >> 8) != 0;
@@ -487,6 +508,11 @@ inline void teach_correction(const Position& pos, const Stack* ss, int error, in
         const std::array<uint64_t, 2> pairs = pair_keys(ss);
         for (int i = 0; i < 2; ++i)
             if (pairs[i]) take(pair_entry(i, stm, pairs[i]), pair_tag(pairs[i]), variance_of(spread_of(sp.corr_pairs * 16)));
+    }
+    if (sp.corr_local) {
+        const std::array<uint64_t, 2> shapes = local_keys(pos, ss);
+        for (int i = 0; i < 2; ++i)
+            if (shapes[i]) take(pair_entry(2 + i, stm, shapes[i]), pair_tag(shapes[i]), variance_of(spread_of(sp.corr_local * 16)));
     }
     const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all shares
     for (int i = 0; i < count; ++i) {
@@ -3036,6 +3062,7 @@ Move search(Position& pos, const SearchBudget& request) {
     past_soft_limit = false;
 
     // Age TT authority: each new "go" discounts entries from earlier searches
+    SPSAParams::get().set_groups();
     TT.ensure_allocated();
     TT.begin_search();
     TT.age_step = SPSAParams::get().age_step;
