@@ -74,7 +74,7 @@ TTEntry* TranspositionTable::probe(uint64_t key, bool& found) {
             // The clamp at 127 (depth 0) keeps it from reading as an empty slot.
             if (entry->search_id_ != search_id8) {
                 int age = int(uint8_t(search_id8 - entry->search_id_));
-                entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - 2 * age));
+                entry->depth_ = uint8_t(std::max(127, int(entry->depth_) - SPSAParams::get().tt_age * age));
                 entry->search_id_ = search_id8;
             }
             return entry;

@@ -310,6 +310,11 @@ struct SPSAParams {
     // depth long (0 = no cap): a line of checks and singular extensions
     // could otherwise keep the depth from falling
     int ext_path_cap = 10;
+    // Where this frame differs from the one that the rules came from, to learn what the singular test misses in it: the plies
+    // that an entry loses for each search since, the ply for a third check in a row, whether the plies that a reduction adds
+    // share three with the extensions, and whether a singular test in which every move fails teaches the opponent's last move
+    // and the correction
+    int tt_age = 2, forced_ply = 1, gain_share = 1, test_holds = 0, test_corrects = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -331,6 +336,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},
     {"ExtPathCap",      &SPSAParams::ext_path_cap,        0,    16},
+    {"TtAge",           &SPSAParams::tt_age,              0,     8},
+    {"ForcedPly",       &SPSAParams::forced_ply,          0,     1},
+    {"GainShare",       &SPSAParams::gain_share,          0,     1},
+    {"TestHolds",       &SPSAParams::test_holds,          0,     1},
+    {"TestCorrects",    &SPSAParams::test_corrects,       0,     1},
 };
 
 // A default outside its own range makes the match runners refuse the engine

@@ -421,22 +421,6 @@ static inline void corr_sample([[maybe_unused]] int c) {
 static thread_local uint64_t local_nodes = 0;
 static thread_local uint64_t last_reported_nodes = 0;
 
-// A COUNT, not to be committed: every singular test by depth (6 to 7, 8 to 9, 10 to 12, 13 to 16, from 17 on) and by what
-// came of it (0 nothing, 1 to 3 plies, 4 multi-cut, 5 fewer plies above beta, 6 fewer at a cut node), its nodes, and the
-// search of the hash move after it: nodes, raised alpha, cut. Printed at the end to stderr
-struct SingCount {
-    unsigned long long n[5][7] = {}, vnodes[5][7] = {}, ttn[5][7] = {}, ttnodes[5][7] = {}, raised[5][7] = {}, cut[5][7] = {};
-    ~SingCount() {
-        for (int b = 0; b < 5; ++b)
-            for (int o = 0; o < 7; ++o)
-                if (n[b][o])
-                    std::fprintf(stderr, "SING %d %d %llu %llu %llu %llu %llu %llu\n", b, o, n[b][o], vnodes[b][o], ttn[b][o],
-                                 ttnodes[b][o], raised[b][o], cut[b][o]);
-    }
-};
-static SingCount sing_count;
-static int sing_band(int d) { return d <= 7 ? 0 : d <= 9 ? 1 : d <= 12 ? 2 : d <= 16 ? 3 : 4; }
-
 static constexpr int LMR_PLY = 1024;   // a ply in the units of the reductions
 // The logarithms of the depth and of a move's rank, whose product the rank
 // reduction starts from (the chessprogramming wiki's late move reductions)
@@ -1772,9 +1756,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // the wider bound by Michael Chaly (2020), the third ply by Viren6 (2024), the second one at PV nodes by Michael
     // Chaly (2024) and the guard against shuffling by pb00067 (2025)
     int singular_extension = 0;
-    int sc_band = 0, sc_out = 0;
-    uint64_t sc_nodes = 0;
-    bool sc_now = false;
     // A piece that goes back and forth late in a long quiet line would only make that line longer
     const bool shuffling = ss->ply >= SINGULAR_SHUFFLE_PLY && pos.halfmove_clock() >= SINGULAR_SHUFFLE_CLOCK
                            && !tt_move.is_capture()
@@ -1793,12 +1774,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         : std::min(std::abs(get_total_correction(pos, ss)), 200) * SINGULAR_CORRECTION / 1000;
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label
-        const uint64_t sc_from = local_nodes;
         const Value others = search_worker(pos, ss, bound - 1, bound, half_depth, cut_node);
         ss->excluded_move = MOVE_NONE;
-        sc_band = sing_band(depth);
-        sc_nodes = local_nodes - sc_from;
-        sc_now = true;
         if (others < bound) {
             const bool quiet = !tt_move.is_capture() && !tt_move.is_promotion();
             const int second = SINGULAR_TWO + (pv_node ? SINGULAR_PV_NODE : 0) - (quiet ? SINGULAR_TWO_QUIET : 0)
@@ -2007,7 +1984,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // checks, whose moves LMR would reduce as late ones
         int ext_count = m == tt_move ? singular_extension : 0;
         if (ext_count > 0) g_stats.singular_extensions++;
-        if (ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) ext_count++;
+        if (sp.forced_ply && ss->forced_ply_count >= 3 && ext_count == 0 && depth >= 4) ext_count++;
         ext_count = std::min(ext_count, past_path_cap ? 0 : gain_max);
         // Every full-depth search keeps the extension
         const int full_depth = depth - 1 + ext_count;
@@ -2052,7 +2029,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // The plies added share gain_max with the extensions and end at twice the iteration's depth and at the
                 // path cap, so no line grows without end
                 const bool may_deepen = ss->ply < 2 * iter_depth && !past_path_cap;
-                const int most = may_deepen ? std::clamp(gain_max - ext_count, 0, LMR_DEEPER) : 0;
+                const int most = !sp.gain_share ? LMR_DEEPER : may_deepen ? std::clamp(gain_max - ext_count, 0, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
                 g_stats.lmr_total++;
             } else if (!ko.step19) {
@@ -2073,7 +2050,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             return false;
         }
         prefetch_eval_cache(pos.key());
-        const uint64_t sc_from = local_nodes;
 
         Value value;
         if (reduced) {
@@ -2138,13 +2114,6 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
 
         pos.undo_move(m);
-        if (sc_now && m == tt_move) {
-            ++sing_count.ttn[sc_band][sc_out];
-            sing_count.ttnodes[sc_band][sc_out] += local_nodes - sc_from;
-            sing_count.raised[sc_band][sc_out] += value > alpha;
-            sing_count.cut[sc_band][sc_out] += value >= beta;
-            sc_now = false;
-        }
 
         moves_played++;
         if (is_quiet) g_stats.quiets_searched++;
@@ -2456,7 +2425,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // A stopped search's result is incomplete and is not stored.
     // An excluded (singular verification) node's result omits the TT move, so
     // it neither writes the entry nor teaches the correction history.
-    if (!stop.load(std::memory_order_relaxed) && !ss->excluded_move) {
+    const bool is_test = ss->excluded_move != MOVE_NONE;
+    if (!stop.load(std::memory_order_relaxed) && (!is_test || sp.test_holds || sp.test_corrects)) {
         Bound bound;
         if (best_value >= beta) bound = BOUND_LOWER;
         else if (best_value > original_alpha) bound = BOUND_EXACT;  // PV node improved alpha
@@ -2464,7 +2434,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // A fail-low node has no best move: every move failed, and the one that
         // failed least is noise. It stores none, so the entry keeps the move an
         // earlier search found (TTEntry::save preserves it).
-        if (TT.should_store(tte, found, depth + sp.tt_store_slack))
+        if (!is_test && TT.should_store(tte, found, depth + sp.tt_store_slack))
             tte->save(pos.key(), value_to_tt(best_value, ss->ply), ss->on_pv, bound, depth,
                       bound == BOUND_UPPER ? MOVE_NONE : best_move_found, tt_store_eval, TT.generation());
 
@@ -2481,7 +2451,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // 2025)
         const Move prev_move = (ss - 1)->current_move;
         const Piece prev_pc = (ss - 1)->moved_piece;
-        if (bound == BOUND_UPPER && prev_move != MOVE_NONE && prev_pc != NO_PIECE) {
+        if (bound == BOUND_UPPER && prev_move != MOVE_NONE && prev_pc != NO_PIECE && (!is_test || sp.test_holds)) {
             if (prev_move.is_capture()) {
                 history_step(*(ss - 1)->capture_entry, HELD_CAPTURE);
             } else if (!prev_move.is_promotion()) {
@@ -2511,7 +2481,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         // Every move failed low here, so best_value is only an upper bound: it
         // proves the eval too high when below it and nothing when above. The
         // best move is only the least bad, so whether it captures says nothing.
-        if (!pv_node && !pos.is_check() && best_value < eval && !known_eg
+        if (!pv_node && !pos.is_check() && best_value < eval && !known_eg && (!is_test || sp.test_corrects)
             && abs(best_value) < VALUE_KNOWN_WIN && abs(eval) < VALUE_KNOWN_WIN
             && moves_played > 0 && depth >= 2) {
             update_all_corrections(pos, ss, depth, best_value - eval);
