@@ -296,7 +296,7 @@ struct SearchWorker {
         replies.reset(REPLY_ROWS);
         pawn_odds.reset(PAWN_ROWS);
         own_odds.reset(OWN_ROWS);
-        pair_corrections.reset(8);   // two by pairs of moves, six by shapes (LOCAL_SHAPES)
+        pair_corrections.reset(14);   // two by pairs of moves, six by shapes (LOCAL_SHAPES), six more (SET_KEYS)
         yardstick.reset(4 * 2 * 65536);
         line_bounds.reset(LINE_BOUNDS);
     }
@@ -427,6 +427,65 @@ inline std::array<uint64_t, LOCAL_SHAPES> local_keys(const Position& pos, const 
 inline uint32_t& local_entry(int shape, Color stm, uint64_t key) {
     return worker->pair_corrections[2 + shape].data[stm][key & ((1 << SPSAParams::get().local_bits) - 1)];
 }
+
+// The dearest of the other side's men that hangs: a cheaper man attacks it, or any man while nothing guards it. Its type and
+// square as a number, or 999 where none hangs
+inline uint64_t hanging_man(const Position& pos) {
+    const Color us = pos.side_to_move(), them = ~us;
+    const auto hits = [&](Color side, PieceType pt) {
+        Bitboard squares = 0;
+        for (Bitboard from = pos.pieces(side, pt); from;) squares |= attacks_bb(pt, pop_lsb(from), pos.pieces());
+        return squares;
+    };
+    const Bitboard pawn_hits = pawn_attacks_bb(us, pos.pieces(us, PAWN)), minor_hits = hits(us, KNIGHT) | hits(us, BISHOP);
+    const Bitboard rook_hits = hits(us, ROOK);
+    const Bitboard any_hits = pawn_hits | minor_hits | rook_hits | hits(us, QUEEN) | king_attacks_bb(pos.king_sq(us));
+    const Bitboard guarded = pawn_attacks_bb(them, pos.pieces(them, PAWN)) | hits(them, KNIGHT) | hits(them, BISHOP)
+                           | hits(them, ROOK) | hits(them, QUEEN) | king_attacks_bb(pos.king_sq(them));
+    const Bitboard queens = pos.pieces(QUEEN), hangs = pos.pieces(them) & ~pos.pieces(KING)
+        & ((pawn_hits & ~pos.pieces(PAWN)) | (minor_hits & (pos.pieces(ROOK) | queens)) | (rook_hits & queens) | (any_hits & ~guarded));
+    for (const PieceType pt : {QUEEN, ROOK, BISHOP, KNIGHT, PAWN})
+        if (Bitboard of = hangs & pos.pieces(pt)) return 1 + uint64_t(pt) * 64 + uint64_t(pop_lsb(of));
+    return 999;
+}
+// More keys that the correction may learn by, chosen out of some sixty by a judge outside the search (branch key-lab). Each
+// has its bit in corr_set. 1: what stands on the 5 x 5 squares around the own side's last move. 2 and 4: the men linked to
+// the square of the other side's last move, and to that of the own one before it (local_keys). 8: hanging_man. 16 and 32:
+// what stands on the nine squares around the last move, and around the own one before it. 0 where a key is missing
+constexpr int SET_KEYS = 6, SET_HANGING = 3;
+inline std::array<uint64_t, SET_KEYS> set_keys(const Position& pos, const Stack* ss) {
+    const int set = SPSAParams::get().corr_set;
+    const auto mixed = [](uint64_t key) -> uint64_t { return key * 0x9E3779B97F4A7C15ULL >> 24; };
+    const bool last = (ss - 1)->moved_piece != NO_PIECE, own = (ss - 2)->moved_piece != NO_PIECE;
+    const auto around = [&](const Stack* of, int reach) -> uint64_t {
+        const Square middle = of->current_move.to();
+        const int file = int(middle) & 7, rank = int(middle) >> 3;
+        uint64_t key = uint64_t(middle) + 1;
+        for (int r = rank - reach; r <= rank + reach; ++r)
+            for (int f = file - reach; f <= file + reach; ++f)
+                key = (key ^ (((r | f) & ~7) ? 13 : uint64_t(pos.piece_on(Square(r * 8 + f))))) * 0x100000001B3ULL;
+        return mixed(key);
+    };
+    const auto linked = [&](const Stack* of) -> uint64_t {
+        const Square middle = of->current_move.to();
+        const Piece man = pos.piece_on(middle);
+        Bitboard men = pos.attackers_to(middle) | square_bb(middle);
+        if (man != NO_PIECE)
+            men |= piece_type_of(man) == PAWN ? pawn_attacks_bb(piece_color(man), middle)
+                                              : attacks_bb(piece_type_of(man), middle, pos.pieces());
+        uint64_t key = uint64_t(middle) + 1;
+        for (men &= pos.pieces(); men;) {
+            const Square s = pop_lsb(men);
+            key ^= Zobrist::psq[pos.piece_on(s)][s];
+        }
+        return mixed(key);
+    };
+    return {(set & 1) && own ? around(ss - 2, 2) : 0, (set & 2) && last ? linked(ss - 1) : 0, (set & 4) && own ? linked(ss - 2) : 0,
+            (set & 8) ? mixed(hanging_man(pos)) : 0, (set & 16) && last ? around(ss - 1, 1) : 0, (set & 32) && own ? around(ss - 2, 1) : 0};
+}
+inline uint32_t& set_entry(int i, Color stm, uint64_t key) {
+    return worker->pair_corrections[2 + LOCAL_SHAPES + i].data[stm][key & ((1 << SPSAParams::get().set_bits) - 1)];
+}
 inline uint32_t& pair_entry(int table, Color stm, uint64_t key) {
     return worker->pair_corrections[table].data[stm][key & ((1 << PAIR_BITS) - 1)];
 }
@@ -481,7 +540,13 @@ inline int get_total_correction(const Position& pos, const Stack* ss = nullptr) 
             if (const uint32_t entry = shapes[i] ? local_entry(i, stm, shapes[i]) : 0; uint8_t(entry) == pair_tag(shapes[i]))
                 sum += int32_t(entry) >> 16;
     }
-    const int most = SPSAParams::get().corr_wide ? 400 : 200;
+    if (SPSAParams::get().corr_set && ss) {
+        const std::array<uint64_t, SET_KEYS> more = set_keys(pos, ss);
+        for (int i = 0; i < SET_KEYS; ++i)
+            if (const uint32_t entry = more[i] ? set_entry(i, stm, more[i]) : 0; uint8_t(entry) == pair_tag(more[i]))
+                sum += int32_t(entry) >> 16;
+    }
+    const int most = SPSAParams::get().corr_wide ? 400 : SPSAParams::get().corr_sum;
     return std::clamp(sum * SPSAParams::get().corr_pct / 25600, -most, most);
 }
 
@@ -523,14 +588,17 @@ inline void teach_correction(const Position& pos, const Stack* ss, int error, in
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
-    uint32_t* entries[6 + 2 + LOCAL_SHAPES];
-    uint8_t tags[6 + 2 + LOCAL_SHAPES];
-    int values[6 + 2 + LOCAL_SHAPES], variances[6 + 2 + LOCAL_SHAPES];
+    constexpr int ALL_KEYS = 6 + 2 + LOCAL_SHAPES + SET_KEYS;
+    uint32_t* entries[ALL_KEYS];
+    uint8_t tags[ALL_KEYS];
+    int values[ALL_KEYS], variances[ALL_KEYS], limits[ALL_KEYS], leaks[ALL_KEYS];
     int total = noise * 16, count = 0;
     const auto take = [&](uint32_t& entry, uint8_t tag, int fresh) {
         const bool known = uint8_t(entry) == tag && uint8_t(entry >> 8) != 0;
         entries[count] = &entry;
         tags[count] = tag;
+        limits[count] = MOST;
+        leaks[count] = sp.corr_leak;
         values[count] = known ? int32_t(entry) >> 16 : 0;
         variances[count] = known ? variance_of(uint8_t(entry >> 8)) : fresh;
         total += variances[count++];
@@ -546,11 +614,19 @@ inline void teach_correction(const Position& pos, const Stack* ss, int error, in
         for (int i = 0; i < LOCAL_SHAPES; ++i)
             if (shapes[i]) take(local_entry(i, stm, shapes[i]), pair_tag(shapes[i]), variance_of(spread_of(sp.corr_local * 16)));
     }
+    if (sp.corr_set) {
+        const std::array<uint64_t, SET_KEYS> more = set_keys(pos, ss);
+        for (int i = 0; i < SET_KEYS; ++i) {
+            if (!more[i]) continue;
+            take(set_entry(i, stm, more[i]), pair_tag(more[i]), variance_of(spread_of(sp.set_new * 16)));
+            if (i == SET_HANGING) limits[count - 1] = sp.hang_most * 256, leaks[count - 1] = sp.hang_leak;
+        }
+    }
     const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all shares
     for (int i = 0; i < count; ++i) {
         const int64_t share = (variances[i] * per_variance) >> 16;   // of the miss, in 65536ths
-        const int step = int((share * (error * 256 - values[i] * sp.corr_leak / 100) + 32768) >> 16);
-        const int value = std::clamp(values[i] + step, -MOST, MOST);
+        const int step = int((share * (error * 256 - values[i] * leaks[i] / 100) + 32768) >> 16);
+        const int value = std::clamp(values[i] + step, -limits[i], limits[i]);
         const uint8_t spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + sp.corr_drift);
         *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | tags[i];
     }

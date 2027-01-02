@@ -328,6 +328,10 @@ struct SPSAParams {
     // the squares around the kings (local_kings), one by the shape three plies back (local_third). Entries for each side to
     // move, as a power of two (local_bits)
     int local_place = 1, local_links = 0, local_own = 1, local_joint = 0, local_kings = 0, local_third = 0, local_bits = 16;
+    // More keys for the correction, a bit for each (set_keys in search.cpp), how unsure their new entries are (set_new) and how
+    // many they hold for each side to move, as a power of two (set_bits). The most that the table of hanging men adds and what
+    // it gives back beside a miss (hang_most, hang_leak), and the most of all tables together (corr_sum)
+    int corr_set = 0, set_new = 350, set_bits = 12, hang_most = 64, hang_leak = 150, corr_sum = 200;
     // The correction's limits twice as wide: 126 for an entry and 400 in all, for 64 and 200 (corr_wide)
     int corr_wide = 0;
     // A YARDSTICK, never to ship: the correction learns as Stockfish's does, by four tables (pawns, minor pieces, each side's
@@ -609,6 +613,12 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"LocalKings",      &SPSAParams::local_kings,         0,     1},
     {"LocalThird",      &SPSAParams::local_third,         0,     1},
     {"LocalBits",       &SPSAParams::local_bits,          8,    16},
+    {"CorrSet",         &SPSAParams::corr_set,            0,    63},
+    {"SetNew",          &SPSAParams::set_new,             5,  1000},
+    {"SetBits",         &SPSAParams::set_bits,            8,    16},
+    {"HangMost",        &SPSAParams::hang_most,          10,   127},
+    {"HangLeak",        &SPSAParams::hang_leak,           0,   400},
+    {"CorrSum",         &SPSAParams::corr_sum,           50,   800},
     {"CorrWide",        &SPSAParams::corr_wide,           0,     1},
     {"CorrRule",        &SPSAParams::corr_rule,           0,     1},
     {"TrunkLess",       &SPSAParams::trunk_less,      -2048,  2048},
