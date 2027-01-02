@@ -629,6 +629,12 @@ bool Position::is_draw() const {
     return false;
 }
 
+int Position::repeats_back() const {
+    for (int back = 4; back <= std::min(st_->halfmove_clock, history_size - 1 - root_history_size_); back += 2)
+        if (position_history[history_size - 1 - back] == st_->key) return back;
+    return 0;
+}
+
 // Every move of a piece, no pawn's, that can be taken back, by the change it makes to a position's key with the side to
 // move: 3,668 of them in 8,192 slots, each in the first free one from its key's low 13 bits on. The idea is Marcel van
 // Kervinck's (2013), who hashed them in two slots a key. A byte of each key stands apart, so a search reads 8 KB

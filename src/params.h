@@ -362,6 +362,22 @@ struct SPSAParams {
     int rise_less = 0;
     // Michael Buro's ProbCut from below: the bar, in centipawns under alpha (prob_low)
     int prob_low = 0;
+    // A value that hangs on the repetition of a position further up its line holds on that line alone, but the hash table
+    // gives it to every other. From this depth on (0: never) such a value stays out of the table, which keeps the move and the
+    // static eval, and teaches the correction nothing. The problem is known as graph history interaction (Campbell, 1985)
+    int path_from = 0;
+    // Such a value goes into a small table beside it with the position that it hangs on, and counts as the node's hash entry
+    // where that position stands on the line (path_line). Kishimoto and Mueller (2004) keep such values by the line too
+    int path_line = 0;
+    // A reduction's sum is cut to whole plies. What the cut leaves goes on to the next reduction of the line, percent (carry),
+    // so a line's depth follows the sums and not their rounding. Fractions of a ply are as old as the extensions of the 1990s
+    int carry = 0;
+    // The whole tree is wider while the root's score moves from iteration to iteration and narrower while it stands, in
+    // 1024ths of a ply for each 12 centipawns away from 12 (wild_less). Ours, as KataGo looks wider where values scatter
+    int wild_less = 0;
+    // A position whose verdict has turned round since its last search, from depth 6 on, is looked at as one on the PV at its
+    // next visit, since the score hangs on such positions (disputed). Ours
+    int disputed = 0;
     // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
     // of it are added to the margins of reverse futility (rfp_corr) and of the null move (null_corr), to what futility grants
     // a quiet move (fut_corr), and taken off what a singular move needs for a second and a third ply (sing_corr). The first and
@@ -556,6 +572,11 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TurnLook",        &SPSAParams::turn_look,           0,  4096},
     {"TurnExtra",       &SPSAParams::turn_extra,          0,    99},
     {"ProbLow",         &SPSAParams::prob_low,            0,  1000},
+    {"PathFrom",        &SPSAParams::path_from,           0,    99},
+    {"PathLine",        &SPSAParams::path_line,           0,     1},
+    {"Carry",           &SPSAParams::carry,               0,   200},
+    {"WildLess",        &SPSAParams::wild_less,       -1024,  1024},
+    {"Disputed",        &SPSAParams::disputed,            0,     1},
     {"Breathe",         &SPSAParams::breathe,         -2048,  2048},
     {"RiseLess",        &SPSAParams::rise_less,           0,   300},
     {"TrunkConfirm",    &SPSAParams::trunk_confirm,       0,     1},

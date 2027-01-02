@@ -64,6 +64,10 @@ public:
     bool follows = false;   // whether the line so far is that of the last finished iteration (follow_pv)
     int entered = 0;   // the depth that the node was entered with
     int lost = 0;      // the plies that the way to the node has lost so far, beside the one that every move takes (trunk_less)
+    // The ply of the earliest position of the line on whose repetition the node's value hangs, NO_PLY for none (path_from)
+    static constexpr int NO_PLY = 1000;
+    int hangs = NO_PLY;
+    int carry = 0;   // what the rounding of the last reduction on the line left, in 1024ths of a ply, less half a ply (carry)
     Voices voices;   // of the quiet move that the node looks at
 };
 

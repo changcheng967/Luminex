@@ -96,6 +96,16 @@ public:
     Key major_key() const { return st_->major_key; }
 
     bool is_draw() const;
+    // How many plies ago the position inside the search stood that this one repeats, 0 for none (path_from)
+    int repeats_back() const;
+    // The key of the position so many plies ago, and how many plies ago the one of that key stood inside the search since the
+    // last capture or pawn move, 0 for never (path_line)
+    Key key_back(int back) const { return position_history[history_size - 1 - back]; }
+    int back_on_line(Key k) const {
+        for (int back = 1; back <= std::min(st_->halfmove_clock, history_size - 1 - root_history_size_); ++back)
+            if (position_history[history_size - 1 - back] == k) return back;
+        return 0;
+    }
     // Whether the side to move has a move that repeats a position and draws by the rule of is_draw
     bool can_repeat() const;
     // Whether a position since the last capture or pawn move occurred twice
