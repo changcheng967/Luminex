@@ -320,7 +320,7 @@ struct SPSAParams {
     int bonus_ply = 133, penalty_ply = 968, penalty_fade = 90, reply_step = 123, hash_cut_bonus = 324, eval_change = 512, held_pct = 100;
     // The correction of the eval: the most of a table and of a lesson, how fast an entry grows unsure, what it gives back, and
     // the noise of the lessons (percent of today's)
-    int corr_most = 64, corr_lesson = 200, corr_drift = 5, corr_leak = 150, corr_noise = 100;
+    int corr_most = 64, corr_lesson = 200, corr_drift = 5, corr_leak = 150, corr_noise = 100, corr_depth = 0;
     // The reduction's terms: the three histories below depth 8 and from there on, the cutoffs of the child's ply and the hash
     // entry on the PV (percent of today's), and the others in their own units
     int lmr_hist = 100, lmr_hist_deep = 100, lmr_cutoffs = 100, lmr_hash_pv = 100, lmr_rank = 32, lmr_gap = 984, lmr_cut_no_hash = 877;
@@ -477,6 +477,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CorrDrift",       &SPSAParams::corr_drift,          0,    40},
     {"CorrLeak",        &SPSAParams::corr_leak,           0,   400},
     {"CorrNoise",       &SPSAParams::corr_noise,         20,   300},
+    {"CorrDepth",       &SPSAParams::corr_depth,          0,   400},
     {"LmrHist",         &SPSAParams::lmr_hist,            0,   250},
     {"LmrHistDeep",     &SPSAParams::lmr_hist_deep,       0,   250},
     {"LmrCutoffs",      &SPSAParams::lmr_cutoffs,         0,   300},

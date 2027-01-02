@@ -1797,7 +1797,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const auto teach_eval = [&](Value value, int noise) {
         if (!pv_node && !left_out && !in_check && !known_eg && depth >= 2 && std::abs(value) < VALUE_KNOWN_WIN
             && std::abs(eval) < VALUE_KNOWN_WIN)
-            teach_correction(pos, value - eval, noise);
+            // The deeper the search, the less noise its lesson has (corr_depth, 0 for all alike, at depth 3 as ever)
+            teach_correction(pos, value - eval, noise * 100 / std::max(50, 100 + sp.corr_depth * (depth - 3)));
     };
 
     // Searches one move. Returns true on a beta cutoff. What no move changes is captured by value, which saves a load at
