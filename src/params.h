@@ -326,7 +326,7 @@ struct SPSAOption {
 };
 
 inline constexpr SPSAOption SPSA_OPTIONS[] = {
-    {"AspirationDelta", &SPSAParams::aspiration_delta,   20,   100},
+    {"AspirationDelta", &SPSAParams::aspiration_delta,    3,   100},
     {"QsSeeCoeff",      &SPSAParams::qs_see_coeff,        0,   200},
     {"CorrWeightMax",   &SPSAParams::corr_weight_max,     1,   128},
     {"TtStoreSlack",    &SPSAParams::tt_store_slack,      0,     8},

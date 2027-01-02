@@ -60,7 +60,8 @@ struct KnockOuts {
     const bool sing = on("KO_SING"), corr = on("KO_CORR"), hist_prune = on("KO_HISTPRUNE"), stat_score = on("KO_STATSCORE"),
                deeper = on("KO_DEEPER"), threat = on("KO_THREAT"), qsee = on("KO_QSEE"), all_node = on("KO_ALLNODE"),
                small_pc = on("KO_SMALLPC"), tt_eval = on("KO_TTEVAL"), eval_diff = on("KO_EVALDIFF"), qs_mc = on("KO_QSMC"),
-               qs_fut = on("KO_QSFUT"), step19 = on("KO_STEP19"), corr_use = on("KO_CORRUSE");
+               qs_fut = on("KO_QSFUT"), step19 = on("KO_STEP19"), corr_use = on("KO_CORRUSE"),
+               sing_ext2 = on("KO_SINGEXT2"), neg_ext = on("KO_NEGEXT"), sing_pv = on("KO_SINGPV");
 };
 const KnockOuts ko;
 
@@ -419,6 +420,22 @@ static inline void corr_sample([[maybe_unused]] int c) {
 // Thread-local node counter to avoid atomic overhead on every node
 static thread_local uint64_t local_nodes = 0;
 static thread_local uint64_t last_reported_nodes = 0;
+
+// A COUNT, not to be committed: every singular test by depth (6 to 7, 8 to 9, 10 to 12, 13 to 16, from 17 on) and by what
+// came of it (0 nothing, 1 to 3 plies, 4 multi-cut, 5 fewer plies above beta, 6 fewer at a cut node), its nodes, and the
+// search of the hash move after it: nodes, raised alpha, cut. Printed at the end to stderr
+struct SingCount {
+    unsigned long long n[5][7] = {}, vnodes[5][7] = {}, ttn[5][7] = {}, ttnodes[5][7] = {}, raised[5][7] = {}, cut[5][7] = {};
+    ~SingCount() {
+        for (int b = 0; b < 5; ++b)
+            for (int o = 0; o < 7; ++o)
+                if (n[b][o])
+                    std::fprintf(stderr, "SING %d %d %llu %llu %llu %llu %llu %llu\n", b, o, n[b][o], vnodes[b][o], ttn[b][o],
+                                 ttnodes[b][o], raised[b][o], cut[b][o]);
+    }
+};
+static SingCount sing_count;
+static int sing_band(int d) { return d <= 7 ? 0 : d <= 9 ? 1 : d <= 12 ? 2 : d <= 16 ? 3 : 4; }
 
 static constexpr int LMR_PLY = 1024;   // a ply in the units of the reductions
 // The logarithms of the depth and of a move's rank, whose product the rank
@@ -1755,6 +1772,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // the wider bound by Michael Chaly (2020), the third ply by Viren6 (2024), the second one at PV nodes by Michael
     // Chaly (2024) and the guard against shuffling by pb00067 (2025)
     int singular_extension = 0;
+    int sc_band = 0, sc_out = 0;
+    uint64_t sc_nodes = 0;
+    bool sc_now = false;
     // A piece that goes back and forth late in a long quiet line would only make that line longer
     const bool shuffling = ss->ply >= SINGULAR_SHUFFLE_PLY && pos.halfmove_clock() >= SINGULAR_SHUFFLE_CLOCK
                            && !tt_move.is_capture()
@@ -1763,7 +1783,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                            && (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     // No singular test inside a verification search: the inner test's reset of excluded_move would wipe the outer
     // exclusion
-    if (!ko.sing && tt_move != MOVE_NONE && !ss->excluded_move && (tt_bound_probed & BOUND_LOWER)
+    if (!ko.sing && !(ko.sing_pv && pv_node) && tt_move != MOVE_NONE && !ss->excluded_move && (tt_bound_probed & BOUND_LOWER)
         && std::abs(int(tt_value)) < VALUE_KNOWN_WIN && depth >= SINGULAR_DEPTH + (on_pv_probed ? 1 : 0)
         && tt_depth >= depth - SINGULAR_SLACK && !shuffling) {
         const Value bound = tt_value
@@ -1773,8 +1793,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                         : std::min(std::abs(get_total_correction(pos, ss)), 200) * SINGULAR_CORRECTION / 1000;
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label
+        const uint64_t sc_from = local_nodes;
         const Value others = search_worker(pos, ss, bound - 1, bound, half_depth, cut_node);
         ss->excluded_move = MOVE_NONE;
+        sc_band = sing_band(depth);
+        sc_nodes = local_nodes - sc_from;
+        sc_now = true;
         if (others < bound) {
             const bool quiet = !tt_move.is_capture() && !tt_move.is_promotion();
             const int second = SINGULAR_TWO + (pv_node ? SINGULAR_PV_NODE : 0) - (quiet ? SINGULAR_TWO_QUIET : 0)
@@ -1782,10 +1806,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             const int third = SINGULAR_THREE + (pv_node ? SINGULAR_PV_NODE + SINGULAR_THREE_PV_NODE : 0)
                             - (quiet ? SINGULAR_THREE_QUIET : 0) + (on_pv_probed ? SINGULAR_THREE_ON_PV : 0) - doubt;
             singular_extension = 1 + (others < bound - second ? 1 : 0) + (others < bound - third ? 1 : 0);
+            if (ko.sing_ext2) singular_extension = std::min(singular_extension, 2);   // and no ply for the other moves
             // The first of these plies goes to the whole node, whose other moves are searched deeper with the hash
             // move. At PV nodes, where the plies add up down the principal variation, it counts among those a move may
             // gain, and there is none past the path cap
-            if (!pv_node || !past_path_cap) {
+            if (!ko.sing_ext2 && (!pv_node || !past_path_cap)) {
                 depth++;
                 singular_extension--;
                 if (pv_node) gain_max--;
@@ -1798,6 +1823,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 && std::abs(int(others)) < VALUE_KNOWN_WIN && std::abs(int(eval)) < VALUE_KNOWN_WIN)
                 update_all_corrections(pos, ss, half_depth, others - eval);
             return others;
+        } else if (ko.neg_ext && (tt_value >= beta || cut_node)) {
+            singular_extension = tt_value >= beta ? -2 : -1;
         } else if (tt_value >= beta || cut_node) {
             // Another move comes near the hash value, so where a cutoff is likely the hash move gives depth back
             // (candirufish, 2022, Michael Chaly, 2023, and FauziAkram, 2026)
@@ -2046,6 +2073,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             return false;
         }
         prefetch_eval_cache(pos.key());
+        const uint64_t sc_from = local_nodes;
 
         Value value;
         if (reduced) {
@@ -2110,6 +2138,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         }
 
         pos.undo_move(m);
+        if (sc_now && m == tt_move) {
+            ++sing_count.ttn[sc_band][sc_out];
+            sing_count.ttnodes[sc_band][sc_out] += local_nodes - sc_from;
+            sing_count.raised[sc_band][sc_out] += value > alpha;
+            sing_count.cut[sc_band][sc_out] += value >= beta;
+            sc_now = false;
+        }
 
         moves_played++;
         if (is_quiet) g_stats.quiets_searched++;
