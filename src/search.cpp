@@ -183,7 +183,7 @@ inline void history_step(int16_t& entry, int step) {
     entry += step - entry * std::abs(step) / HISTORY_MAX;
 }
 
-// The correction history (from Stash): six tables learn the eval errors tied to one
+// The correction history (from Stash): eight tables learn the eval errors tied to one
 // part of the position each, and their sum corrects the eval (teach_correction
 // says how they learn). It began in Caissa (Michal Witanowski, 2023), the keys by
 // the minor and by the major pieces in Sirius and those by the pieces of one side
@@ -253,9 +253,9 @@ struct SearchWorker {
     NodeOdds node_odds;
     // What each root move, by its squares, was worth when it was last searched. Emptied before every search
     int16_t root_value[64][64];
-    // In correction_keys' order, 32 KiB each. Per worker: shared, every thread
-    // would write six of their lines a node.
-    CorrectionTable corrections[6];
+    // In correction_keys' order, then the two by shapes, 32 KiB each. Per worker:
+    // shared, every thread would write eight of their lines a node.
+    CorrectionTable corrections[8];
     // Per worker: shared, every miss write would bounce cache lines across
     // threads, and the TT already shares evals between threads. It keeps its
     // entries from one search to the next (clear_learned clears it).
@@ -328,21 +328,40 @@ inline std::array<uint64_t, 6> correction_keys(const Position& pos) {
             pos.pawn_key() ^ kings};
 }
 
+// And what stands on a move's destination and on the squares around it, for the other side's last move (back 1) and for the
+// own one before it (back 2). A network errs again where the same shape comes up around a move. KataGo's search learns that
+// for Go, by the points around the last move (David J. Wu)
+inline bool has_shape(const Stack* ss, int back) { return (ss - back)->moved_piece != NO_PIECE; }   // none after a pass
+inline uint64_t shape_key(const Position& pos, const Stack* ss, int back) {
+    const Square to = (ss - back)->current_move.to();
+    const Bitboard near = king_attacks_bb(to) | square_bb(to);
+    uint64_t key = (uint64_t(to) + 1) * 0x9E3779B97F4A7C15ULL + (pos.pieces(WHITE) & near) * 0xD6E8FEB86659FD93ULL
+                 + (pos.pieces(PAWN) & near) * 0xA24BAED4963EE407ULL + (pos.pieces(KNIGHT) & near) * 0x9FB21C651E98DF25ULL
+                 + (pos.pieces(BISHOP) & near) * 0xC2B2AE3D27D4EB4FULL + (pos.pieces(ROOK) & near) * 0xFF51AFD7ED558CCDULL
+                 + (pos.pieces(QUEEN) & near) * 0xC4CEB9FE1A85EC53ULL + (pos.pieces(KING) & near) * 0x58DEDDC021B79D2BULL;
+    return key >> 44;   // the product's upper bits depend on all squares
+}
+
 inline uint32_t& correction_entry(CorrectionTable& table, Color stm, uint64_t key) {
     return table.data[stm][uint32_t(key) & ((1 << CORRECTION_BITS) - 1)];
 }
 inline uint8_t correction_tag(uint64_t key) { return uint8_t(key >> CORRECTION_BITS); }
 
-// What the correction history adds to the position's eval, 200 centipawns at the most
-inline int get_total_correction(const Position& pos) {
+// What the correction history adds to the position's eval, 200 centipawns at the most. The tables by shapes speak only where
+// the line is known (ss)
+inline int get_total_correction(const Position& pos, const Stack* ss = nullptr) {
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
     int sum = 0;
-    for (int i = 0; i < 6; ++i) {
-        const uint32_t entry = correction_entry(tables[i], stm, keys[i]);
-        sum += uint8_t(entry) == correction_tag(keys[i]) ? int32_t(entry) >> 16 : 0;
-    }
+    const auto add = [&](int i, uint64_t key) {
+        const uint32_t entry = correction_entry(tables[i], stm, key);
+        sum += uint8_t(entry) == correction_tag(key) ? int32_t(entry) >> 16 : 0;
+    };
+    for (int i = 0; i < 6; ++i) add(i, keys[i]);
+    if (ss)
+        for (const int back : {1, 2})
+            if (has_shape(ss, back)) add(5 + back, shape_key(pos, ss, back));
     return std::clamp(sum / 256, -200, 200);
 }
 
@@ -358,9 +377,9 @@ constexpr uint8_t spread_of(int variance) {
 }
 static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 100 && spread_of(variance_of(255)) == 255);
 
-// Teaches the six entries of a position from `error`, the search value less the
+// Teaches the entries of a position from `error`, the search value less the
 // corrected eval. An entry knows how unsure its value is, as the variance of its
-// error, and the miss is shared by that: each entry takes P / (the six P together
+// error, and the miss is shared by that: each entry takes P / (all their P together
 // + the lesson's noise) of it, P being its variance. So a new entry learns at once,
 // one that has seen much hardly moves, and the part of the position known least
 // takes the most. The lesson makes the entry surer by the same share, and a little
@@ -375,31 +394,36 @@ static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 1
 // positions of our own searches with Stockfish 19 as the judge of their worth.
 // Nodes of depth 1 and PV nodes do not teach: they were most of the lessons and
 // gave next to nothing.
-inline void teach_correction(const Position& pos, int error, int noise) {
-    constexpr int NEW = variance_of(spread_of(CORRECTION_NEW * 16));
+inline void teach_correction(const Position& pos, const Stack* ss, int error, int noise) {
+    constexpr int NEW = variance_of(spread_of(CORRECTION_NEW * 16)), NEW_SHAPE = variance_of(spread_of(CORRECTION_NEW_SHAPE * 16));
     constexpr int MOST = CORRECTION_TABLE_MAX * 256;
     error = std::clamp(error, -CORRECTION_LESSON_MAX, CORRECTION_LESSON_MAX);
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
-    uint32_t* entries[6];
-    int values[6], variances[6];
-    int total = noise * 16;
-    for (int i = 0; i < 6; ++i) {
-        entries[i] = &correction_entry(tables[i], stm, keys[i]);
-        const uint32_t entry = *entries[i];
-        const bool known = uint8_t(entry) == correction_tag(keys[i]) && uint8_t(entry >> 8) != 0;
-        values[i] = known ? int32_t(entry) >> 16 : 0;
-        variances[i] = known ? variance_of(uint8_t(entry >> 8)) : NEW;
-        total += variances[i];
-    }
-    const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all six shares
-    for (int i = 0; i < 6; ++i) {
+    uint32_t* entries[8];
+    uint8_t tags[8];
+    int values[8], variances[8];
+    int total = noise * 16, count = 0;
+    const auto take = [&](int i, uint64_t key, int variance_if_new) {
+        entries[count] = &correction_entry(tables[i], stm, key);
+        tags[count] = correction_tag(key);
+        const uint32_t entry = *entries[count];
+        const bool known = uint8_t(entry) == tags[count] && uint8_t(entry >> 8) != 0;
+        values[count] = known ? int32_t(entry) >> 16 : 0;
+        variances[count] = known ? variance_of(uint8_t(entry >> 8)) : variance_if_new;
+        total += variances[count++];
+    };
+    for (int i = 0; i < 6; ++i) take(i, keys[i], NEW);
+    for (const int back : {1, 2})
+        if (has_shape(ss, back)) take(5 + back, shape_key(pos, ss, back), NEW_SHAPE);
+    const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all shares
+    for (int i = 0; i < count; ++i) {
         const int64_t share = (variances[i] * per_variance) >> 16;   // of the miss, in 65536ths
         const int step = int((share * (error * 256 - values[i] * CORRECTION_LEAK / 100) + 32768) >> 16);
         const int value = std::clamp(values[i] + step, -MOST, MOST);
         const uint8_t spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + CORRECTION_DRIFT);
-        *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | correction_tag(keys[i]);
+        *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | tags[i];
     }
 }
 
@@ -1131,7 +1155,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (known_endgame(pos, eval)) tt_eval_store = eval;
         else {
             tt_eval_store = tt_found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos);
-            eval = static_eval_of(pos, tt_eval_store, get_total_correction(pos));
+            eval = static_eval_of(pos, tt_eval_store, get_total_correction(pos, ss));
         }
 
         // The node stands pat on the hash value where its bound says more than
@@ -1318,7 +1342,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     if (bound_cuts && tt_depth <= depth + more && tt_depth >= depth + more - 2) {
         if (!in_check && tt_entry.eval() != VALUE_INFINITE) {
             Value own_eval;   // as the node will have it
-            if (!known_endgame(pos, own_eval)) own_eval = static_eval_of(pos, tt_entry.eval(), get_total_correction(pos));
+            if (!known_endgame(pos, own_eval)) own_eval = static_eval_of(pos, tt_entry.eval(), get_total_correction(pos, ss));
             asked += hindsight(ss - 1, depth, own_eval);
         }
         if (tt_move == MOVE_NONE && !left_out && asked >= 4 && !ss->re_search) asked--;
@@ -1374,7 +1398,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (known_eg) tt_store_eval = eval;
         else {
             tt_store_eval = found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos);
-            correction = get_total_correction(pos);
+            correction = get_total_correction(pos, ss);
             eval = static_eval_of(pos, tt_store_eval, correction);
         }
     }
@@ -1689,7 +1713,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const auto teach_eval = [&](Value value, int noise) {
         if (!pv_node && !left_out && !in_check && !known_eg && depth >= 2 && std::abs(value) < VALUE_KNOWN_WIN
             && std::abs(eval) < VALUE_KNOWN_WIN)
-            teach_correction(pos, value - eval, noise);
+            teach_correction(pos, ss, value - eval, noise);
     };
 
     // Searches one move. Returns true on a beta cutoff. What no move changes is captured by value, which saves a load at

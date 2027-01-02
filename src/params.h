@@ -185,9 +185,10 @@ inline constexpr int EVASION_ONE_PLY = 209;       // weight of the one-ply reply
 inline constexpr int EVASION_TWO_PLY = 209;       // weight of the two-ply reply table, percent
 
 // The correction history (search.cpp explains it above teach_correction)
-inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its six tables adds to an eval, centipawns
+inline constexpr int CORRECTION_TABLE_MAX = 64;   // the most one of its eight tables adds to an eval, centipawns
 inline constexpr int CORRECTION_LESSON_MAX = 200; // the most of a miss that a lesson takes, centipawns
 inline constexpr int CORRECTION_NEW = 350;        // the variance of an entry never taught, square centipawns
+inline constexpr int CORRECTION_NEW_SHAPE = 120;  // the same in the two tables by the shape around a move
 inline constexpr int CORRECTION_NOISE_CUT = 825;  // the variance of what a cut says, square centipawns
 inline constexpr int CORRECTION_NOISE_LOW = 850;  // of what a node that failed low says
 inline constexpr int CORRECTION_NOISE_TAKE = 12000; // of what a cut by a capture says
