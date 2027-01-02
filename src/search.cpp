@@ -33,8 +33,8 @@ std::atomic<uint64_t> nodes;
 std::atomic<bool> stop;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
-// Whether this thread's last iteration, at depth 7 or deeper, scored a decided game (DECIDED_GAME) and no attempt at the
-// present one has taken it back. The first scores swing too far to tell. MultiPV's later lines never count as decided
+// Whether the iteration before this thread's current one, from depth 8 on, scored a decided game (DECIDED_GAME). The first
+// scores swing too far to tell
 static thread_local bool decided_game = false;
 // The deepest ply any node of this thread's current root iteration reached, printed as seldepth
 static thread_local int sel_depth = 0;
@@ -1433,12 +1433,11 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // The opponent's last move, when it was quiet, learns from the change it made to the static eval, seen from its own
     // side and before any search: every table that spoke for it, and the main history. Neither side in check, and once
-    // a visit. The rule is Stockfish's (Guenther Demetz, 2020). Not in a decided game, which is ours: with these lessons
-    // the search needs more nodes to find the mate
+    // a visit. The rule is Stockfish's (Guenther Demetz, 2020)
     const Move prev_move = (ss - 1)->current_move;
     const Piece prev_pc = (ss - 1)->moved_piece;   // none after a pass
     const bool parent_eval_known = (ss - 1)->forced_ply_count == 0;   // its own, not a carried one
-    if (!in_check && parent_eval_known && !left_out && !ss->revisit && !decided_game) {
+    if (!in_check && parent_eval_known && !left_out && !ss->revisit) {
         const int change = -(eval + (ss - 1)->static_eval);
         if ((ss - 1)->voices.speaks) teach_by_eval((ss - 1)->voices, change);
         if (prev_pc != NO_PIECE && !prev_move.is_capture() && !prev_move.is_promotion())
@@ -1851,8 +1850,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
                 // The plies added share the three of the extensions and end where those do. They buy accuracy where a
                 // result is still open. In a decided game only depth finds the mate, and the plies of one line take it
-                // from all others, so none is added and the sum grows by one
-                if (decided_game) r += LMR_DECIDED;
+                // from all others, so none is added
                 const int most = may_grow && !decided_game ? std::min(3 - ext_count, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
             } else {
@@ -2306,8 +2304,8 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
         beta = last + delta;
     }
     int fail_high_streak = 0;
-    decided_game = iter_depth >= 7 && last != -VALUE_INFINITE && std::abs(last) >= DECIDED_GAME;   // iter_depth is last's
     iter_depth = depth;
+    decided_game = depth >= 8 && last != -VALUE_INFINITE && std::abs(last) >= DECIDED_GAME;
     sel_depth = 0;
     while (true) {
         r.aspiration_attempts++;
@@ -2409,7 +2407,6 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
             beta = std::min(VALUE_INFINITE, r.best_value + delta);
         } else
             break;   // the score stands inside the window
-        decided_game = decided_game && std::abs(r.best_value) >= DECIDED_GAME;   // the win, or the loss, may slip away
         delta += delta / 2;
         if (r.aspiration_attempts == 5) {
             alpha = -VALUE_INFINITE;

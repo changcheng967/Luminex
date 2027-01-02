@@ -137,8 +137,8 @@ Late moves are searched to a smaller depth first, and again deeper when they
 beat alpha. One sum sets the reduction. It reads the move's rank, the node type,
 the hash entry, the size of the eval's correction, how often the child's ply has
 cut, the move's history and how far the eval lies below alpha. The sum can also
-search a move deeper. A PV node gives its late moves one ply on top of what the
-sum says.
+search a move deeper, but not in a decided game, where depth alone finds the
+mate. A PV node gives its late moves one ply on top of what the sum says.
 
 A reduced search can miss a move that would have beaten alpha. We measured that
 by searching reduced moves again in full, and weighed the terms so that every
@@ -169,17 +169,6 @@ does there is to give a singular hash move one ply more.
 
 A check that wins material by exchange, a long run of checks and a recapture on
 the principal variation go one ply deeper.
-
-### Decided games
-
-From depth 8 on a game counts as decided when the last iteration's score lies 4.1
-or more from zero with all men on the board, or 1.6 with eight, until an attempt
-at the next iteration takes that back. With ten men or more the better side wins
-over 99 of 100 such games. Then only the mate is left to find, and the search
-changes its habits. This is ours. Below the root the sum of a late move's
-reduction grows by a ply and no longer makes a move go deeper, since depth finds
-the mate. And the static eval no longer teaches the tables that order the moves,
-since with its lessons the search needs more nodes to the mate.
 
 ### Move order
 
@@ -646,7 +635,6 @@ Most of these came to us by way of Stockfish or Stash.
   the square. The second has relatives: Ethereal (Andrew Grant), Berserk, Halogen
   and Viridithas tell a history apart by whether the move's squares are attacked
 - The weights of the reductions, set by the moves they miss
-- The habits of the search in a decided game
 - The clock's schedule, its closed form and the stop rule's values
 - The budget that counts pondering as thinking time
 - The index tables of the Syzygy reader

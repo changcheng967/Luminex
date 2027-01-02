@@ -83,11 +83,9 @@ inline constexpr int LMR_DEEPER = 2;              // the most a move is searched
 inline constexpr int LMR_FIRST = 5114;            // the sum above which a non-PV node's first move loses a ply
 inline constexpr int LMR_FIRST_SECOND = 195;      // how much further up it loses a second one
 inline constexpr int LMR_FIRST_NO_HASH = 1244;    // added to that sum without a hash move
-// Once the last iteration's score lies this far from 0 or farther the game is decided. With ten men or more the better
-// side wins 99 of 100 such games by our own win model (search.cpp). Then only the mate is left to find, and depth finds it:
-// the sum of a late move grows by a ply and makes none go deeper
+// Once the last iteration's score lies this far from 0 or farther the game is decided, and the sum adds no plies any more.
+// With twelve men or more the better side wins 99 of 100 such games by our own win model (search.cpp)
 inline constexpr int DECIDED_GAME = 1000;         // centipawns
-inline constexpr int LMR_DECIDED = 1024;          // added in such a game
 
 // The search again after a reduced move beat alpha
 inline constexpr int RESEARCH_DEEPER = 45;        // a ply deeper from this far above the best, centipawns
