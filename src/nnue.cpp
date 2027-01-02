@@ -703,7 +703,8 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // steps to the top of SCReLU's window), TOP and RTOP (the first step above the window of the piece-square sums and
     // above that of the relation sums), LAYOUT, which is 42: a side's own king's rows tell of the pawns before him
     // (FeatureRows::king) and L3 reads both directions of L2's sums (TailView), its weights for those below 0 behind the
-    // others. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
+    // others. A network of layout 2 (gen1024y_01q) has that king's row by his square and no weights for sums below 0, and
+    // is brought into this form with the same values. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
     // rel[NR][T] in those steps: v5rel's 54,472 relations, 1,488 rows that nothing reads (gen1024w had its pawn pairs
     // there), then four families of rows, which the file names before the tails: int32 families, then for each in the
     // table's order its four-letter tag, int32 rows, int32 keys and int64 key[keys]. They are PAWN, the pawns' shapes, a
@@ -723,8 +724,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     }
     v5rel::init();
     const int more = v5rel::n_rows() + 1488;   // the first of the four families' rows
-    if (LAYOUT != 42 || NR <= more || NR >= 1 << 20) {
-        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layout 42 with more than %d\n", LAYOUT, NR, more);
+    const bool older = LAYOUT == 2;
+    if ((LAYOUT != 42 && !older) || NR <= more || NR >= 1 << 20) {
+        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layouts 42 and 2 with more than %d\n", LAYOUT, NR, more);
         return false;
     }
     // The windows hold SCReLU's, and together they reach 255 steps and more below 0, as activate() has it
@@ -751,6 +753,14 @@ static bool load_stream(std::istream& f, const std::string& name) {
     if (!counted(NI * L1, "a piece-square table")) return false;
     ft_w.reset(size_t(NI) * size_t(L1));
     f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(NI) * L1);
+    // A bucket has one square for its king, so of his 64 rows an older network uses one, whatever pawns stand before him
+    for (int b = 0; older && b < blocks; ++b)
+        for (int sq = 0; sq < NUM_SQ; ++sq) {
+            if (KingBuckets[sq] < 0) continue;
+            Lane* const king = &ft_w[size_t(b * NUM_INPUTS + KingBuckets[sq] * NUM_PLANES + 2 * KING * NUM_SQ) * NNUE_L1];
+            for (int at = 0; at < NUM_SQ; ++at)
+                if (at != sq) std::memcpy(king + at * NNUE_L1, king + sq * NNUE_L1, NNUE_L1);
+        }
     if (!counted(L1, "a bias")) return false;
     std::vector<int32_t> bias(static_cast<size_t>(L1));
     f.read(reinterpret_cast<char*>(bias.data()), std::streamsize(L1) * 4);
@@ -819,11 +829,12 @@ static bool load_stream(std::istream& f, const std::string& name) {
         bool good = read_tensor(f, ics, n);
         for (float& x : ics) good &= to_factor(x, top);
         return good; };
+    const int l3_inputs = older ? L2 : 2 * L2;   // of an older network the sums of L2 from 0 on alone
     for (DenseTail& t : g_tails) {
         std::vector<float> out_b;
         std::vector<int8_t> l3_w;
         if (!read_i8(t.l2_w_file, L2 * 2 * L1) || !read_tensor(f, t.l2_b, L2) || !read_scales(t.ics2, L2, LANE_LEVELS)
-            || !read_i8(l3_w, L3 * 2 * L2) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
+            || !read_i8(l3_w, L3 * l3_inputs) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
             || !read_i8(t.out_w_i8, L3) || !read_tensor(f, out_b, 1) || !f.read(reinterpret_cast<char*>(&t.icso), 4)
             || !to_factor(t.icso, 127)) {
             std::fprintf(stderr, "nnue: a dense tail that is cut off or has a number of no use\n");
@@ -832,8 +843,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
         t.l3_w_i8.clear();
         for (int block = 0; block < L3_BLOCKS; ++block)   // the order that TailView names
             for (int o = 0; o < L3; ++o)
-                for (int k = 0; k < 4; ++k)
-                    t.l3_w_i8.push_back(l3_w[size_t(o * 2 * L2 + (block >> 4) * 4 + k + (block >> k & 1 ? L2 : 0))]);
+                for (int k = 0; k < 4; ++k) {
+                    const int input = (block >> 4) * 4 + k + (block >> k & 1 ? L2 : 0);
+                    t.l3_w_i8.push_back(input < l3_inputs ? l3_w[size_t(o * l3_inputs + input)] : int8_t(0));
+                }
         t.out_b = out_b[0];
     }
     choose_kernels();
