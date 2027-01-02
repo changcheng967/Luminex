@@ -129,7 +129,7 @@ private:
 
     Bitboard pieces_by_type[PT_NONE] = {};
     Bitboard pieces_by_color[NO_COLOR] = {};
-    Piece board[SQUARE_NONE];  // Initialized in constructor to NO_PIECE
+    Piece board[SQUARE_NONE + 1];   // NO_PIECE at first. One byte more than squares, since shape_key (search.cpp) reads four
 
     Square king_square[NO_COLOR];
 

@@ -328,18 +328,26 @@ inline std::array<uint64_t, 6> correction_keys(const Position& pos) {
             pos.pawn_key() ^ kings};
 }
 
-// And what stands on a move's destination and on the squares around it, for the other side's last move (back 1) and for the
-// own one before it (back 2). A network errs again where the same shape comes up around a move. KataGo's search learns that
-// for Go, by the points around the last move (David J. Wu)
+// And a move's destination with what stands on the nine squares around it, for the other side's last move (back 1) and for
+// the own one before it (back 2). A network errs again where the same shape comes up around a move. KataGo's search learns
+// that for Go, by the points around the last move (David J. Wu).
+// At the edge of the board the nine are the nearest 3 x 3 squares inside it. This is the first of them, for each square
+inline constexpr std::array<uint8_t, 64> SHAPE_START = [] {
+    std::array<uint8_t, 64> first{};
+    for (int s = 0; s < 64; ++s) first[s] = uint8_t(std::clamp(s / 8 - 1, 0, 5) * 8 + std::clamp(s % 8 - 1, 0, 5));
+    return first;
+}();
 inline bool has_shape(const Stack* ss, int back) { return (ss - back)->moved_piece != NO_PIECE; }   // none after a pass
 inline uint64_t shape_key(const Position& pos, const Stack* ss, int back) {
-    const Square to = (ss - back)->current_move.to();
-    const Bitboard near = king_attacks_bb(to) | square_bb(to);
-    uint64_t key = (uint64_t(to) + 1) * 0x9E3779B97F4A7C15ULL + (pos.pieces(WHITE) & near) * 0xD6E8FEB86659FD93ULL
-                 + (pos.pieces(PAWN) & near) * 0xA24BAED4963EE407ULL + (pos.pieces(KNIGHT) & near) * 0x9FB21C651E98DF25ULL
-                 + (pos.pieces(BISHOP) & near) * 0xC2B2AE3D27D4EB4FULL + (pos.pieces(ROOK) & near) * 0xFF51AFD7ED558CCDULL
-                 + (pos.pieces(QUEEN) & near) * 0xC4CEB9FE1A85EC53ULL + (pos.pieces(KING) & near) * 0x58DEDDC021B79D2BULL;
-    return key >> 44;   // the product's upper bits depend on all squares
+    const int to = int((ss - back)->current_move.to());
+    const auto row = [first = pos.mailbox() + SHAPE_START[to]](int i) {
+        uint32_t squares;   // the three of the shape and one more, a byte each
+        std::memcpy(&squares, first + 8 * i, sizeof(squares));
+        return squares;
+    };
+    // A piece takes half of its byte, so two rows share the same three bytes
+    const uint64_t shape = ((row(0) | row(1) << 4) & 0xFFFFFF) | uint64_t(row(2) & 0xFFFFFF) << 24 | uint64_t(to) << 50;
+    return shape * 0x9E3779B97F4A7C15ULL >> 44;   // the product's upper bits depend on the whole shape
 }
 
 inline uint32_t& correction_entry(CorrectionTable& table, Color stm, uint64_t key) {
