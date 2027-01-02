@@ -301,6 +301,15 @@ inline void prefetch_eval_cache(uint64_t key) {
 
 // Lab: the state index of the root, from which a row's moves count
 static int tree_root = 0;
+// Lab: with TreeLook the rows wait here until their search has ended (tree_looks)
+struct TreeRow {
+    std::string fen, way;
+    int eval;
+    uint32_t dice;   // out of the key, so that a position has the same draw in every search
+};
+static std::vector<TreeRow> tree_waiting;
+static bool tree_looking = false;   // a look prints nothing and names no rows
+static int tree_said = 0;           // the last score of a look as it would be printed, a mate as 10,000
 
 // The uncorrected eval from the thread's cache, or computed and kept there.
 // Every check is odd, so a slot never written, which holds 0, matches no position.
@@ -314,13 +323,14 @@ inline Value cached_evaluate(const Position& pos) {
         // Lab: chosen by the key, so that the choice knows nothing of the search. Before the FEN stands the network's
         // eval, behind it the moves that the stack holds, 0000 for a pass. A child that is only looked at for its eval
         // has none of its own there, so whoever reads them plays them and compares
-        if (const int rows = SPSAParams::get().tree_rows; rows && uint32_t(key >> 16) % uint32_t(rows) == 0) {
-            std::string line = "row " + std::to_string(e.value) + " " + pos.fen() + " moves";
+        if (const int rows = SPSAParams::get().tree_rows; rows && !tree_looking && uint32_t(key >> 16) % uint32_t(rows) == 0) {
+            std::string way = " moves";
             for (int i = 0; i < pos.state_ply() - tree_root; ++i) {
                 const Move m = worker->stack[i].current_move;
-                line += " " + (m == MOVE_NULL || m == MOVE_NONE ? std::string("0000") : to_uci_string(m));
+                way += " " + (m == MOVE_NULL || m == MOVE_NONE ? std::string("0000") : to_uci_string(m));
             }
-            safe_output(line + "\n");
+            if (SPSAParams::get().tree_look) tree_waiting.push_back({pos.fen(), way, e.value, uint32_t(key * 0x9E3779B97F4A7C15ull >> 32)});
+            else safe_output("row " + std::to_string(e.value) + " " + pos.fen() + way + "\n");
         }
     }
     return Value(e.value);
@@ -2179,6 +2189,11 @@ static void print_info(const std::string& before, uint64_t node_count, const std
 // Prints the info line of a root move with its PV. lower_bound marks its score as one
 static void uci_info(const Position& pos, int depth, Value score, Move move, int multipv = 1, bool lower_bound = false) {
     if (tb_root_shown && std::abs(score) < VALUE_MATE_IN_MAX_PLY) score = tb_root_value;
+    if (tree_looking) {
+        tree_said = std::abs(score) >= VALUE_MATE_IN_MAX_PLY ? (score > 0 ? 10000 : -10000)
+                    : std::abs(score) < VALUE_KNOWN_WIN ? int(std::lround(100.0 * score / win_model(pos).a)) : score;
+        return;
+    }
 
     // seldepth is the deepest ply this thread's iteration reached. In MultiPV mode every line names its index, the best
     // one too (UCI: "for the best move/pv add multipv 1 in the string"). With one line, none does
@@ -2692,6 +2707,66 @@ Move search(Position& pos, const SearchBudget& request) {
     stop.store(true, std::memory_order_relaxed);   // for the helpers
     for (const auto& thread : helper_threads) thread->wait();
     return best_move;
+}
+
+// Lab: whether the side to move can promote a pawn or win something by one capture, as pending() in the trainer's feed.cpp
+// has it: a man of the enemy that nobody protects, or that is dearer than the cheapest one that attacks him. Pins do not count
+static bool tree_sharp(const Position& pos) {
+    static constexpr int WORTH[] = {1, 3, 3, 5, 9, 100};
+    const Color us = pos.side_to_move(), them = ~us;
+    const Bitboard all = pos.pieces(), last = pos.pieces(us, PAWN) & (us == WHITE ? BB_RANK_7 : BB_RANK_2);
+    if ((us == WHITE ? last << 8 : last >> 8) & ~all) return true;
+    for (Bitboard b = pos.pieces(them) & ~pos.pieces(KING); b;) {
+        const Square s = pop_lsb(b);
+        const Bitboard by = pos.attackers_to(s), mine = by & pos.pieces(us);
+        if (!mine) continue;
+        if (mine & last) return true;
+        int least = PAWN;
+        while (!(mine & pos.pieces(PieceType(least)))) ++least;
+        if (!(by & pos.pieces(them)) || WORTH[least] < WORTH[pos.piece_type_on(s)]) return true;
+    }
+    return false;
+}
+
+// Lab: -8 times the logarithm to base 2 of the chance with which a position gets a look of Leela's, by the network's word,
+// the score of our short search as it is printed and the number of men. The same as chance() in the trainer's score.py
+static int tree_chance(int eval, int said, int men) {
+    static constexpr double STATIC[] = {355, 315, 285}, PRINTED[] = {60, 95, 105}, LIMIT = 4, LEAST = 1.0 / 32;
+    const int k = (men > 12) + (men > 25);
+    const auto won = [](int x, double size) { return 1 / (1 + std::exp(-std::clamp(x, -3000, 3000) / size)); };
+    const double a = won(eval, STATIC[k]), b = won(said, PRINTED[k]);
+    const double z = (std::abs(a - b) + 0.003) * (a * (1 - a) + 0.001) / 0.0302;
+    return int(std::lround(-8 * std::log2(std::clamp(std::pow(z, z > 1 ? 1.3 : 0.5) / LIMIT, LEAST, 1.0))));
+}
+
+void tree_looks() {
+    const std::vector<TreeRow> rows = std::move(tree_waiting);
+    tree_waiting.clear();
+    if (rows.empty()) return;
+    static const std::unique_ptr<Position> pos = std::make_unique<Position>();
+    SearchBudget request;
+    request.max_nodes = uint64_t(SPSAParams::get().tree_look);
+    std::string out;
+    int looked = 0;
+    tree_looking = true;
+    for (const TreeRow& row : rows) {
+        pos->set(row.fen);
+        ScoredMove moves[MAX_MOVES];
+        const ScoredMove* const end = generate<MOVES_LEGAL>(*pos, moves);
+        if (pos->is_check() || tree_sharp(*pos)
+            || std::none_of(moves, const_cast<ScoredMove*>(end), [](const ScoredMove& m) { return !m.move.is_capture() && !m.move.is_promotion(); }))
+            continue;
+        nnue::refresh(*pos);
+        g_stop_requested = false;
+        stop.store(false, std::memory_order_relaxed);
+        tree_said = 0;
+        ++looked;
+        search(*pos, request);
+        const int byte = tree_chance(row.eval, tree_said, popcount(pos->pieces()));
+        if (row.dice < std::exp2(32 - byte / 8.0)) out += std::format("row {} {}{}\n", byte, row.fen, row.way);
+    }
+    tree_looking = false;
+    safe_output(std::format("info string looked {}\n", looked) + out);
 }
 
 void clear_learned() {

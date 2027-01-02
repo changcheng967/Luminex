@@ -139,6 +139,7 @@ static void search_worker(Position& pos_copy, const SearchBudget& request) {
     hold_reply(request);
     report_end();
     finish_clock(request);
+    tree_looks();
 
     // The reply expected of the opponent, from the hash table. The entry may be a
     // colliding position's, so its move is printed only if it is legal here

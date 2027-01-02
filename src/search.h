@@ -112,6 +112,9 @@ struct SearchParams {
 
 // Root search. It leaves pos at the root, behind the request's last moves
 Move search(Position& pos, const SearchBudget& request);
+// Lab: a short search of each position that the last one has named (TreeRows, TreeLook), with the hash table still full of
+// it, in the search's own thread. Those that the dice let pass are printed: "row BYTE FEN moves ...", the chance 2^(-BYTE / 8)
+void tree_looks();
 
 // Forgets what the searches so far have learned: the hash table, the histories, the corrections and the kept evals. For a
 // new game, and where the evaluation changes
