@@ -24,10 +24,10 @@ struct ReplyRows {
     int16_t two_ply_odds[6][64];  // its own side's moves two and four plies after it
 };
 
-// What speaks for a quiet move: its entry in each of the tables that hold log odds. Where the line has no such move it is
-// an entry that always holds 0 (no_replies), so that a sum has nothing to ask
+// What speaks for a quiet move: its entry in each of the tables that hold log odds. Where the line has no such move, and for
+// the fight of the hash move, it is an entry that always holds 0 (no_replies), so that a sum has nothing to ask
 struct Voices {
-    static constexpr int COUNT = 8;   // main, the replies one, two, three and four plies back, pawns, our pieces, low-ply
+    static constexpr int COUNT = 8;   // main, the replies one, two, three and four plies back, pawns, our pieces, the fight
     int16_t* entry[COUNT] = {};
     bool speaks = false;   // whether they are current_move's and the next node's static eval may teach them
     bool apart = false;    // whether no two of them can be the same entry (rows_apart)
