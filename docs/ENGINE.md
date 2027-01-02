@@ -604,6 +604,13 @@ Most of these came to us by way of Stockfish or Stash.
 - One row for a whole local pattern is Michael Buro's idea, from his Othello
   program Logistello. ProbCut is his too (1995), with trial searches that grow
   deeper (1997).
+- To learn apart for each stage of a game, told by the number of men, is known
+  from Othello. Bill (Kai-Fu Lee and Sanjoy Mahajan, 1990) learned its weights for
+  60 stages and Logistello (Michael Buro, 1994) a set of tables for each of 13.
+  The piece-square tables by the number of men follow that idea.
+- Morph (Robert Levinson and Richard Snyder, 1991) learned chess from patterns of
+  what attacks and defends what, each with a weight of its own. The relations
+  between pieces follow that idea.
 - Above beta the singular test follows the fail-high singular moves of
   Anantharaman, Campbell and Hsu (1988).
 - Quiet checks at the end of a line, recapture extensions, the exchange test
