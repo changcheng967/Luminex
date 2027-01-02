@@ -615,6 +615,8 @@ void uci_loop() {
             handle_setoption(line);
         } else if (cmd == "stop") {
             request_stop();   // the search thread sees the flag and ends by itself
+        } else if (cmd == "wait") {
+            search_thread.wait();   // Lab: until the search ends by itself, so that many of them can be sent at once
         } else if (cmd == "ponderhit") {
             // Opponent played the expected move, so switch from ponder to normal mode
             ponderhit_received.store(true, std::memory_order_relaxed);
