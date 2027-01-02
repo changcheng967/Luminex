@@ -28,8 +28,8 @@ the values of Leela Chess Zero. The [NOTICE](NOTICE) file and
 
 | Build | Measured by | Result | When |
 |---|---|---|---|
-| v6.7.0 | [CCRL 40/15](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=Luminex%206.7.0%2064-bit#Luminex_6_7_0_64-bit), 144 games so far | 3571 +- 35 | list of 24 Dec 2026 |
-| v6.7.0 | [CCI](https://computer-chess-index.github.io/cci/EngineDetails.html?engine=Luminex), E-core: STC / LTC / VLTC | 3217 / 3445 / 3538 | page of 28 Dec 2026 |
+| v6.7.0 | [CCRL 40/15](https://computerchess.org.uk/4040/cgi/engine_details.cgi?print=Details&each_game=0&eng=Luminex%206.7.0%2064-bit#Luminex_6_7_0_64-bit), 359 games so far | 3567 +- 22 | list of 1 Jan 2027 |
+| v6.7.0 | [CCI](https://computer-chess-index.github.io/cci/EngineDetails.html?engine=Luminex), E-core: STC / LTC / VLTC | 3210 / 3443 / 3534 | page of 2 Jan 2027 |
 | `main` at acb0bda | Our [gauntlet 15](https://bench.luminexchess.com/gauntlet/15/) of 11 CCRL-rated engines and Stockfish 19, 9,718 games | 3781 +- 8, fitted to their CCRL Blitz ratings | 28 Dec 2026 |
 
 A gauntlet is our own measurement on OpenBench at 10+0.1, not a rating list's,
