@@ -1826,7 +1826,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                             - sp.lmr_correction * std::abs(correction) / 100 - (on_pv ? sp.lmr_on_pv : 0)
                             + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? sp.lmr_cut_no_hash : 0) : 0)
                             + (tt_move.is_capture() ? sp.lmr_hash_capture : 0) - sp.near_less * std::max(0, 4 - ss->ply)
-                            - (on_trunk ? sp.trunk_less : 0);
+                            - (on_trunk ? sp.trunk_less : 0) - sp.widen_iter * std::clamp(iter_depth - 16, 0, 8);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
@@ -1870,7 +1870,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     static_assert(MOST_MOVES[0][63] > MAX_MOVES);   // so a deeper node has no limit either
     auto quiet_moves_done = [&]() -> bool {
         return !in_check && !(follows && pv_node) && may_prune()
-            && moves_met * 100 >= MOST_MOVES[improving][std::min(depth, 63)] * (sp.late_pct + (on_trunk ? sp.trunk_count : 0));
+            && moves_met * 100 >= MOST_MOVES[improving][std::min(depth, 63)]
+                                      * (sp.late_pct + (on_trunk ? sp.trunk_count : 0) + sp.count_iter * std::clamp(iter_depth - 16, 0, 8));
     };
 
     // Set by the first quiet move that futility drops. The order reads the same log odds as the depth it was judged at, so

@@ -339,6 +339,9 @@ struct SPSAParams {
     // searched so far stands 25 and more below what the node's last search found, since what it lived on is gone: on the PV
     // (fall_pv) and at cut nodes (fall_cut)
     int crit_less = 0, fall_pv = 0, fall_cut = 0;
+    // The whole tree grows wider with each iteration from the 17th to the 24th, ours: every reduction smaller by so many
+    // 1024ths of a ply (widen_iter), so many percent more quiet moves before the late ones are dropped (count_iter)
+    int widen_iter = 0, count_iter = 0;
     // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
     // of it are added to the margins of reverse futility (rfp_corr) and of the null move (null_corr), to what futility grants
     // a quiet move (fut_corr), and taken off what a singular move needs for a second and a third ply (sing_corr). The first and
@@ -523,6 +526,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CritLess",        &SPSAParams::crit_less,       -2048,  2048},
     {"FallPv",          &SPSAParams::fall_pv,         -2048,  2048},
     {"FallCut",         &SPSAParams::fall_cut,        -2048,  4096},
+    {"WidenIter",       &SPSAParams::widen_iter,       -512,   512},
+    {"CountIter",       &SPSAParams::count_iter,         -9,    50},
     {"RfpCorr",         &SPSAParams::rfp_corr,            0,   300},
     {"NullCorr",        &SPSAParams::null_corr,           0,   300},
     {"FutCorr",         &SPSAParams::fut_corr,            0,   300},
