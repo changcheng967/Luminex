@@ -1477,7 +1477,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // The depth of this border may hang on whether the static eval says the same (trust_agree, trust_against)
     const int witness = !eval_held ? 0 : (own_eval >= beta) == above ? sp.trust_agree : sp.trust_against;
     const bool doubted = depth >= (witness ? witness : grown(sp.trust_from, sp.grow_trust)) || (sp.hash_above && tt_value > beta);
-    const int more = int(doubted) - int(left_out != MOVE_NONE);
+    const int more = int(doubted) - int(left_out != MOVE_NONE) + (on_trunk && depth >= 9 ? sp.trunk_trust : 0);
     Depth asked = depth;
     if (bound_cuts && tt_depth <= depth + more && tt_depth >= depth + more - 2) {
         if (eval_held && depth <= sp.hind_upto) asked += hindsight(ss - 1, depth, own_eval);

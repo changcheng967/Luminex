@@ -326,6 +326,8 @@ struct SPSAParams {
     // Nor does it end on a multi-cut (trunk_multi), its second searches lose no ply where the first one barely won
     // (trunk_second), and its hash move counts as singular from so many percent of the usual margin on (trunk_sing)
     int trunk_multi = 0, trunk_second = 0, trunk_sing = 100;
+    // And from depth 9 on a hash answer has to be so many plies deeper there than elsewhere (trunk_trust)
+    int trunk_trust = 0;
     // How far a late move fell short of alpha when it was last searched, read from its child's hash entry at nodes of depth
     // last_short_from and more, moves its depth as the gap of a root move does, in so many percent (last_short). Ours
     int last_short = 0, last_short_from = 8;
@@ -514,6 +516,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TrunkMulti",      &SPSAParams::trunk_multi,         0,     1},
     {"TrunkSecond",     &SPSAParams::trunk_second,        0,     1},
     {"TrunkSing",       &SPSAParams::trunk_sing,        -99,   300},
+    {"TrunkTrust",      &SPSAParams::trunk_trust,         0,     9},
     {"LastShort",       &SPSAParams::last_short,          0,   300},
     {"LastShortFrom",   &SPSAParams::last_short_from,     2,    99},
     {"ImproveHash",     &SPSAParams::improve_hash,        1,    99},
