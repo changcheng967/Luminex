@@ -1755,6 +1755,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     Move quiets_failed[63];
     int16_t* takes_failed[64];
     int quiet_count = 0, take_count = 0;
+    Value best_try = -VALUE_INFINITE;   // the most that a quiet move searched here was worth (tail_ends)
 
     // Singular extension: check if TT move is significantly better than alternatives. A PV node asks too, but only with much
     // depth left. The test costs little of such a node's search, near the leaves it costs more than it brings
@@ -1962,7 +1963,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // where it gives up our last piece while we stand worse than a draw, which may lead to stalemate
                 const bool may_stalemate = alpha < VALUE_DRAW && own_pieces == 1 && pt != PAWN && pt != KING;
                 if (!may_stalemate
-                    && !pos.see_ge(m, Value(-(sp.cap_exchange * depth + sp.cap_see_hist * cap_hist / 1024))))
+                    && !pos.see_ge(m, Value(-((sp.cap_exchange + (all_node ? sp.cap_all : cut_node ? sp.cap_cut : 0)) * depth
+                                              + sp.cap_see_hist * cap_hist / 1024))))
                     return false;
             } else {
                 // The log odds of any other quiet move move the depth it is judged at, most at depths 8 and 9
@@ -2115,7 +2117,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         pos.undo_move(m);
         if (stop.load(std::memory_order_relaxed)) return false;   // a stopped search's value is not used
 
-        if (is_quiet) teach_by_search(ss->voices, node_voices, value > alpha, depth);
+        if (is_quiet) {
+            teach_by_search(ss->voices, node_voices, value > alpha, depth);
+            best_try = std::max(best_try, value);
+        }
 
         if (value < beta) {
             ++moves_played;
@@ -2371,6 +2376,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             const bool is_short = quiet_end - quiets <= SHORT_LIST;
             if (quiet_moves_done()) break;
+            // What the first three tries found says what the rest can hope for (tail_ends)
+            if (sp.tail_ends && quiet_count >= 3 && depth <= 8 && !in_check && may_prune()
+                && best_try + sp.tail_ends * (depth + 1) <= alpha) break;
 
             // Pick best remaining
             std::swap(*it, is_short ? *best_scored<SHORT_LIST>(quiets, quiets + SHORT_LIST) : *best_scored(it, quiet_end));
