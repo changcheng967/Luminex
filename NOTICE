@@ -3,7 +3,7 @@ Copyright (C) 2025-2027 Cheng Chang
 
 Some foundational code in this project derives from Stockfish
 (https://github.com/official-stockfish/Stockfish), which is
-copyright (C) 2004-2026 the Stockfish developers.
+copyright (C) 2004-2027 the Stockfish developers.
 
 Some search code derives from Stash
 (https://github.com/mhouppin/stash-bot), which is copyright (C)
@@ -11,9 +11,18 @@ Some search code derives from Stash
 rule that stops once the best move is stable, and several search
 constants.
 
-Luminex's original contributions and the Stockfish- and
-Stash-derived code are licensed under the GNU General Public License
-v3.0 as published by the Free Software Foundation.
+The steps from the entry of a Syzygy endgame table to a position's
+value, in src/tbprobe.cpp, follow python-chess
+(https://github.com/niklasf/python-chess), which is copyright (C)
+2012-2021 Niklas Fiekas and licensed under the GNU General Public
+License v3.0 or later, and the probing code of Ronald de Man
+(https://github.com/syzygy1/probetool), which is copyright (C)
+2013-2018, 2025 Ronald de Man and may be redistributed and modified
+without restrictions.
+
+Luminex's original contributions and the code derived from
+Stockfish, Stash and python-chess are licensed under the GNU General
+Public License v3.0 as published by the Free Software Foundation.
 
 Luminex's neural networks (the .nnue files its releases attach, and
 the network built into its binaries) are licensed under the Creative
