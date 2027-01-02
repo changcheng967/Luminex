@@ -53,6 +53,17 @@ std::atomic<bool> ponderhit_received{false};
 
 namespace {
 
+// Parts that can be taken out (KO_NAME=1 in the environment), to hold this branch against Stockfish 19's search without
+// the same ones. Only for measuring
+struct KnockOuts {
+    static bool on(const char* name) { return std::getenv(name) != nullptr; }
+    const bool sing = on("KO_SING"), corr = on("KO_CORR"), hist_prune = on("KO_HISTPRUNE"), stat_score = on("KO_STATSCORE"),
+               deeper = on("KO_DEEPER"), threat = on("KO_THREAT"), qsee = on("KO_QSEE"), all_node = on("KO_ALLNODE"),
+               small_pc = on("KO_SMALLPC"), tt_eval = on("KO_TTEVAL"), eval_diff = on("KO_EVALDIFF"), qs_mc = on("KO_QSMC"),
+               qs_fut = on("KO_QSFUT"), step19 = on("KO_STEP19"), corr_use = on("KO_CORRUSE");
+};
+const KnockOuts ko;
+
 // An endgame-table win found at ply p scores VALUE_TB - p: above every
 // evaluation, below every mate
 constexpr Value VALUE_TB = VALUE_MATE_IN_MAX_PLY - 1;
@@ -350,6 +361,7 @@ inline int16_t* pair_correction(SearchWorker* w, const Stack* ss, int back) {
 
 // What all of them say of the node of ss together. At the root no move came before, so there is no pair
 inline int get_total_correction(const Position& pos, const Stack* ss) {
+    if (ko.corr) return 0;
     SearchWorker* w = worker;
     const Color stm = pos.side_to_move();
     int sum = corrhist_score(w->corrhist_pawn, stm, pawn_correction_key(pos))
@@ -1202,8 +1214,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             // when its exchange falls short of about half of what the eval and the margin leave to alpha (the exchange
             // counts a pawn as 100), and then the smaller of alpha and those two joins. Not on a known win's eval,
             // which is no scale for the margin. Known from Stockfish (Michael Chaly, 2023)
-            const bool late = moves_searched >= QS_CAPTURES;
-            const bool eval_tells = std::abs(int(eval)) < VALUE_KNOWN_WIN;
+            const bool late = !ko.qs_mc && moves_searched >= QS_CAPTURES;
+            const bool eval_tells = !ko.qs_fut && std::abs(int(eval)) < VALUE_KNOWN_WIN;
             const int base = int(eval) + QS_FUT_BASE;
             const int sum = base + CAPTURE_FUT_VICTIM[m.is_en_passant() ? PAWN : pos.piece_type_on(m.to())];
             const bool futile = eval_tells && sum <= alpha;
@@ -1531,7 +1543,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // eval, seen from its own side and before any search. Neither side in check, and once a visit. The rule is
     // Stockfish's (Guenther Demetz, 2020). Where the hash holds no entry the pawn history learns it too, unless a pawn
     // moved and the structure is no longer the one it was played in (Michael Chaly, 2023)
-    if (!pos.is_check() && ss->ply >= 1 - root_reach && !ss->excluded_move && !ss->revisit
+    if (!ko.eval_diff && !pos.is_check() && ss->ply >= 1 - root_reach && !ss->excluded_move && !ss->revisit
         && (ss - 1)->forced_ply_count == 0) {
         const Move prev_move = (ss - 1)->current_move;
         const Piece prev_pc = (ss - 1)->moved_piece;
@@ -1561,7 +1573,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // What the two rules below and a quiet move's reduction take the node to be worth: the static eval, or the hash
     // value where its bound says that the static eval is wrong in that direction, a lower bound above it or an upper
     // bound below it. Not in a singular verification, where Stockfish, the rule's source, reads the static eval too
-    const Value worth = !pos.is_check() && !ss->excluded_move
+    const Value worth = !ko.tt_eval && !pos.is_check() && !ss->excluded_move
                         && (tt_bound_probed & (tt_value > eval ? BOUND_LOWER : BOUND_UPPER)) ? tt_value : eval;
 
     // Reverse futility pruning: a node worth more than beta by a margin ends. A ply of the margin costs more the deeper
@@ -1578,7 +1590,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         const int margin = ply_cost * depth
                          - ply_cost * ((trend_improving ? REVERSE_FUT_IMPROVING : 0)
                                        + (opponent_worsening ? REVERSE_FUT_WORSENING : 0)) / 100
-                         + std::abs(correction) * REVERSE_FUT_CORRECTION / 10;
+                         + (ko.corr_use ? 0 : std::abs(correction) * REVERSE_FUT_CORRECTION / 10);
         if (worth - margin >= beta) {
             g_stats.rev_futility_prunes++;
             return Value(((1024 - REVERSE_FUT_VALUE) * beta + REVERSE_FUT_VALUE * worth) / 1024);
@@ -1706,7 +1718,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // ProbCut by the hash alone: an entry not much shallower than the node whose lower bound lies far above beta ends
     // the node, in check and at PV nodes too, but for no decisive value. Not in a singular verification, where the hash
     // move's own entry would prove that move not singular. Known from Stockfish (Michael Chaly, 2021)
-    if (!ss->excluded_move && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - HASH_PROBCUT_PLIES
+    if (!ko.small_pc && !ss->excluded_move && (tt_bound_probed & BOUND_LOWER) && tt_depth >= depth - HASH_PROBCUT_PLIES
         && tt_value >= beta + HASH_PROBCUT_BAR && std::abs(int(beta)) < VALUE_TB_WIN_IN_MAX_PLY
         && std::abs(int(tt_value)) < VALUE_TB_WIN_IN_MAX_PLY) {
         g_stats.probcut_prunes++;
@@ -1751,13 +1763,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                            && (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     // No singular test inside a verification search: the inner test's reset of excluded_move would wipe the outer
     // exclusion
-    if (tt_move != MOVE_NONE && !ss->excluded_move && (tt_bound_probed & BOUND_LOWER)
+    if (!ko.sing && tt_move != MOVE_NONE && !ss->excluded_move && (tt_bound_probed & BOUND_LOWER)
         && std::abs(int(tt_value)) < VALUE_KNOWN_WIN && depth >= SINGULAR_DEPTH + (on_pv_probed ? 1 : 0)
         && tt_depth >= depth - SINGULAR_SLACK && !shuffling) {
         const Value bound = tt_value
                           - depth * (SINGULAR_BOUND + (on_pv_probed && !pv_node ? SINGULAR_BOUND_ON_PV : 0)) / 1024;
         const Depth half_depth = (depth - 1) * SINGULAR_VERIFY / 16;
-        const int doubt = known_eg ? 0
+        const int doubt = known_eg || ko.corr_use ? 0
                         : std::min(std::abs(get_total_correction(pos, ss)), 200) * SINGULAR_CORRECTION / 1000;
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label
@@ -1799,7 +1811,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     const bool on_pv = ss->on_pv;   // after the searches at this entry: one that fails low takes its parent's flag
     const int gap_eval = pos.is_check() ? ss->static_eval : worth;   // in check the one carried from two plies back
     const int rank_node_part = RANK_OFFSET - (pv_node ? RANK_PV_NODE : 0) + (on_pv ? RANK_ON_PV : 0);
-    const int lmr_node_part = LMR_OFFSET - LMR_CORRECTION * std::abs(correction) / 100
+    const int lmr_node_part = LMR_OFFSET - (ko.corr_use ? 0 : LMR_CORRECTION * std::abs(correction) / 100)
                             - (on_pv ? LMR_ON_PV + (pv_node ? LMR_PV_NODE : 0) : 0)
                             + (cut_node ? LMR_CUT + (tt_move == MOVE_NONE ? LMR_CUT_NO_HASH : 0) : 0)
                             + (tt_move.is_capture() ? LMR_HASH_CAPTURE : 0);
@@ -1934,7 +1946,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 // iteration rested on. Known from Stockfish (ZlomenyMesic, 2026)
                 const int context = (QUIET_ONE_PLY * quiet_hist.one_ply + QUIET_TWO_PLY * quiet_hist.two_ply
                                      + QUIET_PAWNS * pawn_row[int(mover)][int(m.to())]) / 1024;
-                if (context < -QUIET_HIST_FLOOR * depth) {
+                if (!ko.hist_prune && context < -QUIET_HIST_FLOOR * depth) {
                     g_stats.history_prunes++;
                     return false;
                 }
@@ -1957,7 +1969,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 const int plies = std::max(left, 0);
                 const int may_lose = std::max(QUIET_EXCHANGE * plies * plies,
                                               plies >= QUIET_EXCHANGE_PAWN ? int(PAWN_VALUE) : 0);
-                if (!pos.see_ge(m, Value(-may_lose))) {
+                if (!ko.qsee && !pos.see_ge(m, Value(-may_lose))) {
                     g_stats.futility_prunes++;
                     return false;
                 }
@@ -2002,11 +2014,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 r += LMR_CUTOFFS_2 + (child_cutoffs > 2 ? LMR_CUTOFFS_3 : 0) + (all_node ? LMR_CUTOFFS_ALL : 0);
             else if (m == tt_move)
                 r -= LMR_HASH_MOVE;
-            r -= record;
+            if (!ko.stat_score) r -= record;
             // For a quiet move how far the eval falls short of alpha
             if (is_quiet && std::abs(int(alpha)) < VALUE_TB_WIN_IN_MAX_PLY)
                 r += LMR_ALPHA_GAP * std::clamp(int(alpha) - gap_eval, LMR_GAP_MIN, LMR_GAP_MAX) / 100;
-            if (all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
+            if (all_node && !ko.all_node) r += r * LMR_ALL_NODE / (LMR_ALL_PLY * depth + LMR_ALL_OFFSET);
 
             if (reduced) {
                 // The sum's whole plies shallower, or up to LMR_DEEPER deeper, and a ply deeper again at a PV node.
@@ -2016,7 +2028,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 const int most = may_deepen ? std::clamp(gain_max - ext_count, 0, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
                 g_stats.lmr_total++;
-            } else {
+            } else if (!ko.step19) {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
                 if (tt_move == MOVE_NONE) r += LMR_FIRST_NO_HASH;
                 new_depth -= (r > LMR_FIRST ? 1 : 0) + (r > LMR_FIRST + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
@@ -2054,8 +2066,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             if (value > alpha) {
                 g_stats.lmr_researches++;
                 const int r_depth = full_depth
-                                  + (new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
-                                  - (value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
+                                  + (!ko.deeper && new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
+                                  - (!ko.deeper && value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
                 // Not at a depth the reduced search already ran, and not after one
                 // that was not shallower than the full depth
                 if (r_depth > new_depth && new_depth < full_depth)
@@ -2338,8 +2350,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 score = combined_history(quiet_history(rows, pt, m)) + low_ply[pt][to]
                       + (three_ply[pt][to] + four_ply[pt][to] + six_ply[pt][to]) * ORDER_TWO_PLY / 100
                       + pawns[pt][to] * ORDER_PAWNS / 100;
-                if (lesser[pt] & square_bb(m.from())) score += ORDER_LESSER[pt];
-                if (lesser[pt] & square_bb(m.to())) score -= ORDER_LESSER[pt];
+                if (!ko.threat && (lesser[pt] & square_bb(m.from()))) score += ORDER_LESSER[pt];
+                if (!ko.threat && (lesser[pt] & square_bb(m.to()))) score -= ORDER_LESSER[pt];
                 if ((check_squares->from[pt] & square_bb(m.to())) && pos.see_ge(m, Value(-ORDER_CHECK_LOSS)))
                     score += ORDER_CHECK;
             }
