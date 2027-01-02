@@ -1667,7 +1667,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
                                        + sp.queens_rfp * queens_on - sp.rfp_ending * (popcount(pos.pieces()) <= 12)
                                        + sp.rfp_corr * std::abs(correction) / 100 + sp.rfp_iter * std::clamp(iter_depth - 16, 0, 8));
-    if (!pv_node && !in_check && depth <= grown(sp.rfp_max, sp.grow_rfp) && refined_eval - rev_margin >= beta && !left_out && !ss->revisit
+    if (!pv_node && !in_check && depth <= grown(sp.rfp_max, sp.grow_rfp) && refined_eval - rev_margin >= beta
+        && (!left_out || (sp.test_rfp && left_out.is_capture())) && !ss->revisit
         && !(sp.flag_rfp && ttPv) && !(on_trunk && depth >= sp.trunk_rfp)) {
         // The static eval stays in the hash table where the node had no entry,
         // for its next visit and for the order of the quiet moves above it.
@@ -1750,7 +1751,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
     // higher.
-    if (!pv_node && depth >= 4 && depth <= sp.prob_upto && !in_check && ss->ply >= 1 && !left_out && !(sp.trunk_prob && on_trunk)) {
+    if (!pv_node && depth >= 4 && depth <= sp.prob_upto && !in_check && ss->ply >= 1 && (!left_out || sp.test_prob) && !(sp.trunk_prob && on_trunk)) {
         const Value rbeta = beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0);
         const int rdepth = depth - sp.prob_less;
 
@@ -1760,7 +1761,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         for (ScoredMove* it = probcut_moves; it != probcut_end; ++it) {
             // The capture must gain enough by exchange to reach rbeta from the eval
             const Move m = it->move;
-            if (!pos.see_ge(m, std::max(rbeta - eval, 0)) || !pos.legal(m, true)) continue;
+            if (m == left_out || !pos.see_ge(m, std::max(rbeta - eval, 0)) || !pos.legal(m, true)) continue;
 
             // The child's (ss-1) must describe this capture, not a stale move. It
             // counts as a first move
@@ -1785,7 +1786,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // The bound and the capture stay in the hash table, a ply deeper than
                 // the search below the capture. Known from Stockfish (Michael Chaly, 2020)
                 if (!stop.load(std::memory_order_relaxed) && !(sp.path_from && rdepth >= sp.path_from && ss->hangs < ss->ply))
-                    TT.save(pos.key(), value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval);
+                    TT.save(node_key, value_to_tt(value, ss->ply), false, BOUND_LOWER, rdepth + 1, m, tt_store_eval);
                 return value;
             }
         }
@@ -1962,7 +1963,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 teach_yardstick(pos, value - eval, depth);
             return;
         }
-        if (!pv_node && !left_out && !in_check && !known_eg && depth >= 2 && std::abs(value) < VALUE_KNOWN_WIN
+        if (!pv_node && (!left_out || sp.test_corrects) && !in_check && !known_eg && depth >= 2 && std::abs(value) < VALUE_KNOWN_WIN
             && std::abs(eval) < VALUE_KNOWN_WIN)
             // The deeper the search, the less noise its lesson has (corr_depth, 0 for all alike, at depth 3 as ever)
             teach_correction(pos, ss, value - eval, noise * 100 / std::max(50, 100 + sp.corr_depth * (depth - 3)));
@@ -2526,14 +2527,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     else
     TT.save(node_key, value_to_tt(best_value, ss->ply), pv_node || (sp.flag_keep && ss->on_pv) || turned(best_value, BOUND_LOWER), failed_low ? BOUND_UPPER : BOUND_EXACT, depth,
             failed_low ? MOVE_NONE : best_move_found, tt_store_eval, sp.trunk_store && on_trunk ? 0 : sp.tt_store_slack);
-    if (left_out) return best_value;   // it omits the hash move, so it teaches nothing
+    if (left_out && !sp.test_holds && !sp.test_corrects) return best_value;   // it omits the hash move, so it teaches nothing
 
     // Where every move failed low, the opponent's move that led here held, and its own side's tables learn it. A
     // capture earns a fixed step. A quiet move earns more with the depth and with how much better it did than
     // expected: it came late among its node's searched moves, or the value here lies well below the static eval of
     // this node or of its own. At shallow depth it takes one of those to earn any. The rule is Stockfish's
     // (VoyagerOne, 2015, Michael Chaly, 2023, and Daniel Monroe, 2025)
-    if (failed_low && prev_pc != NO_PIECE) {
+    if (failed_low && prev_pc != NO_PIECE && (!left_out || sp.test_holds)) {
         if (prev_move.is_capture()) {
             const PieceType victim = prev_move.is_en_passant() ? PAWN : pos.captured_type();
             history_step(worker->capture_history[prev_pc][prev_move.to()][victim], HELD_CAPTURE);

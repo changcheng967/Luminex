@@ -378,6 +378,12 @@ struct SPSAParams {
     // A position whose verdict has turned round since its last search, from depth 6 on, is looked at as one on the PV at its
     // next visit, since the score hangs on such positions (disputed). Ours
     int disputed = 0;
+    // What a singular test teaches: where every other move fails low, the opponent's last move left one good reply and learns
+    // as one that held (test_holds), and the correction hears of the eval (test_corrects). As in Stockfish
+    int test_holds = 0, test_corrects = 0;
+    // And what it may use: reverse futility where the move left out is a capture (test_rfp) and ProbCut (test_prob), as in
+    // Stockfish too
+    int test_rfp = 0, test_prob = 0;
     // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
     // of it are added to the margins of reverse futility (rfp_corr) and of the null move (null_corr), to what futility grants
     // a quiet move (fut_corr), and taken off what a singular move needs for a second and a third ply (sing_corr). The first and
@@ -577,6 +583,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"Carry",           &SPSAParams::carry,               0,   200},
     {"WildLess",        &SPSAParams::wild_less,       -1024,  1024},
     {"Disputed",        &SPSAParams::disputed,            0,     1},
+    {"TestHolds",       &SPSAParams::test_holds,          0,     1},
+    {"TestCorrects",    &SPSAParams::test_corrects,       0,     1},
+    {"TestRfp",         &SPSAParams::test_rfp,            0,     1},
+    {"TestProb",        &SPSAParams::test_prob,           0,     1},
     {"Breathe",         &SPSAParams::breathe,         -2048,  2048},
     {"RiseLess",        &SPSAParams::rise_less,           0,   300},
     {"TrunkConfirm",    &SPSAParams::trunk_confirm,       0,     1},
