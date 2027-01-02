@@ -311,11 +311,11 @@ inline Value cached_evaluate(const Position& pos) {
     if (e.check != check) {
         e.value = int32_t(evaluate(pos));
         e.check = check;
-        // Lab: chosen by the key, so that the choice knows nothing of the search. The moves behind the FEN are those
-        // that the stack holds, 0000 for a pass. A child that is only looked at for its eval has none of its own there,
-        // so whoever reads them plays them and compares
+        // Lab: chosen by the key, so that the choice knows nothing of the search. Before the FEN stands the network's
+        // eval, behind it the moves that the stack holds, 0000 for a pass. A child that is only looked at for its eval
+        // has none of its own there, so whoever reads them plays them and compares
         if (const int rows = SPSAParams::get().tree_rows; rows && uint32_t(key >> 16) % uint32_t(rows) == 0) {
-            std::string line = "row " + pos.fen() + " moves";
+            std::string line = "row " + std::to_string(e.value) + " " + pos.fen() + " moves";
             for (int i = 0; i < pos.state_ply() - tree_root; ++i) {
                 const Move m = worker->stack[i].current_move;
                 line += " " + (m == MOVE_NULL || m == MOVE_NONE ? std::string("0000") : to_uci_string(m));
