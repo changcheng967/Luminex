@@ -103,8 +103,10 @@ ScoredMove* generate_moves(const Position& pos, ScoredMove* list, Reach* found =
         for (Bitboard b = pos.pieces(us, kind); b;) {
             const Square from = pop_lsb(b);
             const Bitboard all = attacks_from(from), attacks = all & reach;
-            reached.twice |= reached.once & all;
-            reached.once |= all;
+            if constexpr (T == MOVES_QUIETS) {
+                reached.twice |= reached.once & all;
+                reached.once |= all;
+            }
             add_all(kind, from, attacks & prey, attacks & empty);
         }
     };

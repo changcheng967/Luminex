@@ -100,7 +100,7 @@ A node can end before it searches a move. These rules are tried in this order:
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
 | Razoring | Near the leaves the eval is far below alpha, and a quiescence search agrees |
-| Null move | At an expected cut node passing still beats beta, and the side to move has a piece besides pawns |
+| Null move | At an expected cut node passing still beats beta, the side to move has a piece besides pawns, and the hash table does not show it mated |
 | ProbCut | A capture beats beta by a margin in a shallower search |
 | Small ProbCut | The hash table holds a bound far above beta from up to four plies less |
 
@@ -202,11 +202,12 @@ of the quiet moves and which of them are skipped.
 | Own pieces | Where the king and pieces of the side to move stand, which is ours |
 | The square | Who fights for the square that the move enters, which is ours too |
 
-In the other tables than the first a move finds its entry by the type of its
-piece and the square it enters. The table of the fight knows no squares, only
-the type of the piece and three facts: whether a lesser piece of the opponent
-attacks the square, whether any does, and whether one more of its own side
-guards it. The engine learns what such a fight is worth.
+In the tables between the first and the last a move finds its entry by the type
+of its piece and the square it enters. The table of the fight knows no squares,
+only the type of the piece and three facts, as the board stands before the move:
+whether a lesser piece of the opponent attacks the square, whether any does, and
+whether one more of its own side guards it. The engine learns what such a fight
+is worth.
 
 Their entries are log odds and add up. Five small tables add what the node
 itself says: its type and depth, the moves already searched, the static eval
@@ -217,8 +218,10 @@ stands for a chance, and all of them learn from one error:
   chance. A surprise teaches a lot, and what was expected teaches next to
   nothing.
 - The change a move makes to the static eval teaches the tables in the same way,
-  before the search does. For the move of the hash table these are seven, since
-  the fight is only looked at when the other quiet moves are listed.
+  before the search does.
+
+Both lessons of the hash table's move reach seven tables, since the fight is only
+looked at when the other quiet moves are listed.
 
 The reductions read older histories, by the squares and by the replies one and
 two plies before. The quiescence search orders its quiet evasions by the same
@@ -524,7 +527,7 @@ src/
   kpk.cpp             king and pawn against king, solved at the first question
 
 docs/ENGINE.md        this page
-docs/NNUE.md          the network specifications, V1 to V8
+docs/NNUE.md          the network specifications, V1 to V9
 .github/              CI and releases: workflows/build.yml, scripts/ci.sh
 Makefile              OpenBench's build
 ```
@@ -638,7 +641,10 @@ Most of these came to us by way of Stockfish or Stash.
   how fast each of them learns
 - The tables of quiet moves by where the own pieces stand and by who fights for
   the square. The second has relatives: Ethereal (Andrew Grant), Berserk, Halogen
-  and Viridithas tell a history apart by whether the move's squares are attacked
+  and Viridithas tell a history apart by whether the move's squares are attacked,
+  Stockfish takes a fixed amount off a move that enters a lesser piece's attack,
+  and the Chessmaps of Kieran Greer, Piyush Ojha and David Bell (1999) ordered
+  moves by who controls the squares
 - The weights of the reductions, set by the moves they miss
 - The clock's schedule, its closed form and the stop rule's values
 - The budget that counts pondering as thinking time

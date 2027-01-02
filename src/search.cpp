@@ -67,13 +67,13 @@ inline Value value_from_tt(Value v, int ply) {
     return v;
 }
 
-// Whether a value the hash holds (as stored) may be taken whatever the depth of its entry. A win of the endgame tables may
-// not: it counts on a fresh 50-move counter. A mate may where it stands on this path too, and by the laws only two things
-// can break it. The 50-move counter, so the mate must come before it ends (Stockfish's test, by Joost VandeVondele, 2019).
-// And a third occurrence of a position, so none since the last pawn move or capture may have stood twice: every position of
-// the mating line has a shorter mate than the one before it, so none comes twice in the line, and one that stood once
-// before comes twice at the most. Nor may it come from another position, whose entry hardly ever has a move that is legal
-// here (TTCluster)
+// Whether a value the hash holds (as stored) counts on this path. The hash cutoff asks for the depth of the entry too, the
+// other readers do not. A win of the endgame tables does not count: it rests on a fresh 50-move counter. A mate does where
+// it stands on this path as well, and by the laws only two things can break it. The 50-move counter, so the mate must come
+// before it ends (Stockfish's test, by Joost VandeVondele, 2019). And a third occurrence of a position, so none since the
+// last pawn move or capture may have stood twice: every position of the mating line has a shorter mate than the one before
+// it, so none comes twice in the line, and one that stood once before comes twice at the most. Nor may it come from
+// another position, whose entry hardly ever has a move that is legal here (TTCluster)
 inline bool hash_value_stands(const Position& pos, const TTEntry& entry) {
     const int size = std::abs(int(entry.value()));
     return size < VALUE_TB_WIN_IN_MAX_PLY
@@ -245,7 +245,7 @@ struct SearchWorker {
     LargeArray<ReplyRows> replies;         // 9 MiB
     LargeArray<PieceToHistory> pawn_odds;  // 12 MiB
     LargeArray<PieceToHistory> own_odds;   // 12 MiB
-    // The other tables that hold log odds, which start at 0 (teach_voices):
+    // The other tables that hold log odds (teach_voices):
     // by the side to move and the move's squares, by who fights for the square
     // that the move enters, and what the node itself says.
     int16_t move_odds[2][64][64] = {};
@@ -568,8 +568,8 @@ struct Contest {
         guarded[PAWN] = reach.once | pawns;
     }
 
-    // For a piece of type pt that enters `to`: whether a lesser man of theirs attacks it there, whether any does, and whether
-    // one more of ours guards it
+    // For a piece of type pt that enters `to`, as the board stands before the move: whether a lesser man of theirs attacks it
+    // there, whether any does, and whether one more of ours guards it
     unsigned at(PieceType pt, Square to) const {
         return unsigned((lesser[pt] >> int(to) & 1) + 2 * (attacked >> int(to) & 1) + 4 * (guarded[pt] >> int(to) & 1));
     }
@@ -1051,17 +1051,19 @@ struct QuietScores {
     Move hash_move;
 };
 
-// What a move of each type of piece loses that enters a square attacked by a lesser piece
-static constexpr std::array<int, 6> LESSER_WORTH = [] {
-    std::array<int, 6> t{};
-    for (int i = 0; i < 6; ++i) t[i] = ORDER_LESSER[i] * ODDS / 1000;
+// What a move of each type of piece loses by the fight for the square it enters (Contest::at): its worth where a lesser
+// piece attacks it there, and nothing elsewhere
+static constexpr auto LESSER_WORTH = [] {
+    std::array<std::array<int, 8>, 6> t{};
+    for (int i = 0; i < 6; ++i)
+        for (int at = 1; at < 8; at += 2) t[i][at] = ORDER_LESSER[i] * ODDS / 1000;
     return t;
 }();
 
 // Gives every quiet move in [it, end) the sum of its log odds, less its worth where it enters a square that a lesser piece
 // attacks. The hash move, already searched, gets -1. The moves to a square that gives check are listed in found, whose
 // new end is returned. Every node that looks at its quiet moves comes here, so nothing in the loop over them is a jump, and
-// it is a function of its own because the rows find room in the registers only here
+// it is a function of its own so that the rows find as much room in the registers as there is
 [[gnu::noinline]] static ScoredMove** score_quiets(const QuietScores& q, ScoredMove* it, ScoredMove* const end,
                                                    ScoredMove** found) {
     const int16_t* rows[6];
@@ -1072,7 +1074,7 @@ static constexpr std::array<int, 6> LESSER_WORTH = [] {
         const PieceType pt = PieceType(place >> 6);
         const Square to = Square(place & 63);
         const unsigned at = q.contest->at(pt, to);
-        int score = by_squares[it->move.raw() & 0xFFF] + q.fight_odds[pt][at] - LESSER_WORTH[pt] * int(at & 1);
+        int score = by_squares[it->move.raw() & 0xFFF] + q.fight_odds[pt][at] - LESSER_WORTH[pt][at];
         for (const int16_t* row : rows) score += row[place];
         it->value = it->move == q.hash_move ? -1 : score;
         *found = it;
@@ -1155,7 +1157,8 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if ((in_check || m.is_capture() || m.is_promotion()) && pos.legal(m)) tt_move = m;
         // Known wins and mates count too. So what the search has proven is not
         // scored by the static eval again at the horizon, unless it lies inside
-        // the open window of the PV, and the next iteration need not prove it anew
+        // the open window of the PV. Away from the horizon the next iteration
+        // may have to prove it again
         if (hash_value_stands(pos, tt_entry)) {
             if (tt_value >= beta && (tt_entry.bound() & BOUND_LOWER)) return tt_value;
             if (tt_value <= alpha && (tt_entry.bound() & BOUND_UPPER)) return tt_value;
@@ -1413,10 +1416,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             eval = static_eval_of(pos, tt_store_eval, correction);
         }
     }
-    // What reverse futility and razoring read: the static eval, or the hash
-    // value where its bound says more. So a position that a search found lost is
-    // not taken for a good one by its static eval at the next visit. Known from
-    // Stockfish (Marco Costalba, 2010)
+    // What reverse futility and razoring read, and the null move to see a mate:
+    // the static eval, or the hash value where its bound says more. So a position
+    // that a search found lost is not taken for a good one by its static eval at
+    // the next visit. Known from Stockfish (Marco Costalba, 2010)
     Value refined_eval = eval;
     if (!in_check && (tt_bound_probed & (tt_value > eval ? BOUND_LOWER : BOUND_UPPER))
         && hash_value_stands(pos, tt_entry))
@@ -1703,8 +1706,9 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         return !in_check && may_prune() && moves_met >= MOST_MOVES[improving][std::min(depth, 63)];
     };
 
-    // Set by the first quiet move that futility drops. The order reads the same log odds as the depth it was judged at, so
-    // those after it stand hardly better, and the list ends there. Ethereal ends its quiet moves so (Andrew Grant)
+    // Set by the first quiet move that futility drops, and the list ends there. The order reads the same log odds as the
+    // depth it was judged at, but it counts more than them, so some of those after it might still pass. Ethereal ends its
+    // quiet moves so (Andrew Grant)
     bool list_ends = false;
 
     // The squares whose pieces may have a generated move that is illegal: the king's and those of the pieces that shield
@@ -1789,8 +1793,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             } else {
                 // The log odds of any other quiet move move the depth it is judged at, most at depths 8 and 9
                 left += plies_of_odds(odds * QUIET_ODDS / 100 + QUIET_ODDS_OFFSET, depth);
-                // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, so the
-                // node still claims an upper bound
+                // It goes when the eval and a margin stay well below alpha. That sum is the most the move is worth, but for
+                // what a promotion gains, so the node still claims an upper bound
                 if (left < QUIET_FUT_DEPTH && eval_tells) {
                     const int sum = eval + QUIET_FUT_BASE + QUIET_FUT_PLY * left + (eval > alpha ? QUIET_FUT_ABOVE : 0);
                     if (sum + QUIET_FUT_SHORT <= alpha) {
@@ -2049,7 +2053,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                               | (pos.pieces(stm, QUEEN) & contest->lesser[QUEEN]);
         if (leaves)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
-                if ((leaves & square_bb(it->move.from())) && it->move != tt_move) it->value += LESSER_WORTH[it->place >> 6];
+                if ((leaves & square_bb(it->move.from())) && it->move != tt_move) it->value += LESSER_WORTH[it->place >> 6][1];
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
                 (*it)->value += ORDER_CHECK * ODDS / 1000;
