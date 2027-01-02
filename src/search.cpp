@@ -1817,7 +1817,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // By how many nodes at the children's ply have cut, three and more alike
     const int cutoffs_part[4] = {0, 0, (LMR_CUTOFFS_2 + (all_node ? LMR_CUTOFFS_ALL : 0)) * sp.lmr_cutoffs / 100,
                                  (LMR_CUTOFFS_2 + LMR_CUTOFFS_3 + (all_node ? LMR_CUTOFFS_ALL : 0)) * sp.lmr_cutoffs / 100};
-    const int lmr_node_part = sp.lmr_offset + sp.lmr_deep * std::max(0, depth - 8)
+    // Whether the node's last search was deep enough to speak here
+    const bool told = depth >= 8 && tt_bound_probed != 0 && tt_depth * 2 >= depth;
+    const bool critical = told && !pv_node && std::abs(tt_value - beta) <= 20;
+    const int lmr_node_part = sp.lmr_offset + sp.lmr_deep * std::max(0, depth - 8) - (critical ? sp.crit_less : 0)
                             + ((cut_node ? sp.cut_deep : 0) + (all_node ? sp.all_deep : 0) - (on_pv ? sp.pv_deep : 0))
                                   * std::max(0, depth - 10)
                             - sp.lmr_correction * std::abs(correction) / 100 - (on_pv ? sp.lmr_on_pv : 0)
@@ -2032,6 +2035,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                         r += std::clamp((gap - 30) * 10, -300, LMR_PLY) * sp.last_short / 100;
                 }
             }
+            if (reduced && told && (tt_bound_probed & BOUND_LOWER) && best_value < tt_value - 25)
+                r -= pv_node ? sp.fall_pv : cut_node ? sp.fall_cut : 0;
             if (is_quiet) {
                 r -= int(int64_t(LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply)
                          * (depth >= 8 ? sp.lmr_hist_deep : sp.lmr_hist) / 100 / 1024);

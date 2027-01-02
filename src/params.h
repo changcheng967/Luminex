@@ -332,6 +332,11 @@ struct SPSAParams {
     // From this depth on the hash value, where its bound says more than the eval, tells whether the side to move stands better
     // than at its last move (improve_hash)
     int improve_hash = 99;
+    // Three more of ours for nodes of depth 8 and more, in 1024ths of a ply less reduction. Where the last answer of a node off
+    // the PV lay within 20 of the window, since the score hangs on such nodes (crit_less). And where the best of the moves
+    // searched so far stands 25 and more below what the node's last search found, since what it lived on is gone: on the PV
+    // (fall_pv) and at cut nodes (fall_cut)
+    int crit_less = 0, fall_pv = 0, fall_cut = 0;
     // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
     // of it are added to the margins of reverse futility (rfp_corr) and of the null move (null_corr), to what futility grants
     // a quiet move (fut_corr), and taken off what a singular move needs for a second and a third ply (sing_corr). The first and
@@ -512,6 +517,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"LastShort",       &SPSAParams::last_short,          0,   300},
     {"LastShortFrom",   &SPSAParams::last_short_from,     2,    99},
     {"ImproveHash",     &SPSAParams::improve_hash,        1,    99},
+    {"CritLess",        &SPSAParams::crit_less,       -2048,  2048},
+    {"FallPv",          &SPSAParams::fall_pv,         -2048,  2048},
+    {"FallCut",         &SPSAParams::fall_cut,        -2048,  4096},
     {"RfpCorr",         &SPSAParams::rfp_corr,            0,   300},
     {"NullCorr",        &SPSAParams::null_corr,           0,   300},
     {"FutCorr",         &SPSAParams::fut_corr,            0,   300},
