@@ -1441,6 +1441,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         ss->lost = (ss - 1)->lost + std::max(0, (ss - 1)->entered - 1 - depth);
         ss->entered = depth;
     }
+    const bool on_trunk = ss->lost <= sp.trunk_lost;
 
     // The plies that the node loses for want of a hash move at depth d. Not in the zero-window re-search after a reduced
     // fail-high: that child lacks a hash move only because its reduced search failed low and stored none. Nor in a singular
@@ -1623,7 +1624,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
                                        + sp.queens_rfp * queens_on - sp.rfp_ending * (popcount(pos.pieces()) <= 12));
     if (!pv_node && !in_check && depth <= grown(sp.rfp_max, sp.grow_rfp) && refined_eval - rev_margin >= beta && !left_out && !ss->revisit
-        && !(sp.flag_rfp && ttPv)) {
+        && !(sp.flag_rfp && ttPv) && !(on_trunk && depth >= sp.trunk_rfp)) {
         // The static eval stays in the hash table where the node had no entry,
         // for its next visit and for the order of the quiet moves above it.
         // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
@@ -1673,7 +1674,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // At high depth the cut is verified, against zugzwang: the same position by its moves, passes banned for the
             // first 3/4 of the depth that is left. Two plies at the least, since a captures search would stand pat on
             // the eval that allowed the pass
-            if (depth < sp.null_verify) return null_value;
+            if (depth < (on_trunk ? std::min(sp.trunk_null, sp.null_verify) : sp.null_verify)) return null_value;
             const int left = std::max(depth - R, 2);
             const int saved = std::exchange(worker->nmp_disabled_ply, ss->ply + 3 * left / 4);
             ss->revisit = true;
@@ -1688,7 +1689,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // ProbCut. Not in excluded nodes: pruning would shortcut the singular
     // verification's measurement. With both queens on the bar is queens_pc
     // higher.
-    if (!pv_node && depth >= 4 && depth <= sp.prob_upto && !in_check && ss->ply >= 1 && !left_out) {
+    if (!pv_node && depth >= 4 && depth <= sp.prob_upto && !in_check && ss->ply >= 1 && !left_out && !(sp.trunk_prob && on_trunk)) {
         const Value rbeta = beta + sp.probcut_margin + (queens_on ? sp.queens_pc : 0);
         const int rdepth = depth - sp.prob_less;
 
@@ -1815,7 +1816,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                             - sp.lmr_correction * std::abs(correction) / 100 - (on_pv ? sp.lmr_on_pv : 0)
                             + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? sp.lmr_cut_no_hash : 0) : 0)
                             + (tt_move.is_capture() ? sp.lmr_hash_capture : 0) - sp.near_less * std::max(0, 4 - ss->ply)
-                            - (ss->lost <= sp.trunk_lost ? sp.trunk_less : 0);
+                            - (on_trunk ? sp.trunk_less : 0);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
@@ -1859,7 +1860,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     static_assert(MOST_MOVES[0][63] > MAX_MOVES);   // so a deeper node has no limit either
     auto quiet_moves_done = [&]() -> bool {
         return !in_check && !(follows && pv_node) && may_prune()
-            && moves_met * 100 >= MOST_MOVES[improving][std::min(depth, 63)] * sp.late_pct;
+            && moves_met * 100 >= MOST_MOVES[improving][std::min(depth, 63)] * (sp.late_pct + (on_trunk ? sp.trunk_count : 0));
     };
 
     // Set by the first quiet move that futility drops. The order reads the same log odds as the depth it was judged at, so

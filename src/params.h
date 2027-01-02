@@ -319,6 +319,10 @@ struct SPSAParams {
     // The trunk, ours: a node to which the way from the root has lost at most trunk_lost plies (reductions, passes, tests)
     // reduces its moves by trunk_less 1024ths of a ply less
     int trunk_less = 0, trunk_lost = 1;
+    // And such a node takes no shortcuts, ours too: no reverse futility from this depth on (trunk_rfp), a pass that cuts is
+    // verified from this depth on (trunk_null), no ProbCut (trunk_prob), and so many percent more quiet moves before the late
+    // ones are dropped (trunk_count)
+    int trunk_rfp = 99, trunk_null = 99, trunk_prob = 0, trunk_count = 0;
     // What only nodes with much depth left are asked, which short searches hardly have. In 1024ths of a ply for each ply of
     // depth beyond the tenth: less reduction on the PV (pv_deep), more at cut nodes and at all nodes (cut_deep, all_deep).
     // From depth 12 on a second ply off for want of a hash move (iir_deep). The deepest nodes that hindsight, the multi-cut
@@ -477,6 +481,10 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CorrRule",        &SPSAParams::corr_rule,           0,     1},
     {"TrunkLess",       &SPSAParams::trunk_less,      -2048,  2048},
     {"TrunkLost",       &SPSAParams::trunk_lost,          0,    20},
+    {"TrunkRfp",        &SPSAParams::trunk_rfp,           1,    99},
+    {"TrunkNull",       &SPSAParams::trunk_null,          2,    99},
+    {"TrunkProb",       &SPSAParams::trunk_prob,          0,     1},
+    {"TrunkCount",      &SPSAParams::trunk_count,         0,   300},
     {"PvDeep",          &SPSAParams::pv_deep,          -300,   300},
     {"CutDeep",         &SPSAParams::cut_deep,         -300,   300},
     {"AllDeep",         &SPSAParams::all_deep,         -300,   300},
