@@ -351,6 +351,12 @@ struct SPSAParams {
     // or less where the node is expected to fail low (cap_all) or to cut (cap_cut), by who looks again at a wrong answer. And
     // the quiet moves end where the best of at least three that were searched stays this much a ply below alpha (tail_ends)
     int cap_all = 0, cap_cut = 0, tail_ends = 0;
+    // FORCED LOOKS, ours after KataGo's forced playouts: what a history holds to be bad is passed over at every iteration alike,
+    // so a wrong verdict lives on. One late move in eight is reduced by so much less, in 1024ths of a ply, another eighth at
+    // the next iteration (turn_look). And from this depth on one of the moves behind the late count is searched too (turn_extra)
+    int turn_look = 0, turn_extra = 0;
+    // Michael Buro's ProbCut from below: the bar, in centipawns under alpha (prob_low)
+    int prob_low = 0;
     // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
     // of it are added to the margins of reverse futility (rfp_corr) and of the null move (null_corr), to what futility grants
     // a quiet move (fut_corr), and taken off what a singular move needs for a second and a third ply (sing_corr). The first and
@@ -542,6 +548,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"CapAll",          &SPSAParams::cap_all,           -79,   300},
     {"CapCut",          &SPSAParams::cap_cut,           -79,   300},
     {"TailEnds",        &SPSAParams::tail_ends,           0,   500},
+    {"TurnLook",        &SPSAParams::turn_look,           0,  4096},
+    {"TurnExtra",       &SPSAParams::turn_extra,          0,    99},
+    {"ProbLow",         &SPSAParams::prob_low,            0,  1000},
     {"TrunkConfirm",    &SPSAParams::trunk_confirm,       0,     1},
     {"TrunkStore",      &SPSAParams::trunk_store,         0,     1},
     {"PvTop",           &SPSAParams::pv_top,              1,    99},

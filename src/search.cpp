@@ -1645,6 +1645,18 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         && refined_eval + sp.razor_base + depth * depth * sp.razor_coeff < alpha)
         if (const Value value = qsearch(pos, ss, alpha - 1, alpha, 0); value < alpha) return value;
 
+    // The other half of ProbCut, as Michael Buro has it (Multi-ProbCut, 1997): where the eval stands prob_low below alpha, a
+    // search four plies shallower asks whether the node stays below that bar, and then it fails low (prob_low)
+    if (sp.prob_low && !pv_node && !in_check && depth >= 6 && !left_out && !ss->revisit && std::abs(alpha) < VALUE_KNOWN_WIN
+        && refined_eval + sp.prob_low <= alpha) {
+        const Value bar = alpha - sp.prob_low;
+        ss->revisit = true;
+        const Value value = search_worker(pos, ss, bar, bar + 1, depth - 4, cut_node);
+        ss->revisit = false;
+        if (stop.load(std::memory_order_relaxed)) return VALUE_ZERO;
+        if (value <= bar) return value;
+    }
+
     // Null move pruning, at expected cut nodes alone, as in Stockfish (Shahin M.
     // Shahin, 2024), so never two in a row, and not inside a verification
     // search's ply window. The side to move needs a piece of its own: with only
@@ -2027,6 +2039,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             r += cutoffs_part[std::min(child_cutoffs, 3)];
             if (m == tt_move && child_cutoffs <= 1) r -= sp.lmr_hash_move;
             if (m == tested_best) r -= sp.test_less;
+            // One move in eight has its turn at each iteration, another eighth at the next (turn_look)
+            if (reduced && sp.turn_look && depth >= 8 && ((unsigned(m.raw()) * 0x9E3779B1u >> 20) + iter_depth) % 8 == 0) r -= sp.turn_look;
             // How far the move fell short when it was last searched: a near miss loses less depth and a far one more, by the
             // law of the root's moves. Its child's entry holds a bound, which speaks from half of this node's depth on. One that
             // says only how much the move is worth at least tells nothing unless that reaches alpha
@@ -2375,7 +2389,13 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Pick-best through quiets
         for (ScoredMove* it = quiets; it != quiet_end; ++it) {
             const bool is_short = quiet_end - quiets <= SHORT_LIST;
-            if (quiet_moves_done()) break;
+            if (quiet_moves_done()) {
+                // One of those left over has its turn at each visit, another one at the next iteration (turn_extra)
+                if (!sp.turn_extra || depth < sp.turn_extra) break;
+                ScoredMove* const turn = it + (uint32_t(node_key >> 32) + unsigned(iter_depth) * 7) % unsigned(quiet_end - it);
+                if (turn->value != NOTHING_HERE && turn->move != tt_move && search_move(turn->move, true)) return best_value;
+                break;
+            }
             // What the first three tries found says what the rest can hope for (tail_ends)
             if (sp.tail_ends && quiet_count >= 3 && depth <= 8 && !in_check && may_prune()
                 && best_try + sp.tail_ends * (depth + 1) <= alpha) break;
