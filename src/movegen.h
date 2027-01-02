@@ -30,6 +30,13 @@ struct MoveStorage {
 };
 
 template<MoveSet T>
-ScoredMove* generate(const Position& pos, ScoredMove* moveList);
+ScoredMove* generate(const Position& pos, ScoredMove* moveList);   // MOVES_LEGAL or MOVES_CAPTURES
+
+// The squares that the king and the pieces of the side to move attack, and those that two of them do
+struct Reach {
+    Bitboard once, twice;
+};
+// The quiet moves, and what the generator has to look up for them in any case
+ScoredMove* generate_quiets(const Position& pos, ScoredMove* moveList, Reach& reach);
 
 } // namespace luminex

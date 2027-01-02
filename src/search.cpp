@@ -246,10 +246,10 @@ struct SearchWorker {
     LargeArray<PieceToHistory> pawn_odds;  // 12 MiB
     LargeArray<PieceToHistory> own_odds;   // 12 MiB
     // The other tables that hold log odds, which start at 0 (teach_voices):
-    // by the side to move and the move's squares, at plies 1 to 3 (index 0
-    // unused, emptied before every search), and what the node itself says.
+    // by the side to move and the move's squares, by who fights for the square
+    // that the move enters, and what the node itself says.
     int16_t move_odds[2][64][64] = {};
-    int16_t low_ply_odds[4][12][64] = {};
+    int16_t fight_odds[6][8] = {};         // the type of the piece that moves, Contest::at
     NodeOdds node_odds;
     // What each root move, by its squares, was worth when it was last searched. Emptied before every search
     int16_t root_value[64][64];
@@ -524,8 +524,10 @@ inline void teach_quiet(SearchWorker* w, const Stack* ss, bool in_check, Piece p
 // that learns inside a search from its own chance is known from Go: Rosin (2011), Graf and Platzner (2015), Cazenave
 // (2020). PlentyChess, Viridithas and Stormphrax draw a history's step toward the sum of all. The lesson of the static
 // eval (Guenther Demetz, 2020), the replies two to four plies back (loco-loco, 2016, and Michael Chaly, 2023) and the
-// pawn structure (Michael Chaly, 2023, after Seer) are Stockfish's. The table by our own king and pieces is ours: a move
-// that worked while they stood so will often work again while they stand so
+// pawn structure (Michael Chaly, 2023, after Seer) are Stockfish's. Two tables are ours. In the one by our own king and
+// pieces a move that worked while they stood so will often work again while they stand so. The other knows no squares, only
+// who fights for the one that the move enters (Contest), and learns what such a fight is worth. Ethereal (Andrew Grant,
+// 2022) and others tell a history of moves apart by whether their squares are attacked
 
 // The chance that goes with log odds in 65536ths of a unit, in 4096ths
 static const std::array<int16_t, 1024> chance_table = [] {
@@ -538,12 +540,48 @@ inline int chance(int odds) { return chance_table[std::clamp((odds >> 10) + 512,
 // The log odds that a sum of entries stands for, in 65536ths of a unit
 inline int odds_of(int sum) { return int(int64_t(sum) * 65536 / ODDS); }
 
+// Who fights for the squares that a node's quiet moves enter, worked out when they are listed
+struct Contest {
+    Bitboard lesser[6];    // the squares that a lesser man of theirs attacks, by the type of the piece that moves
+    Bitboard guarded[6];   // those that one more man of ours guards, by the same type
+    Bitboard attacked;     // those that any man of theirs attacks
+    Bitboard open_lines;   // and those that a bishop, a rook or a queen of theirs does
+
+    Contest(const Position& pos, const Reach& reach) {
+        const Color us = pos.side_to_move(), them = Color(us ^ 1);
+        const Bitboard occ = pos.pieces();
+        Bitboard knights = 0, bishops = 0, rooks = 0, queens = 0;
+        for (Bitboard b = pos.pieces(them, KNIGHT); b;) knights |= knight_attacks_bb(pop_lsb(b));
+        for (Bitboard b = pos.pieces(them, BISHOP); b;) bishops |= bishop_attacks_bb(pop_lsb(b), occ);
+        for (Bitboard b = pos.pieces(them, ROOK); b;) rooks |= rook_attacks_bb(pop_lsb(b), occ);
+        for (Bitboard b = pos.pieces(them, QUEEN); b;) queens |= queen_attacks_bb(pop_lsb(b), occ);
+        lesser[PAWN] = lesser[KING] = 0;
+        lesser[KNIGHT] = lesser[BISHOP] = pawn_attacks_bb(them, pos.pieces(them, PAWN));
+        lesser[ROOK] = lesser[KNIGHT] | knights | bishops;
+        lesser[QUEEN] = lesser[ROOK] | rooks;
+        attacked = lesser[QUEEN] | queens | king_attacks_bb(pos.king_sq(them));
+        open_lines = bishops | rooks | queens;
+        // A piece attacks the square that it enters, so one more guards it where two of ours attack. A pawn does not attack
+        // the square before it, and castling, where the king does not either, is taken as his step
+        const Bitboard pawns = pawn_attacks_bb(us, pos.pieces(us, PAWN));
+        std::fill_n(guarded, 6, reach.twice | pawns);
+        guarded[PAWN] = reach.once | pawns;
+    }
+
+    // For a piece of type pt that enters `to`: whether a lesser man of theirs attacks it there, whether any does, and whether
+    // one more of ours guards it
+    unsigned at(PieceType pt, Square to) const {
+        return unsigned((lesser[pt] >> int(to) & 1) + 2 * (attacked >> int(to) & 1) + 4 * (guarded[pt] >> int(to) & 1));
+    }
+};
+
 // Finds the entries that speak for the quiet move m by piece pc at the node of ss, whose position has the rows pawn_row
 // and own_row, and returns their sum. A move's place in a row is the type of its piece times 64 plus the square it
-// enters
-inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, PieceToHistory& own_row, Piece pc,
-                       Move m, Voices& v) {
-    const int to = int(m.to()), place = int(piece_type_of(pc)) * 64 + to, of_piece = int(pc) * 64 + to;
+// enters. The hash move comes before the others are listed, so nothing is known of the fight for its square
+inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_row, PieceToHistory& own_row,
+                       const Contest* contest, Piece pc, Move m, Voices& v) {
+    const PieceType pt = piece_type_of(pc);
+    const int to = int(m.to()), place = int(pt) * 64 + to, of_piece = int(pc) * 64 + to;
     int sum = 0;
     const auto add = [&](int i, int16_t* e) {
         v.entry[i] = e;
@@ -556,8 +594,7 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& pawn_ro
     add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
     add(5, &pawn_row[0][0] + of_piece);
     add(6, &own_row[0][0] + of_piece);
-    add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
-                                        : &no_replies.two_ply_odds[0][0] + place);
+    add(7, contest ? &w->fight_odds[pt][contest->at(pt, m.to())] : &no_replies.two_ply_odds[0][0]);
     return sum;
 }
 
@@ -1003,41 +1040,43 @@ static ScoredMove* best_scored(ScoredMove* it, ScoredMove* end) {
 }
 
 // What the scores of a node's quiet moves are made of: the rows of the tables of log odds that a move's place finds, and
-// the one that its two squares find, and by the type of the piece that moves the squares that a lesser piece attacks
-// and those from which it gives check
+// the one that its two squares find, who fights for its square with the table that reads it, and by the type of the piece
+// that moves the squares from which it gives check
 struct QuietScores {
-    const int16_t* rows[7];
+    const int16_t* rows[6];
     const int16_t* by_squares;
-    Bitboard lesser[6];
-    Bitboard checks[6];
+    const Contest* contest;
+    const int16_t (*fight_odds)[8];
+    const Bitboard* checks;
     Move hash_move;
 };
 
-// Two numbers for each type of piece: 0, and what a move loses that enters a square attacked by a lesser piece
-static constexpr std::array<int, 12> LESSER_WORTH = [] {
-    std::array<int, 12> t{};
-    for (int i = 0; i < 6; ++i) t[2 * i + 1] = ORDER_LESSER[i] * ODDS / 1000;
+// What a move of each type of piece loses that enters a square attacked by a lesser piece
+static constexpr std::array<int, 6> LESSER_WORTH = [] {
+    std::array<int, 6> t{};
+    for (int i = 0; i < 6; ++i) t[i] = ORDER_LESSER[i] * ODDS / 1000;
     return t;
 }();
 
 // Gives every quiet move in [it, end) the sum of its log odds, less its worth where it enters a square that a lesser piece
 // attacks. The hash move, already searched, gets -1. The moves to a square that gives check are listed in found, whose
-// new end is returned. Every node that looks at its quiet moves comes here, so nothing in the loop is a jump, and it is
-// a function of its own because the rows find room in the registers only here
-template <int ROWS>
+// new end is returned. Every node that looks at its quiet moves comes here, so nothing in the loop over them is a jump, and
+// it is a function of its own because the rows find room in the registers only here
 [[gnu::noinline]] static ScoredMove** score_quiets(const QuietScores& q, ScoredMove* it, ScoredMove* const end,
                                                    ScoredMove** found) {
-    const int16_t* rows[ROWS];
-    for (int i = 0; i < ROWS; ++i) rows[i] = q.rows[i];
+    const int16_t* rows[6];
+    std::copy_n(q.rows, 6, rows);
     const int16_t* const by_squares = q.by_squares;
     for (; it != end; ++it) {
-        const unsigned place = it->place, kind = place >> 6;
-        int score = by_squares[it->move.raw() & 0xFFF];
-        for (int i = 0; i < ROWS; ++i) score += rows[i][place];
-        score -= LESSER_WORTH[kind * 2 + (q.lesser[kind] >> (place & 63) & 1)];
+        const unsigned place = it->place;
+        const PieceType pt = PieceType(place >> 6);
+        const Square to = Square(place & 63);
+        const unsigned at = q.contest->at(pt, to);
+        int score = by_squares[it->move.raw() & 0xFFF] + q.fight_odds[pt][at] - LESSER_WORTH[pt] * int(at & 1);
+        for (const int16_t* row : rows) score += row[place];
         it->value = it->move == q.hash_move ? -1 : score;
         *found = it;
-        found += q.checks[kind] >> (place & 63) & 1;
+        found += q.checks[pt] >> int(to) & 1;
     }
     return found;
 }
@@ -1323,12 +1362,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         }
         if (tt_move == MOVE_NONE && !left_out && asked >= 4 && !ss->re_search) asked--;
     }
-    // A win by mate that is at least so good, and a loss by mate that is at least so bad, are proven whatever the depth of
-    // the entry (known from Glaurung, by Tord Romstad, 2008). That a mate is no faster holds only as deep as the entry. And
-    // no mate counts where it no longer stands: a repetition may have broken it since
-    const bool sure_mate = tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY;
-
-    if (bound_cuts && (tt_depth >= asked + more || sure_mate)
+    // No mate counts where it no longer stands: a repetition may have broken it since
+    if (bound_cuts && tt_depth >= asked + more
         && (std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry))) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
@@ -1461,13 +1496,14 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // Null move pruning, at expected cut nodes alone, as in Stockfish (Shahin M.
     // Shahin, 2024), so never two in a row, and not inside a verification
     // search's ply window. The side to move needs a piece of its own: with only
-    // king and pawns, passing is the move zugzwang forbids. piece_count (both
-    // sides' pieces) still sizes R.
+    // king and pawns, passing is the move zugzwang forbids. Nor where the hash
+    // entry proves that it is mated, since the shallow search after the pass may
+    // not see the threat. piece_count (both sides' pieces) still sizes R.
     const int piece_count = popcount(pos.pieces()) - popcount(pos.pieces(PAWN)) - 2;
     const Color stm = pos.side_to_move();
     const int own_pieces = popcount(pos.pieces(stm)) - popcount(pos.pieces(stm, PAWN)) - 1;
     if (cut_node && !in_check && depth >= 2 && own_pieces >= 1 && !left_out && ss->ply >= worker->nmp_disabled_ply
-        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0)) {
+        && eval >= beta + (depth <= sp.nmp_shallow_depth ? sp.nmp_shallow_margin : 0) && refined_eval > -VALUE_MATE_IN_MAX_PLY) {
         // The child reads this ply as its (ss-1): a pass has no replies to learn
         // or to read and no place among the moves, and no LMR reduction was
         // applied to reach it.
@@ -1675,9 +1711,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // him. In check the lists hold the others' moves that answer it alone. An en passant capture is looked at in any case
     const Bitboard may_be_illegal = pos.king_blockers(stm) | square_bb(pos.king_sq(stm));
 
-    // The squares that the other side attacks, and those that its sliders do. Every square until the quiet moves' order
-    // works them out
-    Bitboard attacked = BB_ALL, on_open_lines = BB_ALL;
+    std::optional<Contest> contest;   // worked out when the quiet moves are listed
 
     // How bad the chance of a quiet move may be before it is pruned for any loss by exchange, by what the node is expected
     // to do. At an all node the dropped move may have been the one that beats alpha, and nobody looks again. At a cut node
@@ -1711,7 +1745,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!check_squares) check_squares.emplace(pos);
         const bool gives_chk = check_squares->gives_check(pos, m, pt);
         // Of a quiet move, in points of the tables. Its history is for the reduction alone, but it loads during the tests
-        const int odds = is_quiet ? find_voices(worker, ss, pawn_row, own_row, mover, m, ss->voices) : 0;
+        const int odds = is_quiet ? find_voices(worker, ss, pawn_row, own_row, contest ? &*contest : nullptr, mover, m, ss->voices)
+                                  : 0;
         // And what the node says of it at its place among the searched ones: the first four apart, then to the 6th, the
         // 9th, the 15th, and all later ones together
         NodeVoices node_voices{};
@@ -1729,11 +1764,12 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         const int log_product = log_table[std::min(depth, 255)] * log_table[moves_met];
         const int rank_reduction = log_product * rank_slope / 512 + rank_node_part;
 
-        // Pruning. A move is judged at the depth its rank leaves it, never a promotion. The shape of these rules is
-        // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
-        // history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange at every depth after
-        // Joona Kiiski (2010) and Stefano80 (2016), a capture's history in it by Dubslow (2024), after Ethereal
-        if (may_prune() && !m.is_promotion()) {
+        // Pruning. A move is judged at the depth its rank leaves it, never a promotion to a queen or by a capture. The
+        // shape of these rules is Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016),
+        // futility there with the history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange
+        // at every depth after Joona Kiiski (2010) and Stefano80 (2016), a capture's history in it by Dubslow (2024),
+        // after Ethereal
+        if (may_prune() && (is_quiet || !m.is_promotion())) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
             // A node in check has no eval, and a known win's is no scale for a margin
             const bool eval_tells = !in_check && std::abs(int(eval)) < VALUE_KNOWN_WIN;
@@ -1767,7 +1803,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 // log odds, at every depth alike, counted in our own searches where the test was left out. What is left has
                 // to stand above a bar that falls with the depth. This is ours. Nothing can take the move where the square it
                 // enters is not attacked and no slider looks through the one it leaves, and no more than the piece can be lost
-                if ((attacked & square_bb(m.to())) | (on_open_lines & square_bb(m.from()))) {
+                if ((contest->attacked & square_bb(m.to())) | (contest->open_lines & square_bb(m.from()))) {
                     const int spare = odds_of(odds) + node_voices.sum()
                                     + int(int64_t(loss_bar + QUIET_LOSS_BAR_PLY * depth) * 65536 / 100);
                     const int may_lose = QUIET_LOSS * std::max(spare / 1024, 0) / 64;
@@ -1906,17 +1942,15 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         best_value = value;
         ss->cutoff_count += pv_node || ext_count + (node_deeper && m == tt_move ? 1 : 0) < 2 ? 1 : 0;
 
-        // The histories learn the move that cut and the moves that failed before it. The bonus rests on a depth one higher
-        // where the static eval did not foresee the cutoff, is larger for the hash move and grows with the moves that
-        // failed. The penalty is far larger, and falls by a tenth with each failed quiet move. The quiet moves pay only
-        // where a quiet move cuts, since a capture that cuts says nothing of which quiet move was right. The reply tables
-        // learn about seven times slower than the main one. The shape and the rates are Stockfish's, in these tables'
-        // units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty by Michael Chaly (2025) and
-        // the higher depth by Shreeyans Dodda (2026), after Stormphrax, Viridithas and Alexandria
-        const int learn_depth = depth + (!in_check && eval <= value ? 1 : 0);
-        int bonus = std::clamp(BONUS_PLY * learn_depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
+        // The histories learn the move that cut and the moves that failed before it. The bonus is larger for the hash move
+        // and grows with the moves that failed. The penalty is far larger, and falls by a tenth with each failed quiet
+        // move. The quiet moves pay only where a quiet move cuts, since a capture that cuts says nothing of which quiet
+        // move was right. The reply tables learn about seven times slower than the main one. The shape and the rates are
+        // Stockfish's, in these tables' units: the rates apart by Shawn Xu (2024) and KazApps (2025), the falling penalty
+        // by Michael Chaly (2025)
+        int bonus = std::clamp(BONUS_PLY * depth - BONUS_OFFSET, 0, BONUS_MAX) + (m == tt_move ? BONUS_HASH_MOVE : 0);
         bonus += bonus * moves_played / BONUS_FAILED;
-        const int penalty = std::clamp(PENALTY_PLY * learn_depth - PENALTY_OFFSET, 0, PENALTY_MAX);
+        const int penalty = std::clamp(PENALTY_PLY * depth - PENALTY_OFFSET, 0, PENALTY_MAX);
         if (is_quiet) {
             teach_quiet(worker, ss, in_check, mover, m, bonus * BONUS_MAIN / 100,
                         (bonus * BONUS_ONE_PLY / 100 + BONUS_ONE_PLY_OFFSET) * REPLY_STEP / 100,
@@ -1974,11 +2008,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // Phase 3: quiet moves, not once late move pruning's count is reached
     if (!quiet_moves_done()) {
-        // The rows of the tables that order the quiet moves, beside the one by the move's squares: what is known of the
-        // replies one, two, three and four plies back, the side to move's half of the pawn structure's row and of its own
-        // pieces', and at plies 1 to 3 the low-ply table's. The first six load while the moves are generated
+        // The rows of the tables that order the quiet moves by their places: what is known of the replies one, two, three and
+        // four plies back, and the side to move's half of the pawn structure's row and of its own pieces'. They load while
+        // the moves are generated
         const Piece our_pawn = make_piece(stm, PAWN);   // the first of our six pieces
-        const bool low_ply = ss->ply >= 1 && ss->ply <= 3;
         QuietScores scores;
         scores.rows[0] = replies_to(ss, 1).one_ply_odds[0];
         scores.rows[1] = replies_to(ss, 2).two_ply_odds[0];
@@ -1986,7 +2019,6 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         scores.rows[3] = replies_to(ss, 4).two_ply_odds[0];
         scores.rows[4] = pawn_row[our_pawn];
         scores.rows[5] = own_row[our_pawn];
-        scores.rows[6] = low_ply ? worker->low_ply_odds[ss->ply][our_pawn] : nullptr;
         prefetch_rows(pos, stm, scores.rows);
 
         // Nineteen lists of twenty have at most so many moves. They are looked at in one length, with the lowest score in
@@ -1996,40 +2028,28 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         MoveStorage<MAX_MOVES> quiet_storage;
         ScoredMove* const quiets = quiet_storage.data();
         std::fill_n(quiets, SHORT_LIST, ScoredMove{MOVE_NONE, 0, NOTHING_HERE});
-        ScoredMove* quiet_end = generate<MOVES_QUIETS>(pos, quiets);
+        Reach reach;
+        ScoredMove* quiet_end = generate_quiets(pos, quiets, reach);
 
         // A quiet move's score is its log odds, its worth where it leaves a square that a lesser piece attacks, the
         // same taken off where it enters one, and a fixed amount for a direct check that loses little by exchange.
         // Those are known from Stockfish: Michael Chaly (leaving, 2022, in part an idea of Koivisto's), rn5f107s2
-        // (entering, 2023) and mstembera (checks, 2022). The squares a lesser piece attacks, by the type of the piece
-        // that moves:
-        const Color them = Color(stm ^ 1);
-        const Bitboard occ = pos.pieces();
-        Bitboard knights = 0, bishops = 0, rooks = 0, queens = 0;
-        for (Bitboard b = pos.pieces(them, KNIGHT); b;) knights |= knight_attacks_bb(pop_lsb(b));
-        for (Bitboard b = pos.pieces(them, BISHOP); b;) bishops |= bishop_attacks_bb(pop_lsb(b), occ);
-        for (Bitboard b = pos.pieces(them, ROOK); b;) rooks |= rook_attacks_bb(pop_lsb(b), occ);
-        for (Bitboard b = pos.pieces(them, QUEEN); b;) queens |= queen_attacks_bb(pop_lsb(b), occ);
-        Bitboard (&lesser)[6] = scores.lesser;
-        lesser[PAWN] = lesser[KING] = 0;
-        lesser[KNIGHT] = lesser[BISHOP] = pawn_attacks_bb(them, pos.pieces(them, PAWN));
-        lesser[ROOK] = lesser[KNIGHT] | knights | bishops;
-        lesser[QUEEN] = lesser[ROOK] | rooks;
-        attacked = lesser[QUEEN] | queens | king_attacks_bb(pos.king_sq(them));
-        on_open_lines = bishops | rooks | queens;
+        // (entering, 2023) and mstembera (checks, 2022)
+        contest.emplace(pos, reach);
         if (!check_squares) check_squares.emplace(pos);
         scores.by_squares = &worker->move_odds[int(stm)][0][0];
+        scores.contest = &*contest;
+        scores.fight_odds = worker->fight_odds;
+        scores.checks = check_squares->from;
         scores.hash_move = tt_move;
-        std::copy_n(check_squares->from, 6, scores.checks);
         ScoredMove* to_check[MAX_MOVES];
-        ScoredMove** const to_check_end = low_ply ? score_quiets<7>(scores, quiets, quiet_end, to_check)
-                                                  : score_quiets<6>(scores, quiets, quiet_end, to_check);
-        const Bitboard leaves = (pos.pieces(stm, KNIGHT, BISHOP) & lesser[KNIGHT]) | (pos.pieces(stm, ROOK) & lesser[ROOK])
-                              | (pos.pieces(stm, QUEEN) & lesser[QUEEN]);
+        ScoredMove** const to_check_end = score_quiets(scores, quiets, quiet_end, to_check);
+        const Bitboard leaves = (pos.pieces(stm, KNIGHT, BISHOP) & contest->lesser[KNIGHT])
+                              | (pos.pieces(stm, ROOK) & contest->lesser[ROOK])
+                              | (pos.pieces(stm, QUEEN) & contest->lesser[QUEEN]);
         if (leaves)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
-                if ((leaves & square_bb(it->move.from())) && it->move != tt_move)
-                    it->value += LESSER_WORTH[(it->place >> 6) * 2 + 1];
+                if ((leaves & square_bb(it->move.from())) && it->move != tt_move) it->value += LESSER_WORTH[it->place >> 6];
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
                 (*it)->value += ORDER_CHECK * ODDS / 1000;
@@ -2425,11 +2445,10 @@ static void play_to_root(Position& pos) {
 }
 
 // Readies this thread to search pos with a worker, which persists across searches: its tables keep all they know but
-// what they learned near the last root
+// what the last root's moves were worth
 static void begin_worker_search(SearchWorker* w, const Position& pos) {
     worker = w;
     local_nodes = last_reported_nodes = 0;
-    std::memset(w->low_ply_odds, 0, sizeof(w->low_ply_odds));
     std::memset(w->root_value, 0x80, sizeof(w->root_value));   // below any value
     for (int i = 0; i < int(std::size(w->stack_room)); ++i) {
         Stack& entry = w->stack_room[i];
@@ -2692,6 +2711,7 @@ void clear_learned() {
         std::memset(w->pawn_odds.data(), 0, w->pawn_odds.size() * sizeof(PieceToHistory));
         std::memset(w->own_odds.data(), 0, w->own_odds.size() * sizeof(PieceToHistory));
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
+        std::memset(w->fight_odds, 0, sizeof(w->fight_odds));
         w->node_odds = NodeOdds();
         std::memset(w->corrections, 0, sizeof(w->corrections));
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));   // its evals may be another network's

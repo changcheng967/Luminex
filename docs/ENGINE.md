@@ -96,7 +96,7 @@ A node can end before it searches a move. These rules are tried in this order:
 | Rule | The node ends when |
 |---|---|
 | Mate distance | A mate already found is shorter than any from here |
-| Hash table | It holds a deep enough bound, or a mate proven at any depth |
+| Hash table | It holds a deep enough bound |
 | Endgame tables | They know the result, right after a capture or a pawn move |
 | Reverse futility | The static eval beats beta by a margin that grows with the depth |
 | Razoring | Near the leaves the eval is far below alpha, and a quiescence search agrees |
@@ -115,8 +115,8 @@ the shallower it is. This is ours.
 
 ### Skipping a move
 
-Once one move is searched and does not lose, others may be skipped. Promotions
-never are.
+Once one move is searched and does not lose, others may be skipped. A promotion to
+a queen never is.
 
 - No further quiet move is searched after a number of legal moves that grows
   with the depth. The number is a quarter larger at depths 1 and 2 and a quarter
@@ -200,7 +200,13 @@ of the quiet moves and which of them are skipped.
 | Replies, four tables | The moves played one, two, three and four plies before |
 | Pawn structure | The pawns on the board |
 | Own pieces | Where the king and pieces of the side to move stand, which is ours |
-| Low ply | The first three plies of the search |
+| The square | Who fights for the square that the move enters, which is ours too |
+
+In the other tables than the first a move finds its entry by the type of its
+piece and the square it enters. The table of the fight knows no squares, only
+the type of the piece and three facts: whether a lesser piece of the opponent
+attacks the square, whether any does, and whether one more of its own side
+guards it. The engine learns what such a fight is worth.
 
 Their entries are log odds and add up. Five small tables add what the node
 itself says: its type and depth, the moves already searched, the static eval
@@ -210,8 +216,9 @@ stands for a chance, and all of them learn from one error:
 - After a move's search each entry moves by its share of the outcome less that
   chance. A surprise teaches a lot, and what was expected teaches next to
   nothing.
-- The change a move makes to the static eval teaches the eight tables in the
-  same way, before the search does.
+- The change a move makes to the static eval teaches the tables in the same way,
+  before the search does. For the move of the hash table these are seven, since
+  the fight is only looked at when the other quiet moves are listed.
 
 The reductions read older histories, by the squares and by the replies one and
 two plies before. The quiescence search orders its quiet evasions by the same
@@ -222,7 +229,7 @@ by piece, square and what they take.
 
 Replies to a move that answered a check, or that captured, are kept apart. The
 tables take about 35 MB a thread. They keep what they know from one search to
-the next, all but the low ply table.
+the next.
 
 ### Correction history
 
@@ -569,8 +576,6 @@ Most of these came to us by way of Stockfish or Stash.
 - From Ethereal (Andrew Grant) are three rules: the first quiet move that is
   skipped ends the quiet moves, ProbCut tries a capture in the captures search
   first, and a capture's history moves the limit of what it may lose.
-- That a cutoff teaches a depth more where the static eval did not foresee it is
-  from Stormphrax, Viridithas and Alexandria.
 - Piece-square tables by the number of men were published by the Triumviratus
   engine. Stockfish's K32H3 and nettest #531's K32Q2P4 are related work.
 - Relations between pieces are threat inputs, which other engines had first:
@@ -593,7 +598,8 @@ Most of these came to us by way of Stockfish or Stash.
 - The correction history learns by a Kalman filter (1960), simplified. That each
   lesson takes a part of an entry back is known from Stockfish's histories.
 - One row for a whole local pattern is Michael Buro's idea, from his Othello
-  program Logistello.
+  program Logistello. ProbCut is his too (1995), with trial searches that grow
+  deeper (1997).
 - To learn apart for each stage of a game, told by the number of men, is known
   from Othello. Bill (Kai-Fu Lee and Sanjoy Mahajan, 1990) learned its weights for
   60 stages and Logistello (Michael Buro, 1994) a set of tables for each of 13.
@@ -630,6 +636,9 @@ Most of these came to us by way of Stockfish or Stash.
 - The correction table of kings and pawns
 - The chance of a quiet move from the move's tables and the node's together, and
   how fast each of them learns
+- The tables of quiet moves by where the own pieces stand and by who fights for
+  the square. The second has relatives: Ethereal (Andrew Grant), Berserk, Halogen
+  and Viridithas tell a history apart by whether the move's squares are attacked
 - The weights of the reductions, set by the moves they miss
 - The clock's schedule, its closed form and the stop rule's values
 - The budget that counts pondering as thinking time
