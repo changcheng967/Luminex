@@ -629,6 +629,60 @@ bool Position::is_draw() const {
     return false;
 }
 
+// Every move of a piece, no pawn's, that can be taken back, by the change it makes to a position's key with the side to
+// move: 3,668 of them in 8,192 slots, each in the first free one from its key's low 13 bits on. The idea is Marcel van
+// Kervinck's (2013), who hashed them in two slots a key. A byte of each key stands apart, so a search reads 8 KB
+namespace {
+struct ReversibleMoves {
+    static constexpr uint32_t SLOTS = 8192;
+    struct Entry { Key key; Square a, b; } moves[SLOTS];
+    uint8_t tags[SLOTS] = {};   // 0 for a free slot
+
+    static uint8_t tag_of(Key key) { return uint8_t(std::max<Key>(key >> 56, 1)); }
+
+    ReversibleMoves() {
+        for (int pc = WHITE_PAWN; pc < NO_PIECE; ++pc) {
+            const PieceType pt = piece_type_of(Piece(pc));
+            if (pt == PAWN) continue;
+            for (int a = 0; a < 64; ++a)
+                for (Bitboard reach = attacks_bb(pt, Square(a), 0) >> a << a; reach;) {   // each pair of squares once
+                    const Square b = pop_lsb(reach);
+                    const Key key = Zobrist::psq[pc][a] ^ Zobrist::psq[pc][b] ^ Zobrist::side;
+                    uint32_t slot = uint32_t(key) & (SLOTS - 1);
+                    while (tags[slot]) slot = (slot + 1) & (SLOTS - 1);
+                    tags[slot] = tag_of(key);
+                    moves[slot] = {key, Square(a), b};
+                }
+        }
+    }
+
+    const Entry* find(Key key) const {
+        for (uint32_t slot = uint32_t(key) & (SLOTS - 1); tags[slot]; slot = (slot + 1) & (SLOTS - 1))
+            if (tags[slot] == tag_of(key) && moves[slot].key == key) return &moves[slot];
+        return nullptr;
+    }
+};
+} // namespace
+
+// An earlier position an odd number of plies back, three or more, whose key differs from this one's by one such move of a
+// piece of the side to move, with nothing between the two squares: that piece can go back and repeat it
+bool Position::can_repeat() const {
+    static const ReversibleMoves known;
+    const int limit = std::min(st_->halfmove_clock, history_size - 1);
+    if (limit < 3 || position_history[history_size - 1] != st_->key) return false;   // the history holds no null move
+    for (int back = 3; back <= limit; back += 2) {
+        const int at = history_size - 1 - back;
+        const auto* const m = known.find(st_->key ^ position_history[at]);
+        if (!m) continue;
+        const Square from = board[m->a] != NO_PIECE ? m->a : m->b, to = from == m->a ? m->b : m->a;
+        if (board[to] != NO_PIECE || color_of_piece(board[from]) != side_to_move_ || (between_bb(from, to) & pieces())) continue;
+        if (at >= root_history_size_) return true;
+        for (int older = back + 2; older <= limit; older += 2)
+            if (position_history[history_size - 1 - older] == position_history[at]) return true;
+    }
+    return false;
+}
+
 bool Position::repeated_since_zeroing() const {
     const int window = std::min(st_->halfmove_clock, history_size - 1);
     for (int a = 0; a + 4 <= window; ++a) {

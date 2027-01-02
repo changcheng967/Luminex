@@ -293,6 +293,9 @@ struct SPSAParams {
     // A position that was once on the PV keeps that flag in its hash entry, and a node that fails low takes its parent's
     // (flag_keep, known from Stockfish). No reverse futility there (flag_rfp), and the singular test's margin there in percent
     int flag_keep = 0, flag_rfp = 0, flag_sing = 100;
+    // A side that can repeat a position now has the draw at least (coming_draw), and from this depth on a node ends by what
+    // the hash table knows of its children (etc_from)
+    int coming_draw = 0, etc_from = 99;
     // The alpha gap of the reduction is measured from the hash value
     int gap_hash = 0;
     // What only nodes with much depth left are asked, which short searches hardly have. In 1024ths of a ply for each ply of
@@ -427,6 +430,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"FlagKeep",        &SPSAParams::flag_keep,           0,     1},
     {"FlagRfp",         &SPSAParams::flag_rfp,            0,     1},
     {"FlagSing",        &SPSAParams::flag_sing,           0,   500},
+    {"ComingDraw",      &SPSAParams::coming_draw,         0,     1},
+    {"EtcFrom",         &SPSAParams::etc_from,            1,    99},
     {"GrowTrust",       &SPSAParams::grow_trust,          0,   300},
     {"GrowRfp",         &SPSAParams::grow_rfp,            0,   300},
     {"GrowSing",        &SPSAParams::grow_sing,           0,   300},

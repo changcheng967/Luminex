@@ -1150,6 +1150,12 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
     // A draw returns its own value, with a little noise, even at or below alpha
     if (pos.is_draw()) return draw_value(pos) + int(local_nodes & 2) - 1;
 
+    // The draw that the side to move can have at once (coming_draw)
+    if (SPSAParams::get().coming_draw && alpha < VALUE_DRAW && pos.can_repeat()) {
+        alpha = std::max(alpha, draw_value(pos) + int(local_nodes & 2) - 1);
+        if (alpha >= beta) return alpha;
+    }
+
     // TT probe. Every entry is at least as deep as qsearch.
     bool tt_found;
     const TTEntry tt_entry = TT.probe(pos.key(), tt_found);
@@ -1295,7 +1301,7 @@ inline int hindsight(const Stack* parent, Depth depth, Value eval) {
 
 // The search of every node but the root (root_iteration)
 static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cut_node) {
-    const Value original_alpha = alpha;
+    Value original_alpha = alpha;
     Move best_move_found = MOVE_NONE;
 
     // Check for max ply to prevent stack overflow
@@ -1323,6 +1329,13 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // Quiescence search at depth 0
     if (depth <= 0) return qsearch(pos, ss, alpha, beta, 0);
+
+    // The draw that the side to move can have at once (coming_draw). Not in a singular test, whose left out move may be the
+    // one that repeats
+    if (SPSAParams::get().coming_draw && !ss->excluded_move && alpha < VALUE_DRAW && pos.can_repeat()) {
+        original_alpha = alpha = std::max(alpha, draw_value(pos) + int(local_nodes & 2) - 1);
+        if (alpha >= beta) return alpha;
+    }
 
     const bool in_check = pos.is_check();
 
@@ -1404,6 +1417,28 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                         reply_bonus);
         }
         return tt_value;
+    }
+
+    // Cutoffs from the children's entries (Plaat, Schaeffer, Pijls and de Bruin, 1996), from depth etc_from on: a child that
+    // the hash table refutes at the depth it would be searched to ends the node, unless the move repeats a position
+    if (!pv_node && !left_out && bounds_hold && depth >= sp.etc_from) {
+        ScoredMove replies[MAX_MOVES];
+        const ScoredMove* const last = generate<MOVES_LEGAL>(pos, replies);
+        for (const ScoredMove* it = replies; it != last; ++it) TT.prefetch(pos.key_after(it->move));
+        const Depth needed = depth - 1 + int(depth - 1 >= grown(sp.trust_from, sp.grow_trust));
+        for (const ScoredMove* it = replies; it != last; ++it) {
+            bool known;
+            const TTEntry child = TT.probe(pos.key_after(it->move), known);
+            if (!known || !(child.bound() & BOUND_UPPER) || child.depth() < needed) continue;
+            const Value value = -value_from_tt(child.value(), ss->ply + 1);
+            if (value < beta || std::abs(value) >= VALUE_KNOWN_WIN || !pos.do_move(it->move)) continue;
+            const bool repeats = pos.is_draw();
+            pos.undo_move(it->move);
+            if (repeats) continue;
+            TT.save(pos.key(), value_to_tt(value, ss->ply), ttPv, BOUND_LOWER, depth, it->move, found ? tt_entry.eval() : VALUE_INFINITE,
+                    sp.tt_store_slack);
+            return value;
+        }
     }
 
     // Endgame tables, right after a capture or a pawn move: their WDL values
