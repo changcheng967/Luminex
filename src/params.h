@@ -332,6 +332,9 @@ struct SPSAParams {
     // percent that the histories, the learned log odds and the eval's corrections keep of their values (hist_keep, odds_keep,
     // corr_keep)
     int age_step = 1, hist_keep = 100, odds_keep = 100, corr_keep = 100;
+    // An error planted in the network's eval to measure what a right one is worth: one amount for each position by its key,
+    // even over +- 1.73 times this spread, in centipawns
+    int eval_noise = 0;
     // What only nodes with much depth left are asked, which short searches hardly have. In 1024ths of a ply for each ply of
     // depth beyond the tenth: less reduction on the PV (pv_deep), more at cut nodes and at all nodes (cut_deep, all_deep).
     // From depth 12 on a second ply off for want of a hash move (iir_deep). The deepest nodes that hindsight, the multi-cut
@@ -502,6 +505,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"HistKeep",        &SPSAParams::hist_keep,           0,   100},
     {"OddsKeep",        &SPSAParams::odds_keep,           0,   100},
     {"CorrKeep",        &SPSAParams::corr_keep,           0,   100},
+    {"EvalNoise",       &SPSAParams::eval_noise,          0,   500},
     {"PvDeep",          &SPSAParams::pv_deep,          -300,   300},
     {"CutDeep",         &SPSAParams::cut_deep,         -300,   300},
     {"AllDeep",         &SPSAParams::all_deep,         -300,   300},

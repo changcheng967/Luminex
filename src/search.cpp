@@ -328,6 +328,10 @@ inline Value cached_evaluate(const Position& pos) {
     const uint32_t check = uint32_t(key >> 32) | 1u;
     if (e.check != check) {
         e.value = int32_t(evaluate(pos)) * SPSAParams::get().eval_scale / 1000;
+        if (const int spread = SPSAParams::get().eval_noise) {
+            const auto h = uint32_t((key * 0xD6E8FEB86659FD93ULL) >> 32);
+            e.value += int32_t((int64_t(h >> 12) - (1 << 19)) * spread * 1732 / (1000LL << 19));
+        }
         e.check = check;
     }
     return Value(e.value);
