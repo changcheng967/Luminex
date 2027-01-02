@@ -50,12 +50,20 @@ enum class L2Layout : uint8_t {
     Groups,        // AVX2 alone and SSE4.1: 32-input chunks in groups (TailView::l2_slot), four outputs a pass
 };
 
+// L3 reads each of L2's eight sums z in both directions, clamp(z, 0, 1)^2 and clamp(-z, 0, 1)^2, of which one at the most is
+// not 0. So its weights stand in blocks of NNUE_L3 outputs times four inputs, and the signs of four sums pick the block with
+// the directions that count: 16 blocks for the first four sums, then 16 for the others, where bit k of a block's number is
+// set if sum k lies below 0. Both directions cost no more than one.
+inline constexpr int L3_BLOCK = 4 * NNUE_L3, L3_BLOCKS = 2 * 16;
+
 // One dense tail as the kernels read it, pointing into nnue.cpp's DenseTail:
-// int8 weights, L2's in the layout the kernel set asked for, float biases and
-// the factors that scale each output's dot.
+// int8 weights, L2's in the layout the kernel set asked for and L3's in the
+// blocks above, float biases and the factors that scale each output's dot.
 struct TailView {
     const int8_t* l2_w = nullptr;
     const int8_t* l3_w = nullptr;
+    // The weights for the first four (half 0) or the last four of L2's sums, bit k of below set where sum k lies below 0
+    const int8_t* l3_block(int half, unsigned below) const { return l3_w + L3_BLOCK * (16 * half + int(below >> (4 * half) & 15)); }
     const int8_t* out_w = nullptr;
     const float* l2_b = nullptr;
     const float* l3_b = nullptr;
@@ -74,7 +82,8 @@ struct TailView {
 
 // One side of a child accumulator, from its parent's lanes and the feature
 // rows its move changes: parent + add0 - sub0, then - sub1 and + add1 where
-// given (a capture has sub1, castling both), in wrapping arithmetic.
+// given (a capture has sub1, castling both), in wrapping arithmetic. The child
+// may be the parent itself.
 struct DeltaRows {
     const Lane* parent;
     Lane* child;
@@ -305,13 +314,15 @@ inline float bias_add(float b, int32_t d, float s) { return b + float(d) * s; }
 #endif
 
 #if defined(LK_AVX2)
-// Eight outputs' activations for the next layer from their integer dots d: clip01(bias_add(b, d, s)) x 127 to the nearest
-// integer, ties to even, lane by lane. The FMA is bias_add's single rounding (AVX2 has FMA: explicit in the dispatch
-// build, the compilers' contraction otherwise), and max, min and the square are clip01's, so each lane equals the scalar
-// steps bit for bit.
-inline __m256i tail8(__m256i d, const float* b, const float* s) {
-    const __m256 x = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), _mm256_loadu_ps(s), _mm256_loadu_ps(b));
-    const __m256 c = _mm256_min_ps(_mm256_max_ps(x, _mm256_setzero_ps()), _mm256_set1_ps(1.0f));
+// Eight outputs' sums from their integer dots d, bias_add lane by lane. The FMA is its single rounding (AVX2 has FMA: explicit
+// in the dispatch build, the compilers' contraction otherwise).
+inline __m256 bias8(__m256i d, const float* b, const float* s) {
+    return _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), _mm256_loadu_ps(s), _mm256_loadu_ps(b));
+}
+// Eight activations for the next layer from sums x that are not negative: clip01(x) x 127 to the nearest integer, ties to
+// even, the scalar steps bit for bit.
+inline __m256i square8(__m256 x) {
+    const __m256 c = _mm256_min_ps(x, _mm256_set1_ps(1.0f));
     return _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_mul_ps(c, c), _mm256_set1_ps(127.0f)));
 }
 // 32 uint8 x int8 products, summed in fours into 8 int32 lanes and added to acc.
@@ -362,9 +373,11 @@ inline int32_t dot_i8(const int8_t* w, const uint8_t* a, int n) {
 
 #if defined(LK_SSE41)
 // Four outputs' bytes for the next layer from their integer dots d: clip01(bias_add(b, d, s)) x 127 to the nearest
-// integer, ties to even, the scalar steps lane by lane. The product and the sum of bias_add run in double. Where a
-// sum lies halfway between two floats, which the scalar steps take care of, all four go through them.
-inline void tail4(uint8_t* out, __m128i d, const float* b, const float* s) {
+// integer, ties to even, the scalar steps lane by lane. BOTH: of the sum's size, whatever its sign. Returns the sums' signs,
+// a bit for each below 0. The product and the sum of bias_add run in double. Where a sum lies halfway between two floats,
+// which the scalar steps take care of, all four go through them.
+template <bool BOTH>
+inline unsigned tail4(uint8_t* out, __m128i d, const float* b, const float* s) {
     const __m128 f = _mm_cvtepi32_ps(d), sv = _mm_loadu_ps(s), bv = _mm_loadu_ps(b);
     const auto sum = [](__m128 x, __m128 y, __m128 z) {
         return _mm_add_pd(_mm_mul_pd(_mm_cvtps_pd(x), _mm_cvtps_pd(y)), _mm_cvtps_pd(z));
@@ -380,10 +393,11 @@ inline void tail4(uint8_t* out, __m128i d, const float* b, const float* s) {
         for (int k = 0; k < 4; ++k) y[k] = bias_add(b[k], di[k], s[k]);
         x = _mm_load_ps(y);
     }
-    const __m128 c = _mm_min_ps(_mm_max_ps(x, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+    const __m128 c = _mm_min_ps(BOTH ? _mm_andnot_ps(_mm_set1_ps(-0.0f), x) : _mm_max_ps(x, _mm_setzero_ps()), _mm_set1_ps(1.0f));
     const __m128i q = _mm_cvtps_epi32(_mm_mul_ps(_mm_mul_ps(c, c), _mm_set1_ps(127.0f)));
     const int32_t bytes = _mm_cvtsi128_si32(_mm_packus_epi16(_mm_packs_epi32(q, q), q));
     std::memcpy(out, &bytes, 4);
+    return unsigned(_mm_movemask_ps(x));
 }
 #endif
 
@@ -412,17 +426,24 @@ inline void dot_rows(int32x4_t (&s)[N], const int8_t* w, int row, const uint8_t*
         for (int k = 0; k < N; ++k) s[k] = dot16(s[k], vcombine_s8(vld1_s8(w + k * row + i), vdup_n_s8(0)), x);
     }
 }
-// Four outputs' float steps after their dots (s, four lanes an output): clip01(bias_add(b, d, f)) x 127 to the
-// nearest integer, ties to even, the scalar path's steps lane by lane (the FMA is bias_add's one rounding).
-inline int32x4_t tail4(const int32x4_t* s, const float* b, const float* f) {
-    const int32x4_t d = vpaddq_s32(vpaddq_s32(s[0], s[1]), vpaddq_s32(s[2], s[3]));
-    const float32x4_t x = vfmaq_f32(vld1q_f32(b), vcvtq_f32_s32(d), vld1q_f32(f));
-    const float32x4_t c = vminq_f32(vmaxq_f32(x, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f));
-    return vcvtnq_s32_f32(vmulq_n_f32(vmulq_f32(c, c), 127.0f));
+// 16 int8 x uint8 products, four in a row added to each of acc's int32 lanes. Exact without SDOT too (see ACT_MAX).
+inline int32x4_t dot4(int32x4_t acc, int8x16_t w, int8x16_t a) {
+#if defined(LK_DOTPROD)
+    return vdotq_s32(acc, w, a);
+#else
+    return vpadalq_s16(acc, vpaddq_s16(vmull_s8(vget_low_s8(w), vget_low_s8(a)), vmull_high_s8(w, a)));
+#endif
 }
-// Eight outputs' bytes for the next layer
-inline void tail8(uint8_t* out, const int32x4_t* s, const float* b, const float* f) {
-    vst1_u8(out, vqmovun_s16(vcombine_s16(vmovn_s32(tail4(s, b, f)), vmovn_s32(tail4(s + 4, b + 4, f + 4)))));
+// Four outputs' sums from their integer dots d, bias_add lane by lane (the FMA is its one rounding)
+inline float32x4_t bias4(int32x4_t d, const float* b, const float* f) { return vfmaq_f32(vld1q_f32(b), vcvtq_f32_s32(d), vld1q_f32(f)); }
+// Eight outputs' bytes for the next layer from sums x and y that are not negative: clip01(x) x 127 to the nearest integer,
+// ties to even, the scalar path's steps lane by lane
+inline uint8x8_t square8(float32x4_t x, float32x4_t y) {
+    const auto four = [](float32x4_t v) {
+        const float32x4_t c = vminq_f32(v, vdupq_n_f32(1.0f));
+        return vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vmulq_f32(c, c), 127.0f)));
+    };
+    return vqmovun_s16(vcombine_s16(four(x), four(y)));
 }
 #endif
 
@@ -637,7 +658,8 @@ float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unuse
     constexpr int INPUTS = 2 * NNUE_L1;
     alignas(64) uint8_t h_i8[INPUTS];
 #if !defined(LK_AVX2)   // which keeps these in registers
-    uint8_t h2_i8[NNUE_L2], h3_i8[NNUE_L3];
+    [[maybe_unused]] uint8_t h2_i8[NNUE_L2];   // NEON has the first one in a register too
+    uint8_t h3_i8[NNUE_L3];
 #endif
     activate<REL>(acc_stm, acc_nstm, rel, t, h_i8);
 #if defined(LK_AVX2)
@@ -708,19 +730,20 @@ float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unuse
 #endif
     // Nothing goes on before the value is known, so what follows stays in registers: bytes that are stored in parts and read
     // back in one piece would have to wait for the cache
-    const __m256i h2 = tail8(sums8(sum), t.l2_b, t.ics2);
-    const __m128i h2_i16 = _mm_packs_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
-    // L3, four outputs a register: L2's eight bytes in every quarter. One vphaddd ends each output's sum and leaves eight of
-    // them in the order 0 1 4 5 2 3 6 7
-    const __m256i none = _mm256_setzero_si256(), in = _mm256_broadcastq_epi64(_mm_packus_epi16(h2_i16, h2_i16));
+    const __m256 z = bias8(sums8(sum), t.l2_b, t.ics2);
+    const unsigned below = unsigned(_mm256_movemask_ps(z));
+    const __m256i h2 = square8(_mm256_andnot_ps(_mm256_set1_ps(-0.0f), z));
+    const __m128i h2_i16 = _mm_packs_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1)), h2_i8 = _mm_packus_epi16(h2_i16, h2_i16);
+    // L3, eight outputs a register, from four of L2's bytes at a time
+    const __m256i none = _mm256_setzero_si256(), in0 = _mm256_broadcastd_epi32(h2_i8), in1 = _mm256_broadcastd_epi32(_mm_srli_si128(h2_i8, 4));
+    const int8_t* const w0 = t.l3_block(0, below);
+    const int8_t* const w1 = t.l3_block(1, below);
     static_assert(NNUE_L3 == 32);
     __m256i h3[4];
     for (int k = 0; k < 4; ++k) {
-        const auto four = [&](int o) {
-            return dpbusd256(none, in, _mm256_loadu_si256((const __m256i*)(t.l3_w + 8 * (8 * k + o))));
-        };
-        const __m256i r = _mm256_hadd_epi32(four(0), four(4));
-        h3[k] = tail8(_mm256_permute4x64_epi64(r, _MM_SHUFFLE(3, 1, 2, 0)), t.l3_b + 8 * k, t.ics3 + 8 * k);
+        const __m256i four = dpbusd256(none, in0, _mm256_loadu_si256((const __m256i*)(w0 + 32 * k)));
+        const __m256i dots = dpbusd256(four, in1, _mm256_loadu_si256((const __m256i*)(w1 + 32 * k)));
+        h3[k] = square8(_mm256_max_ps(bias8(dots, t.l3_b + 8 * k, t.ics3 + 8 * k), _mm256_setzero_ps()));
     }
     const __m256i h3_i8 = _mm256_packus_epi16(_mm256_packs_epi32(h3[0], h3[1]), _mm256_packs_epi32(h3[2], h3[3]));   // in fours, their order mixed
     const __m256i d = dpbusd256(none, _mm256_permutevar8x32_epi32(h3_i8, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)),
@@ -744,6 +767,7 @@ float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unuse
     const auto total = [&](__m128i lo, __m128i hi) {
         return _mm_add_epi32(_mm_madd_epi16(hi, k256), _mm_madd_epi16(_mm_sub_epi16(lo, _mm_slli_epi16(hi, 8)), ones));
     };
+    unsigned below = 0;
     by_group(t.l2_group, [&]<int G>(std::integral_constant<int, G>) {
         const int8_t* w = t.l2_w;
         for (int q = 0; q < NNUE_L2; q += 4) {
@@ -766,14 +790,16 @@ float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unuse
                 }
             const __m128i d = _mm_hadd_epi32(_mm_hadd_epi32(total(lo0, hi0), total(lo1, hi1)),
                                              _mm_hadd_epi32(total(lo2, hi2), total(lo3, hi3)));
-            tail4(h2_i8 + q, d, t.l2_b + q, t.ics2 + q);
+            below |= tail4<true>(h2_i8 + q, d, t.l2_b + q, t.ics2 + q) << q;
         }
     });
-    // L3, two outputs a register: L2's eight bytes in both halves
-    const __m128i eight = _mm_loadl_epi64((const __m128i*)h2_i8), in = _mm_unpacklo_epi64(eight, eight);
+    // L3, four outputs a register, from four of L2's bytes at a time
+    const __m128i h2 = _mm_loadl_epi64((const __m128i*)h2_i8), in0 = _mm_shuffle_epi32(h2, 0x00), in1 = _mm_shuffle_epi32(h2, 0x55);
+    const int8_t* const w0 = t.l3_block(0, below);
+    const int8_t* const w1 = t.l3_block(1, below);
     for (int o = 0; o < NNUE_L3; o += 4) {
-        const auto two = [&](int k) { return _mm_madd_epi16(_mm_maddubs_epi16(in, load(t.l3_w + 8 * (o + k))), ones); };
-        tail4(h3_i8 + o, _mm_hadd_epi32(two(0), two(2)), t.l3_b + o, t.ics3 + o);
+        const auto four = [&](__m128i in, const int8_t* w) { return _mm_madd_epi16(_mm_maddubs_epi16(in, load(w + 4 * o)), ones); };
+        tail4<false>(h3_i8 + o, _mm_add_epi32(four(in0, w0), four(in1, w1)), t.l3_b + o, t.ics3 + o);
     }
     return bias_add(t.out_b, dot_i8(t.out_w, h3_i8, NNUE_L3), t.icso);
 #elif defined(LK_NEON)
@@ -781,22 +807,43 @@ float forward_int8_impl(const Lane* acc_stm, const Lane* acc_nstm, [[maybe_unuse
     int32x4_t s[NNUE_L2] = {};
     const int8_t* w = t.l2_w;
     for (int i = 0; i < INPUTS; i += 32, w += 32 * NNUE_L2) dot_rows(s, w, 32, h_i8 + i, 32);
-    tail8(h2_i8, s, t.l2_b, t.ics2);
+    const auto sums = [&](int o) {
+        return bias4(vpaddq_s32(vpaddq_s32(s[o], s[o + 1]), vpaddq_s32(s[o + 2], s[o + 3])), t.l2_b + o, t.ics2 + o);
+    };
+    const float32x4_t z0 = sums(0), z1 = sums(4);
+    const uint32x4_t bits = {1, 2, 4, 8};
+    const auto signs = [&](float32x4_t z) { return vaddvq_u32(vandq_u32(vcltzq_f32(z), bits)); };
+    const unsigned below = signs(z0) | signs(z1) << 4;
+    // L3, four outputs a register, from four of L2's bytes at a time
+    const uint32x2_t h2 = vreinterpret_u32_u8(square8(vabsq_f32(z0), vabsq_f32(z1)));
+    const int8x16_t in0 = vreinterpretq_s8_u32(vdupq_lane_u32(h2, 0)), in1 = vreinterpretq_s8_u32(vdupq_lane_u32(h2, 1));
+    const int8_t* const w0 = t.l3_block(0, below);
+    const int8_t* const w1 = t.l3_block(1, below);
     for (int o = 0; o < NNUE_L3; o += 8) {
-        int32x4_t d[8] = {};
-        dot_rows(d, t.l3_w + o * NNUE_L2, NNUE_L2, h2_i8, NNUE_L2);
-        tail8(h3_i8 + o, d, t.l3_b + o, t.ics3 + o);
+        const auto four = [&](int k) {
+            const int32x4_t d = dot4(dot4(vdupq_n_s32(0), vld1q_s8(w0 + 4 * k), in0), vld1q_s8(w1 + 4 * k), in1);
+            return vmaxq_f32(bias4(d, t.l3_b + k, t.ics3 + k), vdupq_n_f32(0.0f));
+        };
+        vst1_u8(h3_i8 + o, square8(four(o), four(o + 4)));
     }
     int32x4_t d[1] = {};
     dot_rows(d, t.out_w, NNUE_L3, h3_i8, NNUE_L3);
     return bias_add(t.out_b, vaddvq_s32(d[0]), t.icso);
 #else
     // Any other CPU, x86-64 without SSE4.1 among them
-    const auto layer = [](uint8_t* out, int outputs, const int8_t* w, const uint8_t* a, int n, const float* b, const float* s) {
-        for (int o = 0; o < outputs; ++o) out[o] = round_u8(clip01(bias_add(b[o], dot_i8(w + o * n, a, n), s[o])) * 127.0f);
-    };
-    layer(h2_i8, NNUE_L2, t.l2_w, h_i8, INPUTS, t.l2_b, t.ics2);
-    layer(h3_i8, NNUE_L3, t.l3_w, h2_i8, NNUE_L2, t.l3_b, t.ics3);
+    unsigned below = 0;
+    for (int o = 0; o < NNUE_L2; ++o) {
+        const float z = bias_add(t.l2_b[o], dot_i8(t.l2_w + o * INPUTS, h_i8, INPUTS), t.ics2[o]);
+        below |= unsigned(z < 0.0f) << o;
+        h2_i8[o] = round_u8(clip01(std::fabs(z)) * 127.0f);
+    }
+    const int8_t* const w0 = t.l3_block(0, below);
+    const int8_t* const w1 = t.l3_block(1, below);
+    for (int o = 0; o < NNUE_L3; ++o) {
+        int32_t d = 0;
+        for (int k = 4 * o; k < 4 * o + 4; ++k) d += w0[k] * h2_i8[k & 3] + w1[k] * h2_i8[4 + (k & 3)];
+        h3_i8[o] = round_u8(clip01(bias_add(t.l3_b[o], d, t.ics3[o])) * 127.0f);
+    }
     return bias_add(t.out_b, dot_i8(t.out_w, h3_i8, NNUE_L3), t.icso);
 #endif
 }

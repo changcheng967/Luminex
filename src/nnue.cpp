@@ -215,6 +215,18 @@ static const int KingBuckets[NUM_SQ] = {
     -1, -1, -1, -1,  3,  2,  1,  0,
 };
 
+// The six squares before a side's king, on his file and the two beside it, whose own pawns his row tells of (FeatureRows::king)
+static constexpr auto BEFORE_KING = [] {
+    std::array<std::array<Bitboard, NUM_SQ>, 2> at{};
+    for (int side = 0; side < 2; ++side)
+        for (int k = 0; k < NUM_SQ; ++k)
+            for (int q = 0; q < NUM_SQ; ++q) {
+                const int up = ((q >> 3) - (k >> 3)) * (side ? -1 : 1), aside = (q & 7) - (k & 7);
+                if (up >= 1 && up <= 2 && aside >= -1 && aside <= 1) at[size_t(side)][size_t(k)] |= Bitboard(1) << q;
+            }
+    return at;
+}();
+
 // The feature rows, a byte a weight. In 2 MiB pages where the system allows (LargeArray): the updates read them at
 // random.
 static LargeArray<Lane> ft_w;
@@ -290,7 +302,8 @@ using WeightBytes = std::vector<int8_t, CacheAligned<int8_t>>;
 struct DenseTail {
     std::vector<int8_t> l2_w_file;   // L2 as the file stores it (output-major)
     WeightBytes l2_w_i8;             // the same, arranged for the kernels in use (arrange_tails)
-    WeightBytes l3_w_i8, out_w_i8;
+    WeightBytes l3_w_i8;             // L3_BLOCKS blocks, which load() makes of L3 as the file stores it
+    WeightBytes out_w_i8;
     std::vector<uint16_t> l2_slot;   // L2Layout::Groups: where each input chunk's slot begins (group_chunks)
     std::vector<float> l2_b, l3_b;
     // A dot of int8 weights (w x s) with uint8 activations (a x their steps to
@@ -688,7 +701,10 @@ static bool load_stream(std::istream& f, const std::string& name) {
     // LNY8, little-endian, every tensor after its int32 element count: "LNY8". int32 L1, L2, L3, NI (piece-square
     // rows), NB (output buckets), T (relation lanes), NR (rows of the relation table), ONE (a lane's
     // steps to the top of SCReLU's window), TOP and RTOP (the first step above the window of the piece-square sums and
-    // above that of the relation sums), LAYOUT, which is 2. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
+    // above that of the relation sums), LAYOUT, which is 42: a side's own king's rows tell of the pawns before him
+    // (FeatureRows::king) and L3 reads both directions of L2's sums (TailView), its weights for those below 0 behind the
+    // others. A network of layout 2 (gen1024y_01q) has that king's row by his square and no weights for sums below 0, and
+    // is brought into this form with the same values. int8 psq[NI][L1] (feature-major), int32 psq_bias[L1] and int8
     // rel[NR][T] in those steps: v5rel's 54,472 relations, 1,488 rows that nothing reads (gen1024w had its pawn pairs
     // there), then four families of rows, which the file names before the tails: int32 families, then for each in the
     // table's order its four-letter tag, int32 rows, int32 keys and int64 key[keys]. They are PAWN, the pawns' shapes, a
@@ -708,8 +724,9 @@ static bool load_stream(std::istream& f, const std::string& name) {
     }
     v5rel::init();
     const int more = v5rel::n_rows() + 1488;   // the first of the four families' rows
-    if (LAYOUT != 2 || NR <= more || NR >= 1 << 20) {
-        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layout 2 with more than %d\n", LAYOUT, NR, more);
+    const bool older = LAYOUT == 2;
+    if ((LAYOUT != 42 && !older) || NR <= more || NR >= 1 << 20) {
+        std::fprintf(stderr, "nnue: layout %d with %d relation rows, this engine knows layouts 42 and 2 with more than %d\n", LAYOUT, NR, more);
         return false;
     }
     // The windows hold SCReLU's, and together they reach 255 steps and more below 0, as activate() has it
@@ -736,6 +753,14 @@ static bool load_stream(std::istream& f, const std::string& name) {
     if (!counted(NI * L1, "a piece-square table")) return false;
     ft_w.reset(size_t(NI) * size_t(L1));
     f.read(reinterpret_cast<char*>(ft_w.data()), std::streamsize(NI) * L1);
+    // A bucket has one square for its king, so of his 64 rows an older network uses one, whatever pawns stand before him
+    for (int b = 0; older && b < blocks; ++b)
+        for (int sq = 0; sq < NUM_SQ; ++sq) {
+            if (KingBuckets[sq] < 0) continue;
+            Lane* const king = &ft_w[size_t(b * NUM_INPUTS + KingBuckets[sq] * NUM_PLANES + 2 * KING * NUM_SQ) * NNUE_L1];
+            for (int at = 0; at < NUM_SQ; ++at)
+                if (at != sq) std::memcpy(king + at * NNUE_L1, king + sq * NNUE_L1, NNUE_L1);
+        }
     if (!counted(L1, "a bias")) return false;
     std::vector<int32_t> bias(static_cast<size_t>(L1));
     f.read(reinterpret_cast<char*>(bias.data()), std::streamsize(L1) * 4);
@@ -804,15 +829,24 @@ static bool load_stream(std::istream& f, const std::string& name) {
         bool good = read_tensor(f, ics, n);
         for (float& x : ics) good &= to_factor(x, top);
         return good; };
+    const int l3_inputs = older ? L2 : 2 * L2;   // of an older network the sums of L2 from 0 on alone
     for (DenseTail& t : g_tails) {
         std::vector<float> out_b;
+        std::vector<int8_t> l3_w;
         if (!read_i8(t.l2_w_file, L2 * 2 * L1) || !read_tensor(f, t.l2_b, L2) || !read_scales(t.ics2, L2, LANE_LEVELS)
-            || !read_i8(t.l3_w_i8, L3 * L2) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
+            || !read_i8(l3_w, L3 * l3_inputs) || !read_tensor(f, t.l3_b, L3) || !read_scales(t.ics3, L3, 127)
             || !read_i8(t.out_w_i8, L3) || !read_tensor(f, out_b, 1) || !f.read(reinterpret_cast<char*>(&t.icso), 4)
             || !to_factor(t.icso, 127)) {
             std::fprintf(stderr, "nnue: a dense tail that is cut off or has a number of no use\n");
             return false;
         }
+        t.l3_w_i8.clear();
+        for (int block = 0; block < L3_BLOCKS; ++block)   // the order that TailView names
+            for (int o = 0; o < L3; ++o)
+                for (int k = 0; k < 4; ++k) {
+                    const int input = (block >> 4) * 4 + k + (block >> k & 1 ? L2 : 0);
+                    t.l3_w_i8.push_back(input < l3_inputs ? l3_w[size_t(o * l3_inputs + input)] : int8_t(0));
+                }
         t.out_b = out_b[0];
     }
     choose_kernels();
@@ -870,15 +904,29 @@ bool load_embedded() {
 // Side p's feature rows with its king on ksq, in a phase block (HalfKAv2_hm): the king's bucket, and in it a row for each
 // piece on each square, the board turned so that the side moves up and its king stands on files e to h
 struct FeatureRows {
-    int p, turn;         // turn: what a square is XORed with
+    int p, ksq, turn;    // turn: what a square is XORed with
     const Lane* first;   // the bucket's first row
-    FeatureRows(int side, int ksq, int block) : p(side), turn((side ? 56 : 0) ^ ((ksq & 7) < 4 ? 7 : 0)) {
+    FeatureRows(int side, int king_sq, int block) : p(side), ksq(king_sq), turn((side ? 56 : 0) ^ ((king_sq & 7) < 4 ? 7 : 0)) {
         first = &ft_w[size_t(block * NUM_INPUTS + KingBuckets[ksq ^ turn] * NUM_PLANES) * NNUE_L1];
     }
     const Lane* operator()(int sq, Piece piece) const {
         const int plane = int(piece_type_of(piece)) * 2 + (int(piece >= BLACK_PAWN) ^ p);   // an own piece's, then the same of the enemy
         return first + size_t(plane * NUM_SQ + (sq ^ turn)) * NNUE_L1;
     }
+    // The row of the side's own king on the board `by`, twelve bitboards, White's first. The bucket names his square, so which
+    // of his plane's 64 rows it is tells where own pawns stand before him (BEFORE_KING): bits 0 to 2 right before him, on the
+    // file beside his toward the middle, on his and on the one beyond, bits 3 to 5 the same a rank further
+    const Lane* king(const Bitboard* by) const {
+        Bitboard pawns = by[6 * p + PAWN] & BEFORE_KING[size_t(p)][size_t(ksq)];
+        if (p) pawns = std::byteswap(pawns);
+        pawns >>= (ksq ^ (p ? 56 : 0)) + 7 & 63;   // from the square up and left of him on
+        static constexpr uint8_t REVERSED[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+        const int rank1 = int(pawns & 7), rank2 = int(pawns >> 8 & 7);
+        const int at = turn & 7 ? REVERSED[rank1] | REVERSED[rank2] << 3 : rank1 | rank2 << 3;
+        return first + size_t(2 * KING * NUM_SQ + at) * NNUE_L1;
+    }
+    // Whether that row is another one once own pawns have come or gone on these squares
+    bool tells(Bitboard pawns) const { return pawns & BEFORE_KING[size_t(p)][size_t(ksq)]; }
 };
 
 // Refresh cache: per perspective, own-king square and phase block, the lanes
@@ -891,6 +939,7 @@ struct FeatureRows {
 struct alignas(64) RefreshEntry {
     Lane acc[NNUE_L1];
     Bitboard pieces[2][6];   // [color][piece type] of the board acc describes
+    const Lane* king;        // the row in acc of the side's own king, which other men change too
     uint32_t net_id = 0;
 };
 
@@ -910,16 +959,21 @@ static void refresh_from_board(const Bitboard (&pieces)[2][6], int ksq, Accumula
     if (e.net_id != g_net_id) {
         std::memcpy(e.acc, ft_b.data(), sizeof(e.acc));
         std::memset(e.pieces, 0, sizeof(e.pieces));
+        e.king = nullptr;
         e.net_id = g_net_id;
     }
     const Lane* gone_rows[NUM_SQ];
     const Lane* added_rows[NUM_SQ];
     int ngone = 0, nadded = 0;
+    if (const Lane* const king = row.king(&pieces[0][0]); king != e.king) {
+        if (e.king) gone_rows[ngone++] = e.king;
+        added_rows[nadded++] = e.king = king;
+    }
     for (int c = 0; c < 2; ++c)
         for (int pt = PAWN; pt <= KING; ++pt) {
             Bitboard now = pieces[c][pt];
             Bitboard was = e.pieces[c][pt];
-            if (now == was) continue;
+            if (now == was || (pt == KING && c == p)) continue;
             Piece pc = make_piece(Color(c), PieceType(pt));
             for (Bitboard gone = was & ~now; gone; ) gone_rows[ngone++] = row(pop_lsb(gone), pc);
             for (Bitboard added = now & ~was; added; ) added_rows[nadded++] = row(pop_lsb(added), pc);
@@ -940,10 +994,29 @@ static void refresh_perspective(const Position& pos, Accumulator& a, int p) {
     refresh_from_board(b.pieces, pos.king_sq(Color(p)), a, p, phase_block(popcount(pos.pieces())));
 }
 
+// The end of apply_delta for a ply where a pawn comes or goes, after which a side's own king may have another row: - and +
+// it, in the same pass if nothing was captured, else in one more. jobs are those of sides [p_begin, p_end)
+[[gnu::noinline]] static void pawn_delta(const PlyDelta& d, const v5rel::Bd* board, DeltaRows* jobs, int p_begin, int p_end) {
+    const Bitboard *const was = board[-1].by, *const now = board->by;
+    DeltaRows late[2];
+    int nlate = 0;
+    for (int p = p_begin; p < p_end; ++p) {
+        const FeatureRows row(p, d.ksq[p], d.block);
+        if (!row.tells(was[6 * p + PAWN] ^ now[6 * p + PAWN])) continue;
+        const Lane *const gone = row.king(was), *const added = row.king(now);
+        DeltaRows& job = jobs[p - p_begin];
+        if (job.sub1) late[nlate++] = {job.child, job.child, added, gone, nullptr, nullptr};
+        else { job.sub1 = gone; job.add1 = added; }
+    }
+    NNUE_K(update_lanes)(jobs, p_end - p_begin);
+    NNUE_K(update_lanes)(late, nlate);
+}
+
 // Sides [p_begin, p_end) of `child` from those of `parent` and the move
-// recorded in d (a ply that rebuilds none of these sides). The move is decoded
+// recorded in d (a ply that rebuilds none of these sides), whose board after
+// the move is *board, the one before it just ahead. The move is decoded
 // once for both sides.
-static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulator& child,
+static void apply_delta(const PlyDelta& d, const v5rel::Bd* board, const Accumulator& parent, Accumulator& child,
                         int p_begin, int p_end) {
     if (d.null_move) {
         for (int p = p_begin; p < p_end; ++p)
@@ -980,7 +1053,8 @@ static void apply_delta(const PlyDelta& d, const Accumulator& parent, Accumulato
                          castling ? row(rfrom, rook) : cap_pc != NO_PIECE ? row(cap_sq, cap_pc) : nullptr,
                          castling ? row(rto, rook) : nullptr};
     }
-    NNUE_K(update_lanes)(jobs, njobs);
+    if (moved_pt == PAWN || (cap_pc != NO_PIECE && piece_type_of(cap_pc) == PAWN)) pawn_delta(d, board, jobs, p_begin, p_end);
+    else NNUE_K(update_lanes)(jobs, njobs);
 }
 
 // ---- the relation lanes ----
@@ -1390,9 +1464,11 @@ static void check_psq_lanes(const Position& pos) {
     for (int p = 0; p < 2; ++p) {
         std::vector<int32_t> sum(ft_b.begin(), ft_b.end());
         const FeatureRows rows(p, pos.king_sq(Color(p)), phase_block(popcount(pos.pieces())));
+        KingBoard board;
+        note_board(pos, board);
         for (Bitboard b = pos.pieces(); b;) {
             const Square sq = pop_lsb(b);
-            const Lane* const row = rows(sq, pos.piece_on(sq));
+            const Lane* const row = sq == pos.king_sq(Color(p)) ? rows.king(&board.pieces[0][0]) : rows(sq, pos.piece_on(sq));
             for (int l = 0; l < NNUE_L1; ++l) sum[l] += row[l];
         }
         for (int l = 0; l < NNUE_L1; ++l)
@@ -1458,7 +1534,7 @@ static inline bool one_step(PlyDelta* ds, int ply) {
     v5rel::RowLists rows;
     ply_rows(ply, rel_boards(), ds, BOTH, rows);
     Accumulator* const acc = nnue_acc_stack();
-    apply_delta(ds[ply], acc[ply - 1], acc[ply], 0, 2);
+    apply_delta(ds[ply], rel_boards() + ply, acc[ply - 1], acc[ply], 0, 2);
     RelSides* const R = rel_lane_stack();
     for (int p = 0; p < 2; ++p) rel_apply(R[ply - 1].v[p], R[ply].v[p], rows, p);
     ds[ply].current[0] = ds[ply].current[1] = ds[ply].relc[0] = ds[ply].relc[1] = true;
@@ -1499,7 +1575,7 @@ static void make_current(const Position& pos) {
     for (int i = std::min(start[0], start[1]) + 1; i <= ply; ++i) {
         const int p_begin = start[0] < i ? 0 : 1;
         const int p_end   = start[1] < i ? 2 : 1;
-        apply_delta(ds[i], acc_stack[i - 1], acc_stack[i], p_begin, p_end);
+        apply_delta(ds[i], rel_boards() + i, acc_stack[i - 1], acc_stack[i], p_begin, p_end);
         // Two stores, not a loop over [p_begin, p_end), which clang turns into a call to memset.
         if (p_begin == 0) ds[i].current[0] = true;
         if (p_end == 2) ds[i].current[1] = true;
