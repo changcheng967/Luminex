@@ -1353,6 +1353,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
 
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
+    if (!left_out) ss->on_pv = pv_node || ttPv;
 
     // The plies that the node loses for want of a hash move at depth d. Not in the zero-window re-search after a reduced
     // fail-high: that child lacks a hash move only because its reduced search failed low and stored none. Nor in a singular
@@ -1501,7 +1502,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // the eval that allowed the pass
     const int rev_margin = std::max(0, sp.rev_fut_coeff * depth + sp.rfp_not_improving * !ss->improving
                                        + sp.queens_rfp * queens_on - sp.rfp_ending * (popcount(pos.pieces()) <= 12));
-    if (!pv_node && !in_check && depth <= grown(sp.rfp_max, sp.grow_rfp) && refined_eval - rev_margin >= beta && !left_out && !ss->revisit) {
+    if (!pv_node && !in_check && depth <= grown(sp.rfp_max, sp.grow_rfp) && refined_eval - rev_margin >= beta && !left_out && !ss->revisit
+        && !(sp.flag_rfp && ttPv)) {
         // The static eval stays in the hash table where the node had no entry,
         // for its next visit and for the order of the quiet moves above it.
         // Stockfish keeps the eval of every such node (Marco Costalba, 2010)
@@ -1641,7 +1643,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Where the hash value is above beta the bound comes from beta, so the
         // test asks whether another move nearly reaches what the node needs (the
         // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
-        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin * (pv_node ? sp.sing_pv_margin : 100) / 32000);
+        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin * (pv_node ? sp.sing_pv_margin : ttPv ? sp.flag_sing : 100) / 32000);
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label. It takes a
         // sixth of all nodes, so it goes to less than half of the depth
@@ -2005,7 +2007,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             history_step(*take_entry, bonus * BONUS_CAPTURE / 100);
         for (int i = 0; i < take_count; ++i) history_step(*takes_failed[i], -(penalty * PENALTY_CAPTURE / 100));
 
-        TT.save(node_key, value_to_tt(value, ss->ply), pv_node, BOUND_LOWER, depth, m, tt_store_eval, sp.tt_store_slack);
+        TT.save(node_key, value_to_tt(value, ss->ply), pv_node || (sp.flag_keep && ss->on_pv), BOUND_LOWER, depth, m, tt_store_eval,
+                sp.tt_store_slack);
         // The node is worth at least `value`, so an eval below it was too low. What a capture wins says little of that
         if (value > eval) teach_eval(value, m.is_capture() ? CORRECTION_NOISE_TAKE : CORRECTION_NOISE_CUT);
         return true;
@@ -2246,7 +2249,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         best_value = (best_value * (depth + sp.fail_draw) + original_alpha) / (depth + sp.fail_draw + 1);
     // It has no best move, since the one that failed least is noise. It stores none, so the entry keeps the move an
     // earlier search found (TranspositionTable::save)
-    TT.save(node_key, value_to_tt(best_value, ss->ply), pv_node, failed_low ? BOUND_UPPER : BOUND_EXACT, depth,
+    if (failed_low && (ss - 1)->on_pv) ss->on_pv = true;
+    TT.save(node_key, value_to_tt(best_value, ss->ply), pv_node || (sp.flag_keep && ss->on_pv), failed_low ? BOUND_UPPER : BOUND_EXACT, depth,
             failed_low ? MOVE_NONE : best_move_found, tt_store_eval, sp.tt_store_slack);
     if (left_out) return best_value;   // it omits the hash move, so it teaches nothing
 
@@ -2609,6 +2613,7 @@ static void begin_worker_search(SearchWorker* w, const Position& pos) {
     std::memset(w->root_value, 0x80, sizeof(w->root_value));   // below any value
     std::memset(w->root_led, 0, sizeof(w->root_led));
     w->score_step = -1;
+    w->stack[0].on_pv = true;
     for (int i = 0; i < int(std::size(w->stack_room)); ++i) {
         Stack& entry = w->stack_room[i];
         entry.ply = i - SearchWorker::BEFORE_ROOT - 1;

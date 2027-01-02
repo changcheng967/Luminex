@@ -290,6 +290,9 @@ struct SPSAParams {
     // that the hash table has never seen does (iir_unseen), and whether it comes after the null move (iir_late). The hindsight
     // ply is taken off where the parent was reduced by so many plies (hind_prior)
     int iir_all = 1, iir_pv = 0, iir_unseen = 0, iir_late = 0, hind_prior = 0;
+    // A position that was once on the PV keeps that flag in its hash entry, and a node that fails low takes its parent's
+    // (flag_keep, known from Stockfish). No reverse futility there (flag_rfp), and the singular test's margin there in percent
+    int flag_keep = 0, flag_rfp = 0, flag_sing = 100;
     // The alpha gap of the reduction is measured from the hash value
     int gap_hash = 0;
     // What only nodes with much depth left are asked, which short searches hardly have. In 1024ths of a ply for each ply of
@@ -421,6 +424,9 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"NullFew",         &SPSAParams::null_few,            0,     1},
     {"RivalFirst",      &SPSAParams::rival_first,         0,     1},
     {"RootFirst",       &SPSAParams::root_first,          0,     2},
+    {"FlagKeep",        &SPSAParams::flag_keep,           0,     1},
+    {"FlagRfp",         &SPSAParams::flag_rfp,            0,     1},
+    {"FlagSing",        &SPSAParams::flag_sing,           0,   500},
     {"GrowTrust",       &SPSAParams::grow_trust,          0,   300},
     {"GrowRfp",         &SPSAParams::grow_rfp,            0,   300},
     {"GrowSing",        &SPSAParams::grow_sing,           0,   300},

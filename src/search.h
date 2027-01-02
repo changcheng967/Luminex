@@ -59,6 +59,7 @@ public:
     // Set by the node only around the null move's verification, a search that it runs at this same entry, which must not
     // teach the opponent's move its eval change again nor end on the eval that allowed the pass
     bool revisit = false;
+    bool on_pv = false;   // whether the node or an earlier visit to its position was on the PV (flag_keep)
     Voices voices;   // of the quiet move that the node looks at
 };
 
