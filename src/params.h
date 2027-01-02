@@ -355,6 +355,11 @@ struct SPSAParams {
     // so a wrong verdict lives on. One late move in eight is reduced by so much less, in 1024ths of a ply, another eighth at
     // the next iteration (turn_look). And from this depth on one of the moves behind the late count is searched too (turn_extra)
     int turn_look = 0, turn_extra = 0;
+    // THE SEARCH BREATHES, ours: from the tenth iteration on every second one reduces its moves by so much less, in 1024ths of a
+    // ply, and the others by so much more. What the wide one finds stays in the hash table for the next, narrow one (breathe)
+    int breathe = 0;
+    // A move whose last search found more in it than its child's static eval had promised is reduced less, percent (rise_less)
+    int rise_less = 0;
     // Michael Buro's ProbCut from below: the bar, in centipawns under alpha (prob_low)
     int prob_low = 0;
     // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
@@ -551,6 +556,8 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TurnLook",        &SPSAParams::turn_look,           0,  4096},
     {"TurnExtra",       &SPSAParams::turn_extra,          0,    99},
     {"ProbLow",         &SPSAParams::prob_low,            0,  1000},
+    {"Breathe",         &SPSAParams::breathe,         -2048,  2048},
+    {"RiseLess",        &SPSAParams::rise_less,           0,   300},
     {"TrunkConfirm",    &SPSAParams::trunk_confirm,       0,     1},
     {"TrunkStore",      &SPSAParams::trunk_store,         0,     1},
     {"PvTop",           &SPSAParams::pv_top,              1,    99},

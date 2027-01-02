@@ -1839,7 +1839,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                             - sp.lmr_correction * std::abs(correction) / 100 - (on_pv ? sp.lmr_on_pv : 0)
                             + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? sp.lmr_cut_no_hash : 0) : 0)
                             + (tt_move.is_capture() ? sp.lmr_hash_capture : 0) - sp.near_less * std::max(0, 4 - ss->ply)
-                            - (on_trunk ? sp.trunk_less : 0) - sp.widen_iter * std::clamp(iter_depth - 16, 0, 8);
+                            - (on_trunk ? sp.trunk_less : 0) - sp.widen_iter * std::clamp(iter_depth - 16, 0, 8)
+                            + (iter_depth < 10 ? 0 : iter_depth & 1 ? -sp.breathe : sp.breathe);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
@@ -2044,12 +2045,15 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             // How far the move fell short when it was last searched: a near miss loses less depth and a far one more, by the
             // law of the root's moves. Its child's entry holds a bound, which speaks from half of this node's depth on. One that
             // says only how much the move is worth at least tells nothing unless that reaches alpha
-            if (reduced && sp.last_short && depth >= sp.last_short_from && m != tt_move && std::abs(alpha) < VALUE_KNOWN_WIN) {
+            if (reduced && (sp.last_short || sp.rise_less) && depth >= sp.last_short_from && m != tt_move && std::abs(alpha) < VALUE_KNOWN_WIN) {
                 const TTEntry last = TT.peek(pos.key_after(m));
                 if (last.depth() * 2 >= depth && std::abs(last.value()) < VALUE_KNOWN_WIN) {
                     const int gap = alpha + last.value();
                     if ((last.bound() & BOUND_LOWER) || gap <= 0)
                         r += std::clamp((gap - 30) * 10, -300, LMR_PLY) * sp.last_short / 100;
+                    // And less where its search found more in the move than the child's static eval had promised (rise_less)
+                    if ((last.bound() & BOUND_LOWER) && last.eval() != VALUE_INFINITE)
+                        r -= std::clamp((int(last.eval()) - int(last.value())) * 8, 0, LMR_PLY) * sp.rise_less / 100;
                 }
             }
             if (reduced && told && (tt_bound_probed & BOUND_LOWER) && best_value < tt_value - 25)
