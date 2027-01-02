@@ -261,6 +261,9 @@ struct SPSAParams {
     // reached beta, at the root as well (open_root), and its hash move gets a ply where it would end in the captures search
     // though its entry was deeper than that
     int sing_pv_all = 0, sing_pv_cut = 0, open_at_beta = 0, open_root = 0, hash_tail = 0;
+    // The hash move of a PV node keeps the depth of its last search where this one would be shallower, up to so many plies, so
+    // what an earlier iteration found further down the line is not given up again (line_keeps). Ours
+    int line_keeps = 0;
     // Two rules that came from other engines, to learn what they are worth: a mate counts at any depth of its hash entry, and
     // the first quiet move that futility drops ends the list. And two more: ProbCut asks the captures search first, and the
     // table of the quiet moves by the pawn structure
@@ -514,6 +517,7 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"OpenAtBeta",      &SPSAParams::open_at_beta,        0,     1},
     {"OpenRoot",        &SPSAParams::open_root,           0,     1},
     {"HashTail",        &SPSAParams::hash_tail,           0,     1},
+    {"LineKeeps",       &SPSAParams::line_keeps,          0,    99},
     {"SureMate",        &SPSAParams::sure_mate,           0,     1},
     {"ListEnds",        &SPSAParams::list_ends,           0,     1},
     {"BarFirst",        &SPSAParams::bar_first,           0,     1},

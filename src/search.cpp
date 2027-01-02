@@ -2154,6 +2154,10 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             }
         }
         if (sp.hash_tail && pv_node && m == tt_move && new_depth < 1 && tt_depth > 1 && iter_depth > 8) new_depth = 1;
+        if (sp.line_keeps && pv_node && m == tt_move && may_grow) {
+            const TTEntry last = TT.peek(pos.key_after(m));
+            if (last.bound() != BOUND_NONE && last.depth() > new_depth) new_depth = std::min(last.depth(), new_depth + sp.line_keeps);
+        }
 
         // The child reads the move, its piece, its place among the moves searched and its reduction (the hindsight
         // rule), which leaves the extensions out and is below 0 for a move searched deeper
