@@ -322,6 +322,12 @@ struct SPSAParams {
     // Two more by what stands on the nine squares around the last move and around the own one before it. Ours for chess, after
     // KataGo's correction of subtree values by the shape around a move. How unsure a new entry is, as above (0: no such tables)
     int corr_local = 0;
+    // How its shapes are made (local_keys in search.cpp): the square itself is told too (local_place), the men that bear on
+    // the square and those attacked from it stand in the place of the nine squares (local_links), the own move's shape is in
+    // (local_own). One more table by the last move's shape with the own move before it, as KataGo has it (local_joint), two by
+    // the squares around the kings (local_kings), one by the shape three plies back (local_third). Entries for each side to
+    // move, as a power of two (local_bits)
+    int local_place = 1, local_links = 0, local_own = 1, local_joint = 0, local_kings = 0, local_third = 0, local_bits = 16;
     // The correction's limits twice as wide: 126 for an entry and 400 in all, for 64 and 200 (corr_wide)
     int corr_wide = 0;
     // A YARDSTICK, never to ship: the correction learns as Stockfish's does, by four tables (pawns, minor pieces, each side's
@@ -596,6 +602,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"FollowPv",        &SPSAParams::follow_pv,           0,     1},
     {"CorrPairs",       &SPSAParams::corr_pairs,          0,  1000},
     {"CorrLocal",       &SPSAParams::corr_local,          0,  1000},
+    {"LocalPlace",      &SPSAParams::local_place,         0,     1},
+    {"LocalLinks",      &SPSAParams::local_links,         0,     1},
+    {"LocalOwn",        &SPSAParams::local_own,           0,     1},
+    {"LocalJoint",      &SPSAParams::local_joint,         0,     1},
+    {"LocalKings",      &SPSAParams::local_kings,         0,     1},
+    {"LocalThird",      &SPSAParams::local_third,         0,     1},
+    {"LocalBits",       &SPSAParams::local_bits,          8,    16},
     {"CorrWide",        &SPSAParams::corr_wide,           0,     1},
     {"CorrRule",        &SPSAParams::corr_rule,           0,     1},
     {"TrunkLess",       &SPSAParams::trunk_less,      -2048,  2048},

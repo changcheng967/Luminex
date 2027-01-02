@@ -296,7 +296,7 @@ struct SearchWorker {
         replies.reset(REPLY_ROWS);
         pawn_odds.reset(PAWN_ROWS);
         own_odds.reset(OWN_ROWS);
-        pair_corrections.reset(4);
+        pair_corrections.reset(8);   // two by pairs of moves, six by shapes (LOCAL_SHAPES)
         yardstick.reset(4 * 2 * 65536);
         line_bounds.reset(LINE_BOUNDS);
     }
@@ -380,20 +380,52 @@ inline std::array<uint64_t, 2> pair_keys(const Stack* ss) {
     };
     return {joined(two_back), joined(four_back)};
 }
-// What stands on a square and around it, as a key: the nine squares with the last move in their middle, and those with the
-// own side's last move (corr_local). A network errs again where the same shape comes up, as KataGo's search learns for Go by
-// the 5 x 5 points around the last move. 0 where the move is missing
-inline std::array<uint64_t, 2> local_keys(const Position& pos, const Stack* ss) {
-    const auto shape = [&](const Stack* of) -> uint64_t {
-        if (of->moved_piece == NO_PIECE) return 0;
-        const int to = int(of->current_move.to()), file = to & 7, rank = to >> 3;
-        uint64_t key = uint64_t(to) + 1;
+// The shapes that the correction learns by (corr_local), as keys: what stands on the nine squares around the last move, and
+// around the own side's move before it (local_own). A network errs again where the same shape comes up, as KataGo's search
+// learns for Go by the 5 x 5 points around the last move. With local_links, ours, a shape is the men that bear on the square,
+// the man on it and those that he attacks, since a chess piece works along its moves and not on its neighbours. Then the last
+// move's shape together with the own move before it (local_joint), the nine squares around each king, the mover's own first
+// (local_kings), and the shape around the other side's move before (local_third). 0 where the move is missing
+constexpr int LOCAL_SHAPES = 6;
+inline std::array<uint64_t, LOCAL_SHAPES> local_keys(const Position& pos, const Stack* ss) {
+    const SPSAParams& sp = SPSAParams::get();
+    const auto mixed = [](uint64_t key) -> uint64_t { return key * 0x9E3779B97F4A7C15ULL >> 24; };
+    const auto around = [&](Square middle) -> uint64_t {
+        const int file = int(middle) & 7, rank = int(middle) >> 3;
+        uint64_t key = sp.local_place ? uint64_t(middle) + 1 : 65;
         for (int r = rank - 1; r <= rank + 1; ++r)
             for (int f = file - 1; f <= file + 1; ++f)
                 key = key * 14 + (((r | f) & ~7) ? 13 : int(pos.piece_on(Square(r * 8 + f))));   // 13: off the board
-        return key * 0x9E3779B97F4A7C15ULL >> 24;
+        return mixed(key);
     };
-    return {shape(ss - 1), shape(ss - 2)};
+    const auto linked = [&](Square middle) -> uint64_t {
+        const Piece man = pos.piece_on(middle);
+        Bitboard men = pos.attackers_to(middle) | square_bb(middle);
+        if (man != NO_PIECE)
+            men |= piece_type_of(man) == PAWN ? pawn_attacks_bb(piece_color(man), middle)
+                                              : attacks_bb(piece_type_of(man), middle, pos.pieces());
+        uint64_t key = uint64_t(middle) + 1;
+        for (men &= pos.pieces(); men;) {
+            const Square s = pop_lsb(men);
+            key ^= Zobrist::psq[pos.piece_on(s)][s];
+        }
+        return mixed(key);
+    };
+    const auto shape = [&](const Stack* of) -> uint64_t {
+        if (of->moved_piece == NO_PIECE) return 0;
+        return sp.local_links ? linked(of->current_move.to()) : around(of->current_move.to());
+    };
+    const Color stm = pos.side_to_move();
+    const Stack* const own = ss - 2;
+    const uint64_t last = shape(ss - 1);
+    const uint64_t own_move = uint64_t(int(own->moved_piece) * 64 + int(own->current_move.to())) + 1;
+    return {last, sp.local_own ? shape(own) : 0,
+            sp.local_joint && last && own->moved_piece != NO_PIECE ? mixed(last ^ own_move << 40) : 0,
+            sp.local_kings ? around(pos.king_sq(stm)) : 0, sp.local_kings ? around(pos.king_sq(~stm)) : 0,
+            sp.local_third ? shape(ss - 3) : 0};
+}
+inline uint32_t& local_entry(int shape, Color stm, uint64_t key) {
+    return worker->pair_corrections[2 + shape].data[stm][key & ((1 << SPSAParams::get().local_bits) - 1)];
 }
 inline uint32_t& pair_entry(int table, Color stm, uint64_t key) {
     return worker->pair_corrections[table].data[stm][key & ((1 << PAIR_BITS) - 1)];
@@ -444,9 +476,9 @@ inline int get_total_correction(const Position& pos, const Stack* ss = nullptr) 
                 sum += int32_t(entry) >> 16;
     }
     if (SPSAParams::get().corr_local && ss) {
-        const std::array<uint64_t, 2> shapes = local_keys(pos, ss);
-        for (int i = 0; i < 2; ++i)
-            if (const uint32_t entry = shapes[i] ? pair_entry(2 + i, stm, shapes[i]) : 0; uint8_t(entry) == pair_tag(shapes[i]))
+        const std::array<uint64_t, LOCAL_SHAPES> shapes = local_keys(pos, ss);
+        for (int i = 0; i < LOCAL_SHAPES; ++i)
+            if (const uint32_t entry = shapes[i] ? local_entry(i, stm, shapes[i]) : 0; uint8_t(entry) == pair_tag(shapes[i]))
                 sum += int32_t(entry) >> 16;
     }
     const int most = SPSAParams::get().corr_wide ? 400 : 200;
@@ -491,9 +523,9 @@ inline void teach_correction(const Position& pos, const Stack* ss, int error, in
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
-    uint32_t* entries[10];
-    uint8_t tags[10];
-    int values[10], variances[10];
+    uint32_t* entries[6 + 2 + LOCAL_SHAPES];
+    uint8_t tags[6 + 2 + LOCAL_SHAPES];
+    int values[6 + 2 + LOCAL_SHAPES], variances[6 + 2 + LOCAL_SHAPES];
     int total = noise * 16, count = 0;
     const auto take = [&](uint32_t& entry, uint8_t tag, int fresh) {
         const bool known = uint8_t(entry) == tag && uint8_t(entry >> 8) != 0;
@@ -510,9 +542,9 @@ inline void teach_correction(const Position& pos, const Stack* ss, int error, in
             if (pairs[i]) take(pair_entry(i, stm, pairs[i]), pair_tag(pairs[i]), variance_of(spread_of(sp.corr_pairs * 16)));
     }
     if (sp.corr_local) {
-        const std::array<uint64_t, 2> shapes = local_keys(pos, ss);
-        for (int i = 0; i < 2; ++i)
-            if (shapes[i]) take(pair_entry(2 + i, stm, shapes[i]), pair_tag(shapes[i]), variance_of(spread_of(sp.corr_local * 16)));
+        const std::array<uint64_t, LOCAL_SHAPES> shapes = local_keys(pos, ss);
+        for (int i = 0; i < LOCAL_SHAPES; ++i)
+            if (shapes[i]) take(local_entry(i, stm, shapes[i]), pair_tag(shapes[i]), variance_of(spread_of(sp.corr_local * 16)));
     }
     const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all shares
     for (int i = 0; i < count; ++i) {
