@@ -249,7 +249,7 @@ struct SearchWorker {
     // the move enters, and what the node itself says.
     int16_t move_odds[2][64][64] = {};
     int16_t low_ply_odds[4][12][64] = {};
-    int16_t fight_odds[2][6][8] = {};     // whether the piece leaves a lesser man's attack, its type, Contest::at
+    int16_t fight_odds[6][8] = {};        // the type of the piece that moves, Contest::at
     NodeOdds node_odds;
     // What each root move, by its squares, was worth when it was last searched. Emptied before every search
     int16_t root_value[64][64];
@@ -545,7 +545,6 @@ struct Contest {
     Bitboard guarded[6];   // those that one more man of ours guards, by the same type
     Bitboard attacked;     // those that any man of theirs attacks
     Bitboard open_lines;   // and those that a bishop, a rook or a queen of theirs does
-    Bitboard chased;       // our pieces that a lesser man attacks
 
     Contest(const Position& pos, const Reach& reach) {
         const Color us = pos.side_to_move(), them = Color(us ^ 1);
@@ -561,9 +560,8 @@ struct Contest {
         lesser[QUEEN] = lesser[ROOK] | rooks;
         attacked = lesser[QUEEN] | queens | king_attacks_bb(pos.king_sq(them));
         open_lines = bishops | rooks | queens;
-        chased = (pos.pieces(us, KNIGHT, BISHOP) & lesser[KNIGHT]) | (pos.pieces(us, ROOK) & lesser[ROOK])
-               | (pos.pieces(us, QUEEN) & lesser[QUEEN]);
-        // A piece attacks the square that it enters, so one more guards it where two of ours attack. A pawn's push does not
+        // A piece attacks the square that it enters, so one more guards it where two of ours attack. A pawn does not attack
+        // the square before it, and castling, where the king does not either, is taken as his step
         const Bitboard pawns = pawn_attacks_bb(us, pos.pieces(us, PAWN));
         std::fill_n(guarded, 6, reach.twice | pawns);
         guarded[PAWN] = reach.once | pawns;
@@ -581,7 +579,8 @@ struct Contest {
 // comes before the others are listed, so nothing is known of the fight for its square
 inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& own_row, const Contest* contest, Piece pc, Move m,
                        Voices& v) {
-    const int to = int(m.to()), place = int(piece_type_of(pc)) * 64 + to, of_piece = int(pc) * 64 + to;
+    const PieceType pt = piece_type_of(pc);
+    const int to = int(m.to()), place = int(pt) * 64 + to, of_piece = int(pc) * 64 + to;
     int sum = 0;
     const auto add = [&](int i, int16_t* e) {
         v.entry[i] = e;
@@ -592,8 +591,7 @@ inline int find_voices(SearchWorker* w, const Stack* ss, PieceToHistory& own_row
     add(2, &replies_to(ss, 2).two_ply_odds[0][0] + place);
     add(3, &replies_to(ss, 3).one_ply_odds[0][0] + place);
     add(4, &replies_to(ss, 4).two_ply_odds[0][0] + place);
-    add(5, contest ? &w->fight_odds[contest->chased >> int(m.from()) & 1][piece_type_of(pc)][contest->at(piece_type_of(pc), m.to())]
-                   : &no_replies.two_ply_odds[0][0]);
+    add(5, contest ? &w->fight_odds[pt][contest->at(pt, m.to())] : &no_replies.two_ply_odds[0][0]);
     add(6, &own_row[0][0] + of_piece);
     add(7, ss->ply >= 1 && ss->ply <= 3 ? &w->low_ply_odds[ss->ply][0][0] + of_piece
                                         : &no_replies.two_ply_odds[0][0] + place);
@@ -1054,7 +1052,11 @@ struct QuietScores {
 };
 
 // What a move of each type of piece loses that enters a square attacked by a lesser piece
-constexpr int lesser_worth(int pt) { return ORDER_LESSER[pt] * ODDS / 1000; }
+static constexpr std::array<int, 6> LESSER_WORTH = [] {
+    std::array<int, 6> t{};
+    for (int i = 0; i < 6; ++i) t[i] = ORDER_LESSER[i] * ODDS / 1000;
+    return t;
+}();
 
 // Gives every quiet move in [it, end) the sum of its log odds, less its worth where it enters a square that a lesser piece
 // attacks. The hash move, already searched, gets -1. The moves to a square that gives check are listed in found, whose
@@ -1066,14 +1068,12 @@ template <int ROWS>
     const int16_t* rows[ROWS];
     for (int i = 0; i < ROWS; ++i) rows[i] = q.rows[i];
     const int16_t* const by_squares = q.by_squares;
-    int by_fight[6][8];   // a lesser man attacks the square where the second index is odd
-    for (int pt = 0; pt < 6; ++pt)
-        for (int at = 0; at < 8; ++at) by_fight[pt][at] = q.fight_odds[pt][at] - (at & 1 ? lesser_worth(pt) : 0);
     for (; it != end; ++it) {
         const unsigned place = it->place;
         const PieceType pt = PieceType(place >> 6);
         const Square to = Square(place & 63);
-        int score = by_squares[it->move.raw() & 0xFFF] + by_fight[pt][q.contest->at(pt, to)];
+        const unsigned at = q.contest->at(pt, to);
+        int score = by_squares[it->move.raw() & 0xFFF] + q.fight_odds[pt][at] - LESSER_WORTH[pt] * int(at & 1);
         for (int i = 0; i < ROWS; ++i) score += rows[i][place];
         it->value = it->move == q.hash_move ? -1 : score;
         *found = it;
@@ -2033,19 +2033,18 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!check_squares) check_squares.emplace(pos);
         scores.by_squares = &worker->move_odds[int(stm)][0][0];
         scores.contest = &*contest;
-        scores.fight_odds = worker->fight_odds[0];
+        scores.fight_odds = worker->fight_odds;
         scores.checks = check_squares->from;
         scores.hash_move = tt_move;
         ScoredMove* to_check[MAX_MOVES];
         ScoredMove** const to_check_end = low_ply ? score_quiets<6>(scores, quiets, quiet_end, to_check)
                                                   : score_quiets<5>(scores, quiets, quiet_end, to_check);
-        if (contest->chased)
+        const Bitboard leaves = (pos.pieces(stm, KNIGHT, BISHOP) & contest->lesser[KNIGHT])
+                              | (pos.pieces(stm, ROOK) & contest->lesser[ROOK])
+                              | (pos.pieces(stm, QUEEN) & contest->lesser[QUEEN]);
+        if (leaves)
             for (ScoredMove* it = quiets; it != quiet_end; ++it)
-                if ((contest->chased & square_bb(it->move.from())) && it->move != tt_move) {
-                    const PieceType pt = PieceType(it->place >> 6);
-                    const unsigned at = contest->at(pt, it->move.to());
-                    it->value += lesser_worth(pt) + worker->fight_odds[1][pt][at] - worker->fight_odds[0][pt][at];
-                }
+                if ((leaves & square_bb(it->move.from())) && it->move != tt_move) it->value += LESSER_WORTH[it->place >> 6];
         for (ScoredMove** it = to_check; it != to_check_end; ++it)
             if ((*it)->move != tt_move && pos.see_ge((*it)->move, Value(-ORDER_CHECK_LOSS)))
                 (*it)->value += ORDER_CHECK * ODDS / 1000;

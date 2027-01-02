@@ -207,12 +207,13 @@ of the quiet moves and which of them are skipped.
 | Squares | The squares the move leaves and enters |
 | Replies, four tables | The moves played one, two, three and four plies before |
 | Own pieces | Where the king and pieces of the side to move stand, which is ours |
-| The square | Who fights for the square that the move enters, and whether the piece leaves the attack of a lesser one, which is ours too |
+| The square | Who fights for the square that the move enters, which is ours too |
 | Low ply | The first three plies of the search |
 
-A move finds its entry by the type of its piece and the square it enters, in the
-table of the fight by the type alone: whether a lesser piece of the opponent
-attacks that square, whether any does, and whether one more of its own side
+In the other tables than the first a move finds its entry by the type of its
+piece and the square it enters. The table of the fight knows no squares, only
+the type of the piece and three facts: whether a lesser piece of the opponent
+attacks the square, whether any does, and whether one more of its own side
 guards it. The engine learns what such a fight is worth.
 
 Their entries are log odds and add up. Five small tables add what the node
@@ -223,8 +224,9 @@ stands for a chance, and all of them learn from one error:
 - After a move's search each entry moves by its share of the outcome less that
   chance. A surprise teaches a lot, and what was expected teaches next to
   nothing.
-- The change a move makes to the static eval teaches the eight tables in the
-  same way, before the search does.
+- The change a move makes to the static eval teaches the tables in the same way,
+  before the search does. For the move of the hash table these are seven, since
+  the fight is only looked at when the other quiet moves are listed.
 
 The reductions read older histories, by the squares and by the replies one and
 two plies before. The quiescence search orders its quiet evasions by the same
@@ -641,9 +643,8 @@ Most of these came to us by way of Stockfish or Stash.
 - The chance of a quiet move from the move's tables and the node's together, and
   how fast each of them learns
 - The tables of quiet moves by where the own pieces stand and by who fights for
-  the square. The second has relatives: Ethereal (Andrew Grant), Berserk, Halogen,
-  Viridithas and Koivisto tell a history apart by whether the move's squares are
-  attacked
+  the square. The second has relatives: Ethereal (Andrew Grant), Berserk, Halogen
+  and Viridithas tell a history apart by whether the move's squares are attacked
 - The weights of the reductions, set by the moves they miss
 - The habits of the search in a decided game
 - The clock's schedule, its closed form and the stop rule's values
