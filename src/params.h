@@ -315,6 +315,13 @@ struct SPSAParams {
     // share three with the extensions, and whether a singular test in which every move fails teaches the opponent's last move
     // and the correction
     int tt_age = 2, forced_ply = 1, gain_share = 1, test_holds = 0, test_corrects = 0;
+    // Parts of the singular block and two rules that it may lean on, taken out (1), to learn which of them is worth less here
+    // than where it came from: the tests at PV nodes, the third ply and the one for the node's other moves, the three plies off
+    // where the hash move is not singular, the plies off a first move, the second search a ply deeper or shallower
+    int ko_sing_pv = 0, ko_sing_ext = 0, ko_neg_ext = 0, ko_first = 0, ko_deeper = 0;
+    // And two that a PV node may lack here: it opens its window also for a move whose scout reached beta, and its hash move
+    // is not searched by qsearch alone while the entry was deeper than that
+    int open_at_beta = 0, hash_tail = 0;
 
     static SPSAParams& get() {
         static SPSAParams instance;
@@ -341,6 +348,13 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"GainShare",       &SPSAParams::gain_share,          0,     1},
     {"TestHolds",       &SPSAParams::test_holds,          0,     1},
     {"TestCorrects",    &SPSAParams::test_corrects,       0,     1},
+    {"KoSingPv",        &SPSAParams::ko_sing_pv,          0,     1},
+    {"KoSingExt",       &SPSAParams::ko_sing_ext,         0,     1},
+    {"KoNegExt",        &SPSAParams::ko_neg_ext,          0,     1},
+    {"KoFirst",         &SPSAParams::ko_first,            0,     1},
+    {"KoDeeper",        &SPSAParams::ko_deeper,           0,     1},
+    {"OpenAtBeta",      &SPSAParams::open_at_beta,        0,     1},
+    {"HashTail",        &SPSAParams::hash_tail,           0,     1},
 };
 
 // A default outside its own range makes the match runners refuse the engine

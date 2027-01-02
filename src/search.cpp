@@ -1764,7 +1764,9 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                            && (ss - 2)->current_move.from() == (ss - 4)->current_move.to();
     // No singular test inside a verification search: the inner test's reset of excluded_move would wipe the outer
     // exclusion
-    if (!ko.sing && !(ko.sing_pv && pv_node) && tt_move != MOVE_NONE && !ss->excluded_move && (tt_bound_probed & BOUND_LOWER)
+    const bool no_third = ko.sing_ext2 || sp.ko_sing_ext;
+    if (!ko.sing && !((ko.sing_pv || sp.ko_sing_pv) && pv_node) && tt_move != MOVE_NONE && !ss->excluded_move
+        && (tt_bound_probed & BOUND_LOWER)
         && std::abs(int(tt_value)) < VALUE_KNOWN_WIN && depth >= SINGULAR_DEPTH + (on_pv_probed ? 1 : 0)
         && tt_depth >= depth - SINGULAR_SLACK && !shuffling) {
         const Value bound = tt_value
@@ -1783,11 +1785,11 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             const int third = SINGULAR_THREE + (pv_node ? SINGULAR_PV_NODE + SINGULAR_THREE_PV_NODE : 0)
                             - (quiet ? SINGULAR_THREE_QUIET : 0) + (on_pv_probed ? SINGULAR_THREE_ON_PV : 0) - doubt;
             singular_extension = 1 + (others < bound - second ? 1 : 0) + (others < bound - third ? 1 : 0);
-            if (ko.sing_ext2) singular_extension = std::min(singular_extension, 2);   // and no ply for the other moves
+            if (no_third) singular_extension = std::min(singular_extension, 2);   // and no ply for the other moves
             // The first of these plies goes to the whole node, whose other moves are searched deeper with the hash
             // move. At PV nodes, where the plies add up down the principal variation, it counts among those a move may
             // gain, and there is none past the path cap
-            if (!ko.sing_ext2 && (!pv_node || !past_path_cap)) {
+            if (!no_third && (!pv_node || !past_path_cap)) {
                 depth++;
                 singular_extension--;
                 if (pv_node) gain_max--;
@@ -1800,7 +1802,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 && std::abs(int(others)) < VALUE_KNOWN_WIN && std::abs(int(eval)) < VALUE_KNOWN_WIN)
                 update_all_corrections(pos, ss, half_depth, others - eval);
             return others;
-        } else if (ko.neg_ext && (tt_value >= beta || cut_node)) {
+        } else if ((ko.neg_ext || sp.ko_neg_ext) && (tt_value >= beta || cut_node)) {
             singular_extension = tt_value >= beta ? -2 : -1;
         } else if (tt_value >= beta || cut_node) {
             // Another move comes near the hash value, so where a cutoff is likely the hash move gives depth back
@@ -2032,12 +2034,13 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 const int most = !sp.gain_share ? LMR_DEEPER : may_deepen ? std::clamp(gain_max - ext_count, 0, LMR_DEEPER) : 0;
                 new_depth = std::max(1, full_depth + std::min(-r / LMR_PLY, most)) + (pv_node ? 1 : 0);
                 g_stats.lmr_total++;
-            } else if (!ko.step19) {
+            } else if (!ko.step19 && !sp.ko_first) {
                 // The first move loses up to two plies. In practice a guess at a cut node does and a hash move does not
                 if (tt_move == MOVE_NONE) r += LMR_FIRST_NO_HASH;
                 new_depth -= (r > LMR_FIRST ? 1 : 0) + (r > LMR_FIRST + LMR_FIRST_SECOND && full_depth > 2 ? 1 : 0);
             }
         }
+        if (sp.hash_tail && pv_node && m == tt_move && new_depth < 1 && tt_depth > 1 && iter_depth > 8) new_depth = 1;
 
         // The child reads the move, its piece, its place among the legal moves met, its record and its reduction (the
         // hindsight rule), which leaves the extensions out and is below 0 for a move searched deeper
@@ -2069,9 +2072,10 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
             ss->reduction = 0;   // the re-search is not a reduced child: the child's hindsight rule reads this
             if (value > alpha) {
                 g_stats.lmr_researches++;
+                const bool no_steps = ko.deeper || sp.ko_deeper;
                 const int r_depth = full_depth
-                                  + (!ko.deeper && new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
-                                  - (!ko.deeper && value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
+                                  + (!no_steps && new_depth < full_depth && value > best_value + RESEARCH_DEEPER ? 1 : 0)
+                                  - (!no_steps && value < best_value + RESEARCH_SHALLOWER ? 1 : 0);
                 // Not at a depth the reduced search already ran, and not after one
                 // that was not shallower than the full depth
                 if (r_depth > new_depth && new_depth < full_depth)
@@ -2080,7 +2084,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                     pos.undo_move(m);
                     return false;
                 }
-                if (pv_node && value > alpha && value < beta) {
+                if (pv_node && value > alpha && (value < beta || sp.open_at_beta)) {
                     value = -search_worker(pos, ss + 1, -beta, -alpha, r_depth, false);
                     if (stop.load(std::memory_order_relaxed)) {
                         pos.undo_move(m);
@@ -2096,7 +2100,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
                 return false;
             }
             // Re-search with full window if scout found improvement
-            if (value > alpha && value < beta) {
+            if (value > alpha && (value < beta || (sp.open_at_beta && pv_node))) {
                 value = -search_worker(pos, ss + 1, -beta, -alpha, full_depth, false);
                 if (stop.load(std::memory_order_relaxed)) {
                     pos.undo_move(m);
