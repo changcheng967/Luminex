@@ -323,6 +323,15 @@ struct SPSAParams {
     // verified from this depth on (trunk_null), no ProbCut (trunk_prob), and so many percent more quiet moves before the late
     // ones are dropped (trunk_count)
     int trunk_rfp = 99, trunk_null = 99, trunk_prob = 0, trunk_count = 0;
+    // Nor does it end on a multi-cut (trunk_multi), its second searches lose no ply where the first one barely won
+    // (trunk_second), and its hash move counts as singular from so many percent of the usual margin on (trunk_sing)
+    int trunk_multi = 0, trunk_second = 0, trunk_sing = 100;
+    // How far a late move fell short of alpha when it was last searched, read from its child's hash entry at nodes of depth
+    // last_short_from and more, moves its depth as the gap of a root move does, in so many percent (last_short). Ours
+    int last_short = 0, last_short_from = 8;
+    // From this depth on the hash value, where its bound says more than the eval, tells whether the side to move stands better
+    // than at its last move (improve_hash)
+    int improve_hash = 99;
     // What the size of the eval's correction says of the eval's trust, beside the reductions (lmr_correction): so many percent
     // of it are added to the margins of reverse futility (rfp_corr) and of the null move (null_corr), to what futility grants
     // a quiet move (fut_corr), and taken off what a singular move needs for a second and a third ply (sing_corr). The first and
@@ -497,6 +506,12 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"TrunkNull",       &SPSAParams::trunk_null,          2,    99},
     {"TrunkProb",       &SPSAParams::trunk_prob,          0,     1},
     {"TrunkCount",      &SPSAParams::trunk_count,         0,   300},
+    {"TrunkMulti",      &SPSAParams::trunk_multi,         0,     1},
+    {"TrunkSecond",     &SPSAParams::trunk_second,        0,     1},
+    {"TrunkSing",       &SPSAParams::trunk_sing,        -99,   300},
+    {"LastShort",       &SPSAParams::last_short,          0,   300},
+    {"LastShortFrom",   &SPSAParams::last_short_from,     2,    99},
+    {"ImproveHash",     &SPSAParams::improve_hash,        1,    99},
     {"RfpCorr",         &SPSAParams::rfp_corr,            0,   300},
     {"NullCorr",        &SPSAParams::null_corr,           0,   300},
     {"FutCorr",         &SPSAParams::fut_corr,            0,   300},

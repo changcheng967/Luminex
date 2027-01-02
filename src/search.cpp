@@ -1583,7 +1583,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     ss->static_eval = in_check ? (ss - 2)->static_eval : eval;
 
     // A node in check is never improving (no eval of its own)
-    ss->improving = !in_check && eval > (ss - 2)->static_eval;
+    ss->told_eval = in_check ? (ss - 2)->told_eval : refined_eval;
+    ss->improving = !in_check && (depth >= sp.improve_hash ? refined_eval > (ss - 2)->told_eval : eval > (ss - 2)->static_eval);
 
     // The opponent's last move, when it was quiet, learns from the change it made to the static eval, seen from its own
     // side and before any search: every table that spoke for it, and the main history. Neither side in check, and once
@@ -1769,7 +1770,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Where the hash value is above beta the bound comes from beta, so the
         // test asks whether another move nearly reaches what the node needs (the
         // fail-high singular moves of Anantharaman, Campbell and Hsu, 1988)
-        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin * (pv_node ? sp.sing_pv_margin : ttPv ? sp.flag_sing : 100) / 32000);
+        Value sBeta = Value(std::min(tt_value, beta) - depth * sp._singular_margin
+                            * (pv_node ? sp.sing_pv_margin : ttPv ? sp.flag_sing : on_trunk ? sp.trunk_sing : 100) / 32000);
         ss->excluded_move = tt_move;
         // The verification searches this same node without its hash move, so it keeps the node's own label. It takes a
         // sixth of all nodes, so it goes to less than half of the depth
@@ -1793,7 +1795,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                 node_deeper = true;
             }
         } else if (pv_node) {   // no cut and no ply less there
-        } else if (singular_value >= beta && depth <= sp.multi_upto) {
+        } else if (singular_value >= beta && depth <= sp.multi_upto && !(sp.trunk_multi && on_trunk)) {
             // Multi-cut: other moves beat beta too
             return singular_value;
         } else if (tt_value >= beta) {
@@ -2019,6 +2021,17 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             r += cutoffs_part[std::min(child_cutoffs, 3)];
             if (m == tt_move && child_cutoffs <= 1) r -= sp.lmr_hash_move;
             if (m == tested_best) r -= sp.test_less;
+            // How far the move fell short when it was last searched: a near miss loses less depth and a far one more, by the
+            // law of the root's moves. Its child's entry holds a bound, which speaks from half of this node's depth on. One that
+            // says only how much the move is worth at least tells nothing unless that reaches alpha
+            if (reduced && sp.last_short && depth >= sp.last_short_from && m != tt_move && std::abs(alpha) < VALUE_KNOWN_WIN) {
+                const TTEntry last = TT.peek(pos.key_after(m));
+                if (last.depth() * 2 >= depth && std::abs(last.value()) < VALUE_KNOWN_WIN) {
+                    const int gap = alpha + last.value();
+                    if ((last.bound() & BOUND_LOWER) || gap <= 0)
+                        r += std::clamp((gap - 30) * 10, -300, LMR_PLY) * sp.last_short / 100;
+                }
+            }
             if (is_quiet) {
                 r -= int(int64_t(LMR_MAIN * history.main + LMR_ONE_PLY * history.one_ply + LMR_TWO_PLY * history.two_ply)
                          * (depth >= 8 ? sp.lmr_hist_deep : sp.lmr_hist) / 100 / 1024);
@@ -2070,7 +2083,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
             if (value > alpha) {
                 const int r_depth = full_depth
                                   + (new_depth < full_depth && value > best_value + SPSAParams::get().second_deeper && !decided_game ? 1 : 0)
-                                  - (value < best_value + SPSAParams::get().second_shallower ? 1 : 0);
+                                  - (value < best_value + SPSAParams::get().second_shallower
+                                     && !(SPSAParams::get().trunk_second && ss->lost <= SPSAParams::get().trunk_lost) ? 1 : 0);
                 // Not at a depth the reduced search already ran. The flag keeps the
                 // child from its internal iterative reduction
                 if (r_depth > new_depth) {
@@ -2806,6 +2820,7 @@ static void begin_worker_search(SearchWorker* w, const Position& pos) {
     ss->forced_ply_count = pos.is_check() ? (ss - 2)->forced_ply_count + 1 : 0;
     // Where none was played the other side is taken to have thought of its position as we do of this one
     if (played.empty()) (ss - 1)->static_eval = -ss->static_eval;
+    for (int back = 0; back <= int(played.size()) + 1; ++back) (ss - back)->told_eval = (ss - back)->static_eval;
 }
 
 // The last iteration the search may start: "go depth", else MAX_PLY. "go mate

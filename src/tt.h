@@ -53,6 +53,8 @@ public:
     TTEntry probe(uint64_t key, bool& found);
     // The static eval in the position's entry, VALUE_INFINITE for none. It leaves the entry's age alone
     Value peek_eval(uint64_t key) const;
+    // Its whole entry, an empty one (depth -1) for none, which leaves the age alone too (last_short)
+    TTEntry peek(uint64_t key) const;
     void prefetch(uint64_t key) const;
 
     // An entry that the position has already stays if it is more than spare plies deeper

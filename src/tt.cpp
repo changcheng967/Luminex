@@ -88,6 +88,13 @@ Value TranspositionTable::peek_eval(uint64_t key) const {
     return holds(cluster, place, key) ? Value(cluster.eval16[place]) : VALUE_INFINITE;
 }
 
+TTEntry TranspositionTable::peek(uint64_t key) const {
+    const TTCluster& cluster = table[cluster_of(key)];
+    const int place = place_of(cluster, key);
+    if (!holds(cluster, place, key)) return {};
+    return {uint16_t(cluster.move16[place] ^ noise(key)), cluster.value16[place], cluster.eval16[place], cluster.state[place]};
+}
+
 void TranspositionTable::save(uint64_t key, Value value, bool pv, Bound bound, Depth depth, Move move, Value eval,
                               Depth spare) {
     TTCluster& cluster = table[cluster_of(key)];

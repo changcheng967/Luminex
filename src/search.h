@@ -48,6 +48,7 @@ public:
     Piece moved_piece = NO_PIECE;
     ReplyRows* replies = nullptr;  // what is known of the moves after current_move, zeros after a pass and after none
     Value static_eval = VALUE_ZERO;
+    Value told_eval = VALUE_ZERO;   // the same, or the hash value where its bound says more (improve_hash)
     int move_count = 0;  // the place of current_move among the moves searched here
     int reduction = 0;  // the plies LMR took off current_move, below 0 where it added some (for hindsight adjustment)
     int cutoff_count = 0;  // cutoffs at this ply since the node two plies up was entered, which clears the count
