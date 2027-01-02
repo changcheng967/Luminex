@@ -60,6 +60,9 @@ public:
     // teach the opponent's move its eval change again nor end on the eval that allowed the pass
     bool revisit = false;
     bool on_pv = false;   // whether the node or an earlier visit to its position was on the PV (flag_keep)
+    bool follows = false;   // whether the line so far is that of the last finished iteration (follow_pv)
+    int entered = 0;   // the depth that the node was entered with
+    int lost = 0;      // the plies that the way to the node has lost so far, beside the one that every move takes (trunk_less)
     Voices voices;   // of the quiet move that the node looks at
 };
 

@@ -298,6 +298,24 @@ struct SPSAParams {
     int coming_draw = 0, etc_from = 99;
     // The alpha gap of the reduction is measured from the hash value
     int gap_hash = 0;
+    // Which hash answers end a node, beside their depth, as in Stockfish: up to depth hash_type only one that the node's label
+    // expects, above beta only an entry a ply deeper (hash_above), and from depth hash_agree on only where the entry after the
+    // hash move lies on the same side of beta
+    int hash_type = 0, hash_above = 0, hash_agree = 99;
+    // The static eval as a second witness of a hash answer, ours: the depth from which an answer has to be a ply deeper where
+    // the eval says the same (trust_agree) and where it says the opposite (trust_against), 0 for trust_from
+    int trust_agree = 0, trust_against = 0;
+    // On the best line of the last finished iteration no ply goes for want of a hash move, and a PV node there prunes no quiet
+    // move (known from Stockfish)
+    int follow_pv = 0;
+    // Two more tables of the correction, by the other side's last move with the own one two and four plies back, as in
+    // Stockfish. They learn by our rule, and this is how unsure a new entry is, in square centipawns (0: no such tables)
+    int corr_pairs = 0;
+    // The correction's limits twice as wide: 126 for an entry and 400 in all, for 64 and 200 (corr_wide)
+    int corr_wide = 0;
+    // The trunk, ours: a node to which the way from the root has lost at most trunk_lost plies (reductions, passes, tests)
+    // reduces its moves by trunk_less 1024ths of a ply less
+    int trunk_less = 0, trunk_lost = 1;
     // What only nodes with much depth left are asked, which short searches hardly have. In 1024ths of a ply for each ply of
     // depth beyond the tenth: less reduction on the PV (pv_deep), more at cut nodes and at all nodes (cut_deep, all_deep).
     // From depth 12 on a second ply off for want of a hash move (iir_deep). The deepest nodes that hindsight, the multi-cut
@@ -445,6 +463,16 @@ inline constexpr SPSAOption SPSA_OPTIONS[] = {
     {"IirLate",         &SPSAParams::iir_late,            0,     1},
     {"HindPrior",       &SPSAParams::hind_prior,          0,     6},
     {"GapHash",         &SPSAParams::gap_hash,            0,     1},
+    {"HashType",        &SPSAParams::hash_type,           0,    99},
+    {"HashAbove",       &SPSAParams::hash_above,          0,     1},
+    {"HashAgree",       &SPSAParams::hash_agree,          1,    99},
+    {"TrustAgree",      &SPSAParams::trust_agree,         0,    99},
+    {"TrustAgainst",    &SPSAParams::trust_against,       0,    99},
+    {"FollowPv",        &SPSAParams::follow_pv,           0,     1},
+    {"CorrPairs",       &SPSAParams::corr_pairs,          0,  1000},
+    {"CorrWide",        &SPSAParams::corr_wide,           0,     1},
+    {"TrunkLess",       &SPSAParams::trunk_less,      -2048,  2048},
+    {"TrunkLost",       &SPSAParams::trunk_lost,          0,    20},
     {"PvDeep",          &SPSAParams::pv_deep,          -300,   300},
     {"CutDeep",         &SPSAParams::cut_deep,         -300,   300},
     {"AllDeep",         &SPSAParams::all_deep,         -300,   300},

@@ -33,6 +33,8 @@ std::atomic<uint64_t> nodes;
 std::atomic<bool> stop;
 // The depth of the root iteration this thread is searching (root_iteration sets it)
 static thread_local int iter_depth = 1;
+// The best line of the last finished iteration, as it was printed, and no moves before the first one (follow_pv)
+static thread_local Move followed_line[64] = {};
 // Whether the iteration before this thread's current one, from depth 8 on, scored a decided game (DECIDED_GAME). The first
 // scores swing too far to tell
 static thread_local bool decided_game = false;
@@ -204,6 +206,10 @@ constexpr int CORRECTION_BITS = LAB_CORRECTION_BITS;   // of the key find the en
 struct CorrectionTable {
     uint32_t data[2][1 << CORRECTION_BITS] = {};  // [side to move][key]
 };
+constexpr int PAIR_BITS = 16;   // and as many for the tables by pairs of moves (corr_pairs)
+struct PairTable {
+    uint32_t data[2][1 << PAIR_BITS] = {};
+};
 
 constexpr int REPLY_ROWS = 4 * 12 * 64;   // the earlier moves told apart: their kind (note_move), piece and destination
 constexpr int PAWN_ROWS = 8192;           // the pawn structures told apart, by the low bits of their key
@@ -252,6 +258,7 @@ struct SearchWorker {
     LargeArray<ReplyRows> replies;         // 9 MiB
     LargeArray<PieceToHistory> pawn_odds;  // 12 MiB
     LargeArray<PieceToHistory> own_odds;   // 12 MiB
+    LargeArray<PairTable> pair_corrections;   // the other side's last move with the own one two plies back, and four
     // The other tables that hold log odds, which start at 0 (teach_voices):
     // by the side to move and the move's squares, at plies 1 to 3 (index 0
     // unused, emptied before every search), and what the node itself says.
@@ -279,6 +286,7 @@ struct SearchWorker {
         replies.reset(REPLY_ROWS);
         pawn_odds.reset(PAWN_ROWS);
         own_odds.reset(OWN_ROWS);
+        pair_corrections.reset(2);
     }
 };
 
@@ -344,8 +352,26 @@ inline uint32_t& correction_entry(CorrectionTable& table, Color stm, uint64_t ke
 }
 inline uint8_t correction_tag(uint64_t key) { return uint8_t(key >> CORRECTION_BITS); }
 
-// What the correction history adds to the position's eval, 200 centipawns at the most
-inline int get_total_correction(const Position& pos) {
+// The keys of the last move with the one two plies before it and with the one four plies back, which are the own side's
+// last two or three (corr_pairs). 0 where a move is missing: after a pass, and before the game's known ones
+inline std::array<uint64_t, 2> pair_keys(const Stack* ss) {
+    const auto named = [](const Stack* of) -> uint64_t {
+        return of->moved_piece == NO_PIECE ? 0 : 1 + uint64_t(int(of->moved_piece) * 64 + int(of->current_move.to()));
+    };
+    const uint64_t last = named(ss - 1), two_back = named(ss - 2), four_back = named(ss - 4);
+    const auto joined = [&](uint64_t other) -> uint64_t {
+        return last && other ? (last * 1024 + other) * 0x9E3779B97F4A7C15ULL >> 24 : 0;   // the product's upper bits
+    };
+    return {joined(two_back), joined(four_back)};
+}
+inline uint32_t& pair_entry(int table, Color stm, uint64_t key) {
+    return worker->pair_corrections[table].data[stm][key & ((1 << PAIR_BITS) - 1)];
+}
+inline uint8_t pair_tag(uint64_t key) { return uint8_t(key >> PAIR_BITS); }
+
+// What the correction history adds to the position's eval, 200 centipawns at the most. The tables by pairs of moves speak
+// only where the line is known (ss)
+inline int get_total_correction(const Position& pos, const Stack* ss = nullptr) {
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
@@ -354,7 +380,14 @@ inline int get_total_correction(const Position& pos) {
         const uint32_t entry = correction_entry(tables[i], stm, keys[i]);
         sum += uint8_t(entry) == correction_tag(keys[i]) ? int32_t(entry) >> 16 : 0;
     }
-    return std::clamp(sum * SPSAParams::get().corr_pct / 25600, -200, 200);
+    if (SPSAParams::get().corr_pairs && ss) {
+        const std::array<uint64_t, 2> pairs = pair_keys(ss);
+        for (int i = 0; i < 2; ++i)
+            if (const uint32_t entry = pairs[i] ? pair_entry(i, stm, pairs[i]) : 0; uint8_t(entry) == pair_tag(pairs[i]))
+                sum += int32_t(entry) >> 16;
+    }
+    const int most = SPSAParams::get().corr_wide ? 400 : 200;
+    return std::clamp(sum * SPSAParams::get().corr_pct / 25600, -most, most);
 }
 
 // An entry keeps its variance in a byte, 32 steps to a doubling, from 4 square
@@ -386,33 +419,40 @@ static_assert(spread_of(variance_of(1)) == 1 && spread_of(variance_of(100)) == 1
 // positions of our own searches with Stockfish 19 as the judge of their worth.
 // Nodes of depth 1 and PV nodes do not teach: they were most of the lessons and
 // gave next to nothing.
-inline void teach_correction(const Position& pos, int error, int noise) {
+inline void teach_correction(const Position& pos, const Stack* ss, int error, int noise) {
     constexpr int NEW = variance_of(spread_of(CORRECTION_NEW * 16));
     const SPSAParams& sp = SPSAParams::get();
-    const int MOST = sp.corr_most * 256;
+    const int MOST = (sp.corr_wide ? 126 : sp.corr_most) * 256;
     error = std::clamp(error, -sp.corr_lesson, sp.corr_lesson);
     noise = noise * sp.corr_noise / 100;
     const std::array<uint64_t, 6> keys = correction_keys(pos);
     CorrectionTable* const tables = worker->corrections;
     const Color stm = pos.side_to_move();
-    uint32_t* entries[6];
-    int values[6], variances[6];
-    int total = noise * 16;
-    for (int i = 0; i < 6; ++i) {
-        entries[i] = &correction_entry(tables[i], stm, keys[i]);
-        const uint32_t entry = *entries[i];
-        const bool known = uint8_t(entry) == correction_tag(keys[i]) && uint8_t(entry >> 8) != 0;
-        values[i] = known ? int32_t(entry) >> 16 : 0;
-        variances[i] = known ? variance_of(uint8_t(entry >> 8)) : NEW;
-        total += variances[i];
+    uint32_t* entries[8];
+    uint8_t tags[8];
+    int values[8], variances[8];
+    int total = noise * 16, count = 0;
+    const auto take = [&](uint32_t& entry, uint8_t tag, int fresh) {
+        const bool known = uint8_t(entry) == tag && uint8_t(entry >> 8) != 0;
+        entries[count] = &entry;
+        tags[count] = tag;
+        values[count] = known ? int32_t(entry) >> 16 : 0;
+        variances[count] = known ? variance_of(uint8_t(entry >> 8)) : fresh;
+        total += variances[count++];
+    };
+    for (int i = 0; i < 6; ++i) take(correction_entry(tables[i], stm, keys[i]), correction_tag(keys[i]), NEW);
+    if (sp.corr_pairs) {
+        const std::array<uint64_t, 2> pairs = pair_keys(ss);
+        for (int i = 0; i < 2; ++i)
+            if (pairs[i]) take(pair_entry(i, stm, pairs[i]), pair_tag(pairs[i]), variance_of(spread_of(sp.corr_pairs * 16)));
     }
-    const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all six shares
-    for (int i = 0; i < 6; ++i) {
+    const int64_t per_variance = 0xFFFFFFFFu / uint32_t(total);   // one division for all shares
+    for (int i = 0; i < count; ++i) {
         const int64_t share = (variances[i] * per_variance) >> 16;   // of the miss, in 65536ths
         const int step = int((share * (error * 256 - values[i] * sp.corr_leak / 100) + 32768) >> 16);
         const int value = std::clamp(values[i] + step, -MOST, MOST);
         const uint8_t spread = spread_of(variances[i] - int((share * variances[i]) >> 16) + sp.corr_drift);
-        *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | correction_tag(keys[i]);
+        *entries[i] = uint32_t(value) << 16 | uint32_t(spread) << 8 | tags[i];
     }
 }
 
@@ -1185,7 +1225,7 @@ Value qsearch(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth) {
         if (known_endgame(pos, eval)) tt_eval_store = eval;
         else {
             tt_eval_store = tt_found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos);
-            eval = static_eval_of(pos, tt_eval_store, get_total_correction(pos));
+            eval = static_eval_of(pos, tt_eval_store, get_total_correction(pos, ss));
         }
 
         // The node stands pat on the hash value where its bound says more than
@@ -1367,12 +1407,18 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // ttPv: this position was a PV node when stored in TT
     bool ttPv = found && tt_entry.is_pv();
     if (!left_out) ss->on_pv = pv_node || ttPv;
+    ss->follows = (ss - 1)->follows && ss->ply < int(std::size(followed_line)) && (ss - 1)->current_move == followed_line[ss->ply];
+    const bool follows = sp.follow_pv && ss->follows;
+    if (!left_out && !ss->revisit) {   // those two searches stand at the entry of the node that runs them
+        ss->lost = (ss - 1)->lost + std::max(0, (ss - 1)->entered - 1 - depth);
+        ss->entered = depth;
+    }
 
     // The plies that the node loses for want of a hash move at depth d. Not in the zero-window re-search after a reduced
     // fail-high: that child lacks a hash move only because its reduced search failed low and stored none. Nor in a singular
     // test: the node has a hash move, the one left out
     const auto borrows = [&](Depth d) -> int {
-        return tt_move == MOVE_NONE && !left_out && !ss->re_search && d >= sp.iir_min && (!pv_node || sp.iir_pv)
+        return tt_move == MOVE_NONE && !left_out && !ss->re_search && !follows && d >= sp.iir_min && (!pv_node || sp.iir_pv)
             && (pv_node || cut_node || sp.iir_all) && (!found || !sp.iir_unseen) ? 1 + (sp.iir_deep && d >= 12 ? 1 : 0) : 0;
     };
 
@@ -1391,22 +1437,33 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     // since a wrong one costs the most there, and a singular test, which only
     // wants to know whether the node has another move, takes one a ply short.
     // The node's two plies matter to an entry at that border or up to two below
-    const int more = int(depth >= grown(sp.trust_from, sp.grow_trust)) - int(left_out != MOVE_NONE);
+    const bool above = tt_value >= beta;
+    const bool eval_held = bound_cuts && !in_check && tt_entry.eval() != VALUE_INFINITE;
+    Value own_eval = VALUE_ZERO;   // as the node will have it
+    if (eval_held && !known_endgame(pos, own_eval)) own_eval = static_eval_of(pos, tt_entry.eval(), get_total_correction(pos, ss));
+    // The depth of this border may hang on whether the static eval says the same (trust_agree, trust_against)
+    const int witness = !eval_held ? 0 : (own_eval >= beta) == above ? sp.trust_agree : sp.trust_against;
+    const bool doubted = depth >= (witness ? witness : grown(sp.trust_from, sp.grow_trust)) || (sp.hash_above && tt_value > beta);
+    const int more = int(doubted) - int(left_out != MOVE_NONE);
     Depth asked = depth;
     if (bound_cuts && tt_depth <= depth + more && tt_depth >= depth + more - 2) {
-        if (!in_check && tt_entry.eval() != VALUE_INFINITE) {
-            Value own_eval;   // as the node will have it
-            if (!known_endgame(pos, own_eval)) own_eval = static_eval_of(pos, tt_entry.eval(), get_total_correction(pos));
-            if (depth <= sp.hind_upto) asked += hindsight(ss - 1, depth, own_eval);
-        }
+        if (eval_held && depth <= sp.hind_upto) asked += hindsight(ss - 1, depth, own_eval);
         asked -= borrows(asked);
     }
+    // Whether the entry after the hash move lies on the other side of beta (hash_agree)
+    const auto contradicted = [&]() -> bool {
+        if (depth < sp.hash_agree || tt_move == MOVE_NONE) return false;
+        bool known;
+        const TTEntry after = TT.probe(pos.key_after(tt_move), known);
+        return known && after.bound() != BOUND_NONE && (-value_from_tt(after.value(), ss->ply + 1) >= beta) != above;
+    };
     // A win by mate that is at least so good, and a loss by mate that is at least so bad, are proven whatever the depth of
     // the entry (known from Glaurung, by Tord Romstad, 2008). That a mate is no faster holds only as deep as the entry. And
     // no mate counts where it no longer stands: a repetition may have broken it since
     const bool sure_mate = sp.sure_mate && (tt_value >= beta ? tt_value >= VALUE_MATE_IN_MAX_PLY : tt_value <= -VALUE_MATE_IN_MAX_PLY);
 
-    if (bound_cuts && (tt_depth >= asked + more || sure_mate)
+    if (bound_cuts
+        && (sure_mate || (tt_depth >= asked + more && (depth > sp.hash_type || cut_node == above) && !contradicted()))
         && (std::abs(tt_value) < VALUE_MATE_IN_MAX_PLY || hash_value_stands(pos, tt_entry))) {
         // A quiet hash move that cuts here learns as one that cuts in the move loop does, at rates of its own (they
         // are Stockfish's too), the reply tables a seventh as much as the main one. Not in a singular test
@@ -1474,7 +1531,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (known_eg) tt_store_eval = eval;
         else {
             tt_store_eval = found && tt_entry.eval() != VALUE_INFINITE ? tt_entry.eval() : cached_evaluate(pos);
-            correction = get_total_correction(pos);
+            correction = get_total_correction(pos, ss);
             eval = static_eval_of(pos, tt_store_eval, correction);
         }
     }
@@ -1729,7 +1786,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
                                   * std::max(0, depth - 10)
                             - sp.lmr_correction * std::abs(correction) / 100 - (on_pv ? sp.lmr_on_pv : 0)
                             + (cut_node ? sp.lmr_cut + (tt_move == MOVE_NONE && !left_out ? sp.lmr_cut_no_hash : 0) : 0)
-                            + (tt_move.is_capture() ? sp.lmr_hash_capture : 0) - sp.near_less * std::max(0, 4 - ss->ply);
+                            + (tt_move.is_capture() ? sp.lmr_hash_capture : 0) - sp.near_less * std::max(0, 4 - ss->ply)
+                            - (ss->lost <= sp.trunk_lost ? sp.trunk_less : 0);
     const QuietRows rows(worker, ss, stm);
     PieceToHistory& pawn_row = worker->pawn_odds[uint32_t(pos.pawn_key()) & (PAWN_ROWS - 1)];
     PieceToHistory& own_row = worker->own_odds[uint32_t(pos.nonpawn_key(stm)) & (OWN_ROWS - 1)];
@@ -1772,7 +1830,8 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
     }();
     static_assert(MOST_MOVES[0][63] > MAX_MOVES);   // so a deeper node has no limit either
     auto quiet_moves_done = [&]() -> bool {
-        return !in_check && may_prune() && moves_met * 100 >= MOST_MOVES[improving][std::min(depth, 63)] * sp.late_pct;
+        return !in_check && !(follows && pv_node) && may_prune()
+            && moves_met * 100 >= MOST_MOVES[improving][std::min(depth, 63)] * sp.late_pct;
     };
 
     // Set by the first quiet move that futility drops. The order reads the same log odds as the depth it was judged at, so
@@ -1798,7 +1857,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         if (!pv_node && !left_out && !in_check && !known_eg && depth >= 2 && std::abs(value) < VALUE_KNOWN_WIN
             && std::abs(eval) < VALUE_KNOWN_WIN)
             // The deeper the search, the less noise its lesson has (corr_depth, 0 for all alike, at depth 3 as ever)
-            teach_correction(pos, value - eval, noise * 100 / std::max(50, 100 + sp.corr_depth * (depth - 3)));
+            teach_correction(pos, ss, value - eval, noise * 100 / std::max(50, 100 + sp.corr_depth * (depth - 3)));
     };
 
     // Searches one move. Returns true on a beta cutoff. What no move changes is captured by value, which saves a load at
@@ -1842,7 +1901,7 @@ static Value search_worker(Position& pos, Stack* ss, Value alpha, Value beta, De
         // Stockfish's, the units are ours: pruning on the reduced depth by VoyagerOne (2016), futility there with the
         // history in it and for captures by Michael Chaly (2020 and 2021), pruning by exchange at every depth after
         // Joona Kiiski (2010) and Stefano80 (2016), a capture's history in it by Dubslow (2024), after Ethereal
-        if (may_prune() && !m.is_promotion()) {
+        if (may_prune() && !m.is_promotion() && !(follows && pv_node && is_quiet)) {
             int left = depth - 1 - rank_reduction / LMR_PLY;
             // A node in check has no eval, and a known win's is no scale for a margin
             const bool eval_tells = !in_check && std::abs(int(eval)) < VALUE_KNOWN_WIN;
@@ -2377,6 +2436,11 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
     // by the 50-move rule, repetition or insufficient material: moves past it are what fastchess reports as "PV
     // continues after fifty-move rule". The walk itself runs on, because its probes refresh the entries' ages and
     // stopping it early would change later searches
+    const bool whole = multipv == 1 && !lower_bound;   // a finished iteration's line, which the next one follows (follow_pv)
+    if (whole) {
+        std::fill(std::begin(followed_line), std::end(followed_line), MOVE_NONE);
+        followed_line[0] = move;
+    }
     std::string pv = std::format(" pv {}", move);
     static thread_local const std::unique_ptr<Position> walk = std::make_unique<Position>();
     walk->set_from(pos);
@@ -2388,6 +2452,7 @@ static void uci_info(const Position& pos, int depth, Value score, Move move, int
         const Move next = TT.probe(walk->key(), found).move();
         if (!found || !walk->legal(next) || std::find(seen, seen + n, walk->key()) != seen + n) break;
         seen[n] = walk->key();
+        if (whole) followed_line[n] = next;
         if (!over) pv += std::format(" {}", next);
         if (!walk->do_move(next)) break;
         over = over || walk->is_draw();
@@ -2499,6 +2564,7 @@ static RootIteration root_iteration(Position& pos, ScoredMove* moves, ScoredMove
 
         // The nodes at ply 0 read the cutoffs of ply 1, which every other node clears two plies down
         worker->stack[2].cutoff_count = 0;
+        worker->stack[0].entered = full_depth + 1;   // the way to a node begins here (trunk_less)
 
         // Each move's gap is measured from the best of these moves by their last searches
         const auto last_value = [](Move m) -> int16_t& { return worker->root_value[int(m.from())][int(m.to())]; };
@@ -2649,7 +2715,8 @@ static void begin_worker_search(SearchWorker* w, const Position& pos) {
     std::memset(w->root_value, 0x80, sizeof(w->root_value));   // below any value
     std::memset(w->root_led, 0, sizeof(w->root_led));
     w->score_step = -1;
-    w->stack[0].on_pv = true;
+    w->stack[0].on_pv = w->stack[0].follows = true;
+    std::fill(std::begin(followed_line), std::end(followed_line), MOVE_NONE);
     for (int i = 0; i < int(std::size(w->stack_room)); ++i) {
         Stack& entry = w->stack_room[i];
         entry.ply = i - SearchWorker::BEFORE_ROOT - 1;
@@ -2915,6 +2982,7 @@ void clear_learned() {
         std::memset(w->move_odds, 0, sizeof(w->move_odds));
         w->node_odds = NodeOdds();
         std::memset(w->corrections, 0, sizeof(w->corrections));
+        std::memset(w->pair_corrections.data(), 0, w->pair_corrections.size() * sizeof(PairTable));
         std::memset(w->eval_cache, 0, sizeof(w->eval_cache));   // its evals may be another network's
     }
 }
